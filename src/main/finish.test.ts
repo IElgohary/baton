@@ -43,15 +43,15 @@ function setup(mode: FinishMode) {
     }
   })
   /** A task that "ran": worktree on its own branch with one committed file (plus optional blockers merged in). */
-  async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean } = {}) {
+  async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean; empty?: boolean } = {}) {
     const id = db.createTask(boardId, backlog.id, title)
     if (o.epic) db.updateTask(id, { epic_id: o.epic })
     if (o.blockers) db.setBlockers(id, o.blockers)
     const branch = `baton/${id}-${title}`, wt = join(root, `wt-${id}`)
     await git.ensureWorktree(repo, 'main', branch, wt)
     for (const b of o.blockers ?? []) await git.merge(wt, db.getTask(b).branch!)
-    writeFileSync(join(wt, `${title}.txt`), `${title}\n`)
-    if (!o.uncommitted) await git.commitAll(wt, title)
+    if (!o.empty) writeFileSync(join(wt, `${title}.txt`), `${title}\n`)
+    if (!o.uncommitted && !o.empty) await git.commitAll(wt, title)
     db.setTaskState(id, { branch, worktree_path: wt })
     for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(id, s)
     return id
@@ -176,6 +176,22 @@ test('PR mode: a blocker whose PR was merged into its own parent stacks on that 
   prs.set('https://github.com/o/r/pull/2', { state: 'MERGED', baseRefName: aBranch }) // b merged into a's branch
   await finisher.finish(c)
   expect(gh.find((x) => x[1] === 'create')![3]).toBe(aBranch)
+})
+
+test.each(['pr', 'publish'] as const)('%s mode: a branch with no changes finishes without pushing or opening a PR', async (mode) => {
+  const { db, origin, finisher, gh, task } = setup(mode)
+  const id = await task('question', { empty: true })
+  const wt = db.getTask(id).worktree_path!
+  await finisher.finish(id, { auto: true })
+  const t = db.getTask(id)
+  expect(t.finish_error).toBeNull()
+  expect(t.finished_at).not.toBeNull()
+  expect(t.pr_url).toBeNull()
+  expect(t.published_at).toBeNull()
+  expect(t.worktree_path).toBeNull()
+  expect(existsSync(wt)).toBe(false)
+  expect(gh).toEqual([])
+  expect(execFileSync('git', ['branch', '--list', t.branch!], { cwd: origin }).toString()).toBe('')
 })
 
 test('cleanup commits leftover work before removing the worktree', async () => {

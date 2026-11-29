@@ -112,7 +112,12 @@ export function createFinisher(d: FinisherDeps) {
     const worktree = t.worktree_path && existsSync(t.worktree_path) ? t.worktree_path : null
     if (worktree && await d.git.isDirty(worktree)) await d.git.commitAll(worktree, t.title)
 
-    if (board.finish_mode === 'merge') {
+    // No changes on the branch (a question, an investigation, work done on another branch): nothing to push or
+    // open a PR for. Merge mode handles this below already.
+    const empty = board.finish_mode !== 'merge' && await d.git.isAncestor(board.repo_path, t.branch, board.base_branch)
+    if (empty) {
+      d.db.setTaskState(taskId, { finished_at: new Date().toISOString() })
+    } else if (board.finish_mode === 'merge') {
       // Nothing new since the last merge: don't require a clean main checkout for a no-op.
       if (!(await d.git.isAncestor(board.repo_path, t.branch, board.base_branch))) {
         const mergeBase = await d.git.mergeBase(board.repo_path, board.base_branch, t.branch)
@@ -153,6 +158,7 @@ export function createFinisher(d: FinisherDeps) {
       await d.git.removeWorktree(board.repo_path, worktree)
       d.db.setTaskState(taskId, { worktree_path: null })
     }
+    if (empty) return `No changes on ${t.branch}: nothing to ${board.finish_mode === 'pr' ? 'open a pull request for' : 'push'}`
     return board.finish_mode === 'merge' ? `Merged into ${board.base_branch}` : board.finish_mode === 'publish' ? `Pushed to origin/${t.branch}` : `Pull request: ${d.db.getTask(taskId).pr_url}`
   }
 

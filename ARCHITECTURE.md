@@ -83,6 +83,7 @@ In `merge`, `pr`, and `publish` modes:
    - `merge`: a `--no-ff` merge into the base branch in the user's main checkout, refused unless clean and on the base branch.
    - `pr`: push the branch, then reuse an open PR or run `gh pr create`. Epic tasks with unmerged blockers get **stacked PRs**: the PR targets the branch that holds the blockers' work, until that work reaches base.
    - `publish`: push the branch to `origin` without opening a pull request.
+   - In `pr` and `publish` modes, a branch with no commits beyond base (the agent changed nothing, or worked on another branch) is only recorded as finished: nothing is pushed and no PR is opened.
 3. **Remove** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
 
 Finishes are serialized per repository.
