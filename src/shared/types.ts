@@ -90,6 +90,8 @@ export interface DraftTask {
   blockedBy: number[]
 }
 
+export type EpicStatus = 'created' | 'ready' | 'in_progress' | 'done'
+
 export interface Epic {
   id: number
   board_id: number
