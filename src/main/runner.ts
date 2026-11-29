@@ -63,6 +63,7 @@ export function createRunner(d: RunnerDeps) {
     const task = d.db.getTask(taskId)
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
+    if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
     if (col?.trigger) d.db.enqueue(taskId, resume)
     else if (['queued', 'running', 'waiting'].includes(task.status)) d.db.setStatus(taskId, 'idle')
     changed()
@@ -245,14 +246,31 @@ export function createRunner(d: RunnerDeps) {
         d.notify?.('question', `Question: ${d.db.getTask(taskId).title}`, o.text)
       } else {
         const ok = o.type === 'done'
-        d.db.finishRun(a.runId, ok, o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text)
+        let summary = o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text
         if (a.route) {
           const task = d.db.getTask(taskId)
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
           const trigger = d.db.getColumn(a.columnId)?.trigger
           const next = ok ? trigger?.onSuccess : trigger?.onFailure
           const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
-          const to = nextCol?.board_id === task.board_id ? nextCol : undefined
+          let to = nextCol?.board_id === task.board_id ? nextCol : undefined
+          if (!ok && to) {
+            const { maxFailureBounces } = d.db.getSettings()
+            if (task.failure_bounces < maxFailureBounces) {
+              d.db.setTaskState(taskId, { failure_bounces: task.failure_bounces + 1 })
+            } else {
+              to = undefined
+              const limitMsg = `Stopped: reached failure-bounce limit (${maxFailureBounces}).`
+              const event = { kind: 'info' as const, text: limitMsg }
+              d.db.appendEvent(a.runId, event)
+              d.push({ type: 'session', runId: a.runId, taskId, event })
+              summary = summary ? `${summary}\n${limitMsg}` : limitMsg
+            }
+          }
+          if (ok && (!to || !to.trigger || to.is_done || to.finish_on_enter)) {
+            d.db.setTaskState(taskId, { failure_bounces: 0 })
+          }
+          d.db.finishRun(a.runId, ok, summary)
           if (to) {
             d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
             enter(taskId, false)
@@ -261,8 +279,10 @@ export function createRunner(d: RunnerDeps) {
           // column (the finisher notifies). Stopped by the user: they know.
           if (!a.killReason && !to?.trigger && !to?.finish_on_enter) {
             d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
-            d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${o.text}`)
+            d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
+        } else {
+          d.db.finishRun(a.runId, ok, summary)
         }
       }
     } catch (e) {
@@ -276,7 +296,10 @@ export function createRunner(d: RunnerDeps) {
     /** A task landed in a column (moved or created): start a new session if it has a trigger. */
     onEnter: (taskId: number) => enter(taskId, false),
     /** "Run again": continue the task's last session in its current column. */
-    retry: (taskId: number) => enter(taskId, true),
+    retry: (taskId: number) => {
+      d.db.setTaskState(taskId, { failure_bounces: 0 })
+      enter(taskId, true)
+    },
     /** Send the user's answer to the session paused on a question. */
     answer(taskId: number, text: string) {
       if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')

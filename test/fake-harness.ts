@@ -26,6 +26,7 @@ process.stdin.on('data', (c) => {
       ? '<artifact name="tasks.json">\\n[{"title": "Fixed", "description": "show a \\\\"hint\\\\""}]\\n</artifact>\\n[DONE]'
       : '<artifact name="tasks.json">\\n[{"title": "Broken", "description": "show a "hint""}]\\n</artifact>\\n[DONE]' })
     if (scenario === 'echo') out({ t: 'end', v: first + '\\n[DONE]' })
+    if (scenario === 'ok') out({ t: 'end', v: 'ok\\n[DONE]' })
     if (scenario === 'ask') out({ t: 'end', v: resume
       ? 'Using ' + first + '\\n<artifact name="choice.md">\\ncolor: ' + first + '\\n</artifact>\\n[DONE]'
       : 'Need input.\\n[QUESTION] Which color?' })

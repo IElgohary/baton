@@ -100,13 +100,17 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
   const { api, db } = setup()
   const notifications = { question: true, done: false, failed: true, finished: false }
-  const ok = { maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, binPaths: { fake: '/bin/x' }, notifications }
-  for (const bad of [{ ...ok, maxConcurrency: NaN }, { ...ok, maxConcurrency: 0 }, { ...ok, maxTurns: 1.5 }, { ...ok, binPaths: { fake: 1 } },
+  const ok = { maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, maxFailureBounces: 3, binPaths: { fake: '/bin/x' }, notifications }
+  for (const bad of [{ ...ok, maxConcurrency: NaN }, { ...ok, maxConcurrency: 0 }, { ...ok, maxTurns: 1.5 },
+    { ...ok, maxFailureBounces: -1 }, { ...ok, maxFailureBounces: 1.5 }, { ...ok, maxFailureBounces: 51 },
+    { ...ok, maxFailureBounces: NaN }, { ...ok, maxFailureBounces: '3' }, { ...ok, binPaths: { fake: 1 } },
     { ...ok, notifications: null }, { ...ok, notifications: { ...notifications, done: 'no' } }, { ...ok, notifications: { question: true } }, null]) {
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
   expect(db.getSettings()).toEqual(ok)
+  api.saveSettings({ ...ok, maxFailureBounces: 0 })
+  expect(db.getSettings().maxFailureBounces).toBe(0)
 })
 
 test('seenTask clears the attention mark', () => {
@@ -136,4 +140,21 @@ test('openExternal forwards only http(s) links (renderer input is untrusted)', a
     expect(() => api.openExternal(bad), bad).toThrow(/Only http\(s\) links can be opened/)
   }
   expect(opened).toEqual(['http://x', 'https://x/y?z'])
+})
+
+test('moveTask resets failure_bounces when moving to a different column, preserves it on same-column reorder', () => {
+  const { db, api, boardId } = setup()
+  const [colA, colB] = db.getBoard(boardId).columns
+
+  const id1 = db.createTask(boardId, colA.id, 't1')
+  db.createTask(boardId, colA.id, 't2')
+  db.setTaskState(id1, { failure_bounces: 3 })
+
+  // Reordering within the same column preserves failure_bounces
+  api.moveTask(id1, colA.id, 1)
+  expect(db.getTask(id1).failure_bounces).toBe(3)
+
+  // Moving to a different column resets failure_bounces to 0
+  api.moveTask(id1, colB.id, 0)
+  expect(db.getTask(id1).failure_bounces).toBe(0)
 })

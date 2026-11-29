@@ -293,3 +293,51 @@ test('setTaskState sets and clears published_at and finished_at', () => {
   db.setTaskState(task, { published_at: null, finished_at: null })
   expect(db.getTask(task)).toMatchObject({ published_at: null, finished_at: null })
 })
+
+test('getSettings defaults maxFailureBounces to 3 on fresh and legacy databases', () => {
+  const { db } = setup()
+  expect(db.getSettings().maxFailureBounces).toBe(3)
+  db.saveSettings({ maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, binPaths: {}, notifications: { question: true, done: true, failed: true, finished: true } } as never)
+  expect(db.getSettings().maxFailureBounces).toBe(3)
+})
+
+test('failure_bounces defaults to 0 and can be updated and reset via setTaskState', () => {
+  const { db, id, cols } = setup()
+  const task = db.createTask(id, cols[0].id, 't')
+  expect(db.getTask(task).failure_bounces).toBe(0)
+  db.setTaskState(task, { failure_bounces: 2 })
+  expect(db.getTask(task).failure_bounces).toBe(2)
+  db.setTaskState(task, { failure_bounces: 0 })
+  expect(db.getTask(task).failure_bounces).toBe(0)
+})
+
+test('failure_bounces persists across closing and reopening a file-backed database', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'antigravity')
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[0].id, 't')
+  db1.setTaskState(task, { failure_bounces: 3 })
+  db1.close()
+
+  const db2 = createDb(file)
+  expect(db2.getTask(task).failure_bounces).toBe(3)
+  db2.close()
+})
+
+test('migrating from PRAGMA user_version = 6 adds failure_bounces with default 0', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'antigravity')
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[0].id, 't')
+  db1.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE tasks DROP COLUMN failure_bounces; PRAGMA user_version = 6;')
+  raw.close()
+
+  const db2 = createDb(file)
+  expect(db2.getTask(task).failure_bounces).toBe(0)
+  db2.setTaskState(task, { failure_bounces: 1 })
+  expect(db2.getTask(task).failure_bounces).toBe(1)
+  db2.close()
+})

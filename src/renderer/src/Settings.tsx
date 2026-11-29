@@ -35,7 +35,7 @@ export function Settings({ harnesses, reload, act }: Props) {
     <div className="max-w-3xl overflow-y-auto p-6">
       <h1 className="mb-4 text-lg font-semibold">Settings</h1>
 
-      <section className="mb-8 flex gap-6">
+      <section className="mb-8 flex flex-wrap gap-6">
         <label>
           <span className="label">Max parallel runs</span>
           <input type="number" min={1} max={16} className="input w-24" value={s.maxConcurrency}
@@ -50,6 +50,15 @@ export function Settings({ harnesses, reload, act }: Props) {
           <span className="label">Kill a session after N minutes with no output</span>
           <input type="number" min={1} className="input w-24" value={s.idleTimeoutMin}
             onChange={(e) => save({ ...s, idleTimeoutMin: Math.max(1, Number(e.target.value) || 1) })} />
+        </label>
+        <label>
+          <span className="label">Max failure bounces</span>
+          <input type="number" min={0} max={50} className="input w-24" value={s.maxFailureBounces}
+            onChange={(e) => {
+              const n = Number(e.target.value)
+              const maxFailureBounces = Number.isFinite(n) ? Math.max(0, Math.min(50, Math.trunc(n))) : 0
+              save({ ...s, maxFailureBounces })
+            }} />
         </label>
       </section>
 

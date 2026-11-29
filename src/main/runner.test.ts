@@ -37,9 +37,15 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number } = {}) {
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number } = {}) {
   const db = createDb(':memory:')
-  db.saveSettings({ maxConcurrency: o.maxConcurrency ?? 3, idleTimeoutMin: 1, maxTurns: o.maxTurns ?? 5, binPaths: {} })
+  db.saveSettings({
+    maxConcurrency: o.maxConcurrency ?? 3,
+    idleTimeoutMin: 1,
+    maxTurns: o.maxTurns ?? 5,
+    ...(o.maxFailureBounces !== undefined ? { maxFailureBounces: o.maxFailureBounces } : {}),
+    binPaths: {}
+  })
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const [backlog, plan, build, review] = db.getBoard(boardId).columns
   db.updateColumn(review.id, { trigger: null })
@@ -388,4 +394,136 @@ test("a task's first session never reuses a leftover worktree folder", async () 
   runner.onEnter(id)
   await until(() => db.getTask(id).status === 'succeeded')
   expect(db.getTask(id).worktree_path).toBe(join(root, String(boardId), `${id}-2`))
+})
+
+test('failure-bounce limit breaks Build -> Review -> Build loop after default 3 bounces', async () => {
+  const { db, boardId, build, review, runner, trigger, notes } = setup()
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'review', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'loop-task')
+  runner.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed' && t.attention === 'failed'
+  }, 10000)
+
+  const task = db.getTask(id)
+  expect(task.failure_bounces).toBe(3)
+  expect(task.column_id).toBe(review.id)
+  expect(task.status).toBe('failed')
+  expect(task.attention).toBe('failed')
+
+  const runs = db.listRuns(id)
+  expect(runs).toHaveLength(8) // 4x Build + 4x Review
+  expect(runs[0].summary).toContain('failure-bounce limit (3)')
+  const latestEvents = db.runEvents(runs[0].id)
+  expect(latestEvents.some((e) => e.kind === 'info' && e.text.includes('failure-bounce limit (3)'))).toBe(true)
+  expect(notes).toContain('Failed: loop-task')
+})
+
+test('maxFailureBounces: 0 stops on the first failure without routing', async () => {
+  const { db, boardId, build, review, runner, trigger, notes } = setup({ maxFailureBounces: 0 })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'review', null, build.id) })
+  const id = db.createTask(boardId, review.id, 'no-bounce')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed' && db.getTask(id).attention === 'failed')
+
+  const task = db.getTask(id)
+  expect(task.column_id).toBe(review.id)
+  expect(task.failure_bounces).toBe(0)
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0].summary).toContain('failure-bounce limit (0)')
+  expect(notes).toContain('Failed: no-bounce')
+})
+
+test('failure_bounces persists across runner restart', async () => {
+  const { db, boardId, build, review, runner, trigger, restart } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'review', null, build.id) })
+  const id = db.createTask(boardId, review.id, 'persist-bounce')
+  runner.onEnter(id)
+  // Wait for 1st failure bounce to land in build
+  await until(() => db.getTask(id).failure_bounces === 1)
+  runner.killAll({ force: true })
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+
+  const runner2 = restart()
+  db.moveTask(id, review.id, 0)
+  runner2.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed' && t.attention === 'failed'
+  }, 10000)
+
+  const task = db.getTask(id)
+  expect(task.failure_bounces).toBe(2)
+  expect(db.listRuns(id)[0].summary).toContain('failure-bounce limit (2)')
+})
+
+test('runner.retry resets failure_bounces and restores the full bounce allowance', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'review', null, build.id) })
+
+  const id = db.createTask(boardId, review.id, 't')
+  runner.onEnter(id)
+
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed'
+  }, 10000)
+  expect(db.getTask(id).failure_bounces).toBe(2)
+
+  // Clicking "Run again" resets failure_bounces to 0 and allows 2 more bounces
+  runner.retry(id)
+  expect(db.getTask(id).failure_bounces).toBe(0)
+
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed' && db.listRuns(id).length === 9
+  }, 10000)
+  expect(db.getTask(id).failure_bounces).toBe(2)
+})
+
+test('manual move resets failure_bounces and restores the full bounce allowance', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1 })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'review', null, build.id) })
+
+  const id = db.createTask(boardId, review.id, 't')
+  runner.onEnter(id)
+
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed'
+  }, 10000)
+  expect(db.getTask(id).failure_bounces).toBe(1)
+
+  // Simulate api.moveTask to build: resets failure_bounces to 0 and calls runner.onEnter
+  db.moveTask(id, build.id, 0)
+  db.setTaskState(id, { auto_start: 0, failure_bounces: 0 })
+  runner.onEnter(id)
+  expect(db.getTask(id).failure_bounces).toBe(0)
+
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed' && db.listRuns(id).length === 7
+  }, 10000)
+  expect(db.getTask(id).failure_bounces).toBe(1)
+})
+
+test('succeeding out of the loop resets failure_bounces while intermediate transitions preserve it', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 3 })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('ok', 'review', done.id, build.id) })
+
+  const id = db.createTask(boardId, build.id, 't')
+  // Simulate 2 prior failure bounces before succeeding out of Review -> Done
+  db.setTaskState(id, { failure_bounces: 2 })
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).column_id === done.id, 10000)
+  expect(db.getTask(id).failure_bounces).toBe(0)
 })

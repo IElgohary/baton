@@ -70,6 +70,8 @@ export interface Task {
   archived_at: string | null
   /** Something happened the user hasn't looked at yet (cleared when they open the card or it runs again). */
   attention: Attention | null
+  /** Consecutive automatic onFailure bounces for this task. */
+  failure_bounces: number
 }
 
 export type Attention = 'question' | 'done' | 'failed'
@@ -173,6 +175,8 @@ export interface Settings {
   idleTimeoutMin: number
   /** Turns per session before giving up when the agent never reports [DONE]/[FAILED]. */
   maxTurns: number
+  /** Max automatic onFailure bounces before stopping (0 disables automatic bouncing). */
+  maxFailureBounces: number
   binPaths: Record<string, string>
   notifications: Record<NotifyKind, boolean>
 }

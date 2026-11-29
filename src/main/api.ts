@@ -112,7 +112,7 @@ export function createApi(d: ApiDeps) {
     moveTask(id: number, columnId: number, index: number) {
       const from = d.db.moveTask(id, columnId, index)
       if (from !== columnId) {
-        d.db.setTaskState(id, { auto_start: 0 }) // you moved it yourself: no auto-start (a blocked card in a ⚡ column still waits there)
+        d.db.setTaskState(id, { auto_start: 0, failure_bounces: 0 }) // you moved it yourself: no auto-start (a blocked card in a ⚡ column still waits there)
         d.runner.onEnter(id)
       }
     },
@@ -194,12 +194,16 @@ export function createApi(d: ApiDeps) {
     saveSettings(s: Settings) {
       const int = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max
       if (!s || !int(s.maxConcurrency, 1, 16) || !int(s.idleTimeoutMin, 1, 1440) || !int(s.maxTurns, 1, 100)
+        || !int(s.maxFailureBounces, 0, 50)
         || typeof s.binPaths !== 'object' || s.binPaths === null || Object.values(s.binPaths).some((v) => typeof v !== 'string')
         || typeof s.notifications !== 'object' || s.notifications === null || NOTIFY_KINDS.some((k) => typeof s.notifications[k] !== 'boolean')) {
         throw new Error('Invalid settings')
       }
       const notifications = Object.fromEntries(NOTIFY_KINDS.map((k) => [k, s.notifications[k]])) as Settings['notifications']
-      d.db.saveSettings({ maxConcurrency: s.maxConcurrency, idleTimeoutMin: s.idleTimeoutMin, maxTurns: s.maxTurns, binPaths: s.binPaths, notifications })
+      d.db.saveSettings({
+        maxConcurrency: s.maxConcurrency, idleTimeoutMin: s.idleTimeoutMin, maxTurns: s.maxTurns,
+        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, notifications
+      })
       harnessCache = null
     },
     async listHarnesses(refresh = false): Promise<HarnessInfo[]> {
