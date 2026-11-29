@@ -32,7 +32,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 |---|---|
 | `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column) |
-| `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind |
+| `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question |

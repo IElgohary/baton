@@ -527,3 +527,17 @@ test('succeeding out of the loop resets failure_bounces while intermediate trans
   await until(() => db.getTask(id).column_id === done.id, 10000)
   expect(db.getTask(id).failure_bounces).toBe(0)
 })
+
+test("a card's own harness/model overrides the column's; unset falls back to the column", async () => {
+  const { db, boardId, backlog, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('ok') })
+  const own = db.createTask(boardId, backlog.id, 'own')
+  db.updateTask(own, { harness: 'fake', model: 'echo' })
+  const dflt = db.createTask(boardId, backlog.id, 'default')
+  for (const id of [own, dflt]) { db.moveTask(id, plan.id, 0); runner.onEnter(id) }
+  await until(() => db.listRuns(own).length === 1 && db.listRuns(dflt).length === 1)
+  expect(db.listRuns(own)[0]).toMatchObject({ harness: 'fake', model: 'echo' })
+  expect(db.listRuns(dflt)[0]).toMatchObject({ harness: 'fake', model: 'ok' })
+  await until(() => !['queued', 'running'].includes(db.getTask(own).status))
+  await until(() => !['queued', 'running'].includes(db.getTask(dflt).status))
+})

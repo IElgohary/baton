@@ -64,6 +64,10 @@ export interface Task {
   published_at: string | null
   /** Set once a finish ran in notify mode: the card is done, nothing was merged, pushed or opened. */
   finished_at: string | null
+  /** This card's harness, overriding its ⚡ column's (null = the column's). */
+  harness: string | null
+  /** This card's model (null = the column's, or the harness default when the card picks another harness). */
+  model: string | null
   /** Why the last finish attempt failed (cleared on success). */
   finish_error: string | null
   /** Set when archived from a done column: hidden there, still resolves dependents. Moving the card clears it. */

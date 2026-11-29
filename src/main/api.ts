@@ -97,7 +97,10 @@ export function createApi(d: ApiDeps) {
       d.runner.onEnter(id)
       return id
     },
-    updateTask: (id: number, patch: { title?: string; description?: string; epic_id?: number | null }) => d.db.updateTask(id, patch),
+    updateTask: (id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null }) => {
+      if (patch.harness != null && !d.harnesses.some((h) => h.id === patch.harness)) throw new Error(`Unknown harness "${patch.harness}"`)
+      d.db.updateTask(id, patch)
+    },
     setBlockers(id: number, blockerIds: number[]) {
       d.db.setBlockers(id, blockerIds)
       d.runner.pump() // may have unblocked it

@@ -132,7 +132,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       {editColumn && (
         <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} act={act} onClose={() => setEditColumn(null)} />
       )}
-      {task && <TaskDialog task={task} board={board} tasks={tasks} columns={columns} epics={data.epics} act={act} onClose={() => setOpenTask(null)} />}
+      {task && <TaskDialog task={task} board={board} tasks={tasks} columns={columns} epics={data.epics} harnesses={harnesses} act={act} onClose={() => setOpenTask(null)} />}
     </div>
   )
 }

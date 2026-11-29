@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Artifact, Board, Column, Epic, Run, SessionEvent, Task } from '../../shared/types'
+import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { StatusBadge } from './StatusBadge'
 import { Modal } from './Modal'
@@ -14,11 +14,13 @@ interface Props {
   tasks: Task[]
   columns: Column[]
   epics: Epic[]
+  /** For the card's own harness/model picker. */
+  harnesses?: HarnessInfo[]
   act: Act
   onClose: () => void
 }
 
-export function TaskDialog({ task, board, tasks, columns, epics, act, onClose }: Props) {
+export function TaskDialog({ task, board, tasks, columns, epics, harnesses = [], act, onClose }: Props) {
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
   const [runs, setRuns] = useState<Run[]>([])
@@ -96,6 +98,8 @@ export function TaskDialog({ task, board, tasks, columns, epics, act, onClose }:
           <Blockers task={task} tasks={tasks} act={act} />
         </div>
 
+        <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+
         <FinishPanel task={task} board={board} busy={busy} act={act} />
 
         {artifacts.length > 0 && (
@@ -170,6 +174,36 @@ export function ArtifactView({ artifact, column }: { artifact: Artifact; column?
           ? <div className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-900 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100"><Markdown text={artifact.content} /></div>
           : <pre className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-xs whitespace-pre-wrap dark:border-neutral-800 dark:bg-neutral-950">{artifact.content}</pre>}
     </details>
+  )
+}
+
+/** The card's own harness/model; empty = whatever the ⚡ column it enters uses. */
+function AgentPicker({ task, column, harnesses, act }: { task: Task; column?: Column; harnesses: HarnessInfo[]; act: Act }) {
+  const fallback = column?.trigger
+    ? `${harnesses.find((h) => h.id === column.trigger!.harness)?.name ?? column.trigger.harness} · ${column.trigger.model || 'default model'}`
+    : 'set by each ⚡ column'
+  const models = harnesses.find((h) => h.id === task.harness)?.models ?? []
+  return (
+    <div className="flex gap-3">
+      <label className="w-56">
+        <span className="label">Agent</span>
+        <select className="input" value={task.harness ?? ''}
+          onChange={(e) => act(call('updateTask', task.id, { harness: e.target.value || null, model: null }))}>
+          <option value="">Column default ({fallback})</option>
+          {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>)}
+        </select>
+      </label>
+      <label className="flex-1">
+        <span className="label">Model</span>
+        <input key={`${task.id}-${task.harness}-${task.model}`} className="input" list={`task-models-${task.id}`}
+          placeholder={task.harness ? 'Harness default' : 'Column default'} defaultValue={task.model ?? ''}
+          onBlur={(e) => {
+            const model = e.target.value.trim() || null
+            if (model !== task.model) act(call('updateTask', task.id, { model }))
+          }} />
+        <datalist id={`task-models-${task.id}`}>{models.map((m) => <option key={m} value={m} />)}</datalist>
+      </label>
+    </div>
   )
 }
 

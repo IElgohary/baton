@@ -208,4 +208,21 @@ describe('TaskDialog Copy path button', () => {
     expect(html).not.toContain('Open worktree')
     expect(html).not.toContain('Copy path')
   })
+
+  it("shows the card's own agent, falling back to the column's", () => {
+    const harnesses = [
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', models: ['opus'] },
+      { id: 'pi', name: 'pi', bin: 'pi', path: null, version: null, loggedIn: false, authDetail: '', models: [] },
+    ]
+    const column = { ...dummyColumn, trigger: { harness: 'claude', model: 'sonnet', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null } }
+    const render = (task: Task) => renderToStaticMarkup(
+      <TaskDialog task={task} tasks={[task]} columns={[column]} board={dummyBoard} epics={[]} harnesses={harnesses} act={dummyAct} onClose={() => {}} />
+    )
+    const dflt = render({ ...taskWithPath, worktree_path: null, column_id: column.id, harness: null, model: null })
+    expect(dflt).toContain('Column default (Claude Code · sonnet)')
+    expect(dflt).toContain('pi (not installed)')
+    const own = render({ ...taskWithPath, worktree_path: null, column_id: column.id, harness: 'claude', model: 'opus' })
+    expect(own).toMatch(/<option value="claude" selected="">Claude Code<\/option>/)
+    expect(own).toContain('value="opus"')
+  })
 })

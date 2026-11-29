@@ -341,3 +341,15 @@ test('migrating from PRAGMA user_version = 6 adds failure_bounces with default 0
   expect(db2.getTask(task).failure_bounces).toBe(1)
   db2.close()
 })
+
+test('a task stores its own harness/model; null means use the column', () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const [backlog] = db.getBoard(boardId).columns
+  const id = db.createTask(boardId, backlog.id, 't')
+  expect(db.getTask(id)).toMatchObject({ harness: null, model: null })
+  db.updateTask(id, { harness: 'claude', model: 'opus' })
+  expect(db.getTask(id)).toMatchObject({ harness: 'claude', model: 'opus' })
+  db.updateTask(id, { harness: null, model: null })
+  expect(db.getTask(id)).toMatchObject({ harness: null, model: null })
+})

@@ -118,11 +118,13 @@ export function createRunner(d: RunnerDeps) {
     try {
       const task = d.db.getTask(taskId)
       const col = d.db.getColumn(task.column_id)
-      const trigger = col?.trigger
-      if (!col || !trigger) { // trigger removed while queued
+      if (!col || !col.trigger) { // trigger removed while queued
         d.db.setStatus(taskId, 'idle')
         return changed()
       }
+      // The card's own harness/model wins; a model only carries over from the column if the harness does too.
+      const harnessId = task.harness ?? col.trigger.harness
+      const trigger = { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 

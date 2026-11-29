@@ -78,7 +78,9 @@ const STEPS: Step[] = [
     addColumn('tasks', 'finished_at', 'TEXT')
   },
   // 7: consecutive automatic onFailure bounces per task
-  ({ addColumn }) => { addColumn('tasks', 'failure_bounces', 'INTEGER NOT NULL DEFAULT 0') }
+  ({ addColumn }) => { addColumn('tasks', 'failure_bounces', 'INTEGER NOT NULL DEFAULT 0') },
+  // 8: per-card harness/model, overriding the column trigger's (NULL = use the column's)
+  ({ addColumn }) => { addColumn('tasks', 'harness', 'TEXT'); addColumn('tasks', 'model', 'TEXT') }
 ]
 
 /**
@@ -288,9 +290,11 @@ export function createDb(file: string) {
       return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description) VALUES (?, ?, ?, ?, ?)',
         boardId, columnId, taskIds(columnId).length, title, description).lastInsertRowid)
     },
-    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null }) {
+    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null }) {
       if (patch.title !== undefined) run('UPDATE tasks SET title = ? WHERE id = ?', patch.title, id)
       if (patch.description !== undefined) run('UPDATE tasks SET description = ? WHERE id = ?', patch.description, id)
+      if (patch.harness !== undefined) run('UPDATE tasks SET harness = ? WHERE id = ?', patch.harness, id)
+      if (patch.model !== undefined) run('UPDATE tasks SET model = ? WHERE id = ?', patch.model, id)
       if (patch.epic_id !== undefined) {
         if (patch.epic_id !== null && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', patch.epic_id)?.board_id !== mustTask(id).board_id)
           throw new Error('Epic is not on this board')

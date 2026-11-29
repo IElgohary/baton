@@ -94,7 +94,9 @@ test('CardView renders finish status badges appropriately', () => {
     finish_error: null,
     archived_at: null,
     attention: null,
-    failure_bounces: 0
+    failure_bounces: 0,
+    harness: null,
+    model: null
   }
   const meta: Meta = new Map()
 
