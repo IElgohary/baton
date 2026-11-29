@@ -353,3 +353,12 @@ test('a task stores its own harness/model; null means use the column', () => {
   db.updateTask(id, { harness: null, model: null })
   expect(db.getTask(id)).toMatchObject({ harness: null, model: null })
 })
+
+test('createTasksFromDraft skips leading ⚡ columns (e.g. an Ad-hoc column first): tasks must not start on approval', () => {
+  const { db, id, cols } = setup()
+  const [backlog, plan] = cols
+  db.updateColumn(backlog.id, { trigger: plan.trigger })
+  db.updateColumn(plan.id, { trigger: null })
+  const [t] = db.createTasksFromDraft(db.createEpic(id, 'E', '', '#000'), [{ title: 'one', description: '', blockedBy: [] }])
+  expect(db.getTask(t).column_id).toBe(plan.id)
+})

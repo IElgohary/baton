@@ -20,6 +20,7 @@ export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
+  const [verify, setVerify] = useState(true)
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
   const prevDescription = useRef(epic.description)
 
@@ -54,7 +55,7 @@ export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
     await act(call('startBrainstorm', epic.id, harness, model))
   }
   async function approve() {
-    const ids = await act(call('approveDraft', epic.id, draft!))
+    const ids = await act(call('approveDraft', epic.id, draft!, verify))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -73,6 +74,8 @@ export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
       footer={<>
         <button className="btn-danger" onClick={remove}>Delete epic</button>
         <div className="flex-1" />
+        <button className="btn" title="A card that runs once every task in this epic is done: builds, tests, and asks you to check"
+          onClick={() => act(call('addVerifyTask', epic.id))}>✓ Add verify card</button>
         <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
       </>}>
       <div className="flex flex-col gap-4">
@@ -135,6 +138,9 @@ export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
               <span className="flex-1 text-sm font-semibold">Proposed tasks ({draft.length})</span>
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
+              <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
+                <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
+              </label>
               <button className="btn-primary" onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
             </div>
             <ol className="flex flex-col gap-2">

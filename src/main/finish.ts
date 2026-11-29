@@ -6,7 +6,7 @@ import type { ExecResult } from './harnesses/types'
 
 export interface FinisherDeps {
   db: Db
-  git: Pick<Git, 'isDirty' | 'commitAll' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree'>
+  git: Pick<Git, 'isDirty' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree'>
   /** Runs the GitHub CLI (`gh`) in `cwd`. */
   gh: (args: string[], cwd: string) => Promise<ExecResult>
   /** True while an agent session is running for the task. */
@@ -112,9 +112,11 @@ export function createFinisher(d: FinisherDeps) {
     const worktree = t.worktree_path && existsSync(t.worktree_path) ? t.worktree_path : null
     if (worktree && await d.git.isDirty(worktree)) await d.git.commitAll(worktree, t.title)
 
-    // No changes on the branch (a question, an investigation, work done on another branch): nothing to push or
-    // open a PR for. Merge mode handles this below already.
-    const empty = board.finish_mode !== 'merge' && await d.git.isAncestor(board.repo_path, t.branch, board.base_branch)
+    // No changes of its own (a question, an investigation, work done on another branch, a verify card holding only
+    // its blockers' merged work): nothing to push or open a PR for. Merge mode handles this below already.
+    const blockerBranches = t.blocked_by.map((id) => d.db.getTask(id).branch).filter((b): b is string => !!b)
+    const empty = board.finish_mode !== 'merge' &&
+      !(await d.git.hasOwnCommits(board.repo_path, t.branch, [board.base_branch, ...blockerBranches]))
     if (empty) {
       d.db.setTaskState(taskId, { finished_at: new Date().toISOString() })
     } else if (board.finish_mode === 'merge') {

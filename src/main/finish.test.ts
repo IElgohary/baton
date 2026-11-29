@@ -362,3 +362,15 @@ test('notify mode: makes zero git and gh calls, leaves uncommitted changes and w
   expect(existsSync(join(wt, 'feat.txt'))).toBe(true)
   expect(sh(wt, 'status', '--porcelain')).toContain('?? feat.txt')
 })
+
+test('PR mode: a card whose only commits are its blockers\' merged work (a verify card) finishes without a PR', async () => {
+  const { db, finisher, gh, task } = setup('pr')
+  const a = await task('a')
+  const b = await task('b')
+  const verify = await task('verify', { blockers: [a, b], empty: true }) // two leaves: a real merge commit
+  await finisher.finish(verify, { auto: true })
+  const t = db.getTask(verify)
+  expect(t.finish_error).toBeNull()
+  expect(t.finished_at).not.toBeNull()
+  expect(gh.filter((args) => args[1] === 'create')).toEqual([])
+})

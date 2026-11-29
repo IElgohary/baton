@@ -75,7 +75,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   answerBreakdown: [id, str],
   stopBreakdown: [id],
   discardDraft: [id],
-  approveDraft: [id, arrayOf(draftTask)],
+  approveDraft: [id, arrayOf(draftTask), opt(bool)],
+  addVerifyTask: [id],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],

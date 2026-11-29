@@ -158,3 +158,18 @@ test('moveTask resets failure_bounces when moving to a different column, preserv
   api.moveTask(id1, colB.id, 0)
   expect(db.getTask(id1).failure_bounces).toBe(0)
 })
+
+test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the Ad-hoc ⚡ column', () => {
+  const { api, db, boardId } = setup()
+  const adhoc = db.addColumn(boardId, 'Ad-hoc')
+  db.updateColumn(adhoc, { trigger: { harness: 'fake', model: '', prompt: 'go', permission: 'full', onSuccess: null, onFailure: null } })
+  const epic = db.createEpic(boardId, 'Search', '', '#000')
+  expect(() => api.addVerifyTask(epic)).toThrow(/no tasks/)
+  const ids = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }], true)
+  expect(ids).toHaveLength(3)
+  const v = db.getTask(ids[2])
+  expect(v).toMatchObject({ title: 'Verify: Search', epic_id: epic, column_id: adhoc })
+  expect(v.blocked_by.sort()).toEqual([ids[0], ids[1]].sort())
+  expect(v.description).toMatch(/test/i)
+  expect(api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }])).toHaveLength(1) // verify off by default
+})

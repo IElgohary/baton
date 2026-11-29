@@ -86,6 +86,22 @@ export function createGit(exec: Exec) {
     /** `git diff from to` (e.g. a merged task: from its recorded merge-base to its branch). */
     diffRange: async (repo: string, from: string, to: string) =>
       (await git(repo, 'diff', from, to)).stdout.slice(0, 100_000) || '(no changes)',
+    /**
+     * True if `branch` holds work that none of `excludes` (base, blocker branches) contain: a regular commit, or a merge
+     * whose result differs from git's automatic merge (a conflict resolution). Clean merges of blockers don't count.
+     */
+    async hasOwnCommits(repo: string, branch: string, excludes: string[]): Promise<boolean> {
+      if ((await git(repo, 'rev-parse', '--verify', '--quiet', `${branch}^{commit}`)).code !== 0) throw new Error(`Branch "${branch}" not found`)
+      const r = await git(repo, 'rev-list', '--parents', '--ignore-missing', branch, '--not', ...excludes) // a missing exclude just isn't excluded
+      if (r.code !== 0) throw new Error(`git rev-list failed: ${(r.stderr || r.stdout).trim()}`)
+      for (const line of r.stdout.trim().split('\n').filter(Boolean)) {
+        const [sha, ...parents] = line.split(' ')
+        if (parents.length < 2) return true
+        const diff = await git(repo, 'show', '--remerge-diff', '--format=', sha)
+        if (diff.code !== 0 || diff.stdout.trim()) return true // can't tell: deliver it rather than drop it
+      }
+      return false
+    },
     /** Is `a` already contained in `b`? */
     isAncestor: async (repo: string, a: string, b: string) => (await git(repo, 'merge-base', '--is-ancestor', a, b)).code === 0,
     async push(repo: string, branch: string): Promise<void> {

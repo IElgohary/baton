@@ -70,6 +70,10 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next ⚡ column.
 5. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
 
+## Verify cards
+
+Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (else the first column, from where auto-start moves it on) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger.
+
 ## Finishing
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
@@ -83,7 +87,7 @@ In `merge`, `pr`, and `publish` modes:
    - `merge`: a `--no-ff` merge into the base branch in the user's main checkout, refused unless clean and on the base branch.
    - `pr`: push the branch, then reuse an open PR or run `gh pr create`. Epic tasks with unmerged blockers get **stacked PRs**: the PR targets the branch that holds the blockers' work, until that work reaches base.
    - `publish`: push the branch to `origin` without opening a pull request.
-   - In `pr` and `publish` modes, a branch with no commits beyond base (the agent changed nothing, or worked on another branch) is only recorded as finished: nothing is pushed and no PR is opened.
+   - In `pr` and `publish` modes, a branch with no work of its own beyond base and its blockers' branches (the agent changed nothing, worked on another branch, or only holds its blockers' clean merges) is only recorded as finished: nothing is pushed and no PR is opened. A merge that resolved conflicts counts as its own work.
 3. **Remove** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
 
 Finishes are serialized per repository.

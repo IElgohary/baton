@@ -371,7 +371,9 @@ export function createDb(file: string) {
       return tx(() => {
         const epic = get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', epicId)
         if (!epic) throw new Error(`Epic ${epicId} not found`)
-        const first = columnIds(epic.board_id)[0]
+        // The first column without a trigger (Backlog): a leading ⚡ column (Ad-hoc) would start them all at once.
+        const first = get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
+          epic.board_id)?.id ?? columnIds(epic.board_id)[0]
         if (first === undefined) throw new Error('The board has no columns')
         const ids = draft.map((t, i) => Number(run(
           'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start) VALUES (?, ?, ?, ?, ?, ?, ?)',

@@ -104,3 +104,27 @@ test('remoteHasBranch: false only when origin lacks the branch, not when origin 
   sh(dir, 'remote', 'set-url', 'origin', `${dir}-nowhere.git`)
   expect(await git.remoteHasBranch(dir, 'gone')).toBe(true) // unknown: let the push report the real error
 })
+
+test('hasOwnCommits: clean blocker merges are not own work; a conflict resolution or a commit is; a missing branch throws', async () => {
+  const dir = repo(), git = createGit(exec)
+  const commit = (branch: string, from: string, file: string, text: string) => {
+    sh(dir, 'checkout', '-q', '-b', branch, from); writeFileSync(join(dir, file), text)
+    sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', branch)
+  }
+  commit('a', 'main', 'x.txt', 'a\n')
+  commit('b', 'main', 'y.txt', 'b\n')
+  sh(dir, 'checkout', '-q', '-b', 'clean', 'a'); sh(dir, 'merge', '-q', '--no-edit', 'b') // a real, clean merge commit
+  expect(await git.hasOwnCommits(dir, 'clean', ['main', 'a', 'b'])).toBe(false)
+
+  commit('p', 'main', 'f.txt', 'p\n')
+  commit('q', 'main', 'f.txt', 'q\n')
+  sh(dir, 'checkout', '-q', '-b', 'resolved', 'p')
+  try { sh(dir, 'merge', '-q', 'q') } catch { /* conflict, resolved below */ }
+  writeFileSync(join(dir, 'f.txt'), 'pq\n'); sh(dir, 'commit', '-qam', 'resolve')
+  expect(await git.hasOwnCommits(dir, 'resolved', ['main', 'p', 'q'])).toBe(true)
+
+  commit('own', 'clean', 'z.txt', 'z\n')
+  expect(await git.hasOwnCommits(dir, 'own', ['main', 'a', 'b'])).toBe(true)
+  expect(await git.hasOwnCommits(dir, 'clean', ['main', 'a', 'gone'])).toBe(true) // a missing blocker is just not excluded
+  await expect(git.hasOwnCommits(dir, 'gone', ['main'])).rejects.toThrow()
+})
