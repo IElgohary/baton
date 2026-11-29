@@ -5,11 +5,16 @@ import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
 import {
   EpicStatusFilter,
-  filterEpicsByStatus,
   loadEpicStatuses,
   saveEpicStatuses,
   toggleEpicStatus,
 } from './epicStatusFilter'
+import {
+  EpicSubsections,
+  loadCollapsedEpicSubsections,
+  saveCollapsedEpicSubsections,
+  toggleEpicSubsection,
+} from './epicSubsections'
 import { Settings } from './Settings'
 
 const LAST_BOARD = 'lastBoardId'
@@ -28,10 +33,20 @@ export function App() {
   const [epicFilter, setEpicFilter] = useState<number | null>(null)
   const [editEpic, setEditEpic] = useState<number | null>(null)
   const [epicStatuses, setEpicStatuses] = useState<EpicStatus[]>(() => loadEpicStatuses())
+  const [collapsedSubsections, setCollapsedSubsections] = useState<EpicStatus[]>(() =>
+    loadCollapsedEpicSubsections(),
+  )
   const handleToggleEpicStatus = useCallback((status: EpicStatus) => {
     setEpicStatuses((prev) => {
       const next = toggleEpicStatus(prev, status)
       saveEpicStatuses(next)
+      return next
+    })
+  }, [])
+  const handleToggleSubsection = useCallback((status: EpicStatus) => {
+    setCollapsedSubsections((prev) => {
+      const next = toggleEpicSubsection(prev, status)
+      saveCollapsedEpicSubsections(next)
       return next
     })
   }, [])
@@ -105,20 +120,15 @@ export function App() {
               className={`rounded-md px-2 py-1 text-left text-sm ${epicFilter === null ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
               All tasks
             </button>
-            {filterEpicsByStatus(data, epicStatuses).map((e) => {
-              const n = data.tasks.filter((t) => t.epic_id === e.id)
-              const done = n.filter((t) => data.columns.find((c) => c.id === t.column_id)?.is_done).length
-              return (
-                <div key={e.id} className={`group flex items-center rounded-md ${epicFilter === e.id ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
-                  <button className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-sm" onClick={() => setEpicFilter(e.id)}>
-                    <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: e.color }} />
-                    <span className="truncate">{e.title}</span>
-                    <span className="ml-auto text-xs text-neutral-500">{e.draft ? '✨' : `${done}/${n.length}`}</span>
-                  </button>
-                  <button className="px-1.5 text-neutral-500 opacity-0 group-hover:opacity-100" title="Edit epic" onClick={() => setEditEpic(e.id)}>✎</button>
-                </div>
-              )
-            })}
+            <EpicSubsections
+              data={data}
+              enabledStatuses={epicStatuses}
+              collapsedStatuses={collapsedSubsections}
+              epicFilter={epicFilter}
+              onToggleCollapse={handleToggleSubsection}
+              onSelectEpic={setEpicFilter}
+              onEditEpic={setEditEpic}
+            />
           </div>
         )}
         <div className="flex-1" />
