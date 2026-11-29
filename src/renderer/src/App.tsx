@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { BoardData, BoardSummary, HarnessInfo } from '../../shared/types'
+import type { BoardData, BoardSummary, EpicStatus, HarnessInfo } from '../../shared/types'
 import { call, onPush } from './api'
 import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
+import {
+  EpicStatusFilter,
+  filterEpicsByStatus,
+  loadEpicStatuses,
+  saveEpicStatuses,
+  toggleEpicStatus,
+} from './epicStatusFilter'
 import { Settings } from './Settings'
 
 const LAST_BOARD = 'lastBoardId'
@@ -20,6 +27,14 @@ export function App() {
   const [error, setError] = useState<string | null>(null)
   const [epicFilter, setEpicFilter] = useState<number | null>(null)
   const [editEpic, setEditEpic] = useState<number | null>(null)
+  const [epicStatuses, setEpicStatuses] = useState<EpicStatus[]>(() => loadEpicStatuses())
+  const handleToggleEpicStatus = useCallback((status: EpicStatus) => {
+    setEpicStatuses((prev) => {
+      const next = toggleEpicStatus(prev, status)
+      saveEpicStatuses(next)
+      return next
+    })
+  }, [])
   useEffect(() => { setEpicFilter(null); setEditEpic(null) }, [boardId])
   useEffect(() => { // the filtered epic was deleted
     if (epicFilter && data && !data.epics.some((e) => e.id === epicFilter)) setEpicFilter(null)
@@ -85,11 +100,12 @@ export function App() {
                   if (id) setEditEpic(id)
                 }}>+</button>
             </div>
+            <EpicStatusFilter selected={epicStatuses} onToggle={handleToggleEpicStatus} />
             <button onClick={() => setEpicFilter(null)}
               className={`rounded-md px-2 py-1 text-left text-sm ${epicFilter === null ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
               All tasks
             </button>
-            {data.epics.map((e) => {
+            {filterEpicsByStatus(data, epicStatuses).map((e) => {
               const n = data.tasks.filter((t) => t.epic_id === e.id)
               const done = n.filter((t) => data.columns.find((c) => c.id === t.column_id)?.is_done).length
               return (
