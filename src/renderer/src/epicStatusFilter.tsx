@@ -71,26 +71,46 @@ export function EpicStatusFilter({
   onToggle: (status: EpicStatus) => void
 }) {
   const activeSet = new Set(selected)
+  const isDefault =
+    selected.length === DEFAULT_EPIC_STATUSES.length && DEFAULT_EPIC_STATUSES.every((s) => activeSet.has(s))
   return (
-    <div role="group" aria-label="Filter epics by status" className="grid grid-cols-2 gap-1 px-1 py-0.5">
-      {EPIC_STATUSES.map((status) => {
-        const active = activeSet.has(status)
-        return (
-          <button
-            key={status}
-            type="button"
-            aria-pressed={active}
-            onClick={() => onToggle(status)}
-            className={`rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
-              active
-                ? 'bg-neutral-200 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100'
-                : 'text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900'
-            }`}
-          >
-            {EPIC_STATUS_LABELS[status]}
-          </button>
-        )
-      })}
-    </div>
+    <>
+      <button
+        type="button"
+        title="Filter epics by status"
+        aria-label="Filter epics by status"
+        popoverTarget="epic-status-filter"
+        className={`relative leading-none [anchor-name:--epic-status-filter] hover:text-neutral-900 dark:hover:text-neutral-100 ${
+          isDefault ? '' : 'text-indigo-500'
+        }`}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+          <path d="M1.5 2h13l-5 6v5l-3 1.5V8z" />
+        </svg>
+      </button>
+      <div
+        id="epic-status-filter"
+        popover="auto"
+        role="group"
+        aria-label="Filter epics by status"
+        className="m-0 mt-1 min-w-36 rounded-md border border-neutral-200 bg-white p-1 text-sm font-normal normal-case text-neutral-900 shadow-lg [position-anchor:--epic-status-filter] [position-area:bottom_span-left] dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100"
+      >
+        {EPIC_STATUSES.map((status) => {
+          const active = activeSet.has(status)
+          return (
+            <button
+              key={status}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onToggle(status)}
+              className="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-neutral-100 dark:hover:bg-neutral-900"
+            >
+              <span aria-hidden="true" className="w-3 text-xs">{active ? '✓' : ''}</span>
+              <span>{EPIC_STATUS_LABELS[status]}</span>
+            </button>
+          )
+        })}
+      </div>
+    </>
   )
 }

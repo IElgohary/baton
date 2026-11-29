@@ -162,10 +162,10 @@ describe('EpicStatusFilter', () => {
         onToggle: () => {},
       }),
     )
-    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*>Created<\/button>/)
-    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*>Ready<\/button>/)
-    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*>In progress<\/button>/)
-    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="false"[^>]*>Done<\/button>/)
+    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*>.*?Created<\/span><\/button>/)
+    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*>.*?Ready<\/span><\/button>/)
+    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="true"[^>]*>.*?In progress<\/span><\/button>/)
+    expect(defaultHtml).toMatch(/<button[^>]*aria-pressed="false"[^>]*>.*?Done<\/span><\/button>/)
 
     const emptyHtml = renderToStaticMarkup(
       createElement(EpicStatusFilter, {
@@ -173,8 +173,8 @@ describe('EpicStatusFilter', () => {
         onToggle: () => {},
       }),
     )
-    expect(emptyHtml).toMatch(/<button[^>]*aria-pressed="false"[^>]*>Created<\/button>/)
-    expect(emptyHtml).toMatch(/<button[^>]*aria-pressed="false"[^>]*>Done<\/button>/)
+    expect(emptyHtml).toMatch(/<button[^>]*aria-pressed="false"[^>]*>.*?Created<\/span><\/button>/)
+    expect(emptyHtml).toMatch(/<button[^>]*aria-pressed="false"[^>]*>.*?Done<\/span><\/button>/)
   })
 })
 

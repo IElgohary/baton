@@ -109,13 +109,13 @@ export function App() {
           <div className="mt-5 flex flex-col gap-1">
             <div className="flex items-center px-2 text-xs font-semibold text-neutral-500 uppercase">
               <span className="flex-1">Epics</span>
+              <span className="mr-2 flex"><EpicStatusFilter selected={epicStatuses} onToggle={handleToggleEpicStatus} /></span>
               <button title="New epic" className="text-base leading-none hover:text-neutral-900 dark:hover:text-neutral-100"
                 onClick={async () => {
                   const id = await act(call('createEpic', data.board.id, 'New epic'))
                   if (id) setEditEpic(id)
                 }}>+</button>
             </div>
-            <EpicStatusFilter selected={epicStatuses} onToggle={handleToggleEpicStatus} />
             <button onClick={() => setEpicFilter(null)}
               className={`rounded-md px-2 py-1 text-left text-sm ${epicFilter === null ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
               All tasks
