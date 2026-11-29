@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
 import type { BoardData, Task } from '../../shared/types'
-import { BoardHeader, CardView, moveLocal, type Meta } from './Board'
+import { BoardHeader, CardView, moveLocal, visibleTasks, type Meta } from './Board'
+import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
   const db = createDb(':memory:')
@@ -116,4 +117,122 @@ test('CardView renders finish status badges appropriately', () => {
 
   const finishedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, finished_at: '2026-01-01' }, meta }))
   expect(finishedHtml).toContain('finished')
+})
+
+test('visibleTasks filters by derived epic status under All tasks, keeps unassigned tasks, and keeps selected epic stable', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const todo = cols[0]
+  const done = cols.find((c) => c.is_done)!
+
+  const eCreated = db.createEpic(board, 'Created Epic', 'desc', '#6366f1')
+  const eReady = db.createEpic(board, 'Ready Epic', 'desc', '#6366f1')
+  const eInProg = db.createEpic(board, 'InProg Epic', 'desc', '#6366f1')
+  const eDone = db.createEpic(board, 'Done Epic', 'desc', '#6366f1')
+
+  const tUnassigned = db.createTask(board, todo.id, 'Unassigned')
+  const tReady = db.createTask(board, todo.id, 'Ready task', '')
+  db.updateTask(tReady, { epic_id: eReady })
+  const tInProg = db.createTask(board, cols[1].id, 'InProg task', '')
+  db.updateTask(tInProg, { epic_id: eInProg })
+  const tDoneActive = db.createTask(board, done.id, 'Done active', '')
+  db.updateTask(tDoneActive, { epic_id: eDone })
+  const tDoneArchived = db.createTask(board, done.id, 'Done archived', '')
+  db.updateTask(tDoneArchived, { epic_id: eDone })
+  db.archiveDone(done.id)
+  // Restore tDoneActive so it's active in done column while tDoneArchived stays archived
+  db.moveTask(tDoneActive, done.id, 0)
+
+  const data = db.getBoard(board)
+
+  // With only 'ready' enabled under All tasks: unassigned + ready epic task are visible; in_progress and done (active & archived) are hidden
+  const onlyReady = visibleTasks(data, null, ['ready']).map((t) => t.id)
+  expect(onlyReady).toContain(tUnassigned)
+  expect(onlyReady).toContain(tReady)
+  expect(onlyReady).not.toContain(tInProg)
+  expect(onlyReady).not.toContain(tDoneActive)
+  expect(onlyReady).not.toContain(tDoneArchived)
+
+  // With 'done' enabled: both active and archived done epic tasks are visible
+  const onlyDone = visibleTasks(data, null, ['done']).map((t) => t.id)
+  expect(onlyDone).toContain(tUnassigned)
+  expect(onlyDone).toContain(tDoneActive)
+  expect(onlyDone).toContain(tDoneArchived)
+  expect(onlyDone).not.toContain(tReady)
+
+  // With all statuses disabled: unassigned tasks still remain visible
+  expect(visibleTasks(data, null, []).map((t) => t.id)).toEqual([tUnassigned])
+
+  // Selected-epic stability: when eDone is selected, all its tasks (active & archived) stay visible even if 'done' is disabled
+  const selectedDone = visibleTasks(data, eDone, []).map((t) => t.id)
+  expect(selectedDone).toEqual(expect.arrayContaining([tDoneActive, tDoneArchived]))
+  expect(selectedDone).toHaveLength(2)
+
+  // Unused created epic has no tasks
+  expect(eCreated).toBeGreaterThan(0)
+})
+
+test('TaskDialog remains unfiltered and lists all epics and tasks on the board', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const todo = db.getBoard(board).columns[0]
+  const done = db.getBoard(board).columns.find((c) => c.is_done)!
+
+  const eReady = db.createEpic(board, 'Ready Epic', '', '#6366f1')
+  const eDone = db.createEpic(board, 'Done Epic', '', '#6366f1')
+  const t1 = db.createTask(board, todo.id, 'Task One', '')
+  db.updateTask(t1, { epic_id: eReady })
+  const t2 = db.createTask(board, done.id, 'Task Two', '')
+  db.updateTask(t2, { epic_id: eDone })
+
+  const data = db.getBoard(board)
+  const task = data.tasks.find((t) => t.id === t1)!
+  const html = renderToStaticMarkup(
+    createElement(TaskDialog, {
+      task,
+      board: data.board,
+      epics: data.epics,
+      tasks: data.tasks,
+      columns: data.columns,
+      act: vi.fn().mockResolvedValue([]),
+      onClose: () => {}
+    })
+  )
+
+  expect(html).toContain('Ready Epic')
+  expect(html).toContain('Done Epic')
+  expect(html).toContain('Task Two')
+})
+
+test('moveLocal matches db.moveTask without position collisions when some epic cards in the column are hidden', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const todo = db.getBoard(board).columns[0]
+  const eHidden = db.createEpic(board, 'Hidden Epic', '', '#6366f1')
+  const eVisible = db.createEpic(board, 'Visible Epic', '', '#6366f1')
+
+  const tHidden1 = db.createTask(board, todo.id, 'Hidden 1', '')
+  db.updateTask(tHidden1, { epic_id: eHidden })
+  const tVis1 = db.createTask(board, todo.id, 'Visible 1', '')
+  db.updateTask(tVis1, { epic_id: eVisible })
+  const tHidden2 = db.createTask(board, todo.id, 'Hidden 2', '')
+  db.updateTask(tHidden2, { epic_id: eHidden })
+  const tVis2 = db.createTask(board, todo.id, 'Visible 2', '')
+  db.updateTask(tVis2, { epic_id: eVisible })
+
+  // Move tVis2 to the full-column index of tVis1 (index 1)
+  const before = db.getBoard(board).tasks
+  const local = moveLocal(before, tVis2, todo.id, 1)
+  db.moveTask(tVis2, todo.id, 1)
+
+  const pos = (tasks: Task[]) =>
+    tasks.map(({ id, column_id, position }) => ({ id, column_id, position })).sort((a, b) => a.id - b.id)
+
+  expect(pos(local)).toEqual(pos(db.getBoard(board).tasks))
+  // All positions in the column are unique 0..3
+  const positions = db.getBoard(board).tasks.map((t) => t.position).sort((a, b) => a - b)
+  expect(positions).toEqual([0, 1, 2, 3])
+  expect(tHidden1).toBeGreaterThan(0)
+  expect(tHidden2).toBeGreaterThan(0)
 })

@@ -5,7 +5,8 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { BoardData, Column, Epic, FinishMode, HarnessInfo, Task } from '../../shared/types'
+import type { BoardData, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task } from '../../shared/types'
+import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { call, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
 import { StatusBadge } from './StatusBadge'
@@ -42,6 +43,18 @@ export function moveLocal(tasks: Task[], id: number, columnId: number, index: nu
   return tasks.map((t) => updated.get(t.id) ?? t)
 }
 
+/** Filter board tasks for display: selected epic shows all its tasks; All tasks keeps unassigned tasks and filters assigned tasks by enabled epic statuses. */
+export function visibleTasks(
+  data: Pick<BoardData, 'epics' | 'columns' | 'tasks'>,
+  epicFilter: number | null,
+  enabledStatuses: readonly EpicStatus[],
+): Task[] {
+  if (epicFilter !== null) return data.tasks.filter((t) => t.epic_id === epicFilter)
+  const statusMap = deriveEpicStatuses(data)
+  const enabled = new Set(enabledStatuses)
+  return data.tasks.filter((t) => t.epic_id === null || enabled.has(statusMap.get(t.epic_id)!))
+}
+
 interface Props {
   data: BoardData
   setData: (d: BoardData) => void
@@ -49,15 +62,16 @@ interface Props {
   act: Act
   /** Show only this epic's tasks (new tasks join it). */
   epicFilter: number | null
+  enabledStatuses: readonly EpicStatus[]
 }
 
 /** Per-card extras: its epic. */
 export type Meta = Map<number, { epic?: Epic }>
 
-export function Board({ data, setData, harnesses, act, epicFilter }: Props) {
+export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses }: Props) {
   const { board, columns, tasks } = data
   const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id) }]))
-  const visible = epicFilter ? tasks.filter((t) => t.epic_id === epicFilter) : tasks
+  const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
   const [editColumn, setEditColumn] = useState<Column | null>(null)
   const [openTask, setOpenTask] = useState<number | null>(null)
@@ -104,7 +118,7 @@ export function Board({ data, setData, harnesses, act, epicFilter }: Props) {
         <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4">
           <SortableContext items={columns.map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
             {columns.map((c) => (
-              <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} act={act} meta={meta} epicFilter={epicFilter}
+              <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter}
                 onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
             ))}
           </SortableContext>
@@ -157,8 +171,8 @@ export function BoardHeader({ data: { board }, act }: { data: BoardData; act: Ac
   )
 }
 
-function ColumnView({ column, tasks, archived, act, meta, epicFilter, onEdit, onOpenTask }: {
-  column: Column; tasks: Task[]; archived: Task[]; act: Act; meta: Meta; epicFilter: number | null; onEdit: () => void; onOpenTask: (id: number) => void
+function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, onEdit, onOpenTask }: {
+  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null; onEdit: () => void; onOpenTask: (id: number) => void
 }) {
   const sortable = useSortable({ id: `c${column.id}` })
   const [showArchived, setShowArchived] = useState(false)
@@ -200,7 +214,7 @@ function ColumnView({ column, tasks, archived, act, meta, epicFilter, onEdit, on
           <div key={x.id} className="relative opacity-60 hover:opacity-100" onClick={() => onOpenTask(x.id)}>
             <CardView task={x} meta={meta} />
             <button className="btn absolute right-1.5 bottom-1.5 px-1.5 py-0 text-xs" title="Put it back in this column"
-              onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, tasks.length)) }}>Restore</button>
+              onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, restoreIndex)) }}>Restore</button>
           </div>
         ))}
       </div>

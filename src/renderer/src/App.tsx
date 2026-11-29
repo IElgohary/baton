@@ -148,7 +148,7 @@ export function App() {
         {view === 'settings' ? (
           <Settings harnesses={harnesses} reload={loadHarnesses} act={act} />
         ) : data ? (
-          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} />
+          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} />
         ) : (
           <div className="m-auto text-center text-sm text-neutral-500">
             <p className="mb-3">No boards yet. A board points at a local git repository.</p>
