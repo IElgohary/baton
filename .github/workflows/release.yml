@@ -1,7 +1,7 @@
 name: Release
 
-# Push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) to build the macOS DMGs and attach them
-# to a *draft* GitHub release. Review the draft, then publish it.
+# Push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) to build the macOS DMGs and the Linux AppImage
+# and attach them to a *draft* GitHub release. Review the draft, then publish it.
 on:
   push:
     tags: ['v*']
@@ -28,5 +28,29 @@ jobs:
           SMOKE_APP: dist/mac-arm64/Baton.app/Contents/MacOS/Baton
       - name: Draft release with the DMGs
         run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --draft --title "Baton $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  linux:
+    needs: macos # attaches to the draft release that job creates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run dist:linux
+      - run: command -v xvfb-run || (sudo apt-get update -qq && sudo apt-get install -y -qq xvfb)
+      - name: Smoke-test the AppImage
+        # Extracted so the runner needs no FUSE. AppRun adds --no-sandbox itself where Ubuntu blocks user namespaces.
+        run: |
+          dist/*.AppImage --appimage-extract >/dev/null
+          xvfb-run -a -s "-screen 0 1400x900x24" npm run smoke
+        env:
+          SMOKE_APP: squashfs-root/AppRun
+      - name: Attach the AppImage to the draft release
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.AppImage
         env:
           GH_TOKEN: ${{ github.token }}

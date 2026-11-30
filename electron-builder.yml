@@ -1,4 +1,4 @@
-# Packaging: `npm run dist:mac` → dist/Baton-<version>-<arch>.dmg
+# Packaging: `npm run dist:mac` → dist/Baton-<version>-<arch>.dmg, `npm run dist:linux` → dist/Baton-<version>-x86_64.AppImage
 appId: io.github.islamelgohary.baton
 productName: Baton
 directories:
@@ -7,6 +7,7 @@ directories:
 files: # everything is bundled into out/ by electron-vite; the app has no runtime dependencies
   - out/**
   - package.json
+  - build/icon.png # the window icon on Linux (index.ts)
 npmRebuild: false
 mac:
   category: public.app-category.developer-tools
@@ -20,3 +21,12 @@ mac:
   notarize: false
 dmg:
   artifactName: ${productName}-${version}-${arch}.${ext}
+linux:
+  category: Development
+  target:
+    - target: AppImage
+      arch: [x64]
+appImage:
+  artifactName: ${productName}-${version}-${arch}.${ext}
+toolsets:
+  appimage: 1.0.3 # static AppImage runtime: runs without libfuse2, which Ubuntu 22.04+ doesn't install by default

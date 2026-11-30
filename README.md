@@ -56,7 +56,14 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
    Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Baton.app`
 
-You still need an agent harness installed and signed in (see below). Baton finds it through your login shell's `PATH`, even when opened from the Dock.
+## Install (Linux, experimental)
+
+1. Download `Baton-<version>-x86_64.AppImage` from [Releases](https://github.com/IslamElgohary/baton/releases).
+2. Make it executable and run it: `chmod +x Baton-*.AppImage && ./Baton-*.AppImage`
+
+Where unprivileged user namespaces are blocked (e.g. Ubuntu 23.10 and later), the AppImage starts without Chromium's sandbox.
+
+You still need an agent harness installed and signed in (see below). Baton finds it through your login shell's `PATH`, even when opened from the Dock or a desktop launcher.
 
 ## Requirements
 
@@ -67,7 +74,7 @@ You still need an agent harness installed and signed in (see below). Baton finds
 
 ## Getting started
 
-Installed the DMG? Open Baton and start at step 1. To run from source instead (needs Node.js 22.5 or newer):
+Installed the DMG or AppImage? Open Baton and start at step 1. To run from source instead (needs Node.js 22.5 or newer):
 
 ```bash
 git clone https://github.com/IslamElgohary/baton.git
@@ -81,7 +88,7 @@ npm run dev
 3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session.
 4. Click **⚙** on a column to change its harness, model, permissions, prompt, or where cards go on success or failure.
 
-To run the production build instead of dev mode: `npm run build && npm start`. To build the DMGs yourself: `npm run dist:mac` (output in `dist/`).
+To run the production build instead of dev mode: `npm run build && npm start`. To build the DMGs yourself: `npm run dist:mac`, or the AppImage: `npm run dist:linux` (output in `dist/`).
 
 ### Column prompts
 
@@ -124,7 +131,7 @@ Boards live in a SQLite database in the app's data folder: `~/Library/Applicatio
 
 ## Releasing
 
-Bump `version` in `package.json` (through a PR), then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The Release workflow builds both DMGs, smoke-tests the packaged app and creates a **draft** release with the DMGs attached. Review it and publish.
+Bump `version` in `package.json` (through a PR), then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The Release workflow builds both DMGs and the AppImage, smoke-tests the packaged apps and creates a **draft** release with them attached. Review it and publish.
 
 ## Development
 
@@ -135,6 +142,7 @@ npm run e2e        # real Claude Code, pi and Antigravity sessions in temp repos
 npm run smoke      # launch the built app and check it starts (run `npm run build` first; on Linux CI use xvfb-run;
                    # SMOKE_APP=<path to executable> checks a packaged app)
 npm run dist:mac   # package dist/Baton-<version>-{arm64,x64}.dmg
+npm run dist:linux # package dist/Baton-<version>-x86_64.AppImage
 npm run icon       # regenerate build/icon.png and build/icon.icns from build/icon.svg
 ```
 
