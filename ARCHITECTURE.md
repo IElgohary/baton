@@ -11,6 +11,7 @@ src/main/db.ts                      createDb(path): schema, versioned upgrades, 
 src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
+src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
 src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
 src/main/proc.ts                    exec without a shell, login-shell PATH, which
@@ -34,7 +35,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column) |
 | `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
-| `epics` | title, description, color, pending breakdown draft |
+| `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question |
 | `run_events` | the session transcript, one normalized event per row |
 | `artifacts` | documents agents saved, one per task and name |

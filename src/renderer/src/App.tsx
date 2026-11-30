@@ -11,6 +11,7 @@ import {
 } from './epicStatusFilter'
 import {
   EpicSubsections,
+  epicSelectAction,
   loadCollapsedEpicSubsections,
   saveCollapsedEpicSubsections,
   toggleEpicSubsection,
@@ -58,6 +59,15 @@ export function App() {
   /** Run an IPC call, surfacing failures in the error bar. */
   const act = useCallback(<T,>(p: Promise<T>) => p.catch((e: Error) => { setError(e.message); return undefined }), [])
 
+  const handleSelectEpic = useCallback((id: number) => {
+    setEpicFilter(id)
+    const epic = data?.epics.find((e) => e.id === id)
+    const hasTasks = data?.tasks.some((t) => t.epic_id === id) ?? false
+    const action = epicSelectAction(epic, hasTasks)
+    if (action === 'open_dialog') setEditEpic(id)
+    else if (action === 'mark_seen') act(call('seenEpic', id))
+  }, [data, act])
+
   // Refreshes overlap (a burst of 'changed' pushes): only the latest may apply, or an older board state wins.
   const latest = useRef(0)
   const refresh = useCallback(async () => {
@@ -96,7 +106,7 @@ export function App() {
             className={`flex items-center gap-2 rounded-md px-2 py-1 text-left text-sm ${b.id === boardId && view === 'board' ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
             <span className="flex-1 truncate">{b.name}</span>
             {b.attention > 0 && (
-              <span title={b.questions ? `${b.questions} waiting for your answer` : 'Cards with news you haven\'t opened'}
+              <span title={b.questions ? `${b.questions} waiting for your answer` : 'Cards or epics with news you haven\'t opened'}
                 className={`rounded-full px-1.5 text-[10px] leading-4 font-semibold text-white ${b.questions ? 'bg-amber-500' : 'bg-indigo-500'}`}>
                 {b.attention}
               </span>
@@ -126,7 +136,7 @@ export function App() {
               collapsedStatuses={collapsedSubsections}
               epicFilter={epicFilter}
               onToggleCollapse={handleToggleSubsection}
-              onSelectEpic={setEpicFilter}
+              onSelectEpic={handleSelectEpic}
               onEditEpic={setEditEpic}
             />
           </div>

@@ -1,4 +1,4 @@
-import type { BoardData, Epic, EpicStatus } from '../../shared/types'
+import type { Attention, BoardData, Epic, EpicStatus, Task } from '../../shared/types'
 import {
   EPIC_STATUSES,
   EPIC_STATUS_LABELS,
@@ -15,6 +15,52 @@ export interface EpicSubsection {
   epics: Epic[]
 }
 
+const EPIC_ATTENTION = {
+  question: { dot: 'bg-amber-500 animate-pulse', label: 'Waiting for your answer' },
+  taskQuestion: { dot: 'bg-amber-500 animate-pulse', label: 'A task in this epic is waiting for your answer' },
+  failed: { dot: 'bg-red-500', label: 'Session failed: open epic to see why' },
+  done: { dot: 'bg-green-500', label: 'Unread epic update' },
+} as const
+
+export function getEpicAttention(
+  epic: Epic,
+  epicTasks: readonly Task[],
+): { kind: Attention; dot: string; label: string } | null {
+  if (epic.attention === 'question') {
+    return { kind: 'question', ...EPIC_ATTENTION.question }
+  }
+  if (epicTasks.some((t) => !t.archived_at && t.attention === 'question')) {
+    return { kind: 'question', ...EPIC_ATTENTION.taskQuestion }
+  }
+  if (epic.attention === 'failed') {
+    return { kind: 'failed', ...EPIC_ATTENTION.failed }
+  }
+  if (epic.attention === 'done') {
+    return {
+      kind: 'done',
+      dot: EPIC_ATTENTION.done.dot,
+      label: epic.draft ? 'Breakdown ready to review' : EPIC_ATTENTION.done.label,
+    }
+  }
+  return null
+}
+
+export function epicSelectAction(
+  epic: Epic | undefined,
+  hasTasks: boolean,
+): 'open_dialog' | 'mark_seen' | 'none' {
+  if (!epic?.attention) return 'none'
+  if (
+    epic.attention === 'question' ||
+    epic.attention === 'failed' ||
+    epic.draft !== null ||
+    !hasTasks
+  ) {
+    return 'open_dialog'
+  }
+  return 'mark_seen'
+}
+
 function getDefaultStorage(): StorageLike | undefined {
   return typeof localStorage !== 'undefined' ? localStorage : undefined
 }
@@ -22,6 +68,7 @@ function getDefaultStorage(): StorageLike | undefined {
 export function groupEpicsByStatus(
   data: Pick<BoardData, 'epics' | 'columns' | 'tasks'>,
   enabledStatuses: readonly EpicStatus[],
+  selectedEpicId: number | null = null,
 ): EpicSubsection[] {
   const statusMap = deriveEpicStatuses(data)
   const enabled = new Set(enabledStatuses)
@@ -31,13 +78,15 @@ export function groupEpicsByStatus(
   }
   for (const epic of data.epics) {
     const status = statusMap.get(epic.id)
-    if (status !== undefined && enabled.has(status)) {
+    if (
+      status !== undefined &&
+      (enabled.has(status) || epic.attention !== null || epic.id === selectedEpicId)
+    ) {
       buckets.get(status)?.push(epic)
     }
   }
   const subsections: EpicSubsection[] = []
   for (const status of EPIC_STATUSES) {
-    if (!enabled.has(status)) continue
     const epics = buckets.get(status) ?? []
     if (epics.length === 0) continue
     subsections.push({
@@ -98,7 +147,7 @@ export function EpicSubsections({
   onSelectEpic: (epicId: number) => void
   onEditEpic: (epicId: number) => void
 }) {
-  const subsections = groupEpicsByStatus(data, enabledStatuses)
+  const subsections = groupEpicsByStatus(data, enabledStatuses, epicFilter)
   const collapsedSet = new Set(collapsedStatuses)
   const doneColumnIds = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
 
@@ -106,6 +155,16 @@ export function EpicSubsections({
     <>
       {subsections.map((subsection) => {
         const isCollapsed = collapsedSet.has(subsection.status)
+        const rows = subsection.epics.map((e) => {
+          const epicTasks = data.tasks.filter((t) => t.epic_id === e.id)
+          return { epic: e, epicTasks, attn: getEpicAttention(e, epicTasks) }
+        })
+        const collapsedAttn = isCollapsed
+          ? rows.find((r) => r.attn?.kind === 'question')?.attn ??
+            rows.find((r) => r.attn?.kind === 'failed')?.attn ??
+            rows.find((r) => r.attn)?.attn ??
+            null
+          : null
         return (
           <div key={subsection.status} className="flex flex-col gap-0.5">
             <button
@@ -118,11 +177,17 @@ export function EpicSubsections({
                 {isCollapsed ? '▸' : '▾'}
               </span>
               <span className="flex-1 truncate">{subsection.label}</span>
+              {collapsedAttn && (
+                <span
+                  aria-label={collapsedAttn.label}
+                  title={collapsedAttn.label}
+                  className={`h-2 w-2 shrink-0 rounded-full ${collapsedAttn.dot}`}
+                />
+              )}
               <span>{subsection.epics.length}</span>
             </button>
             {!isCollapsed &&
-              subsection.epics.map((e) => {
-                const epicTasks = data.tasks.filter((t) => t.epic_id === e.id)
+              rows.map(({ epic: e, epicTasks, attn }) => {
                 const done = epicTasks.filter((t) => doneColumnIds.has(t.column_id)).length
                 return (
                   <div
@@ -140,8 +205,15 @@ export function EpicSubsections({
                     >
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: e.color }} />
                       <span className="truncate">{e.title}</span>
-                      <span className="ml-auto text-xs text-neutral-500">
-                        {e.draft ? '✨' : `${done}/${epicTasks.length}`}
+                      <span className="ml-auto flex shrink-0 items-center gap-1.5 text-xs text-neutral-500">
+                        {attn && (
+                          <span
+                            aria-label={attn.label}
+                            title={attn.label}
+                            className={`h-2 w-2 rounded-full ${attn.dot}`}
+                          />
+                        )}
+                        <span>{e.draft ? '✨' : `${done}/${epicTasks.length}`}</span>
                       </span>
                     </button>
                     <button

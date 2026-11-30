@@ -57,6 +57,7 @@ function makeEpic(overrides: Partial<Epic> & Pick<Epic, 'id'>): Epic {
     description: '',
     color: '#000000',
     draft: null,
+    attention: null,
     ...overrides,
   }
 }

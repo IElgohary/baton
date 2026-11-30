@@ -182,6 +182,10 @@ export function createApi(d: ApiDeps) {
       d.breakdowns.stop(id)
       d.db.deleteEpic(id)
     },
+    /** The user opened or viewed the epic: clear its attention mark. */
+    seenEpic(id: number) {
+      if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })
+    },
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
@@ -190,11 +194,15 @@ export function createApi(d: ApiDeps) {
       d.breakdowns.answer(epicId, text.trim())
     },
     stopBreakdown: (epicId: number) => d.breakdowns.stop(epicId),
-    discardDraft: (epicId: number) => d.db.setEpicDraft(epicId, null),
+    discardDraft(epicId: number) {
+      d.db.setEpicDraft(epicId, null)
+      d.db.setEpicState(epicId, { attention: null })
+    },
     /** Create the (possibly edited) draft's tasks in the first column, plus a verify card if asked. */
     approveDraft(epicId: number, draft: DraftTask[], verify = false) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
+      d.db.setEpicState(epicId, { attention: null })
       const ids = d.db.createTasksFromDraft(epicId, clean)
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids

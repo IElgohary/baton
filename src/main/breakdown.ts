@@ -1,4 +1,4 @@
-import type { Breakdown, DraftTask, PushEvent } from '../shared/types'
+import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
 import type { Db } from './db'
 import type { Harness } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
@@ -9,6 +9,8 @@ export interface BreakdownDeps {
   resolveBin: (harnessId: string) => string | null
   spawn: Spawn
   push: (e: PushEvent) => void
+  /** Desktop notification when an epic session asks a question, finishes, or fails. */
+  notify?: (kind: NotifyKind, title: string, body: string) => void
 }
 
 export const DRAFT_ARTIFACT = 'tasks.json'
@@ -115,11 +117,17 @@ interface EpicSession extends Breakdown {
 export function createBreakdowns(d: BreakdownDeps) {
   const state = new Map<number, EpicSession>()
   const changed = () => d.push({ type: 'changed' })
+  const modeLabel = (mode: Mode) => (mode === 'brainstorm' ? 'Brainstorm' : 'Breakdown')
 
-  function fail(s: EpicSession, e: unknown) {
+  function fail(epicId: number, s: EpicSession, e: unknown) {
     s.running = false
     s.question = null
     s.error = e instanceof Error ? e.message : String(e)
+    const cur = !s.stopped ? d.db.getEpic(epicId) : undefined
+    if (cur) {
+      d.db.setEpicState(epicId, { attention: 'failed' })
+      d.notify?.('epic', `${modeLabel(s.mode)} failed: ${cur.title}`, s.error)
+    }
     changed()
   }
 
@@ -137,11 +145,11 @@ export function createBreakdowns(d: BreakdownDeps) {
   /** Start one read-only turn and route its result back into the epic's session state. */
   function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string) {
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
-    if (!harness) return fail(s, new Error(`Unknown harness "${s.harnessId}"`))
+    if (!harness) return fail(epicId, s, new Error(`Unknown harness "${s.harnessId}"`))
     const bin = d.resolveBin(harness.id)
-    if (!bin) return fail(s, new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`))
+    if (!bin) return fail(epicId, s, new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`))
     const epic = d.db.getEpic(epicId)
-    if (!epic) return fail(s, new Error(`Epic ${epicId} not found`))
+    if (!epic) return fail(epicId, s, new Error(`Epic ${epicId} not found`))
     const { board } = d.db.getBoard(epic.board_id)
     const settings = d.db.getSettings()
     const record = (event: Breakdown['events'][number]) => {
@@ -185,7 +193,7 @@ export function createBreakdowns(d: BreakdownDeps) {
               `<artifact name="${DRAFT_ARTIFACT}">…</artifact>, then end with [DONE].`
         }
       })
-    } catch (e) { return fail(s, e) }
+    } catch (e) { return fail(epicId, s, e) }
     s.stopped = null
     s.kill = (reason) => { s.stopped ??= reason; session.kill(reason) }
     s.forceKill = session.forceKill
@@ -193,30 +201,57 @@ export function createBreakdowns(d: BreakdownDeps) {
 
     session.result.then((m: Marker) => {
       if (s.stopped) m = { type: 'failed', text: s.stopped }
+      const cur = d.db.getEpic(epicId)
       if (m.type === 'question') {
         // Keep the session (and its id) in memory: the user's answer resumes it.
         s.question = m.text
         s.error = null
         s.running = false
+        if (cur) {
+          d.db.setEpicState(epicId, { attention: 'question' })
+          d.notify?.('question', `Question: ${cur.title}`, m.text)
+        }
       } else if (m.type === 'done') {
         s.question = null
         s.running = false
         if (s.mode === 'breakdown') {
           s.draft ??= parseDraft(m.text)
-          if (!s.draft) s.error = `The agent finished without a usable ${DRAFT_ARTIFACT}: ${s.draftProblem}.`
-          else d.db.setEpicDraft(epicId, s.draft)
+          if (!s.draft) {
+            s.error = `The agent finished without a usable ${DRAFT_ARTIFACT}: ${s.draftProblem}.`
+            if (cur) {
+              d.db.setEpicState(epicId, { attention: 'failed' })
+              d.notify?.('epic', `Breakdown failed: ${cur.title}`, s.error)
+            }
+          } else if (cur) {
+            d.db.setEpicDraft(epicId, s.draft)
+            d.db.setEpicState(epicId, { attention: 'done' })
+            d.notify?.('epic', `Breakdown ready: ${cur.title}`, `${s.draft.length} proposed ${s.draft.length === 1 ? 'task' : 'tasks'}`)
+          }
         } else {
           const description = s.epicArtifact?.trim()
-          if (!description) s.error = `The agent finished without saving a usable ${EPIC_ARTIFACT} specification.`
-          else d.db.updateEpic(epicId, { description })
+          if (!description) {
+            s.error = `The agent finished without saving a usable ${EPIC_ARTIFACT} specification.`
+            if (cur) {
+              d.db.setEpicState(epicId, { attention: 'failed' })
+              d.notify?.('epic', `Brainstorm failed: ${cur.title}`, s.error)
+            }
+          } else if (cur) {
+            d.db.updateEpic(epicId, { description })
+            d.db.setEpicState(epicId, { attention: 'done' })
+            d.notify?.('epic', `Brainstorm done: ${cur.title}`, description)
+          }
         }
       } else {
         s.error = m.text
         s.question = null
         s.running = false
+        if (!s.stopped && cur) {
+          d.db.setEpicState(epicId, { attention: 'failed' })
+          d.notify?.('epic', `${modeLabel(s.mode)} failed: ${cur.title}`, m.text)
+        }
       }
       changed()
-    }).catch((e) => fail(s, e))
+    }).catch((e) => fail(epicId, s, e))
   }
 
   function start(epicId: number, harnessId: string, model: string, mode: Mode) {
@@ -237,6 +272,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null
     }
     state.set(epicId, s)
+    d.db.setEpicState(epicId, { attention: null })
     recordStarted(epicId, s, harness, board.repo_path)
     launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }))
   }
@@ -284,6 +320,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       s.question = null
       s.error = null
       s.running = true
+      d.db.setEpicState(epicId, { attention: null })
       changed()
       launch(epicId, s, answerTurn(s, answer), s.sessionId ?? undefined)
     },
@@ -294,6 +331,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       if (s.running) s.kill?.('Stopped by user')
       else if (s.question !== null) {
         s.question = null
+        d.db.setEpicState(epicId, { attention: null })
         changed()
       }
     },

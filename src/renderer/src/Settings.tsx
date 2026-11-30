@@ -6,7 +6,8 @@ const NOTIFY_LABELS: Record<NotifyKind, string> = {
   question: 'An agent asks a question',
   done: 'A task is done (its last step succeeded)',
   failed: 'A task failed',
-  finished: 'A task in a finish column finished or could not finish'
+  finished: 'A task in a finish column finished or could not finish',
+  epic: 'An epic changes state or finishes a session'
 }
 
 interface Props {

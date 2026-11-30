@@ -99,12 +99,13 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
 
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
   const { api, db } = setup()
-  const notifications = { question: true, done: false, failed: true, finished: false }
+  const notifications = { question: true, done: false, failed: true, finished: false, epic: true }
   const ok = { maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, maxFailureBounces: 3, binPaths: { fake: '/bin/x' }, notifications }
   for (const bad of [{ ...ok, maxConcurrency: NaN }, { ...ok, maxConcurrency: 0 }, { ...ok, maxTurns: 1.5 },
     { ...ok, maxFailureBounces: -1 }, { ...ok, maxFailureBounces: 1.5 }, { ...ok, maxFailureBounces: 51 },
     { ...ok, maxFailureBounces: NaN }, { ...ok, maxFailureBounces: '3' }, { ...ok, binPaths: { fake: 1 } },
-    { ...ok, notifications: null }, { ...ok, notifications: { ...notifications, done: 'no' } }, { ...ok, notifications: { question: true } }, null]) {
+    { ...ok, notifications: null }, { ...ok, notifications: { ...notifications, done: 'no' } },
+    { ...ok, notifications: { ...notifications, epic: 'yes' } }, { ...ok, notifications: { question: true } }, null]) {
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
@@ -113,12 +114,23 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
   expect(db.getSettings().maxFailureBounces).toBe(0)
 })
 
-test('seenTask clears the attention mark', () => {
+test('seenTask and seenEpic clear attention marks; discardDraft clears epic attention', () => {
   const { db, api, col, boardId } = setup()
   const id = db.createTask(boardId, col.id, 't')
   db.setTaskState(id, { attention: 'failed' })
   api.seenTask(id)
   expect(db.getTask(id).attention).toBeNull()
+
+  const epic = db.createEpic(boardId, 'Auth', '', '#000000')
+  db.setEpicState(epic, { attention: 'question' })
+  api.seenEpic(epic)
+  expect(db.getEpic(epic)?.attention).toBeNull()
+  expect(() => api.seenEpic(9999)).not.toThrow()
+
+  db.setEpicDraft(epic, [{ title: 'A', description: '', blockedBy: [] }])
+  db.setEpicState(epic, { attention: 'done' })
+  api.discardDraft(epic)
+  expect(db.getEpic(epic)).toMatchObject({ draft: null, attention: null })
 })
 
 test('openExternal forwards only http(s) links (renderer input is untrusted)', async () => {

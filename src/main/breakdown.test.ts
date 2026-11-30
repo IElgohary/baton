@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { expect, test } from 'vitest'
-import type { PushEvent } from '../shared/types'
+import type { NotifyKind, PushEvent } from '../shared/types'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
@@ -19,13 +19,18 @@ test('parseDraft: sanitizes titles and keeps only earlier blockers; accepts fenc
   expect(parseDraft('not json')).toBeNull()
 })
 
-test('a breakdown session stores the tasks.json artifact as the epic draft', async () => {
+test('a breakdown session stores the tasks.json artifact as the epic draft and notifies', async () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
   const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
   const events: PushEvent[] = []
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: (e) => events.push(e) })
+  const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const bd = createBreakdowns({
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn,
+    push: (e) => events.push(e),
+    notify: (kind, title, body) => notices.push({ kind, title, body })
+  })
   expect(() => bd.start(db.createEpic(boardId, 'empty', '', '#000'), 'fake', 'draft')).toThrow(/description/)
   bd.start(epic, 'fake', 'draft') // model = fake scenario
   expect(bd.get(epic).running).toBe(true)
@@ -34,6 +39,8 @@ test('a breakdown session stores the tasks.json artifact as the epic draft', asy
   expect(bd.get(epic).error).toBeNull()
   expect(db.getEpic(epic)?.draft).toEqual([
     { title: 'Schema', description: 'db', blockedBy: [] }, { title: 'API', description: '', blockedBy: [0] }])
+  expect(db.getEpic(epic)?.attention).toBe('done')
+  expect(notices).toEqual([{ kind: 'epic', title: 'Breakdown ready: E', body: '2 proposed tasks' }])
   expect(events.some((e) => e.type === 'breakdown' && e.event.kind === 'artifact')).toBe(true)
 })
 
@@ -56,23 +63,37 @@ test('a breakdown that never saves a valid tasks.json says why', async () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 1, binPaths: {} }) // no turn left to fix it
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const bd = createBreakdowns({
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
+    notify: (kind, title, body) => notices.push({ kind, title, body })
+  })
   bd.start(epic, 'fake', 'baddraft')
   const end = Date.now() + 5000
   while (bd.get(epic).running && Date.now() < end) await new Promise((r) => setTimeout(r, 20))
   expect(bd.get(epic).error).toMatch(/tasks\.json.*not valid JSON/s)
+  expect(db.getEpic(epic)?.attention).toBe('failed')
+  expect(notices).toEqual([
+    expect.objectContaining({ kind: 'epic', title: 'Breakdown failed: E' })
+  ])
 })
 
 test('a breakdown that ends without a draft reports an error', async () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const bd = createBreakdowns({
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
+    notify: (kind, title, body) => notices.push({ kind, title, body })
+  })
   bd.start(epic, 'fake', 'fail')
   const end = Date.now() + 5000
   while (bd.get(epic).running && Date.now() < end) await new Promise((r) => setTimeout(r, 20))
   expect(bd.get(epic).error).toMatch(/cannot/)
   expect(db.getEpic(epic)?.draft).toBeNull()
+  expect(db.getEpic(epic)?.attention).toBe('failed')
+  expect(notices).toEqual([{ kind: 'epic', title: 'Breakdown failed: E', body: 'boom\ncannot' }])
 })
 
 test('a brainstorm session pauses on [QUESTION] and saves epic.md as the description after answer()', async () => {
@@ -80,38 +101,57 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
   const pushes: PushEvent[] = []
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: (e) => pushes.push(e) })
+  const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const bd = createBreakdowns({
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn,
+    push: (e) => pushes.push(e),
+    notify: (kind, title, body) => notices.push({ kind, title, body })
+  })
 
   bd.startBrainstorm(epic, 'fake', 'brainstorm') // allowed with no description yet
   expect(bd.get(epic)).toMatchObject({ running: true, mode: 'brainstorm', question: null })
 
   await waitFor(() => bd.get(epic).question !== null || !bd.get(epic).running)
   expect(bd.get(epic)).toMatchObject({ running: false, question: 'Which login providers?', error: null, mode: 'brainstorm' })
+  expect(db.getEpic(epic)?.attention).toBe('question')
+  expect(notices).toEqual([{ kind: 'question', title: 'Question: Auth', body: 'Which login providers?' }])
   expect(pushes.some((e) => e.type === 'breakdown' && e.event.kind === 'question')).toBe(true)
   expect(() => bd.answer(epic, '   ')).toThrow(/answer/)
 
   bd.answer(epic, 'GitHub and Google')
   expect(bd.get(epic)).toMatchObject({ running: true, question: null })
+  expect(db.getEpic(epic)?.attention).toBeNull()
 
   await waitFor(() => !bd.get(epic).running)
   expect(bd.get(epic).error).toBeNull()
   expect(db.getEpic(epic)?.description).toBe(
     '# Auth epic\n\nGoals: sign in with the providers.\nScope: web only.\nAcceptance: tests pass.')
+  expect(db.getEpic(epic)?.attention).toBe('done')
+  expect(notices).toHaveLength(2)
+  expect(notices[1]).toMatchObject({ kind: 'epic', title: 'Brainstorm done: Auth' })
   expect(bd.get(epic).events.filter((e) => e.kind === 'user').map((e) => e.kind === 'user' && e.text))
     .toContain('GitHub and Google')
   expect(bd.get(epic).events.some((e) => e.kind === 'artifact' && e.name === 'epic.md')).toBe(true)
   expect(() => bd.answer(epic, 'late')).toThrow(/not waiting/)
 })
 
-test('stopping a brainstorm while it waits on a question clears the question', async () => {
+test('stopping a brainstorm while it waits on a question clears the question and attention without failure notice', async () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const bd = createBreakdowns({
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
+    notify: (kind, title, body) => notices.push({ kind, title, body })
+  })
   bd.startBrainstorm(epic, 'fake', 'brainstorm')
   await waitFor(() => bd.get(epic).question !== null)
+  expect(db.getEpic(epic)?.attention).toBe('question')
+  notices.length = 0
   bd.stop(epic)
   expect(bd.get(epic).question).toBeNull()
+  expect(db.getEpic(epic)?.attention).toBeNull()
+  expect(notices).toEqual([])
   expect(() => bd.answer(epic, 'GitHub')).toThrow(/not waiting/)
 })
 

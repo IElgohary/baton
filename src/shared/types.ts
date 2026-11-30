@@ -104,6 +104,8 @@ export interface Epic {
   color: string
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null
+  /** Something happened the user hasn't looked at yet (cleared when they view/open the epic or start a new session). */
+  attention: Attention | null
 }
 
 /** Live state of an epic's "Break down" or brainstorm session (kept in memory). */
@@ -173,7 +175,7 @@ export interface HarnessInfo {
 }
 
 /** Kinds of system notification, each switchable in Settings. */
-export const NOTIFY_KINDS = ['question', 'done', 'failed', 'finished'] as const
+export const NOTIFY_KINDS = ['question', 'done', 'failed', 'finished', 'epic'] as const
 export type NotifyKind = (typeof NOTIFY_KINDS)[number]
 
 export interface Settings {

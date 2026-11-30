@@ -15,6 +15,8 @@ import {
 import {
   COLLAPSED_EPIC_SUBSECTIONS_KEY,
   EpicSubsections,
+  epicSelectAction,
+  getEpicAttention,
   groupEpicsByStatus,
   loadCollapsedEpicSubsections,
   saveCollapsedEpicSubsections,
@@ -39,6 +41,7 @@ function makeEpic(id: number, title: string): Epic {
     description: '',
     color: '#6366f1',
     draft: null,
+    attention: null,
   }
 }
 
@@ -329,5 +332,142 @@ describe('EpicSubsections', () => {
     expect(html).toContain('Draft Created Epic')
     expect(html).toContain('background:#10b981')
     expect(html).toContain('✨')
+  })
+})
+
+describe('epic attention & unread UI', () => {
+  const columns: Column[] = [
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+  ]
+
+  it('derives getEpicAttention priority across epic and task questions, failures, and updates', () => {
+    const base = makeEpic(1, 'Auth')
+    expect(getEpicAttention(base, [])).toBeNull()
+
+    // Epic question takes highest priority
+    expect(getEpicAttention({ ...base, attention: 'question' }, [])).toEqual({
+      kind: 'question',
+      dot: 'bg-amber-500 animate-pulse',
+      label: 'Waiting for your answer',
+    })
+
+    // Non-archived task question surfaces on the epic row; archived task question does not
+    const openQuestionTask = makeTask({ id: 10, column_id: 1, epic_id: 1, attention: 'question' })
+    expect(getEpicAttention({ ...base, attention: 'done' }, [openQuestionTask])).toEqual({
+      kind: 'question',
+      dot: 'bg-amber-500 animate-pulse',
+      label: 'A task in this epic is waiting for your answer',
+    })
+    const archivedQuestionTask = { ...openQuestionTask, archived_at: '2026-01-01T00:00:00Z' }
+    expect(getEpicAttention(base, [archivedQuestionTask])).toBeNull()
+
+    // Failed session
+    expect(getEpicAttention({ ...base, attention: 'failed' }, [])).toEqual({
+      kind: 'failed',
+      dot: 'bg-red-500',
+      label: 'Session failed: open epic to see why',
+    })
+
+    // Done: draft ready vs lifecycle/brainstorm update
+    expect(
+      getEpicAttention(
+        { ...base, attention: 'done', draft: [{ title: 'T1', description: '', blockedBy: [] }] },
+        [],
+      ),
+    ).toEqual({
+      kind: 'done',
+      dot: 'bg-green-500',
+      label: 'Breakdown ready to review',
+    })
+    expect(getEpicAttention({ ...base, attention: 'done' }, [])).toEqual({
+      kind: 'done',
+      dot: 'bg-green-500',
+      label: 'Unread epic update',
+    })
+  })
+
+  it('chooses epicSelectAction so questions, failures, drafts, and 0-task specs open EpicDialog', () => {
+    const base = makeEpic(1, 'Auth')
+    expect(epicSelectAction(undefined, false)).toBe('none')
+    expect(epicSelectAction(base, true)).toBe('none')
+    expect(epicSelectAction({ ...base, attention: 'question' }, true)).toBe('open_dialog')
+    expect(epicSelectAction({ ...base, attention: 'failed' }, true)).toBe('open_dialog')
+    expect(
+      epicSelectAction(
+        { ...base, attention: 'done', draft: [{ title: 'T', description: '', blockedBy: [] }] },
+        true,
+      ),
+    ).toBe('open_dialog')
+    expect(epicSelectAction({ ...base, attention: 'done' }, false)).toBe('open_dialog')
+    expect(epicSelectAction({ ...base, attention: 'done' }, true)).toBe('mark_seen')
+  })
+
+  it('keeps unread or selected Done epics visible even when Done is unchecked in status filter', () => {
+    const unreadDone = { ...makeEpic(4, 'Finished Epic'), attention: 'done' as const }
+    const readDone = makeEpic(5, 'Old Done Epic')
+    const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
+      columns,
+      epics: [unreadDone, readDone],
+      tasks: [
+        makeTask({ id: 40, column_id: 2, epic_id: 4 }),
+        makeTask({ id: 50, column_id: 2, epic_id: 5 }),
+      ],
+    }
+
+    const withUnread = groupEpicsByStatus(data, DEFAULT_EPIC_STATUSES)
+    expect(withUnread.map((s) => [s.status, s.epics.map((e) => e.id)])).toEqual([['done', [4]]])
+
+    const withSelected = groupEpicsByStatus(
+      { ...data, epics: [{ ...unreadDone, attention: null }, readDone] },
+      DEFAULT_EPIC_STATUSES,
+      5,
+    )
+    expect(withSelected.map((s) => [s.status, s.epics.map((e) => e.id)])).toEqual([['done', [5]]])
+  })
+
+  it('renders attention dots on expanded epic rows and collapsed subsection headers', () => {
+    const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
+      columns,
+      epics: [
+        { ...makeEpic(1, 'Asking Epic'), attention: 'question' },
+        { ...makeEpic(2, 'Done Epic'), attention: 'done' },
+      ],
+      tasks: [makeTask({ id: 20, column_id: 2, epic_id: 2 })],
+    }
+
+    const expandedHtml = renderToStaticMarkup(
+      createElement(EpicSubsections, {
+        data,
+        enabledStatuses: DEFAULT_EPIC_STATUSES,
+        collapsedStatuses: [],
+        epicFilter: null,
+        onToggleCollapse: () => {},
+        onSelectEpic: () => {},
+        onEditEpic: () => {},
+      }),
+    )
+    expect(expandedHtml).toContain('aria-label="Waiting for your answer"')
+    expect(expandedHtml).toContain('bg-amber-500 animate-pulse')
+    // Unread Done epic is still rendered even though DEFAULT_EPIC_STATUSES excludes 'done'
+    expect(expandedHtml).toContain('Done Epic')
+    expect(expandedHtml).toContain('aria-label="Unread epic update"')
+    expect(expandedHtml).toContain('bg-green-500')
+
+    const collapsedHtml = renderToStaticMarkup(
+      createElement(EpicSubsections, {
+        data,
+        enabledStatuses: DEFAULT_EPIC_STATUSES,
+        collapsedStatuses: ['created', 'done'],
+        epicFilter: null,
+        onToggleCollapse: () => {},
+        onSelectEpic: () => {},
+        onEditEpic: () => {},
+      }),
+    )
+    expect(collapsedHtml).not.toContain('Asking Epic')
+    expect(collapsedHtml).not.toContain('Done Epic')
+    expect(collapsedHtml).toContain('aria-label="Waiting for your answer"')
+    expect(collapsedHtml).toContain('aria-label="Unread epic update"')
   })
 })
