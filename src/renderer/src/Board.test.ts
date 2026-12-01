@@ -269,3 +269,8 @@ test('moveLocal matches db.moveTask without position collisions when some epic c
   expect(tHidden1).toBeGreaterThan(0)
   expect(tHidden2).toBeGreaterThan(0)
 })
+
+test('cards are marked, so pressing one switches the side panel instead of closing it', () => {
+  const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
+  expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).toContain('data-card="true"')
+})

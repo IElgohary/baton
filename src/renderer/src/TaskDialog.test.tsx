@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ArtifactView, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
+import { ArtifactView, closesPanel, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
 import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
@@ -354,5 +354,20 @@ describe('composerModes', () => {
     expect(composerModes('Which?', true)).toEqual(['answer', 'new'])
     expect(composerModes(null, true)).toEqual(['continue', 'new'])
     expect(composerModes(null, false)).toEqual(['new'])
+  })
+})
+
+describe('closesPanel', () => {
+  const el = (matches: string[] = []) => ({ closest: (sel: string) => (sel.split(', ').some((s) => matches.includes(s)) ? {} : null) }) as unknown as Element
+  const panel = (inside: Element | null) => ({ contains: (n: Node | null) => n === inside })
+
+  it('closes on a press outside the panel, but not inside it, on a card, or in a dialog on top', () => {
+    const board = el()
+    expect(closesPanel(board, panel(null))).toBe(true)
+    const field = el()
+    expect(closesPanel(field, panel(field))).toBe(false)
+    expect(closesPanel(el(['[data-card]']), panel(null))).toBe(false) // switches to that card instead
+    expect(closesPanel(el(['[aria-modal="true"]']), panel(null))).toBe(false)
+    expect(closesPanel(null, panel(null))).toBe(false)
   })
 })
