@@ -369,3 +369,27 @@ test('createTasksFromDraft skips leading ⚡ columns (e.g. an Ad-hoc column firs
   const [t] = db.createTasksFromDraft(db.createEpic(id, 'E', '', '#000'), [{ title: 'one', description: '', blockedBy: [] }])
   expect(db.getTask(t).column_id).toBe(plan.id)
 })
+
+test('inbox lists cards and epics wanting attention across boards: questions, failures, the rest; then by board', () => {
+  const db = createDb(':memory:')
+  const a = db.createBoard('alpha', '/a', 'main', 'h'), b = db.createBoard('beta', '/b', 'main', 'h')
+  const [colA] = db.getBoard(a).columns, [colB] = db.getBoard(b).columns
+  const done = db.createTask(a, colA.id, 'done card')
+  const ask = db.createTask(b, colB.id, 'asking card')
+  const fail = db.createTask(a, colA.id, 'failed card')
+  db.createTask(a, colA.id, 'quiet card')
+  const epic = db.createEpic(b, 'epic', '', '#000000')
+  db.setTaskState(done, { attention: 'done' })
+  db.setTaskState(fail, { attention: 'failed' })
+  db.finishRun(db.createRun({ task_id: fail, column_id: colA.id, harness: 'h', model: '' }), false, 'tests failed')
+  db.setRunQuestion(db.createRun({ task_id: ask, column_id: colB.id, harness: 'h', model: '' }), 'Which color?')
+  db.setTaskState(ask, { attention: 'question' })
+  db.setEpicState(epic, { attention: 'done' })
+
+  expect(db.inbox().map((i) => [i.kind, i.title, i.attention, i.board_name, i.column_name, i.detail])).toEqual([
+    ['task', 'asking card', 'question', 'beta', 'Backlog', 'Which color?'],
+    ['task', 'failed card', 'failed', 'alpha', 'Backlog', 'tests failed'],
+    ['task', 'done card', 'done', 'alpha', 'Backlog', null],
+    ['epic', 'epic', 'done', 'beta', null, null]
+  ])
+})

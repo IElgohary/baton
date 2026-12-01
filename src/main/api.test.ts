@@ -4,7 +4,7 @@ import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 
 /** API with real DB and stubbed side effects: enough to test input validation. */
-function setup() {
+function setup(o: Partial<Parameters<typeof createApi>[0]> = {}) {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const api = createApi({
@@ -13,7 +13,8 @@ function setup() {
     breakdowns: {} as never, finisher: {} as never, prs: {} as never,
     git: { assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') } } as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
-    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {},
+    ...o
   })
   return { db, api, col: db.getBoard(boardId).columns[1], boardId }
 }
@@ -348,4 +349,11 @@ test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the
   expect(v.blocked_by.sort()).toEqual([ids[0], ids[1]].sort())
   expect(v.description).toMatch(/test/i)
   expect(api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }])).toHaveLength(1) // verify off by default
+})
+
+test('listInbox adds the question of a waiting epic session, which lives in memory', () => {
+  const { db, api, boardId } = setup({ breakdowns: { get: () => ({ running: false, events: [], error: null, question: 'Which scope?' }) } as never })
+  const epic = db.createEpic(boardId, 'E', '', '#000000')
+  db.setEpicState(epic, { attention: 'question' })
+  expect(api.listInbox()).toMatchObject([{ kind: 'epic', id: epic, attention: 'question', detail: 'Which scope?' }])
 })

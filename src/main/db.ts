@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import type { Artifact, Attention, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -244,6 +244,19 @@ export function createDb(file: string) {
       (SELECT count(*) FROM tasks t WHERE t.board_id = b.id AND t.attention = 'question' AND t.archived_at IS NULL) +
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention = 'question') AS questions
       FROM boards b ORDER BY b.id`),
+    /** Cards and epics wanting the user's attention, across boards: questions, then failures, then the rest. */
+    inbox: () => all<InboxItem>(`SELECT * FROM (
+        SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name,
+          CASE t.attention
+            WHEN 'question' THEN (SELECT r.question FROM runs r WHERE r.task_id = t.id AND r.question IS NOT NULL ORDER BY r.id DESC LIMIT 1)
+            WHEN 'failed' THEN (SELECT r.summary FROM runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1)
+          END AS detail
+        FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
+        WHERE t.attention IS NOT NULL AND t.archived_at IS NULL
+        UNION ALL
+        SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL
+        FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
+      ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`),
     getBoard(id: number): BoardData {
       const board = get<Board>('SELECT * FROM boards WHERE id = ?', id)
       if (!board) throw new Error(`Board ${id} not found`)

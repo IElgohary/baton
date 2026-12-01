@@ -9,10 +9,11 @@ interface Props {
   onSend: (text: string) => Promise<unknown>
   /** Optional secondary action, e.g. discarding a brainstorm question. */
   onDiscard?: () => void
+  discardLabel?: string
 }
 
 /** Shows an agent's question and sends the user's answer, with a Cmd/Ctrl+Enter shortcut. */
-export function AnswerBox({ question, onSend, onDiscard }: Props) {
+export function AnswerBox({ question, onSend, onDiscard, discardLabel = 'Discard question' }: Props) {
   const [text, setText] = useState('')
   const [sending, setSending] = useState(false)
   const send = async () => {
@@ -28,7 +29,7 @@ export function AnswerBox({ question, onSend, onDiscard }: Props) {
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) send() }} />
       <div className="mt-2 flex justify-end gap-2">
-        {onDiscard && <button className="btn" onClick={onDiscard}>Discard question</button>}
+        {onDiscard && <button className="btn" onClick={onDiscard}>{discardLabel}</button>}
         <button className="btn-primary" disabled={!text.trim() || sending} onClick={send}>Send answer</button>
       </div>
     </div>

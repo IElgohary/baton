@@ -294,6 +294,9 @@ export function createApi(d: ApiDeps) {
       d.breakdowns.stop(id)
       d.db.deleteEpic(id)
     },
+    /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */
+    listInbox: () => d.db.inbox().map((i) =>
+      i.kind === 'epic' && i.attention === 'question' ? { ...i, detail: d.breakdowns.get(i.id).question } : i),
     /** The user opened or viewed the epic: clear its attention mark. */
     seenEpic(id: number) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })

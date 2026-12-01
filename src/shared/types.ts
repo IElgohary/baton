@@ -128,6 +128,20 @@ export interface BoardSummary extends Board {
   questions: number
 }
 
+/** A card or epic wanting the user's attention, from any board (the sidebar Inbox). */
+export interface InboxItem {
+  kind: 'task' | 'epic'
+  id: number
+  board_id: number
+  board_name: string
+  title: string
+  attention: Attention
+  /** The card's column; null for epics. */
+  column_name: string | null
+  /** The pending question, or the failure summary; null when there is nothing to show. */
+  detail: string | null
+}
+
 /** A task proposed by "Break down", before the user approves it. `blockedBy` = indexes into the draft. */
 export interface DraftTask {
   title: string

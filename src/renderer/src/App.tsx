@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { BoardData, BoardSummary, EpicStatus, HarnessInfo } from '../../shared/types'
+import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, InboxItem } from '../../shared/types'
 import { call, onPush } from './api'
 import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
@@ -16,8 +16,10 @@ import {
   saveCollapsedEpicSubsections,
   toggleEpicSubsection,
 } from './epicSubsections'
+import { Inbox } from './Inbox'
 import { PrsView } from './PrsView'
 import { Settings } from './Settings'
+import { Sidebar, type View } from './Sidebar'
 
 const LAST_BOARD = 'lastBoardId'
 const store = {
@@ -29,7 +31,10 @@ export function App() {
   const [boards, setBoards] = useState<BoardSummary[]>([])
   const [boardId, setBoardId] = useState<number | null>(store.get())
   const [data, setData] = useState<BoardData | null>(null)
-  const [view, setView] = useState<'board' | 'prs' | 'settings'>('board')
+  const [view, setView] = useState<View>('board')
+  const [inbox, setInbox] = useState<InboxItem[]>([])
+  /** An epic to open once its board has loaded (from the Inbox). */
+  const [epicToOpen, setEpicToOpen] = useState<number | null>(null)
   const [openTaskId, setOpenTaskId] = useState<number | null>(null)
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -54,6 +59,9 @@ export function App() {
     })
   }, [])
   useEffect(() => { setEpicFilter(null); setEditEpic(null) }, [boardId])
+  useEffect(() => {
+    if (epicToOpen && data?.epics.some((e) => e.id === epicToOpen)) { setEditEpic(epicToOpen); setEpicToOpen(null) }
+  }, [data, epicToOpen])
   useEffect(() => { // the filtered epic was deleted
     if (epicFilter && data && !data.epics.some((e) => e.id === epicFilter)) setEpicFilter(null)
   }, [data, epicFilter])
@@ -74,9 +82,10 @@ export function App() {
   const latest = useRef(0)
   const refresh = useCallback(async () => {
     const n = ++latest.current
-    const list = await call('listBoards')
+    const [list, items] = await Promise.all([call('listBoards'), call('listInbox')])
     if (n !== latest.current) return
     setBoards(list)
+    setInbox(items)
     const id = list.some((b) => b.id === boardId) ? boardId : list[0]?.id ?? null
     if (id !== boardId) setBoardId(id)
     const board = id ? await call('getBoard', id) : null
@@ -100,35 +109,11 @@ export function App() {
 
   return (
     <div className="flex h-full">
-      <aside className="flex w-56 shrink-0 flex-col gap-1 border-r border-neutral-200 p-3 dark:border-neutral-800">
-        <div className="mb-2 px-2 text-sm font-semibold">Baton</div>
-        {boards.map((b) => (
-          <button key={b.id} title={b.repo_path}
-            onClick={() => { setBoardId(b.id); setView('board') }}
-            className={`flex items-center gap-2 rounded-md px-2 py-1 text-left text-sm ${b.id === boardId && view === 'board' ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
-            <span className="flex-1 truncate">{b.name}</span>
-            {b.attention > 0 && (
-              <span title={b.questions ? `${b.questions} waiting for your answer` : 'Cards or epics with news you haven\'t opened'}
-                className={`rounded-full px-1.5 text-[10px] leading-4 font-semibold text-white ${b.questions ? 'bg-amber-500' : 'bg-indigo-500'}`}>
-                {b.attention}
-              </span>
-            )}
-          </button>
-        ))}
-        <button className="btn mt-1" onClick={newBoard}>+ New board</button>
-
-        {data && (
-          <button
-            onClick={() => setView('prs')}
-            className={`mt-2 rounded-md px-2 py-1 text-left text-sm ${view === 'prs' ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}
-          >
-            PRs
-          </button>
-        )}
-
-        {data && view === 'board' && (
-          <div className="mt-5 flex flex-col gap-1">
-            <div className="flex items-center px-2 text-xs font-semibold text-neutral-500 uppercase">
+      <Sidebar boards={boards} boardId={boardId} view={view} inbox={inbox} onNewBoard={newBoard}
+        onSelect={(v, id) => { if (id !== undefined) setBoardId(id); setView(v) }}
+        epics={data && view === 'board' && (
+          <div className="flex flex-col gap-0.5">
+            <div className="nav-heading mb-1">
               <span className="flex-1">Epics</span>
               <span className="mr-2 flex"><EpicStatusFilter selected={epicStatuses} onToggle={handleToggleEpicStatus} /></span>
               <button title="New epic" className="text-base leading-none hover:text-neutral-900 dark:hover:text-neutral-100"
@@ -137,8 +122,7 @@ export function App() {
                   if (id) setEditEpic(id)
                 }}>+</button>
             </div>
-            <button onClick={() => setEpicFilter(null)}
-              className={`rounded-md px-2 py-1 text-left text-sm ${epicFilter === null ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
+            <button className="nav-item" aria-current={epicFilter === null ? 'page' : undefined} onClick={() => setEpicFilter(null)}>
               All tasks
             </button>
             <EpicSubsections
@@ -151,13 +135,7 @@ export function App() {
               onEditEpic={setEditEpic}
             />
           </div>
-        )}
-        <div className="flex-1" />
-        <button onClick={() => setView('settings')}
-          className={`rounded-md px-2 py-1 text-left text-sm ${view === 'settings' ? 'bg-neutral-200 dark:bg-neutral-800' : 'hover:bg-neutral-100 dark:hover:bg-neutral-900'}`}>
-          ⚙ Settings
-        </button>
-      </aside>
+        )} />
 
       <main className="flex min-w-0 flex-1 flex-col">
         {error && (
@@ -166,7 +144,14 @@ export function App() {
             <button onClick={() => setError(null)}>✕</button>
           </div>
         )}
-        {view === 'settings' ? (
+        {view === 'inbox' ? (
+          <Inbox items={inbox} act={act} onOpen={(i) => {
+            setBoardId(i.board_id)
+            setView('board')
+            if (i.kind === 'task') setOpenTaskId(i.id)
+            else setEpicToOpen(i.id)
+          }} />
+        ) : view === 'settings' ? (
           <Settings harnesses={harnesses} reload={loadHarnesses} act={act} />
         ) : view === 'prs' && data ? (
           <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskId(id); setView('board') }} />
