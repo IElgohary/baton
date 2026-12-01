@@ -232,6 +232,11 @@ export function createApi(d: ApiDeps) {
       if (!text.trim()) throw new Error('Answer is empty')
       d.runner.answer(id, text.trim())
     },
+    /** A fresh session on the card with the user's instruction (any column; the card stays where it is). */
+    newTaskSession(id: number, text: string) {
+      if (!text.trim()) throw new Error('Write an instruction for the new session')
+      d.runner.newSession(id, text.trim())
+    },
     followUpTask(id: number, text: string) {
       if (!text.trim()) throw new Error('Follow-up message is empty')
       d.runner.followUp(id, text.trim())

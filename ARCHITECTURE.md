@@ -69,7 +69,8 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 4. **Dependencies resolve.** A blocker is resolved once its latest session succeeded or it sits in a done column.
    - Queued dependents start.
    - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next ⚡ column.
-5. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
+5. **Messages from the user.** The queue entry's message says what to send: an answer (resume, after a question), a follow-up (resume the card's latest session; a running one is interrupted first, which is how steering works), or a new session (`runner.newSession`: no resume, the message is the instruction, full-auto, and the card stays in its column). These run in any column, ⚡ or not.
+6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
 
 ## Verify cards
 

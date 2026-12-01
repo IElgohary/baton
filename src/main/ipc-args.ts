@@ -56,6 +56,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   retryTask: [id],
   answerQuestion: [id, str],
   followUpTask: [id, str],
+  newTaskSession: [id, str],
   listArtifacts: [id],
   stopTask: [id],
   listRuns: [id],

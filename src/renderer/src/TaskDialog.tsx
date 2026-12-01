@@ -4,7 +4,6 @@ import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Tas
 import { call, onPush, type Act } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
-import { AnswerBox } from './AnswerBox'
 import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
@@ -139,7 +138,7 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} question={question ?? null} act={act} />
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} />
 
         <nav className="-mb-px flex gap-4 text-sm" role="tablist">
           {tabs.map((t) => (
@@ -211,24 +210,29 @@ export function TaskDialog({
           </div>
         )}
       </div>
+
+      <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
+        <Composer task={task} question={question ?? null} hasSession={runs.length > 0}
+          agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
+          act={act} onSent={() => setTab('activity')} />
+      </footer>
     </aside>
   )
 }
 
-/** The single action that matters for the card right now, under its title. */
-function PrimaryAction({ task, board, column, busy, question, act }: {
-  task: Task; board: Board; column?: Column; busy: boolean; question: string | null; act: Act
+/** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
+function PrimaryAction({ task, board, column, busy, act }: {
+  task: Task; board: Board; column?: Column; busy: boolean; act: Act
 }) {
   const [working, setWorking] = useState(false)
-  if (question) return <AnswerBox question={question} onSend={(text) => act(call('answerQuestion', task.id, text).then(() => true))} />
-  if (task.pr_number != null) return <FollowUpBox busy={busy} onSend={(text) => act(call('followUpTask', task.id, text).then(() => true))} />
-  const canFinish = !busy && task.branch && canFinishAgain(board, task)
+  // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
+  const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
   const canRun = !busy && column?.trigger
   if (!busy && !canFinish && !canRun && !task.finish_error) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : `Working in ${column?.name ?? 'this column'}…`}</span>}
+        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
         {canFinish && (
@@ -453,44 +457,77 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
   )
 }
 
-export function FollowUpBox({ busy, onSend }: { busy: boolean; onSend: (text: string) => Promise<boolean | undefined> }) {
+export type ComposerMode = 'answer' | 'continue' | 'new'
+
+/** What a message to this card can do: answer its question, continue (steer, while running) its session, or start a new one. */
+export function composerModes(question: string | null, hasSession: boolean): ComposerMode[] {
+  if (question) return ['answer', 'new']
+  return hasSession ? ['continue', 'new'] : ['new']
+}
+
+const MODE_LABEL: Record<ComposerMode, string> = { answer: 'Answer', continue: 'Continue session', new: 'New session' }
+
+/**
+ * The one place to talk to the card's agent, pinned under the conversation: the agent's question sits right above
+ * it, and a toggle picks between continuing the session (steering it while it runs) and starting a new one.
+ */
+export function Composer({ task, question, hasSession, agent, act, onSent }: {
+  task: Task; question: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
+}) {
+  const modes = composerModes(question, hasSession)
+  const [picked, setPicked] = useState<ComposerMode | null>(null)
+  const mode = picked && modes.includes(picked) ? picked : modes[0]
   const [text, setText] = useState('')
   const [sending, setSending] = useState(false)
-  const submit = async () => {
-    const trimmed = text.trim()
-    if (!trimmed || sending) return
+  const running = task.status === 'running' || task.status === 'queued'
+  const steer = mode === 'continue' && running
+
+  const placeholder = mode === 'answer' ? 'Your answer…'
+    : mode === 'new' ? `Instructions for a new session with ${agent}…`
+      : steer ? 'Steer it: the current turn stops and the session continues with your message…'
+        : task.pr_number != null ? 'Ask a follow-up, request draft comments, or refine the review…'
+          : 'Follow up on the last session…'
+  const button = sending ? 'Sending…' : mode === 'answer' ? 'Answer' : mode === 'new' ? 'Start session' : steer ? 'Steer' : 'Send'
+
+  async function send() {
+    const t = text.trim()
+    if (!t || sending) return
     setSending(true)
-    const ok = await onSend(trimmed)
+    const name = mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
+    const ok = await act(call(name, task.id, t).then(() => true))
     setSending(false)
-    if (ok) setText('')
+    if (ok) { setText(''); setPicked(null); onSent?.() }
   }
+
   return (
-    <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-900 dark:bg-sky-950/30">
-      <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-sky-900 dark:text-sky-200">
-        <span>Follow-up message</span>
-        {busy && <span className="text-[11px] font-normal text-sky-700 dark:text-sky-300">Interrupts current turn and resumes</span>}
-      </div>
-      <div className="flex gap-2">
-        <textarea
-          className="input flex-1 resize-y text-xs"
-          rows={2}
-          placeholder="Ask a follow-up, request draft comments, or refine the review… (⌘/Ctrl+Enter to send)"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-              e.preventDefault()
-              void submit()
-            }
-          }}
-        />
-        <button className="btn-primary self-end" disabled={!text.trim() || sending} onClick={() => void submit()}>
-          {sending ? 'Sending…' : 'Send'}
-        </button>
+    <div className="flex flex-col gap-2">
+      {question && mode === 'answer' && (
+        <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/40">
+          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">The agent asks</div>
+          <Markdown text={question} className="max-h-40 overflow-y-auto text-sm" />
+        </div>
+      )}
+      {modes.length > 1 && (
+        <div className="flex gap-1 text-xs" role="radiogroup" aria-label="What to send">
+          {modes.map((m) => (
+            <button key={m} role="radio" aria-checked={mode === m} onClick={() => setPicked(m)}
+              className={`rounded-full px-2.5 py-0.5 ${mode === m ? 'bg-neutral-200 font-medium text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100' : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'}`}>
+              {m === 'continue' && running ? 'Steer session' : MODE_LABEL[m]}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="flex items-end gap-2">
+        <textarea aria-label="Message" className="input max-h-48 min-h-16 flex-1 resize-y" rows={2} placeholder={`${placeholder} (${IS_MAC ? '⌘↵' : 'Ctrl+Enter'})`}
+          value={text} onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) { e.preventDefault(); void send() } }} />
+        <button className="btn-primary" disabled={!text.trim() || sending} onClick={() => void send()}>{button}</button>
       </div>
     </div>
   )
 }
+
+const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
 /** Finished cards don't offer finishing again, except a PR, which can be updated with new commits. */
 export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url'>): boolean {

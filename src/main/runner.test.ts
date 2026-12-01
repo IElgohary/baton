@@ -605,3 +605,37 @@ test('followUp on a PR card with no harness chosen (only a guide saved) uses the
   runner.stop(id)
   await until(() => db.getTask(id).status === 'failed')
 })
+
+test('newSession starts a fresh session on any card, with the message as the instruction, and leaves the card where it is', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const id = db.createTask(boardId, backlog.id, 'Docs card', 'Write the docs')
+  db.updateTask(id, { harness: 'fake', model: 'echo' }) // echo replies with the first line it was sent
+  runner.newSession(id, 'Add a FAQ section')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const [first] = db.listRuns(id)
+  expect(first.summary).toBe('Task: Docs card')
+  const sent = db.runEvents(first.id).find((e) => e.kind === 'user')
+  expect(sent?.kind === 'user' && sent.text).toMatch(/Write the docs[\s\S]*Add a FAQ section/)
+  expect(db.getTask(id).column_id).toBe(backlog.id) // no ⚡ column, no routing
+
+  runner.newSession(id, 'Now a changelog')
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)[0].session_id).not.toBe(first.session_id) // a new session, not a resumed one
+})
+
+test('followUp steers a running session on any card: the turn is interrupted and the same session continues', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const id = db.createTask(boardId, backlog.id, 'Steer me', 'd')
+  db.updateTask(id, { harness: 'fake', model: 'silent' }) // never replies: stays running
+  runner.newSession(id, 'Start work')
+  await until(() => db.getTask(id).status === 'running' && !!db.listRuns(id)[0]?.session_id)
+  const run = db.listRuns(id)[0]
+
+  db.updateTask(id, { model: 'echo' })
+  runner.followUp(id, 'Go left instead')
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)).toHaveLength(1) // same run, resumed
+  expect(db.listRuns(id)[0].summary).toBe('Go left instead')
+  expect(db.runEvents(run.id).some((e) => e.kind === 'text' && e.text === `resumed:${run.session_id}`)).toBe(true)
+  expect(db.getTask(id).column_id).toBe(backlog.id)
+})
