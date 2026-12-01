@@ -369,7 +369,7 @@ export function CardView({ task, meta }: { task: Task; meta: Meta }) {
   const a = task.attention ? ATTENTION[task.attention] : null
   const pr = task.pr_url
   return (
-    <div title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
+    <div data-card title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
       style={epic ? { borderLeftColor: epic.color } : undefined}
       className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-2.5 py-2 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
       <div className="text-sm leading-snug">{task.title}</div>

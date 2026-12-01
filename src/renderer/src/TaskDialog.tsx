@@ -28,6 +28,12 @@ interface Props {
 
 type Tab = 'overview' | 'activity' | 'artifacts' | 'changes'
 
+/** Whether a press on `target` should close the panel: not inside it, not on a card, not in a dialog on top. */
+export function closesPanel(target: Element | null, panel: Pick<Node, 'contains'> | null): boolean {
+  if (!target || panel?.contains(target)) return false
+  return !target.closest('[data-card], [aria-modal="true"]')
+}
+
 /** Statuses where the latest session is what you want to see first. */
 const ACTIVITY_FIRST: Task['status'][] = ['queued', 'running', 'waiting', 'failed']
 
@@ -90,6 +96,7 @@ export function TaskDialog({
   const close = () => { saveTitle(); saveDescription(); onClose() }
 
   // Escape leaves a field first (which saves it), and closes the panel from anywhere else.
+  const panel = useRef<HTMLElement>(null)
   const closeRef = useRef(close)
   closeRef.current = close
   useEffect(() => {
@@ -99,8 +106,14 @@ export function TaskDialog({
       if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) el.blur()
       else closeRef.current()
     }
+    // A press anywhere else closes it too, except on a card (that switches the panel) or in a dialog on top.
+    const onDown = (e: PointerEvent) => { if (closesPanel(e.target as Element | null, panel.current)) closeRef.current() }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    document.addEventListener('pointerdown', onDown)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.removeEventListener('pointerdown', onDown)
+    }
   }, [])
 
   async function remove() {
@@ -116,7 +129,7 @@ export function TaskDialog({
   ]
 
   return (
-    <aside role="dialog" aria-label={task.title}
+    <aside ref={panel} role="dialog" aria-label={task.title}
       className={`flex h-full shrink-0 flex-col border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-900 ${wide ? 'w-[min(960px,70vw)]' : 'w-[min(600px,50vw)]'}`}>
       <header className="flex flex-col gap-3 border-b border-neutral-200 px-4 pt-3 pb-0 dark:border-neutral-800">
         <div className="flex items-start gap-2">
