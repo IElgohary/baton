@@ -2,8 +2,8 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
-import type { BoardData, Task } from '../../shared/types'
-import { BoardHeader, CardView, moveLocal, visibleTasks, type Meta } from './Board'
+import type { BoardData, Epic, Task } from '../../shared/types'
+import { BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, visibleTasks, type Meta } from './Board'
 import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
@@ -42,7 +42,7 @@ test('moveLocal skips archived cards like the main process does', () => {
   }
 })
 
-test('BoardHeader renders finish mode options with exact labels and mode-neutral tooltips', () => {
+test('BoardSettings renders finish mode options with exact labels and mode-neutral tooltips', () => {
   const data: BoardData = {
     board: {
       id: 1,
@@ -56,7 +56,7 @@ test('BoardHeader renders finish mode options with exact labels and mode-neutral
     epics: []
   }
   const act = vi.fn().mockResolvedValue([])
-  const html = renderToStaticMarkup(createElement(BoardHeader, { data, act }))
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act, onClose: () => {} }))
 
   // Mode-neutral tooltips
   expect(html).toContain('title="Branch tasks start from (and merge or target PRs into)"')
@@ -67,6 +67,14 @@ test('BoardHeader renders finish mode options with exact labels and mode-neutral
   expect(html).toContain('<option value="merge">local merge</option>')
   expect(html).toContain('<option value="publish" selected="">publish branch</option>')
   expect(html).toContain('<option value="notify">notify only</option>')
+  expect(html).toContain('Delete board')
+
+  // The header only summarizes the settings: no dropdowns, no delete button
+  const header = renderToStaticMarkup(createElement(BoardHeader, { data, act }))
+  expect(header).toContain('<code>main</code>')
+  expect(header).toContain('publish branch')
+  expect(header).not.toContain('<select')
+  expect(header).not.toContain('Delete board')
 })
 
 test('CardView renders finish status badges appropriately', () => {
@@ -104,23 +112,44 @@ test('CardView renders finish status badges appropriately', () => {
 
   // No badges rendered initially
   const noBadgesHtml = renderToStaticMarkup(createElement(CardView, { task: baseTask, meta }))
-  expect(noBadgesHtml).not.toContain('merged')
-  expect(noBadgesHtml).not.toContain('PR')
-  expect(noBadgesHtml).not.toContain('published')
-  expect(noBadgesHtml).not.toContain('finished')
+  for (const label of ['Merged', 'PR', 'Published', 'Finished']) expect(noBadgesHtml).not.toContain(label)
 
   // Each badge rendered when field is set
   const mergedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, merged_at: '2026-01-01' }, meta }))
-  expect(mergedHtml).toContain('merged')
+  expect(mergedHtml).toContain('Merged')
 
   const prHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, pr_url: 'https://github.com/pr/1' }, meta }))
   expect(prHtml).toContain('PR')
 
   const publishedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, published_at: '2026-01-01' }, meta }))
-  expect(publishedHtml).toContain('published')
+  expect(publishedHtml).toContain('Published')
 
   const finishedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, finished_at: '2026-01-01' }, meta }))
-  expect(finishedHtml).toContain('finished')
+  expect(finishedHtml).toContain('Finished')
+
+  // A card is its title and one status line: the epic is a colored edge, not a pill; no description preview
+  const epic = { id: 5, board_id: 1, title: 'Search', description: '', color: '#ff0000', draft: null, attention: null } as unknown as Epic
+  const card = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, description: 'long text', status: 'running' }, meta: new Map([[1, { epic }]]) }))
+  expect(card).toContain('border-left-color:#ff0000')
+  expect(card).toContain('title="Epic: Search"')
+  expect(card).not.toContain('long text')
+  expect(card).toContain('Running')
+
+  // "Done" next to "Finished" says nothing new: a finished card shows only where its work went
+  const finishedDone = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, status: 'succeeded', finished_at: 't' }, meta }))
+  expect(finishedDone).toContain('Finished')
+  expect(finishedDone).not.toContain('>Done<')
+})
+
+test('loadCollapsed tolerates missing or malformed storage', () => {
+  const store = new Map<string, string>()
+  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) })
+  expect(loadCollapsed()).toEqual([])
+  store.set('collapsedColumns', '[3,"x",4]')
+  expect(loadCollapsed()).toEqual([3, 4])
+  store.set('collapsedColumns', 'not json')
+  expect(loadCollapsed()).toEqual([])
+  vi.unstubAllGlobals()
 })
 
 test('visibleTasks filters by derived epic status under All tasks, keeps unassigned tasks, and keeps selected epic stable', () => {
