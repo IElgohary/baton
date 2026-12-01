@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { ADHOC_PROMPT } from '../shared/columns'
 import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
@@ -148,7 +149,10 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
       'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
       'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
       'Do not fail over style nits or optional suggestions.\n\n{{diff}}') },
-    { name: 'Done', is_done: 1 }
+    { name: 'Done', is_done: 1 },
+    // Where verify cards and one-off tasks wait. Last on purpose: auto-start moves cards to the next ⚡ column to
+    // the right of Backlog, which must stay Plan.
+    { name: 'Ad-hoc', trigger: t('full', ADHOC_PROMPT) }
   ]
 }
 

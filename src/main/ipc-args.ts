@@ -80,6 +80,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   discardDraft: [id],
   approveDraft: [id, arrayOf(draftTask), opt(bool)],
   addVerifyTask: [id],
+  addAdhocColumn: [id],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],

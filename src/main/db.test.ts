@@ -16,13 +16,20 @@ const order = (db: ReturnType<typeof createDb>, boardId: number, columnId: numbe
 
 test('new board gets the default columns', () => {
   const { cols } = setup()
-  expect(cols.map((c) => c.name)).toEqual(['Backlog', 'Plan', 'Build', 'Review', 'Done'])
-  expect(cols.map((c) => c.is_done)).toEqual([0, 0, 0, 0, 1])
+  expect(cols.map((c) => c.name)).toEqual(['Backlog', 'Plan', 'Build', 'Review', 'Done', 'Ad-hoc'])
+  expect(cols.map((c) => c.is_done)).toEqual([0, 0, 0, 0, 1, 0])
   expect(cols[1].trigger).toMatchObject({ harness: 'antigravity', permission: 'read' })
   // pipeline is chained on success: Plan → Build → Review → Done; a failed Review goes back to Build
   expect(cols.slice(1, 4).map((c) => [c.trigger?.onSuccess, c.trigger?.onFailure])).toEqual([[cols[2].id, null], [cols[3].id, null], [cols[4].id, cols[2].id]])
   expect(cols[2].trigger?.permission).toBe('full')
   expect(cols[0].trigger).toBeNull()
+  // Ad-hoc (where verify cards wait) is a full-auto ⚡ column at the end, going nowhere on its own
+  expect(cols[5].trigger).toMatchObject({ harness: 'antigravity', permission: 'full', prompt: '{{task.title}}\n\n{{task.description}}', onSuccess: null, onFailure: null })
+})
+
+test('the default Ad-hoc column sits at the end, so auto-start from Backlog still goes to Plan', () => {
+  const { db, id, cols } = setup()
+  expect(db.nextTriggerColumn(id, cols[0].position)?.name).toBe('Plan')
 })
 
 test('moveTask renumbers source and target without gaps', () => {
@@ -50,7 +57,7 @@ test('deleting a non-empty column is refused; columns renumber', () => {
   expect(() => db.deleteColumn(cols[0].id)).toThrow(/tasks/)
   db.deleteColumn(cols[1].id)
   expect(db.getBoard(id).columns.map((c) => [c.name, c.position]))
-    .toEqual([['Backlog', 0], ['Build', 1], ['Review', 2], ['Done', 3]])
+    .toEqual([['Backlog', 0], ['Build', 1], ['Review', 2], ['Done', 3], ['Ad-hoc', 4]])
 })
 
 test('recover closes cut-off runs; the queue survives, first in first out', () => {
