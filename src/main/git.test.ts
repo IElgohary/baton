@@ -204,3 +204,19 @@ test('checkoutBase: a detached checkout of the freshly fetched base, replacing a
   expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
   expect(sh(wt, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
 })
+
+test('fetchPrRef + checkoutRef work while the PR branch is checked out in a card worktree (a plain fetch is refused)', async () => {
+  const git = createGit(exec)
+  const { root, dir, pushNew } = withRemote()
+  pushNew('pr.txt')
+  sh(join(root, 'remote.git'), 'update-ref', 'refs/pull/7/head', 'main') // what GitHub serves for PR #7
+  sh(dir, 'fetch', '-q', 'origin', 'pull/7/head:feat-7')
+  sh(dir, 'worktree', 'add', '-q', join(root, 'card'), 'feat-7') // the card's session has the branch checked out
+  expect(() => sh(dir, 'fetch', '-q', 'origin', 'pull/7/head:feat-7')).toThrow() // the old way: refused
+
+  const guide = join(root, 'guide')
+  await git.checkoutRef(dir, await git.fetchPrRef(dir, 7), guide)
+  expect(readFileSync(join(guide, 'pr.txt'), 'utf8')).toBe('x\n')
+  expect(sh(guide, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
+  await git.removeWorktree(dir, guide)
+})

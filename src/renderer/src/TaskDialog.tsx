@@ -151,7 +151,12 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} />
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act}
+          guide={task.pr_number != null ? {
+            exists: primaryGuide !== null,
+            harness: task.harness || column?.trigger?.harness || (harnesses.find((h) => h.path) ?? harnesses[0])?.id || '',
+            onStarted: () => setTab('activity')
+          } : undefined} />
 
         <nav className="-mb-px flex gap-4 text-sm" role="tablist">
           {tabs.map((t) => (
@@ -234,19 +239,32 @@ export function TaskDialog({
 }
 
 /** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
-function PrimaryAction({ task, board, column, busy, act }: {
+function PrimaryAction({ task, board, column, busy, act, guide }: {
   task: Task; board: Board; column?: Column; busy: boolean; act: Act
+  /** PR cards: generate (or redo) the review guide with this agent. */
+  guide?: { exists: boolean; harness: string; onStarted: () => void }
 }) {
   const [working, setWorking] = useState(false)
+  const [guiding, setGuiding] = useState(false)
+  async function startGuide() {
+    setGuiding(true)
+    const ok = await act(call('startReviewGuide', board.id, task.pr_number!, { harness: guide!.harness, model: task.model ?? '' }).then(() => true))
+    setGuiding(false)
+    if (ok) guide!.onStarted()
+  }
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
   const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canRun && !task.finish_error) return null
+  if (!busy && !canFinish && !canRun && !guide && !task.finish_error) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
+        {guide && (
+          <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
+            onClick={() => void startGuide()}>{guiding ? 'Starting…' : guide.exists ? '↻ Regenerate review guide' : '🧭 Generate review guide'}</button>
+        )}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
         {canFinish && (
           <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
