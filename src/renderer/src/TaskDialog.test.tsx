@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ArtifactView, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
-import type { Artifact, Board, Column, Task } from '../../shared/types'
+import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -281,5 +281,52 @@ describe('TaskDialog Copy path button', () => {
       <ArtifactView artifact={tasksArtifact} column={dummyColumn} onOpenReviewGuide={() => {}} />
     )
     expect(nonGuideHtml).not.toContain('Open in Review Viewer')
+  })
+})
+
+describe('TaskDialog side panel', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
+  const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
+    trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null } }
+  const base: Task = {
+    id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
+    worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+  }
+  /** The header (title, status, primary action), before the tabs. */
+  const header = (task: Partial<Task>, runs: Run[] = []) => render(task, runs).split('role="tablist"')[0]
+  const render = (task: Partial<Task>, runs: Run[] = []) => renderToStaticMarkup(
+    <TaskDialog task={{ ...base, ...task }} tasks={[base]} columns={[build]} board={board} epics={[]} runs={runs} act={(p) => p} onClose={() => {}} />)
+  const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, ...o } as Run)
+
+  it('shows the one action that matters: finish or run again when idle, stop when running, the answer box when asked', () => {
+    const idle = header({})
+    expect(idle).toContain('⇡ Open PR')
+    expect(idle).toContain('↻ Run Build again')
+    expect(idle).not.toContain('■ Stop')
+    const running = header({ status: 'running' })
+    expect(running).toContain('■ Stop')
+    expect(running).toContain('Working in Build…')
+    expect(running).not.toContain('⇡ Open PR')
+    expect(header({ status: 'waiting' }, [run({ question: 'Which color?' })])).toContain('Which color?')
+    expect(header({ pr_number: 7 } as Partial<Task>)).toContain('Follow-up message')
+    expect(header({ pr_url: 'https://x/pull/1', finished_at: 't' })).toContain('⇡ Update PR') // a PR can take new commits
+  })
+
+  it('does not offer finishing a card again once it is merged, published or finished', () => {
+    for (const mode of ['merge', 'publish', 'notify'] as const) {
+      for (const done of [{ merged_at: 't' }, { published_at: 't' }, { finished_at: 't' }]) {
+        const html = renderToStaticMarkup(<TaskDialog task={{ ...base, ...done }} tasks={[base]} columns={[build]} board={{ ...board, finish_mode: mode }} epics={[]} act={(p) => p} onClose={() => {}} />)
+        expect(html).not.toContain(finishButtonLabel({ ...board, finish_mode: mode }, base))
+      }
+    }
+  })
+
+  it('has tabs and no Save button (fields save on blur); a running card opens on Activity', () => {
+    const idle = render({})
+    for (const t of ['Overview', 'Activity', 'Artifacts', 'Changes']) expect(idle).toContain(`>${t}<`)
+    expect(idle).not.toContain('>Save<')
+    expect(idle).toMatch(/aria-selected="true"[^>]*>Overview/)
+    expect(render({ status: 'running' })).toMatch(/aria-selected="true"[^>]*>Activity/)
   })
 })

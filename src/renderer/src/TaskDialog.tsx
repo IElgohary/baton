@@ -2,8 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
 import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
-import { StatusBadge } from './StatusBadge'
-import { Modal } from './Modal'
+import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
 import { AnswerBox } from './AnswerBox'
 import { DiffView } from './DiffView'
@@ -28,6 +27,15 @@ interface Props {
   onClose: () => void
 }
 
+type Tab = 'overview' | 'activity' | 'artifacts' | 'changes'
+
+/** Statuses where the latest session is what you want to see first. */
+const ACTIVITY_FIRST: Task['status'][] = ['queued', 'running', 'waiting', 'failed']
+
+/**
+ * A card's details, in a panel beside the board: a header with the one action that matters now, then tabs.
+ * Title and description save on blur; everything else saves as you change it.
+ */
 export function TaskDialog({
   task,
   board,
@@ -45,12 +53,14 @@ export function TaskDialog({
   const [description, setDescription] = useState(task.description)
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
+  const [wide, setWide] = useState(false)
+  const [diff, setDiff] = useState<string | null>(null)
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
   const busy = task.status === 'queued' || task.status === 'running' || task.status === 'waiting'
   const question = task.status === 'waiting' ? runs.find((r) => r.question)?.question : null
-  const dirty = title !== task.title || description !== task.description
   const runsRef = useRef(runs)
   runsRef.current = runs
 
@@ -69,163 +79,192 @@ export function TaskDialog({
     })
   }, [task.id, act])
 
-  async function save() {
-    if (await act(call('updateTask', task.id, { title, description }).then(() => true))) onClose()
+  const loadDiff = () => act(call('getChanges', task.id)).then((d) => setDiff(d ?? ''))
+  useEffect(() => { if (tab === 'changes') loadDiff() }, [tab, task.id])
+
+  const saveTitle = () => {
+    const t = title.trim()
+    if (!t) return setTitle(task.title)
+    if (t !== task.title) act(call('updateTask', task.id, { title: t }))
   }
+  const saveDescription = () => { if (description !== task.description) act(call('updateTask', task.id, { description })) }
+  const close = () => { saveTitle(); saveDescription(); onClose() }
+
+  // Escape leaves a field first (which saves it), and closes the panel from anywhere else.
+  const closeRef = useRef(close)
+  closeRef.current = close
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || document.querySelector('[aria-modal="true"]')) return // a dialog on top handles it
+      const el = document.activeElement
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) el.blur()
+      else closeRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   async function remove() {
     if (!confirm(`Delete task "${task.title}"?`)) return
     if (await act(call('deleteTask', task.id).then(() => true))) onClose()
   }
 
+  const tabs: { id: Tab; label: string; count?: number }[] = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'activity', label: 'Activity', count: runs.length },
+    { id: 'artifacts', label: 'Artifacts', count: artifacts.length },
+    ...(task.branch ? [{ id: 'changes' as const, label: 'Changes' }] : [])
+  ]
+
   return (
-    <Modal wide onClose={onClose} title={<span className="flex items-center gap-2">{task.title} <StatusBadge status={task.status} /></span>}
-      footer={<>
-        <button className="btn-danger" onClick={remove}>Delete</button>
-        <div className="flex-1" />
-        {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
-        {!busy && column?.trigger && <button className="btn" onClick={() => act(call('retryTask', task.id))}>↻ Continue “{column.name}” session</button>}
-        <button className="btn-primary" disabled={!dirty} onClick={save}>Save</button>
-      </>}>
-      <div className="flex flex-col gap-4">
-        {question && <AnswerBox question={question} onSend={(text) => act(call('answerQuestion', task.id, text).then(() => true))} />}
-        {task.pr_number != null && !question && (
-          <FollowUpBox
-            busy={busy}
-            onSend={(text) => act(call('followUpTask', task.id, text).then(() => true))}
-          />
-        )}
-        <label>
-          <span className="label">Title</span>
-          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} />
-        </label>
-        <label>
-          <span className="label">Description</span>
-          <textarea className="input h-32" value={description} onChange={(e) => setDescription(e.target.value)} />
-        </label>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500">
-          <span>Column: <b>{column?.name}</b></span>
-          {task.pr_number != null && (
-            <span>
-              PR:{' '}
-              {task.pr_url ? (
-                <button
-                  className="font-medium text-purple-700 underline dark:text-purple-300"
-                  onClick={() => act(call('openPr', task.id))}
-                >
-                  #{task.pr_number}
-                </button>
-              ) : (
-                <b>#{task.pr_number}</b>
-              )}
-            </span>
-          )}
-          {task.branch && <span>Branch: <code>{task.branch}</code></span>}
-          {task.worktree_path && (
-            <>
-              <button className="underline" onClick={() => act(call('openWorktree', task.id))}>Open worktree</button>
-              <button className="underline" onClick={() => navigator.clipboard.writeText(task.worktree_path!)}>Copy path</button>
-            </>
-          )}
+    <aside role="dialog" aria-label={task.title}
+      className={`flex h-full shrink-0 flex-col border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-900 ${wide ? 'w-[min(960px,70vw)]' : 'w-[min(600px,50vw)]'}`}>
+      <header className="flex flex-col gap-3 border-b border-neutral-200 px-4 pt-3 pb-0 dark:border-neutral-800">
+        <div className="flex items-start gap-2">
+          <input aria-label="Title" className="min-w-0 flex-1 rounded bg-transparent px-1 py-0.5 text-base font-semibold outline-none hover:bg-neutral-100 focus:bg-neutral-100 dark:hover:bg-neutral-800 dark:focus:bg-neutral-800"
+            value={title} onChange={(e) => setTitle(e.target.value)} onBlur={saveTitle}
+            onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+          <button className="btn-ghost px-1.5" title={wide ? 'Narrower' : 'Wider'} onClick={() => setWide(!wide)}>{wide ? '⇥' : '⇤'}</button>
+          <button className="btn-ghost px-1.5" aria-label="Close" title="Close (Esc)" onClick={close}>✕</button>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-neutral-500">
+          <StatusBadge status={task.status} />
+          <span>{column?.name ?? 'Deleted column'}</span>
+          {task.branch && <><span>·</span><code className="truncate">{task.branch}</code></>}
+          {task.pr_number != null && <>
+            <span>·</span>
+            {task.pr_url
+              ? <button className="font-medium text-indigo-600 hover:underline dark:text-indigo-400" onClick={() => act(call('openPr', task.id))}>PR #{task.pr_number}</button>
+              : <span>PR #{task.pr_number}</span>}
+          </>}
         </div>
 
-        <div className="flex gap-3">
-          <label className="w-56">
-            <span className="label">Epic</span>
-            <select className="input" value={task.epic_id ?? ''}
-              onChange={(e) => act(call('updateTask', task.id, { epic_id: e.target.value ? Number(e.target.value) : null }))}>
-              <option value="">No epic</option>
-              {epics.map((e) => <option key={e.id} value={e.id}>{e.title}</option>)}
-            </select>
+        <PrimaryAction task={task} board={board} column={column} busy={busy} question={question ?? null} act={act} />
+
+        <nav className="-mb-px flex gap-4 text-sm" role="tablist">
+          {tabs.map((t) => (
+            <button key={t.id} role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}
+              className={`border-b-2 pb-2 ${tab === t.id ? 'border-indigo-500 font-medium text-neutral-900 dark:text-neutral-100' : 'border-transparent text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'}`}>
+              {t.label}{t.count ? <span className="ml-1 text-xs text-neutral-400">{t.count}</span> : null}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
+          <label>
+            <span className="label">Description</span>
+            <textarea className="input h-40" value={description} placeholder="What should the agents do?"
+              onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription} />
           </label>
-          <Blockers task={task} tasks={tasks} act={act} />
+          <div className="flex flex-wrap gap-3">
+            <label className="w-56">
+              <span className="label">Epic</span>
+              <select className="input" value={task.epic_id ?? ''}
+                onChange={(e) => act(call('updateTask', task.id, { epic_id: e.target.value ? Number(e.target.value) : null }))}>
+                <option value="">No epic</option>
+                {epics.map((e) => <option key={e.id} value={e.id}>{e.title}</option>)}
+              </select>
+            </label>
+            <Blockers task={task} tasks={tasks} act={act} />
+          </div>
+          <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+
+          {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
+            <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} />
+          )}
+          {primaryGuide && <GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} />}
+
+          {task.worktree_path && (
+            <div>
+              <span className="label">Worktree</span>
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <code className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={task.worktree_path}>{task.worktree_path}</code>
+                <button className="btn" onClick={() => act(call('openWorktree', task.id))}>Open worktree</button>
+                <button className="btn" onClick={() => navigator.clipboard.writeText(task.worktree_path!)}>Copy path</button>
+              </div>
+            </div>
+          )}
+          <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
+            <button className="btn-danger" onClick={remove}>Delete task</button>
+          </div>
         </div>
 
-        <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+        <div role="tabpanel" hidden={tab !== 'activity'}>
+          {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
+          {runs.map((r, i) => <SessionView key={r.id} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+        </div>
 
-        <FinishPanel task={task} board={board} busy={busy} act={act} />
+        <div role="tabpanel" hidden={tab !== 'artifacts'}>
+          {primaryGuide && <div className="mb-3"><GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} /></div>}
+          {artifacts.length === 0 && <p className="text-sm text-neutral-500">No artifacts yet. Agents save plans, reviews and other documents here.</p>}
+          {artifacts.map((x) => (
+            <ArtifactView key={x.id} artifact={x} column={columns.find((c) => c.id === x.column_id)} onOpenReviewGuide={onOpenReviewGuide} />
+          ))}
+        </div>
 
-        {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
-          <PrCommentDraftsPanel
-            taskId={task.id}
-            prNumber={task.pr_number}
-            prUrl={task.pr_url}
-            drafts={task.pr_comment_drafts ?? []}
-            act={act}
-          />
-        )}
-
-        {primaryGuide && (() => {
-          const stats = countComments(primaryGuide.guide.steps.flatMap((s) => s.comments))
-          return (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-indigo-950 dark:text-indigo-100">
-                  <span>🧭 Review Guide</span>
-                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-xs font-medium text-indigo-800 dark:bg-indigo-900/70 dark:text-indigo-200">
-                    {primaryGuide.guide.steps.length} step{primaryGuide.guide.steps.length === 1 ? '' : 's'}
-                  </span>
-                  {stats.errors > 0 && (
-                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-xs font-medium text-rose-800 dark:bg-rose-950 dark:text-rose-300">
-                      ✕ {stats.errors} issue{stats.errors === 1 ? '' : 's'}
-                    </span>
-                  )}
-                  {stats.warnings > 0 && (
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                      ⚠ {stats.warnings} warning{stats.warnings === 1 ? '' : 's'}
-                    </span>
-                  )}
-                  {stats.infos > 0 && (
-                    <span className="text-xs font-normal text-neutral-600 dark:text-neutral-400">
-                      💬 {stats.infos} note{stats.infos === 1 ? '' : 's'}
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 truncate text-xs text-neutral-600 dark:text-neutral-400">
-                  {primaryGuide.artifact.name} — interactive step-by-step code walkthrough &amp; inline diff comments
-                </div>
-              </div>
-              {onOpenReviewGuide && (
-                <button
-                  type="button"
-                  className="btn-primary shrink-0"
-                  onClick={() => onOpenReviewGuide(primaryGuide.artifact.name)}
-                >
-                  Open Review Guide
-                </button>
-              )}
-            </div>
-          )
-        })()}
-
-        {artifacts.length > 0 && (
-          <div>
-            <span className="label">Artifacts</span>
-            {artifacts.map((x) => (
-              <ArtifactView
-                key={x.id}
-                artifact={x}
-                column={columns.find((c) => c.id === x.column_id)}
-                onOpenReviewGuide={onOpenReviewGuide}
-              />
-            ))}
+        {task.branch && (
+          <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
+            <FinishPanel task={task} board={board} busy={busy} act={act} />
+            {diff === null ? <p className="text-xs text-neutral-500">Loading…</p> : <DiffView diff={diff} />}
           </div>
         )}
-
-        <div>
-          <span className="label">Sessions</span>
-          {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
-          {runs.map((r, i) => <SessionView key={r.id} run={r} column={columns.find((c) => c.id === r.column_id)} open={i === 0} act={act} />)}
-        </div>
       </div>
-    </Modal>
+    </aside>
+  )
+}
+
+/** The single action that matters for the card right now, under its title. */
+function PrimaryAction({ task, board, column, busy, question, act }: {
+  task: Task; board: Board; column?: Column; busy: boolean; question: string | null; act: Act
+}) {
+  const [working, setWorking] = useState(false)
+  if (question) return <AnswerBox question={question} onSend={(text) => act(call('answerQuestion', task.id, text).then(() => true))} />
+  if (task.pr_number != null) return <FollowUpBox busy={busy} onSend={(text) => act(call('followUpTask', task.id, text).then(() => true))} />
+  const canFinish = !busy && task.branch && canFinishAgain(board, task)
+  const canRun = !busy && column?.trigger
+  if (!busy && !canFinish && !canRun && !task.finish_error) return null
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : `Working in ${column?.name ?? 'this column'}…`}</span>}
+        {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
+        {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
+        {canFinish && (
+          <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
+            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+      </div>
+      {task.finish_error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
+    </div>
+  )
+}
+
+function GuideBanner({ guide, onOpen }: { guide: NonNullable<ReturnType<typeof findReviewGuideArtifacts>[number]>; onOpen?: (artifactName: string) => void }) {
+  const stats = countComments(guide.guide.steps.flatMap((s) => s.comments))
+  const steps = guide.guide.steps.length
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+          <span>Review Guide</span>
+          <Pill tone="neutral" label={`${steps} step${steps === 1 ? '' : 's'}`} />
+          {stats.errors > 0 && <Pill tone="danger" label={`✕ ${stats.errors} issue${stats.errors === 1 ? '' : 's'}`} />}
+          {stats.warnings > 0 && <Pill tone="attention" label={`⚠ ${stats.warnings} warning${stats.warnings === 1 ? '' : 's'}`} />}
+          {stats.infos > 0 && <span className="text-xs font-normal text-neutral-500">{stats.infos} note{stats.infos === 1 ? '' : 's'}</span>}
+        </div>
+        <div className="mt-0.5 truncate text-xs text-neutral-500">{guide.artifact.name}: a step-by-step walkthrough with inline comments</div>
+      </div>
+      {onOpen && <button type="button" className="btn-primary shrink-0" onClick={() => onOpen(guide.artifact.name)}>Open Review Guide</button>}
+    </div>
   )
 }
 
 /** One session. Its transcript is fetched the first time it's expanded, then streamed events are appended. */
-function SessionView({ run, column, open, act }: { run: Run; column?: Column; open: boolean; act: Act }) {
+function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Column; cwd: string | null; open: boolean; act: Act }) {
   const live = run.ended_at === null
-  const state = live ? '● live' : run.ok ? '✓ done' : '✕ failed'
   const [shown, setShown] = useState(open)
   const [events, setEvents] = useState<SessionEvent[] | null>(null)
   // Pushes before the fetch returns are dropped: replies and pushes arrive in the order the main process sent
@@ -239,10 +278,12 @@ function SessionView({ run, column, open, act }: { run: Run; column?: Column; op
   return (
     <details open={shown} onToggle={(e) => setShown(e.currentTarget.open)}
       className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
-      <summary className="cursor-pointer px-3 py-2 text-sm">
-        <b>{column?.name ?? 'Deleted column'}</b> · {run.harness} · {run.model || 'default'} ·{' '}
-        <span className={live ? 'text-blue-600' : run.ok ? 'text-green-600' : 'text-red-600'}>{state}</span>
-        <span className="ml-2 text-xs text-neutral-500">{run.started_at} UTC</span>
+      <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
+        <b>{column?.name ?? 'Deleted column'}</b>
+        <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
+        <span className="flex-1" />
+        {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
+        <span className="text-xs text-neutral-500">{run.started_at} UTC</span>
       </summary>
       {run.summary && !live && (
         <div className="border-t border-neutral-200 px-3 py-2 text-sm dark:border-neutral-800">
@@ -250,7 +291,7 @@ function SessionView({ run, column, open, act }: { run: Run; column?: Column; op
           <Markdown text={run.summary} />
         </div>
       )}
-      <div className="border-t border-neutral-200 dark:border-neutral-800">{events ? <Transcript events={events} live={live} /> : <p className="p-3 text-xs text-neutral-500">Loading…</p>}</div>
+      <div className="border-t border-neutral-200 dark:border-neutral-800">{events ? <Transcript events={events} live={live} cwd={cwd} /> : <p className="p-3 text-xs text-neutral-500">Loading…</p>}</div>
     </details>
   )
 }
@@ -451,6 +492,12 @@ export function FollowUpBox({ busy, onSend }: { busy: boolean; onSend: (text: st
   )
 }
 
+/** Finished cards don't offer finishing again, except a PR, which can be updated with new commits. */
+export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url'>): boolean {
+  if (board.finish_mode === 'pr') return true
+  return !(task.merged_at || task.published_at || task.finished_at)
+}
+
 export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'>): string {
   switch (board.finish_mode) {
     case 'pr':
@@ -464,9 +511,8 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
   }
 }
 
-/** Changes vs base, plus finishing (merge / PR / publish / notify per the board) and worktree cleanup. */
+/** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
 export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
-  const [diff, setDiff] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
   if (!task.branch) return null // never ran: nothing to finish
@@ -481,20 +527,18 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
         {task.published_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ pushed to origin/{task.branch}</span>}
         {task.finished_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ finished</span>}
         <div className="flex-1" />
-        <button className="btn" onClick={async () => setDiff(diff === null ? (await act(call('getChanges', task.id))) ?? '' : null)}>
-          {diff === null ? 'Show changes' : 'Hide changes'}
-        </button>
         {task.worktree_path && (
           <button className="btn" disabled={busy} onClick={() => {
             if (confirm('Remove this task\'s worktree folder? Uncommitted work is committed to its branch first; the branch is kept.')) act(call('removeWorktree', task.id))
           }}>Remove worktree</button>
         )}
-        <button className="btn-primary" disabled={busy || working} onClick={finish}>
-          {working ? 'Finishing…' : finishButtonLabel(board, task)}
-        </button>
+        {canFinishAgain(board, task) && (
+          <button className="btn-primary" disabled={busy || working} onClick={finish}>
+            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
       </div>
       {task.finish_error && <div className="mt-2 rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
-      {diff !== null && <DiffView diff={diff} />}
     </div>
   )
 }

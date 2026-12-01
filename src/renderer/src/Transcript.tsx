@@ -38,13 +38,14 @@ export function fold(events: SessionEvent[]): Block[] {
 }
 
 /** One-line preview of a tool call's input (command, path, query…). */
-function preview(input: unknown): string {
+function preview(input: unknown, cwd?: string | null): string {
   if (!input || typeof input !== 'object') return ''
-  const v = Object.values(input).find((x) => typeof x === 'string') as string | undefined
+  let v = Object.values(input).find((x) => typeof x === 'string') as string | undefined
+  if (v && cwd) v = v.split(`${cwd}/`).join('') // paths inside the worktree, relative
   return v ? v.replace(/\s+/g, ' ').slice(0, 140) : ''
 }
 
-export function Transcript({ events, live }: { events: SessionEvent[]; live: boolean }) {
+export function Transcript({ events, live, cwd }: { events: SessionEvent[]; live: boolean; cwd?: string | null }) {
   const box = useRef<HTMLDivElement>(null)
   const stick = useRef(true) // follow new output unless the user scrolled up
   useEffect(() => {
@@ -81,7 +82,7 @@ export function Transcript({ events, live }: { events: SessionEvent[]; live: boo
               <details key={i} className="rounded-md border border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-900">
                 <summary className="cursor-pointer truncate px-2 py-1 font-mono text-xs">
                   <span className={b.done ? 'text-green-600' : 'animate-pulse text-blue-600'}>{b.done ? '✓' : '●'}</span>{' '}
-                  <b>{b.name}</b> <span className="text-neutral-500">{preview(b.input)}</span>
+                  <b>{b.name}</b> <span className="text-neutral-500">{preview(b.input, cwd)}</span>
                 </summary>
                 <div className="border-t border-neutral-200 p-2 dark:border-neutral-800">
                   <pre className="overflow-x-auto text-xs whitespace-pre-wrap text-neutral-500">{JSON.stringify(b.input, null, 2)}</pre>

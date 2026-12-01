@@ -125,9 +125,10 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <BoardHeader data={data} act={act} />
+      <div className="flex min-h-0 flex-1">
       <DndContext sensors={sensors} collisionDetection={collision}
         onDragStart={(e) => setDragging(String(e.active.id))} onDragCancel={() => setDragging(null)} onDragEnd={onDragEnd}>
-        <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4">
+        <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4">
           <SortableContext items={columns.map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
             {columns.map((c) => (
               <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter}
@@ -141,11 +142,9 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           {draggedColumn && <div className="rounded-lg bg-white p-3 text-sm font-semibold shadow-lg dark:bg-neutral-800">{draggedColumn.name}</div>}
         </DragOverlay>
       </DndContext>
-      {editColumn && (
-        <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} act={act} onClose={() => setEditColumn(null)} />
-      )}
       {task && (
         <TaskDialog
+          key={task.id}
           task={task}
           board={board}
           tasks={tasks}
@@ -159,6 +158,10 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           }}
           onClose={() => setOpenTask(null)}
         />
+      )}
+      </div>
+      {editColumn && (
+        <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} act={act} onClose={() => setEditColumn(null)} />
       )}
       {reviewGuide && guideTask && (
         <ReviewGuideViewer
