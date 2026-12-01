@@ -129,11 +129,14 @@ export function createRunner(d: RunnerDeps) {
       }
       // A new column = a new session. Answers, "Run again", and PR follow-ups continue the last session.
       const last = resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession ? d.db.listRuns(taskId)[0] : undefined)) : undefined
-      // The card's own harness/model wins; a model only carries over from the column if the harness does too.
-      const harnessId = task.harness ?? col.trigger?.harness ?? last?.harness ?? d.harnesses[0]?.id ?? ''
+      // The card's own harness/model wins; a model only carries over from the column (or last run) if the harness does
+      // too. `||`, not `??`: a run saved without a session (a PR review guide) has harness ''. Default: the first
+      // installed harness, like the pickers in the UI.
+      const harnessId = task.harness || col.trigger?.harness || last?.harness ||
+        (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
       const trigger = col.trigger
         ? { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
-        : { harness: harnessId, model: task.model ?? last?.model ?? '', permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
+        : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 

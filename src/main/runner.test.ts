@@ -591,3 +591,17 @@ test('PR session output with gh/post attempt and pre-approved pr-comments.json c
   expect(parsed).toHaveLength(1)
   expect(parsed![0].status).toBe('draft')
 })
+
+test('followUp on a PR card with no harness chosen (only a guide saved) uses the default harness', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-pr-default-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #44: No harness', 'PR context for #44')
+  db.setTaskState(id, { pr_number: 44, pr_url: 'https://github.com/o/r/pull/44', branch: 'feat/pr-44', worktree_path: worktree })
+  db.upsertArtifact(id, 'review-guide.json', '{}') // placeholder run with harness ''
+
+  runner.followUp(id, 'What does this PR change?')
+  await until(() => db.runEvents(db.listRuns(id)[0].id).some((e) => e.kind === 'info' && e.text.startsWith('Started Fake')))
+  expect(db.listRuns(id)[0].harness).toBe('fake')
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
