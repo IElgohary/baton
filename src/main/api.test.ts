@@ -338,8 +338,7 @@ test('addPrCommentDraft validates input and stores normalized drafts; submitPrRe
 
 test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the Ad-hoc ⚡ column', () => {
   const { api, db, boardId } = setup()
-  const adhoc = db.addColumn(boardId, 'Ad-hoc')
-  db.updateColumn(adhoc, { trigger: { harness: 'fake', model: '', prompt: 'go', permission: 'full', onSuccess: null, onFailure: null } })
+  const adhoc = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!.id // every new board has one
   const epic = db.createEpic(boardId, 'Search', '', '#000')
   expect(() => api.addVerifyTask(epic)).toThrow(/no tasks/)
   const ids = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }], true)
@@ -356,4 +355,22 @@ test('listInbox adds the question of a waiting epic session, which lives in memo
   const epic = db.createEpic(boardId, 'E', '', '#000000')
   db.setEpicState(epic, { attention: 'question' })
   expect(api.listInbox()).toMatchObject([{ kind: 'epic', id: epic, attention: 'question', detail: 'Which scope?' }])
+})
+
+test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing created) until addAdhocColumn adds one', () => {
+  const { api, db, boardId } = setup()
+  const old = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!
+  db.deleteColumn(old.id)
+  const epic = db.createEpic(boardId, 'Search', '', '#000')
+  const draft = [{ title: 'one', description: '', blockedBy: [] }]
+  expect(() => api.approveDraft(epic, draft, true)).toThrow(/Ad-hoc/)
+  expect(db.getBoard(boardId).tasks).toHaveLength(0) // checked before creating any task
+  api.approveDraft(epic, draft)
+  expect(() => api.addVerifyTask(epic)).toThrow(/Ad-hoc/)
+
+  const col = api.addAdhocColumn(boardId)
+  const created = db.getBoard(boardId).columns.find((c) => c.id === col)!
+  expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
+  expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
+  expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
 })

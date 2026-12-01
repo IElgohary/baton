@@ -3,6 +3,7 @@ import { basename } from 'node:path'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger } from '../shared/types'
+import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -31,6 +32,8 @@ export interface ApiDeps {
   openTerminal: (argv: string[]) => Promise<void>
 }
 
+export const NO_VERIFY_COLUMN = 'This board has no Ad-hoc ⚡ column for verify cards to wait in.'
+
 /** What a verify card asks for; it shows as the card's description, so it can be edited per epic. */
 export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this worktree has all of their branches merged.
 
@@ -46,6 +49,15 @@ export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this wor
 export function createApi(d: ApiDeps) {
   let harnessCache: HarnessInfo[] | null = null
   const { resolveBin } = d
+
+  /** The ⚡ column an epic's verify card waits in; an error the renderer turns into "create one?" if there is none. */
+  const verifyColumn = (epicId: number) => {
+    const epic = d.db.getEpic(epicId)
+    if (!epic) throw new Error(`Epic ${epicId} not found`)
+    const column = d.db.getBoard(epic.board_id).columns.find(isVerifyColumn)
+    if (!column) throw new Error(`${NO_VERIFY_COLUMN} Add one (Ad-hoc, with a ⚡ trigger) first.`)
+    return column
+  }
 
   /** Renderer input is untrusted: check the whole trigger, and only an explicit 'full' may run unrestricted. */
   const validTrigger = (t: Trigger | null) => {
@@ -317,24 +329,34 @@ export function createApi(d: ApiDeps) {
     approveDraft(epicId: number, draft: DraftTask[], verify = false) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
+      if (verify) verifyColumn(epicId) // refuse before creating anything
       d.db.setEpicState(epicId, { attention: null })
       const ids = d.db.createTasksFromDraft(epicId, clean)
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids
     },
     /**
-     * A "Verify: <epic>" card blocked by every task in the epic. It waits in the Verify / Ad-hoc ⚡ column (else the
-     * first column, from where auto-start takes it on) and runs once the whole epic is done, in a worktree with all
-     * of the epic's branches merged.
+     * A "Verify: <epic>" card blocked by every task in the epic. It waits in the Verify / Ad-hoc ⚡ column and runs
+     * once the whole epic is done, in a worktree with all of the epic's branches merged. Without such a column it is
+     * refused (the renderer offers addAdhocColumn first).
      */
+    /** Add the default Ad-hoc ⚡ column (with the agent the board's ⚡ columns use), unless one already exists. */
+    addAdhocColumn(boardId: number) {
+      const { columns } = d.db.getBoard(boardId)
+      const existing = columns.find(isVerifyColumn)
+      if (existing) return existing.id
+      const harness = columns.find((c) => c.trigger)?.trigger?.harness ?? d.harnesses[0]?.id ?? ''
+      const id = d.db.addColumn(boardId, 'Ad-hoc')
+      d.db.updateColumn(id, { trigger: { harness, model: '', permission: 'full', prompt: ADHOC_PROMPT, onSuccess: null, onFailure: null } })
+      return id
+    },
     addVerifyTask(epicId: number) {
       const epic = d.db.getEpic(epicId)
       if (!epic) throw new Error(`Epic ${epicId} not found`)
-      const { columns, tasks } = d.db.getBoard(epic.board_id)
+      const { tasks } = d.db.getBoard(epic.board_id)
       const blockers = tasks.filter((t) => t.epic_id === epicId).map((t) => t.id)
       if (!blockers.length) throw new Error('This epic has no tasks to verify yet')
-      // ponytail: picked by column name; add a per-board "verify column" setting if names don't fit.
-      const column = columns.find((c) => c.trigger && /verif|ad-?hoc/i.test(c.name)) ?? columns[0]
+      const column = verifyColumn(epicId)
       const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION)
       d.db.updateTask(id, { epic_id: epicId })
       d.db.setBlockers(id, blockers)

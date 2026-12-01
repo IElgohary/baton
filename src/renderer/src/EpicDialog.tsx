@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Breakdown, DraftTask, Epic, HarnessInfo } from '../../shared/types'
+import { isVerifyColumn } from '../../shared/columns'
+import type { Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { Modal } from './Modal'
@@ -7,12 +8,14 @@ import { Transcript } from './Transcript'
 
 interface Props {
   epic: Epic
+  /** The board's columns: verify cards need a Verify / Ad-hoc ⚡ column. */
+  columns: Column[]
   harnesses: HarnessInfo[]
   act: Act
   onClose: () => void
 }
 
-export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
+export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
   const [color, setColor] = useState(epic.color)
@@ -64,7 +67,17 @@ export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
     if (dirty) await save() // the agent starts from the saved title and description
     await act(call('startBrainstorm', epic.id, harness, model))
   }
+  /** Verify cards wait in an Ad-hoc ⚡ column: offer to add one when the board has none. False = not added. */
+  async function ensureVerifyColumn(): Promise<boolean> {
+    if (columns.some(isVerifyColumn)) return true
+    if (!confirm('Verify cards wait in an Ad-hoc ⚡ column, and this board has none.\n\nCreate one now? It goes at the end of the board and uses the same agent as your other ⚡ columns.')) return false
+    return (await act(call('addAdhocColumn', epic.board_id))) !== undefined
+  }
+  async function addVerify() {
+    if (await ensureVerifyColumn()) await act(call('addVerifyTask', epic.id))
+  }
   async function approve() {
+    if (verify && !(await ensureVerifyColumn())) return
     const ids = await act(call('approveDraft', epic.id, draft!, verify))
     if (ids) setDraft(null)
   }
@@ -85,7 +98,7 @@ export function EpicDialog({ epic, harnesses, act, onClose }: Props) {
         <button className="btn-danger" onClick={remove}>Delete epic</button>
         <div className="flex-1" />
         <button className="btn" title="A card that runs once every task in this epic is done: builds, tests, and asks you to check"
-          onClick={() => act(call('addVerifyTask', epic.id))}>✓ Add verify card</button>
+          onClick={addVerify}>✓ Add verify card</button>
         <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
       </>}>
       <div className="flex flex-col gap-4">
