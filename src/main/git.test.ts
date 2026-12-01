@@ -143,3 +143,64 @@ test('hasOwnCommits: clean blocker merges are not own work; a conflict resolutio
   expect(await git.hasOwnCommits(dir, 'clean', ['main', 'a', 'gone'])).toBe(true) // a missing blocker is just not excluded
   await expect(git.hasOwnCommits(dir, 'gone', ['main'])).rejects.toThrow()
 })
+
+/** `dir` cloned from a bare remote, plus a second clone used to push new commits to the remote. */
+function withRemote() {
+  const root = mkdtempSync(join(tmpdir(), 'baton-remote-'))
+  const remote = join(root, 'remote.git'), dir = join(root, 'repo'), other = join(root, 'other')
+  sh(root, 'init', '-q', '--bare', '-b', 'main', remote)
+  sh(root, 'clone', '-q', remote, dir); sh(root, 'clone', '-q', remote, other)
+  writeFileSync(join(other, 'a.txt'), 'base\n'); sh(other, 'add', '.'); sh(other, 'commit', '-qm', 'init'); sh(other, 'push', '-q', 'origin', 'HEAD:main')
+  sh(dir, 'pull', '-q', 'origin', 'main')
+  const pushNew = (name: string) => { writeFileSync(join(other, name), 'x\n'); sh(other, 'add', '.'); sh(other, 'commit', '-qm', name); sh(other, 'push', '-q', 'origin', 'HEAD:main') }
+  return { root, dir, pushNew }
+}
+
+test('ensureWorktree: a new branch starts from the freshly fetched origin base, not a stale local one', async () => {
+  const git = createGit(exec)
+  const { root, dir, pushNew } = withRemote()
+  pushNew('new.txt') // the remote moves on; the local main is not pulled
+  const wt = join(root, 'wt')
+  await git.ensureWorktree(dir, 'main', 'baton/1-a', wt)
+  expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
+})
+
+test('ensureWorktree: local base commits that were never pushed are kept', async () => {
+  const git = createGit(exec)
+  const { root, dir, pushNew } = withRemote()
+  writeFileSync(join(dir, 'local.txt'), 'l\n'); sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'local')
+  pushNew('new.txt')
+  const wt = join(root, 'wt')
+  await git.ensureWorktree(dir, 'main', 'baton/1-a', wt)
+  expect(readFileSync(join(wt, 'local.txt'), 'utf8')).toBe('l\n') // diverged: stay on the local base
+})
+
+test('ensureWorktree: a failed fetch is an error, and nothing is created', async () => {
+  const git = createGit(exec)
+  const { root, dir } = withRemote()
+  sh(dir, 'remote', 'set-url', 'origin', join(root, 'gone.git'))
+  const wt = join(root, 'wt')
+  await expect(git.ensureWorktree(dir, 'main', 'baton/1-a', wt)).rejects.toThrow(/Could not fetch the latest main from origin/)
+  expect(await git.hasRef(dir, 'refs/heads/baton/1-a')).toBe(false)
+})
+
+test('ensureWorktree: no origin, or a base origin never had, starts from the local base', async () => {
+  const git = createGit(exec)
+  const local = repo()
+  await git.ensureWorktree(local, 'main', 'baton/1-a', join(local, '..', `${local.split('/').pop()}-a`))
+  const { root, dir } = withRemote()
+  sh(dir, 'checkout', '-qb', 'only-local')
+  await git.ensureWorktree(dir, 'only-local', 'baton/2-b', join(root, 'wt'))
+  expect(await git.hasRef(dir, 'refs/heads/baton/2-b')).toBe(true)
+})
+
+test('checkoutBase: a detached checkout of the freshly fetched base, replacing an old one', async () => {
+  const git = createGit(exec)
+  const { root, dir, pushNew } = withRemote()
+  const wt = join(root, 'epic')
+  await git.checkoutBase(dir, 'main', wt)
+  pushNew('new.txt')
+  await git.checkoutBase(dir, 'main', wt) // second planning run: up to date again
+  expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
+  expect(sh(wt, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
+})

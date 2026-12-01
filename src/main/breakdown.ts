@@ -1,5 +1,7 @@
 import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
+import { join } from 'node:path'
 import type { Db } from './db'
+import type { Git } from './git'
 import type { Harness } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 
@@ -9,6 +11,9 @@ export interface BreakdownDeps {
   resolveBin: (harnessId: string) => string | null
   spawn: Spawn
   push: (e: PushEvent) => void
+  git: Pick<Git, 'checkoutBase' | 'removeWorktree'>
+  /** Planning sessions run in `<worktreeRoot>/<board>/epic-<id>`, a checkout of the board's base branch. */
+  worktreeRoot: string
   /** Desktop notification when an epic session asks a question, finishes, or fails. */
   notify?: (kind: NotifyKind, title: string, body: string) => void
 }
@@ -111,15 +116,25 @@ interface EpicSession extends Breakdown {
   epicArtifact: string | null
   /** Set when we kill the session: its result is then ignored, even if the agent had already finished. */
   stopped: string | null
+  repo: string
+  /** The session's checkout of the board's base branch; kept while it waits for an answer (resume needs the same dir). */
+  cwd: string
 }
 
-/** "Break down" and brainstorm sessions: one read-only agent session per epic, in the board's repo. State in memory. */
+/**
+ * "Break down" and brainstorm sessions: one read-only agent session per epic, in a fresh checkout of the board's base
+ * branch (not the user's main checkout, which may be on any branch). State in memory.
+ */
 export function createBreakdowns(d: BreakdownDeps) {
   const state = new Map<number, EpicSession>()
   const changed = () => d.push({ type: 'changed' })
   const modeLabel = (mode: Mode) => (mode === 'brainstorm' ? 'Brainstorm' : 'Breakdown')
 
+  /** The session is over (not just paused on a question): delete its checkout. */
+  const cleanup = (s: EpicSession) => { d.git.removeWorktree(s.repo, s.cwd).catch(() => {}) }
+
   function fail(epicId: number, s: EpicSession, e: unknown) {
+    cleanup(s)
     s.running = false
     s.question = null
     s.error = e instanceof Error ? e.message : String(e)
@@ -150,7 +165,6 @@ export function createBreakdowns(d: BreakdownDeps) {
     if (!bin) return fail(epicId, s, new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`))
     const epic = d.db.getEpic(epicId)
     if (!epic) return fail(epicId, s, new Error(`Epic ${epicId} not found`))
-    const { board } = d.db.getBoard(epic.board_id)
     const settings = d.db.getSettings()
     const record = (event: Breakdown['events'][number]) => {
       s.events.push(event)
@@ -160,7 +174,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     let session: ReturnType<typeof startSession>
     try {
       session = startSession({
-        harness, bin, cwd: board.repo_path, model: s.model, permission: 'read', // read-only: safe in the main checkout
+        harness, bin, cwd: s.cwd, model: s.model, permission: 'read',
         resume,
         firstTurn,
         maxTurns: settings.maxTurns,
@@ -201,6 +215,7 @@ export function createBreakdowns(d: BreakdownDeps) {
 
     session.result.then((m: Marker) => {
       if (s.stopped) m = { type: 'failed', text: s.stopped }
+      if (m.type !== 'question') cleanup(s)
       const cur = d.db.getEpic(epicId)
       if (m.type === 'question') {
         // Keep the session (and its id) in memory: the user's answer resumes it.
@@ -269,18 +284,24 @@ export function createBreakdowns(d: BreakdownDeps) {
       running: true, events: [], error: null, question: null, mode,
       sessionId: null, harnessId: harness.id, model,
       promptBase: mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description),
-      qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null
+      qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null,
+      repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`)
     }
     state.set(epicId, s)
     d.db.setEpicState(epicId, { attention: null })
-    recordStarted(epicId, s, harness, board.repo_path)
-    launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }))
+    changed()
+    // A failed checkout (e.g. the fetch) shows as the epic's error; starting again retries it.
+    d.git.checkoutBase(board.repo_path, board.base_branch, s.cwd).then(() => {
+      if (s.stopped) return fail(epicId, s, new Error(s.stopped))
+      recordStarted(epicId, s, harness, board.base_branch)
+      launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }))
+    }, (e) => fail(epicId, s, e))
   }
 
-  function recordStarted(epicId: number, s: EpicSession, harness: Harness, repo: string) {
+  function recordStarted(epicId: number, s: EpicSession, harness: Harness, base: string) {
     const event: Breakdown['events'][number] = {
       kind: 'info',
-      text: `Started ${harness.name} ${s.mode === 'brainstorm' ? 'brainstorm' : 'breakdown'} session · ${s.model || 'default model'} · read-only · ${repo}`
+      text: `Started ${harness.name} ${s.mode === 'brainstorm' ? 'brainstorm' : 'breakdown'} session · ${s.model || 'default model'} · read-only · ${base} · ${s.cwd}`
     }
     s.events.push(event)
     d.push({ type: 'breakdown', epicId, event })
@@ -328,8 +349,11 @@ export function createBreakdowns(d: BreakdownDeps) {
     stop(epicId: number) {
       const s = state.get(epicId)
       if (!s) return
-      if (s.running) s.kill?.('Stopped by user')
-      else if (s.question !== null) {
+      if (s.running) {
+        if (s.kill) s.kill('Stopped by user')
+        else s.stopped = 'Stopped by user' // still checking out the base branch
+      } else if (s.question !== null) {
+        cleanup(s)
         s.question = null
         d.db.setEpicState(epicId, { attention: null })
         changed()
@@ -337,7 +361,12 @@ export function createBreakdowns(d: BreakdownDeps) {
     },
 
     killAll({ force = false } = {}) {
-      for (const s of state.values()) if (s.running) force ? s.forceKill?.() : s.kill?.('Interrupted (app closed)')
+      for (const s of state.values()) {
+        if (!s.running) continue
+        if (force) s.forceKill?.()
+        else if (s.kill) s.kill('Interrupted (app closed)')
+        else s.stopped = 'Interrupted (app closed)' // still checking out: don't start it
+      }
     },
     runningCount: () => [...state.values()].filter((s) => s.running).length
   }

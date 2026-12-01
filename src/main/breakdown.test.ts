@@ -1,9 +1,29 @@
 import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+
+/** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
+function checkouts(opts: { fail?: string } = {}) {
+  const calls: string[] = []
+  return {
+    calls,
+    worktreeRoot: mkdtempSync(join(tmpdir(), 'baton-epic-')),
+    git: {
+      checkoutBase: async (repo: string, base: string, dir: string) => {
+        calls.push(`checkout ${base} ${dir}`)
+        if (opts.fail) throw new Error(opts.fail)
+        mkdirSync(dir, { recursive: true })
+      },
+      removeWorktree: async (_repo: string, dir: string) => { calls.push(`remove ${dir}`) }
+    }
+  }
+}
 
 const waitFor = async (done: () => boolean) => {
   const end = Date.now() + 5000
@@ -26,7 +46,7 @@ test('a breakdown session stores the tasks.json artifact as the epic draft and n
   const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
   const events: PushEvent[] = []
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
-  const bd = createBreakdowns({
+  const bd = createBreakdowns({ ...checkouts(),
     db, harnesses: [fake], resolveBin: () => process.execPath, spawn,
     push: (e) => events.push(e),
     notify: (kind, title, body) => notices.push({ kind, title, body })
@@ -48,7 +68,7 @@ test('an invalid tasks.json is sent back to the agent with the JSON error, in th
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
   bd.start(epic, 'fake', 'baddraft')
   const end = Date.now() + 5000
   while (bd.get(epic).running && Date.now() < end) await new Promise((r) => setTimeout(r, 20))
@@ -64,7 +84,7 @@ test('a breakdown that never saves a valid tasks.json says why', async () => {
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 1, binPaths: {} }) // no turn left to fix it
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
-  const bd = createBreakdowns({
+  const bd = createBreakdowns({ ...checkouts(),
     db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
     notify: (kind, title, body) => notices.push({ kind, title, body })
   })
@@ -83,7 +103,7 @@ test('a breakdown that ends without a draft reports an error', async () => {
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
-  const bd = createBreakdowns({
+  const bd = createBreakdowns({ ...checkouts(),
     db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
     notify: (kind, title, body) => notices.push({ kind, title, body })
   })
@@ -102,7 +122,7 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
   const pushes: PushEvent[] = []
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
-  const bd = createBreakdowns({
+  const bd = createBreakdowns({ ...checkouts(),
     db, harnesses: [fake], resolveBin: () => process.execPath, spawn,
     push: (e) => pushes.push(e),
     notify: (kind, title, body) => notices.push({ kind, title, body })
@@ -140,7 +160,7 @@ test('stopping a brainstorm while it waits on a question clears the question and
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
-  const bd = createBreakdowns({
+  const bd = createBreakdowns({ ...checkouts(),
     db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
     notify: (kind, title, body) => notices.push({ kind, title, body })
   })
@@ -159,7 +179,7 @@ test('a brainstorm that ends without epic.md keeps the description', async () =>
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', 'Original', '#000')
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
   bd.startBrainstorm(epic, 'fake', 'chatty') // ends every turn with "All set!" and [DONE], never saving epic.md
   await waitFor(() => !bd.get(epic).running)
   expect(bd.get(epic).events.filter((e) => e.kind === 'user' && e.text.includes('still missing'))).toHaveLength(2) // asked again
@@ -172,7 +192,7 @@ test('a pending question blocks a new session, and a failed answer keeps it', as
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', 'd', '#000')
   let bin: string | null = process.execPath
-  const bd = createBreakdowns({ db, harnesses: [fake], resolveBin: () => bin, spawn, push: () => {} })
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => bin, spawn, push: () => {} })
   bd.startBrainstorm(epic, 'fake', 'brainstorm')
   await waitFor(() => bd.get(epic).question !== null)
   expect(() => bd.start(epic, 'fake', 'draft')).toThrow(/waiting for an answer/)
@@ -195,4 +215,34 @@ test('compactDraft keeps dependencies on the same tasks when blank rows are drop
     .toEqual([['A', []], ['C', []], ['D', []], ['E', [1, 2]]])
   expect(parseDraft('[{"title":"A"},{"title":""},{"title":"C","blockedBy":[0]},{"title":"D","blockedBy":[2]}]')!.map((x) => x.blockedBy))
     .toEqual([[], [0], [1]])
+})
+
+test('planning runs in a fresh checkout of the board base branch, removed when the session ends', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'develop', 'fake')
+  const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
+  const c = checkouts()
+  const bd = createBreakdowns({ ...c, db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'draft')
+  await waitFor(() => c.calls.length === 2)
+  const dir = join(c.worktreeRoot, String(boardId), `epic-${epic}`)
+  expect(c.calls).toEqual([`checkout develop ${dir}`, `remove ${dir}`])
+  expect(bd.get(epic).events[0]).toMatchObject({ kind: 'info', text: expect.stringContaining(`develop · ${dir}`) })
+  expect(db.getEpic(epic)?.draft).toHaveLength(2)
+})
+
+test('a failed checkout (e.g. fetch) is the epic error, and starting again retries it', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
+  const c = checkouts({ fail: 'Could not fetch the latest main from origin' })
+  const bd = createBreakdowns({ ...c, db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'draft')
+  await waitFor(() => !bd.get(epic).running)
+  expect(bd.get(epic).error).toMatch(/Could not fetch/)
+  expect(db.getEpic(epic)?.attention).toBe('failed')
+  bd.start(epic, 'fake', 'draft') // retry is allowed
+  await waitFor(() => !bd.get(epic).running)
+  expect(c.calls.filter((x) => x.startsWith('checkout'))).toHaveLength(2)
 })

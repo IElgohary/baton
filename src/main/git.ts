@@ -26,6 +26,26 @@ export function createGit(exec: Exec) {
     return git(cwd, '-c', 'user.name=Baton', '-c', 'user.email=baton@localhost', ...args)
   }
 
+  /** Fetch `branch` from `origin` into `refs/remotes/origin/<branch>`. */
+  const fetchRef = (repo: string, branch: string) => git(repo, 'fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
+  /** fetchRef, best-effort. */
+  const fetchBranch = async (repo: string, branch: string): Promise<boolean> => (await fetchRef(repo, branch)).code === 0
+  /**
+   * Where a new task branch starts: the freshly fetched `origin/<base>`. Local `base` when there is no origin, when
+   * origin never had the branch, or when the local base has commits origin lacks. A failed fetch throws, so the card
+   * fails with the reason and can be run again, instead of silently starting from a stale base.
+   */
+  const startPoint = async (repo: string, base: string) => {
+    if ((await git(repo, 'remote', 'get-url', 'origin')).code !== 0) return base
+    const f = await fetchRef(repo, base)
+    if (f.code !== 0) {
+      if (/couldn't find remote ref/i.test(f.stderr)) return base
+      throw new Error(`Could not fetch the latest ${base} from origin, so the task was not started. Check your network or git credentials, then Run again.\n${f.stderr.trim()}`)
+    }
+    const remote = `origin/${base}`
+    return (await git(repo, 'merge-base', '--is-ancestor', base, remote)).code === 0 ? remote : base
+  }
+
   return {
     /** Top-level dir of the repo containing `dir`, or null if it isn't a git repo. */
     async root(dir: string): Promise<string | null> {
@@ -156,16 +176,27 @@ export function createGit(exec: Exec) {
     },
     hasRef: async (repo: string, ref: string): Promise<boolean> =>
       (await git(repo, 'rev-parse', '--verify', '--quiet', ref)).code === 0,
-    /** Fetch `branch` from `origin` into `refs/remotes/origin/<branch>` (best-effort). */
-    fetchBranch: async (repo: string, branch: string): Promise<boolean> =>
-      (await git(repo, 'fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`)).code === 0,
-    /** Create the worktree at `dir` on `branch` (from `base`) unless it already exists. */
+    fetchBranch,
+    /**
+     * A fresh detached checkout of the latest `base` (see startPoint) at `dir`, for read-only sessions such as epic
+     * planning. Replaces whatever was there. Throws if the fetch fails.
+     */
+    async checkoutBase(repo: string, base: string, dir: string): Promise<void> {
+      await git(repo, 'worktree', 'remove', '--force', dir)
+      await git(repo, 'worktree', 'prune')
+      const r = await git(repo, 'worktree', 'add', '--detach', dir, await startPoint(repo, base))
+      if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
+    },
+    /**
+     * Create the worktree at `dir` on `branch` unless it already exists. A new branch starts from the latest
+     * `origin/<base>` (see startPoint); throws if that fetch fails.
+     */
     async ensureWorktree(repo: string, base: string, branch: string, dir: string): Promise<void> {
       if (existsSync(dir)) return
       const branchExists = (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).code === 0
       const r = branchExists
         ? await git(repo, 'worktree', 'add', dir, branch)
-        : await git(repo, 'worktree', 'add', '-b', branch, dir, base)
+        : await git(repo, 'worktree', 'add', '-b', branch, dir, await startPoint(repo, base))
       if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
     }
   }

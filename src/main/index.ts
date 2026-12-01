@@ -82,7 +82,7 @@ app.whenReady().then(async () => {
     notify,
     worktreeRoot: join(app.getPath('userData'), 'worktrees')
   })
-  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify })
+  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, worktreeRoot: join(app.getPath('userData'), 'worktrees') })
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.' }
