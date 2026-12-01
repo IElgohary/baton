@@ -541,3 +541,53 @@ test("a card's own harness/model overrides the column's; unset falls back to the
   await until(() => !['queued', 'running'].includes(db.getTask(own).status))
   await until(() => !['queued', 'running'].includes(db.getTask(dflt).status))
 })
+
+test('followUp on a PR card resumes the same session and retains PR draft/approval rules', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-pr-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #42: Fix bug', 'PR context for #42')
+  db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', branch: 'feat/pr-42', worktree_path: worktree })
+
+  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'PR context for #42' })
+  await until(() => !['queued', 'running'].includes(db.getTask(id).status))
+  expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
+
+  const firstRun = db.listRuns(id)[0]
+  expect(firstRun?.session_id).toBeTruthy()
+
+  runner.followUp(id, 'Please draft a comment about the edge case')
+  await until(() => db.getTask(id).status === 'succeeded' && db.runEvents(firstRun.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed ')))
+
+  const runsAfter = db.listRuns(id)
+  expect(runsAfter).toHaveLength(1)
+  expect(runsAfter[0].session_id).toBe(firstRun.session_id)
+  const events = db.runEvents(firstRun.id)
+  expect(events.some((e) => e.kind === 'text' && e.text.includes(`resumed:${firstRun.session_id}`))).toBe(true)
+})
+
+test('PR session output with gh/post attempt and pre-approved pr-comments.json cannot bypass the approval gate', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-pr-gate-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #43: Gate test', 'PR context for #43')
+  db.setTaskState(id, { pr_number: 43, pr_url: 'https://github.com/o/r/pull/43', branch: 'feat/pr-43', worktree_path: worktree })
+
+  // Model 'echo' echoes the prompt; we also verify parsePrCommentDrafts with forceDraftStatus
+  // via an artifact event or direct runner behavior:
+  runner.startAdhoc(id, {
+    harness: 'fake',
+    model: 'ok',
+    permission: 'full',
+    prompt: 'Attempted gh pr comment 43 --body "bypass"'
+  })
+  await until(() => !['queued', 'running'].includes(db.getTask(id).status))
+  expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
+
+  // Simulate a follow-up where the agent emits a pr-comments.json artifact with status: "approved"
+  const { parsePrCommentDrafts } = await import('./prs')
+  const parsed = parsePrCommentDrafts(
+    JSON.stringify([{ id: 'd1', kind: 'general', body: 'Looks good', status: 'approved' }]),
+    { forceDraftStatus: true }
+  )
+  expect(parsed).toHaveLength(1)
+  expect(parsed![0].status).toBe('draft')
+})

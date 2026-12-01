@@ -55,13 +55,14 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   seenTask: [id],
   retryTask: [id],
   answerQuestion: [id, str],
+  followUpTask: [id, str],
   listArtifacts: [id],
   stopTask: [id],
   listRuns: [id],
   getRunEvents: [id],
   finishTask: [id],
   removeWorktree: [id],
-  getChanges: [id],
+  getChanges: [id, opt(bool)],
   openPr: [id],
   openExternal: [str],
   openWorktree: [id],
@@ -82,7 +83,28 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getSettings: [],
   saveSettings: [obj],
   listHarnesses: [opt(bool)],
-  loginHarness: [str]
+  loginHarness: [str],
+  // prs
+  listPrs: [id, opt(patch({ includeClosed: bool }))],
+  getPrContext: [id, id],
+  openPrSession: [id, id, str, str],
+  startReviewGuide: [id, id, shape({ harness: str, model: str })],
+  addPrCommentDraft: [
+    id,
+    (v) =>
+      patch({ kind: oneOf('general', 'inline'), path: str, line: id, side: oneOf('LEFT', 'RIGHT'), body: str, status: oneOf('draft', 'approved') })(v) &&
+      typeof (v as Record<string, unknown>).kind === 'string' &&
+      typeof (v as Record<string, unknown>).body === 'string'
+  ],
+  updatePrCommentDraft: [id, str, patch({ body: str, status: oneOf('draft', 'approved', 'posted', 'discarded') })],
+  postPrComment: [id, str],
+  postAllPrComments: [id],
+  submitPrReview: [
+    id,
+    (v) =>
+      patch({ event: oneOf('APPROVE', 'REQUEST_CHANGES', 'COMMENT'), body: str })(v) &&
+      typeof (v as Record<string, unknown>).event === 'string'
+  ]
 }
 
 /** Throws unless `name` is an API method and `args` pass its checks (no extra arguments). */

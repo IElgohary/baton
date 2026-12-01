@@ -105,6 +105,21 @@ test('remoteHasBranch: false only when origin lacks the branch, not when origin 
   expect(await git.remoteHasBranch(dir, 'gone')).toBe(true) // unknown: let the push report the real error
 })
 
+test('diff and diffBranch support ignoreWhitespace (-w)', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const wt = join(dir, '..', `${dir.split('/').pop()}-ws`)
+  await git.ensureWorktree(dir, 'main', 'baton/1-ws', wt)
+  writeFileSync(join(wt, 'a.txt'), '  base\n')
+  await git.commitAll(wt, 'indent only')
+
+  expect(await git.diff(wt, 'main')).toContain('+  base')
+  expect(await git.diff(wt, 'main', { ignoreWhitespace: true })).toBe('(no changes)')
+
+  expect(await git.diffBranch(dir, 'main', 'baton/1-ws')).toContain('+  base')
+  expect(await git.diffBranch(dir, 'main', 'baton/1-ws', { ignoreWhitespace: true })).toBe('(no changes)')
+})
+
 test('hasOwnCommits: clean blocker merges are not own work; a conflict resolution or a commit is; a missing branch throws', async () => {
   const dir = repo(), git = createGit(exec)
   const commit = (branch: string, from: string, file: string, text: string) => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
-import type { Board, Column, Task } from '../../shared/types'
+import { ArtifactView, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
+import type { Artifact, Board, Column, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -224,5 +224,62 @@ describe('TaskDialog Copy path button', () => {
     const own = render({ ...taskWithPath, worktree_path: null, column_id: column.id, harness: 'claude', model: 'opus' })
     expect(own).toMatch(/<option value="claude" selected="">Claude Code<\/option>/)
     expect(own).toContain('value="opus"')
+  })
+
+  it('renders Review Guide banner and Open in Review Viewer button only for valid review guide artifacts', () => {
+    const guideArtifact: Artifact = {
+      id: 1,
+      task_id: 10,
+      run_id: 2,
+      column_id: 2,
+      name: 'review-guide.json',
+      content: JSON.stringify({
+        summary: 'Guided review of PIN flow.',
+        steps: [
+          {
+            id: 's1',
+            title: 'Check auth',
+            description: 'Auth changes',
+            files: ['src/auth.ts'],
+            hunks: [{ file: 'src/auth.ts', startLine: 1, endLine: 10 }],
+            comments: [{ id: 'c1', file: 'src/auth.ts', line: 5, severity: 'warning', body: 'Check null' }]
+          }
+        ]
+      }),
+      updated_at: '2026-11-30 12:00:00'
+    }
+
+    const tasksArtifact: Artifact = {
+      id: 2,
+      task_id: 10,
+      run_id: 1,
+      column_id: 2,
+      name: 'tasks.json',
+      content: JSON.stringify([{ title: 'Subtask', description: 'Desc', blockedBy: [] }]),
+      updated_at: '2026-11-30 12:05:00'
+    }
+
+    const htmlWithGuide = renderToStaticMarkup(
+      <TaskDialog
+        task={{ ...taskWithPath, harness: null, model: null, failure_bounces: 0 }}
+        tasks={[{ ...taskWithPath, harness: null, model: null, failure_bounces: 0 }]}
+        columns={[dummyColumn]}
+        board={dummyBoard}
+        epics={[]}
+        artifacts={[guideArtifact, tasksArtifact]}
+        act={dummyAct}
+        onOpenReviewGuide={() => {}}
+        onClose={() => {}}
+      />
+    )
+    expect(htmlWithGuide).toContain('Open Review Guide')
+    expect(htmlWithGuide).toContain('1 step')
+    expect(htmlWithGuide).toContain('⚠ 1 warning')
+    expect(htmlWithGuide).toContain('Open in Review Viewer')
+
+    const nonGuideHtml = renderToStaticMarkup(
+      <ArtifactView artifact={tasksArtifact} column={dummyColumn} onOpenReviewGuide={() => {}} />
+    )
+    expect(nonGuideHtml).not.toContain('Open in Review Viewer')
   })
 })

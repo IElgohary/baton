@@ -89,6 +89,7 @@ test('CardView renders finish status badges appropriately', () => {
     merged_at: null,
     merge_base: null,
     pr_url: null,
+    pr_number: null,
     published_at: null,
     finished_at: null,
     finish_error: null,
@@ -96,7 +97,8 @@ test('CardView renders finish status badges appropriately', () => {
     attention: null,
     failure_bounces: 0,
     harness: null,
-    model: null
+    model: null,
+    pr_comment_drafts: null
   }
   const meta: Meta = new Map()
 

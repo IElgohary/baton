@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
-import type { Artifact, Attention, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -82,7 +83,23 @@ const STEPS: Step[] = [
   // 8: per-card harness/model, overriding the column trigger's (NULL = use the column's)
   ({ addColumn }) => { addColumn('tasks', 'harness', 'TEXT'); addColumn('tasks', 'model', 'TEXT') },
   // 9: epics with something the user hasn't seen yet (a question, a state change, or a finished/failed session)
-  ({ addColumn }) => { addColumn('epics', 'attention', 'TEXT') }
+  ({ addColumn }) => { addColumn('epics', 'attention', 'TEXT') },
+  // 10: PR number linking a card created from a pull request
+  ({ addColumn }) => { addColumn('tasks', 'pr_number', 'INTEGER') },
+  // 11: proposed PR comments awaiting review/approval
+  ({ addColumn }) => { addColumn('tasks', 'pr_comment_drafts_json', 'TEXT') },
+  // 12: persisted user comments on review guide steps
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS review_comments (
+      id TEXT PRIMARY KEY,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      step_id TEXT NOT NULL,
+      file TEXT,
+      line INTEGER,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`)
+  }
 ]
 
 /**
@@ -126,7 +143,9 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
       'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.') },
     { name: 'Review', failBack: true, trigger: t('read',
       'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
-      'Save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+      'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+      '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+      'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
       'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
       'Do not fail over style nits or optional suggestions.\n\n{{diff}}') },
     { name: 'Done', is_done: 1 }
@@ -174,8 +193,12 @@ export function createDb(file: string) {
   }
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
-  const toTask = (r: Row): Task => ({
-    ...r, blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [], blocked: !!r.blocked, resolved: !!r.resolved
+  const toTask = ({ pr_comment_drafts_json, ...r }: Row): Task => ({
+    ...r,
+    blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
+    blocked: !!r.blocked,
+    resolved: !!r.resolved,
+    pr_comment_drafts: pr_comment_drafts_json ? JSON.parse(pr_comment_drafts_json as string) : null
   }) as Task
   const toEpic = ({ draft_json, ...e }: Row): Epic => ({
     ...e,
@@ -408,11 +431,26 @@ export function createDb(file: string) {
     },
     setTaskState(id: number, patch: {
       branch?: string; worktree_path?: string | null
-      merged_at?: string | null; merge_base?: string | null; pr_url?: string | null; finish_error?: string | null
+      merged_at?: string | null; merge_base?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
       published_at?: string | null; finished_at?: string | null
       auto_start?: number; attention?: Attention | null; failure_bounces?: number
     }) {
       for (const [k, v] of Object.entries(patch)) run(`UPDATE tasks SET ${k} = ? WHERE id = ?`, v, id)
+    },
+    findTaskByPr(boardId: number, prNumber: number): Task | undefined {
+      const row = get<{ id: number }>('SELECT * FROM tasks WHERE board_id = ? AND pr_number = ? LIMIT 1', boardId, prNumber)
+      return row ? this.getTask(row.id) : undefined
+    },
+    setPrCommentDrafts(taskId: number, drafts: PrCommentDraft[] | null) {
+      mustTask(taskId)
+      run('UPDATE tasks SET pr_comment_drafts_json = ? WHERE id = ?', drafts && drafts.length > 0 ? JSON.stringify(drafts) : null, taskId)
+    },
+    updatePrCommentDraft(taskId: number, draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }): PrCommentDraft[] {
+      const task = mustTask(taskId)
+      const current = task.pr_comment_drafts ?? []
+      const next = applyPrCommentDraftPatch(current, draftId, patch)
+      run('UPDATE tasks SET pr_comment_drafts_json = ? WHERE id = ?', next.length > 0 ? JSON.stringify(next) : null, taskId)
+      return next
     },
     deleteTask(id: number) {
       tx(() => {
@@ -492,6 +530,62 @@ export function createDb(file: string) {
         a.task_id, a.run_id, a.column_id, a.name, a.content)
     },
     listArtifacts: (taskId: number) => all<Artifact>('SELECT * FROM artifacts WHERE task_id = ? ORDER BY name', taskId),
+    /** Save an artifact that isn't tied to a session run (e.g. a generated review guide); reuses the task's latest run. */
+    upsertArtifact(taskId: number, name: string, content: string) {
+      const task = mustTask(taskId)
+      const runId = get<{ id: number }>('SELECT id FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1', taskId)?.id ??
+        Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt) VALUES (?, ?, ?, ?, '')",
+          taskId, task.column_id, task.harness ?? '', task.model ?? '').lastInsertRowid)
+      run(`INSERT INTO artifacts (task_id, run_id, column_id, name, content) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(task_id, name) DO UPDATE SET content = excluded.content, run_id = excluded.run_id,
+             column_id = excluded.column_id, updated_at = datetime('now')`,
+        taskId, runId, task.column_id, name, content)
+    },
+
+    listReviewComments(taskId: number) {
+      return all<{
+        id: string
+        task_id: number
+        step_id: string
+        file: string | null
+        line: number | null
+        body: string
+        created_at: string
+      }>('SELECT * FROM review_comments WHERE task_id = ? ORDER BY created_at, id', taskId).map((r) => ({
+        id: r.id,
+        author: 'user' as const,
+        stepId: r.step_id,
+        file: r.file ?? undefined,
+        line: r.line ?? undefined,
+        body: r.body,
+        createdAt: r.created_at
+      }))
+    },
+    addReviewComment(taskId: number, stepId: string, body: string, file?: string, line?: number) {
+      mustTask(taskId)
+      const id = `uc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      run(
+        'INSERT INTO review_comments (id, task_id, step_id, file, line, body) VALUES (?, ?, ?, ?, ?, ?)',
+        id,
+        taskId,
+        stepId,
+        file ?? null,
+        line ?? null,
+        body
+      )
+      return get<{
+        id: string
+        task_id: number
+        step_id: string
+        file: string | null
+        line: number | null
+        body: string
+        created_at: string
+      }>('SELECT * FROM review_comments WHERE id = ?', id)!
+    },
+    deleteReviewComment(id: string) {
+      run('DELETE FROM review_comments WHERE id = ?', id)
+    },
 
     lastSummary(taskId: number): string {
       return get<{ summary: string }>('SELECT summary FROM runs WHERE task_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1',

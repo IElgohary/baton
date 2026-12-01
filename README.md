@@ -21,6 +21,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 - **Dependencies.** A blocked card waits, then moves to the next ⚡ column and starts once all its blockers have succeeded. Its worktree merges in the blockers' branches first.
 - **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies.
 - **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable).
+- **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
 
 ## Screenshots
 
@@ -111,6 +112,7 @@ Baton appends a short protocol to every session's first message. The agent ends 
 - **Full-auto columns run agents without permission prompts.** They can edit files and run any command. The worktree isolates git state, not your machine. Use full-auto only for repositories and prompts you trust.
 - **Read-only columns are enforced by the harness.** For Claude Code, only the `Read`, `Grep` and `Glob` tools are loaded (no Bash, edits or subagents), with no MCP servers and no settings or hooks from the repository's `.claude/` folder. For pi, only the `read`, `grep`, `find` and `ls` tools are enabled, with no MCP tools and no project extensions. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
 - **Local merges** only run when your main checkout is clean and on the base branch, and are aborted on conflict.
+- **PR sessions are comment-only and gated.** Agents in PR sessions never push or post directly to GitHub; proposed comments are saved as drafts and require explicit user approval before posting.
 - **Quitting** stops all agent sessions. Anything still running after a short grace period is killed.
 
 ## Linux notes (experimental)

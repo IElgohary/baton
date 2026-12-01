@@ -10,7 +10,7 @@ function setup() {
   const api = createApi({
     db, harnesses: [fake],
     runner: { pump: () => {}, onEnter: () => {} } as never,
-    breakdowns: {} as never, finisher: {} as never,
+    breakdowns: {} as never, finisher: {} as never, prs: {} as never,
     git: { assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') } } as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
@@ -61,7 +61,7 @@ test('deleteBoard stops the breakdown sessions of its epics', async () => {
     db, harnesses: [fake],
     runner: { forget: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
-    finisher: { cleanup: async () => {} } as never,
+    finisher: { cleanup: async () => {} } as never, prs: {} as never,
     git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
@@ -81,7 +81,7 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
       startBrainstorm: (...a: unknown[]) => started.push(a),
       answer: (...a: unknown[]) => answers.push(a)
     } as never,
-    finisher: {} as never, git: {} as never,
+    finisher: {} as never, prs: {} as never, git: {} as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
@@ -138,7 +138,7 @@ test('openExternal forwards only http(s) links (renderer input is untrusted)', a
   const db = createDb(':memory:')
   const api = createApi({
     db, harnesses: [fake],
-    runner: {} as never, breakdowns: {} as never, finisher: {} as never, git: {} as never,
+    runner: {} as never, breakdowns: {} as never, finisher: {} as never, prs: {} as never, git: {} as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {},
     openExternal: async (url: string) => { opened.push(url) }, openTerminal: async () => {}
@@ -169,6 +169,170 @@ test('moveTask resets failure_bounces when moving to a different column, preserv
   // Moving to a different column resets failure_bounces to 0
   api.moveTask(id1, colB.id, 0)
   expect(db.getTask(id1).failure_bounces).toBe(0)
+})
+
+test('openPrSession reuses the card on second call without spawning a second seed, and passes harness/model', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
+  const colId = db.getBoard(boardId).columns[0].id
+  const startAdhocCalls: Array<{ taskId: number; opts: { harness: string; model: string; permission: string; prompt: string } }> = []
+  let createdTaskId: number | null = null
+
+  const api = createApi({
+    db,
+    harnesses: [fake],
+    runner: {
+      onEnter: () => {},
+      retry: () => {},
+      answer: () => {},
+      stop: () => {},
+      forget: () => {},
+      pump: () => {},
+      startAdhoc: (taskId: number, opts: { harness: string; model: string; permission: string; prompt: string }) => {
+        startAdhocCalls.push({ taskId, opts })
+      }
+    } as never,
+    breakdowns: {} as never,
+    finisher: {} as never,
+    prs: {
+      list: async () => [],
+      getPrContext: async (bId: number, num: number) => {
+        if (createdTaskId !== null) {
+          return { task: db.getTask(createdTaskId), reused: true }
+        }
+        createdTaskId = db.createTask(bId, colId, `PR #${num}`, 'Seed prompt')
+        db.setTaskState(createdTaskId, { pr_number: num, worktree_path: '/tmp/wt/pr-7' })
+        return { task: db.getTask(createdTaskId), seedPrompt: 'Seed prompt', reused: false }
+      }
+    } as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {},
+    openTerminal: async () => {},
+    openExternal: async () => {}
+  })
+
+  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model')
+  expect(first.reused).toBe(false)
+  expect(first.task.harness).toBe('fake')
+  expect(first.task.model).toBe('custom-model')
+  expect(startAdhocCalls).toEqual([
+    {
+      taskId: first.task.id,
+      opts: { harness: 'fake', model: 'custom-model', permission: 'full', prompt: 'Seed prompt' }
+    }
+  ])
+
+  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
+  expect(second.reused).toBe(true)
+  expect(second.task.id).toBe(first.task.id)
+  expect(startAdhocCalls).toHaveLength(1)
+})
+
+test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff helpers', async () => {
+  const calls: { fn: string; args: unknown[] }[] = []
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const tBranch = db.createTask(boardId, col.id, 'branch-task')
+  db.setTaskState(tBranch, { branch: 'baton/1-branch' })
+  const tMerged = db.createTask(boardId, col.id, 'merged-task')
+  db.setTaskState(tMerged, { branch: 'baton/2-merged', merge_base: 'abc123' })
+
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+    git: {
+      diffBranch: async (...args: unknown[]) => { calls.push({ fn: 'diffBranch', args }); return 'branch-diff' },
+      diffRange: async (...args: unknown[]) => { calls.push({ fn: 'diffRange', args }); return 'range-diff' }
+    } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  expect(await api.getChanges(tBranch)).toBe('branch-diff')
+  expect(await api.getChanges(tBranch, true)).toBe('branch-diff')
+  expect(await api.getChanges(tMerged, true)).toBe('range-diff')
+
+  expect(calls).toEqual([
+    { fn: 'diffBranch', args: ['/repo', 'main', 'baton/1-branch', { ignoreWhitespace: false, maxChars: 1_000_000 }] },
+    { fn: 'diffBranch', args: ['/repo', 'main', 'baton/1-branch', { ignoreWhitespace: true, maxChars: 1_000_000 }] },
+    { fn: 'diffRange', args: ['/repo', 'abc123', 'baton/2-merged', { ignoreWhitespace: true, maxChars: 1_000_000 }] }
+  ])
+})
+
+test('getChanges diffs PR cards against the PR base ref and falls back to gh pr diff', async () => {
+  const calls: { fn: string; args: unknown[] }[] = []
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const tStaging = db.createTask(boardId, col.id, 'PR #792')
+  db.setTaskState(tStaging, { branch: 'feat/x', pr_number: 792 })
+  const tFallback = db.createTask(boardId, col.id, 'PR #793')
+  db.setTaskState(tFallback, { branch: 'feat/y', pr_number: 793 })
+
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never,
+    prs: {
+      resolvePrBaseRef: async (_repo: string, num: number) => (num === 792 ? 'origin/staging' : null),
+      getPrDiff: async (_repo: string, num: number) => `gh-diff-${num}`
+    } as never,
+    git: {
+      diffBranch: async (...args: unknown[]) => { calls.push({ fn: 'diffBranch', args }); return 'pr-git-diff' }
+    } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  expect(await api.getChanges(tStaging)).toBe('pr-git-diff')
+  expect(calls).toEqual([
+    { fn: 'diffBranch', args: ['/repo', 'origin/staging', 'feat/x', { ignoreWhitespace: false, maxChars: 1_000_000 }] }
+  ])
+  expect(await api.getChanges(tFallback)).toBe('gh-diff-793')
+})
+
+test('addPrCommentDraft validates input and stores normalized drafts; submitPrReview delegates to prs', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const nonPr = db.createTask(boardId, col.id, 'regular')
+  const prTask = db.createTask(boardId, col.id, 'PR #10')
+  db.setTaskState(prTask, { pr_number: 10 })
+
+  const submitted: unknown[][] = []
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never,
+    prs: {
+      submitTaskReview: async (taskId: number, input: unknown) => {
+        submitted.push([taskId, input])
+        return { url: 'https://github.com/o/r/pull/10#r1', postedCount: 1 }
+      }
+    } as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  expect(() => api.addPrCommentDraft(nonPr, { kind: 'general', body: 'hi' })).toThrow(/not linked to a PR/)
+  expect(() => api.addPrCommentDraft(prTask, { kind: 'general', body: '   ' })).toThrow(/cannot be empty/)
+  expect(() => api.addPrCommentDraft(prTask, { kind: 'inline', path: '', line: 5, body: 'hi' })).toThrow(/path and positive line/)
+  expect(() => api.addPrCommentDraft(prTask, { kind: 'inline', path: 'a.ts', line: 0, body: 'hi' })).toThrow(/path and positive line/)
+
+  const d1 = api.addPrCommentDraft(prTask, { kind: 'inline', path: './src/a.ts', line: 12, side: 'LEFT', body: '  Check edge case  ' })
+  const d2 = api.addPrCommentDraft(prTask, { kind: 'general', body: 'Overall nice', status: 'draft' })
+
+  expect(d1).toMatchObject({ kind: 'inline', path: 'src/a.ts', line: 12, side: 'LEFT', body: 'Check edge case', status: 'approved' })
+  expect(d2).toMatchObject({ kind: 'general', body: 'Overall nice', status: 'draft' })
+  expect(db.getTask(prTask).pr_comment_drafts).toHaveLength(2)
+
+  const res = await api.submitPrReview(prTask, { event: 'APPROVE', body: 'LGTM' })
+  expect(res).toEqual({ url: 'https://github.com/o/r/pull/10#r1', postedCount: 1 })
+  expect(submitted).toEqual([[prTask, { event: 'APPROVE', body: 'LGTM' }]])
 })
 
 test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the Ad-hoc ⚡ column', () => {

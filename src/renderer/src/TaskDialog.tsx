@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
 import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { StatusBadge } from './StatusBadge'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 import { AnswerBox } from './AnswerBox'
+import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
+import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
 
 interface Props {
   task: Task
@@ -16,15 +19,34 @@ interface Props {
   epics: Epic[]
   /** For the card's own harness/model picker. */
   harnesses?: HarnessInfo[]
+  /** Optional initial artifacts/runs for synchronous rendering in tests. */
+  artifacts?: Artifact[]
+  runs?: Run[]
+  busy?: boolean
   act: Act
+  onOpenReviewGuide?: (artifactName: string) => void
   onClose: () => void
 }
 
-export function TaskDialog({ task, board, tasks, columns, epics, harnesses = [], act, onClose }: Props) {
+export function TaskDialog({
+  task,
+  board,
+  tasks,
+  columns,
+  epics,
+  harnesses = [],
+  artifacts: initialArtifacts,
+  runs: initialRuns,
+  act,
+  onOpenReviewGuide,
+  onClose
+}: Props) {
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
-  const [runs, setRuns] = useState<Run[]>([])
-  const [artifacts, setArtifacts] = useState<Artifact[]>([])
+  const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
+  const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
+  const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
   const busy = task.status === 'queued' || task.status === 'running' || task.status === 'waiting'
   const question = task.status === 'waiting' ? runs.find((r) => r.question)?.question : null
@@ -67,6 +89,12 @@ export function TaskDialog({ task, board, tasks, columns, epics, harnesses = [],
       </>}>
       <div className="flex flex-col gap-4">
         {question && <AnswerBox question={question} onSend={(text) => act(call('answerQuestion', task.id, text).then(() => true))} />}
+        {task.pr_number != null && !question && (
+          <FollowUpBox
+            busy={busy}
+            onSend={(text) => act(call('followUpTask', task.id, text).then(() => true))}
+          />
+        )}
         <label>
           <span className="label">Title</span>
           <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} />
@@ -77,6 +105,21 @@ export function TaskDialog({ task, board, tasks, columns, epics, harnesses = [],
         </label>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500">
           <span>Column: <b>{column?.name}</b></span>
+          {task.pr_number != null && (
+            <span>
+              PR:{' '}
+              {task.pr_url ? (
+                <button
+                  className="font-medium text-purple-700 underline dark:text-purple-300"
+                  onClick={() => act(call('openPr', task.id))}
+                >
+                  #{task.pr_number}
+                </button>
+              ) : (
+                <b>#{task.pr_number}</b>
+              )}
+            </span>
+          )}
           {task.branch && <span>Branch: <code>{task.branch}</code></span>}
           {task.worktree_path && (
             <>
@@ -102,10 +145,70 @@ export function TaskDialog({ task, board, tasks, columns, epics, harnesses = [],
 
         <FinishPanel task={task} board={board} busy={busy} act={act} />
 
+        {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
+          <PrCommentDraftsPanel
+            taskId={task.id}
+            prNumber={task.pr_number}
+            prUrl={task.pr_url}
+            drafts={task.pr_comment_drafts ?? []}
+            act={act}
+          />
+        )}
+
+        {primaryGuide && (() => {
+          const stats = countComments(primaryGuide.guide.steps.flatMap((s) => s.comments))
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-indigo-950 dark:text-indigo-100">
+                  <span>🧭 Review Guide</span>
+                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-xs font-medium text-indigo-800 dark:bg-indigo-900/70 dark:text-indigo-200">
+                    {primaryGuide.guide.steps.length} step{primaryGuide.guide.steps.length === 1 ? '' : 's'}
+                  </span>
+                  {stats.errors > 0 && (
+                    <span className="rounded bg-rose-100 px-1.5 py-0.5 text-xs font-medium text-rose-800 dark:bg-rose-950 dark:text-rose-300">
+                      ✕ {stats.errors} issue{stats.errors === 1 ? '' : 's'}
+                    </span>
+                  )}
+                  {stats.warnings > 0 && (
+                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                      ⚠ {stats.warnings} warning{stats.warnings === 1 ? '' : 's'}
+                    </span>
+                  )}
+                  {stats.infos > 0 && (
+                    <span className="text-xs font-normal text-neutral-600 dark:text-neutral-400">
+                      💬 {stats.infos} note{stats.infos === 1 ? '' : 's'}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 truncate text-xs text-neutral-600 dark:text-neutral-400">
+                  {primaryGuide.artifact.name} — interactive step-by-step code walkthrough &amp; inline diff comments
+                </div>
+              </div>
+              {onOpenReviewGuide && (
+                <button
+                  type="button"
+                  className="btn-primary shrink-0"
+                  onClick={() => onOpenReviewGuide(primaryGuide.artifact.name)}
+                >
+                  Open Review Guide
+                </button>
+              )}
+            </div>
+          )
+        })()}
+
         {artifacts.length > 0 && (
           <div>
             <span className="label">Artifacts</span>
-            {artifacts.map((x) => <ArtifactView key={x.id} artifact={x} column={columns.find((c) => c.id === x.column_id)} />)}
+            {artifacts.map((x) => (
+              <ArtifactView
+                key={x.id}
+                artifact={x}
+                column={columns.find((c) => c.id === x.column_id)}
+                onOpenReviewGuide={onOpenReviewGuide}
+              />
+            ))}
           </div>
         )}
 
@@ -152,17 +255,47 @@ function SessionView({ run, column, open, act }: { run: Run; column?: Column; op
   )
 }
 
-export function ArtifactView({ artifact, column }: { artifact: Artifact; column?: Column }) {
+export function ArtifactView({
+  artifact,
+  column,
+  onOpenReviewGuide
+}: {
+  artifact: Artifact
+  column?: Column
+  onOpenReviewGuide?: (artifactName: string) => void
+}) {
   const html = /\.html?$/i.test(artifact.name)
   const markdown = /\.(md|markdown)$/i.test(artifact.name)
+  const guide = useMemo(() => (html ? null : parseReviewGuide(artifact.content)), [html, artifact.content])
   const [raw, setRaw] = useState(false)
+  const guideStats = useMemo(
+    () => (guide ? countComments(guide.steps.flatMap((s) => s.comments)) : null),
+    [guide]
+  )
   return (
     <details className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
       <summary className="cursor-pointer px-3 py-2 text-sm">
         📎 <b>{artifact.name}</b>
+        {guide && guideStats && (
+          <span className="ml-2 rounded bg-indigo-100 px-1.5 py-0.5 text-[11px] font-medium text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
+            {guide.steps.length} step{guide.steps.length === 1 ? '' : 's'} · {guideStats.total} comment{guideStats.total === 1 ? '' : 's'}
+          </span>
+        )}
         <span className="ml-2 text-xs text-neutral-500">{column?.name ?? ''} · {artifact.updated_at} UTC</span>
+        {guide && onOpenReviewGuide && (
+          <button
+            type="button"
+            className="ml-3 text-xs font-medium text-indigo-600 underline dark:text-indigo-400"
+            onClick={(e) => {
+              e.preventDefault()
+              onOpenReviewGuide(artifact.name)
+            }}
+          >
+            Open in Review Viewer
+          </button>
+        )}
         <button className="ml-3 text-xs underline" onClick={(e) => { e.preventDefault(); navigator.clipboard.writeText(artifact.content) }}>Copy</button>
-        {markdown && (
+        {(markdown || guide) && (
           <button className="ml-3 text-xs underline" onClick={(e) => { e.preventDefault(); setRaw((r) => !r) }}>
             {raw ? 'Preview' : 'Raw'}
           </button>
@@ -170,10 +303,61 @@ export function ArtifactView({ artifact, column }: { artifact: Artifact; column?
       </summary>
       {html
         ? <iframe sandbox="" srcDoc={artifact.content} className="h-96 w-full border-t border-neutral-200 bg-white dark:border-neutral-800" />
-        : markdown && !raw
-          ? <div className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-900 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100"><Markdown text={artifact.content} /></div>
-          : <pre className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-xs whitespace-pre-wrap dark:border-neutral-800 dark:bg-neutral-950">{artifact.content}</pre>}
+        : guide && !raw
+          ? (
+            <div className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-900 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100">
+              {guide.summary && <Markdown text={guide.summary} className="mb-2 text-xs" />}
+              {guide.steps.length > 0 && (
+                <ol className="list-decimal space-y-1 pl-5 text-xs">
+                  {guide.steps.map((s) => (
+                    <li key={s.id}>
+                      <span className="font-medium">{s.title}</span>
+                      {s.files.length > 0 && <span className="ml-1.5 text-neutral-500">({s.files.length} file{s.files.length === 1 ? '' : 's'})</span>}
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          )
+          : markdown && !raw
+            ? <div className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-900 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100"><Markdown text={artifact.content} /></div>
+            : <pre className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-xs whitespace-pre-wrap dark:border-neutral-800 dark:bg-neutral-950">{artifact.content}</pre>}
     </details>
+  )
+}
+
+/** Reusable harness + model picker fields (used by TaskDialog's AgentPicker and PrsView's Open session picker). */
+export function HarnessModelPicker({
+  harness, model, harnesses, listId, emptyOptionLabel, modelPlaceholder,
+  onHarnessChange, onModelChange
+}: {
+  harness: string
+  model: string
+  harnesses: HarnessInfo[]
+  listId: string
+  emptyOptionLabel?: string
+  modelPlaceholder?: string
+  onHarnessChange: (harness: string) => void
+  onModelChange: (model: string) => void
+}) {
+  const models = harnesses.find((h) => h.id === harness)?.models ?? []
+  return (
+    <div className="flex gap-3">
+      <label className="w-56">
+        <span className="label">Agent</span>
+        <select className="input" value={harness} onChange={(e) => onHarnessChange(e.target.value)}>
+          {emptyOptionLabel !== undefined && <option value="">{emptyOptionLabel}</option>}
+          {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>)}
+        </select>
+      </label>
+      <label className="flex-1">
+        <span className="label">Model</span>
+        <input key={`${listId}-${harness}-${model}`} className="input" list={listId}
+          placeholder={modelPlaceholder ?? 'Harness default'} defaultValue={model}
+          onBlur={(e) => onModelChange(e.target.value.trim())} />
+        <datalist id={listId}>{models.map((m) => <option key={m} value={m} />)}</datalist>
+      </label>
+    </div>
   )
 }
 
@@ -182,28 +366,20 @@ function AgentPicker({ task, column, harnesses, act }: { task: Task; column?: Co
   const fallback = column?.trigger
     ? `${harnesses.find((h) => h.id === column.trigger!.harness)?.name ?? column.trigger.harness} · ${column.trigger.model || 'default model'}`
     : 'set by each ⚡ column'
-  const models = harnesses.find((h) => h.id === task.harness)?.models ?? []
   return (
-    <div className="flex gap-3">
-      <label className="w-56">
-        <span className="label">Agent</span>
-        <select className="input" value={task.harness ?? ''}
-          onChange={(e) => act(call('updateTask', task.id, { harness: e.target.value || null, model: null }))}>
-          <option value="">Column default ({fallback})</option>
-          {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>)}
-        </select>
-      </label>
-      <label className="flex-1">
-        <span className="label">Model</span>
-        <input key={`${task.id}-${task.harness}-${task.model}`} className="input" list={`task-models-${task.id}`}
-          placeholder={task.harness ? 'Harness default' : 'Column default'} defaultValue={task.model ?? ''}
-          onBlur={(e) => {
-            const model = e.target.value.trim() || null
-            if (model !== task.model) act(call('updateTask', task.id, { model }))
-          }} />
-        <datalist id={`task-models-${task.id}`}>{models.map((m) => <option key={m} value={m} />)}</datalist>
-      </label>
-    </div>
+    <HarnessModelPicker
+      harness={task.harness ?? ''}
+      model={task.model ?? ''}
+      harnesses={harnesses}
+      listId={`task-models-${task.id}`}
+      emptyOptionLabel={`Column default (${fallback})`}
+      modelPlaceholder={task.harness ? 'Harness default' : 'Column default'}
+      onHarnessChange={(h) => act(call('updateTask', task.id, { harness: h || null, model: null }))}
+      onModelChange={(m) => {
+        const model = m || null
+        if (model !== task.model) act(call('updateTask', task.id, { model }))
+      }}
+    />
   )
 }
 
@@ -231,6 +407,45 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
             {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
           </select>
         )}
+      </div>
+    </div>
+  )
+}
+
+export function FollowUpBox({ busy, onSend }: { busy: boolean; onSend: (text: string) => Promise<boolean | undefined> }) {
+  const [text, setText] = useState('')
+  const [sending, setSending] = useState(false)
+  const submit = async () => {
+    const trimmed = text.trim()
+    if (!trimmed || sending) return
+    setSending(true)
+    const ok = await onSend(trimmed)
+    setSending(false)
+    if (ok) setText('')
+  }
+  return (
+    <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-3 dark:border-sky-900 dark:bg-sky-950/30">
+      <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-sky-900 dark:text-sky-200">
+        <span>Follow-up message</span>
+        {busy && <span className="text-[11px] font-normal text-sky-700 dark:text-sky-300">Interrupts current turn and resumes</span>}
+      </div>
+      <div className="flex gap-2">
+        <textarea
+          className="input flex-1 resize-y text-xs"
+          rows={2}
+          placeholder="Ask a follow-up, request draft comments, or refine the review… (⌘/Ctrl+Enter to send)"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault()
+              void submit()
+            }
+          }}
+        />
+        <button className="btn-primary self-end" disabled={!text.trim() || sending} onClick={() => void submit()}>
+          {sending ? 'Sending…' : 'Send'}
+        </button>
       </div>
     </div>
   )
@@ -281,19 +496,5 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
       {task.finish_error && <div className="mt-2 rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
       {diff !== null && <DiffView diff={diff} />}
     </div>
-  )
-}
-
-function DiffView({ diff }: { diff: string }) {
-  const color = (l: string) =>
-    l.startsWith('+++') || l.startsWith('---') ? 'text-neutral-500'
-      : l.startsWith('+') ? 'text-green-700 dark:text-green-400'
-        : l.startsWith('-') ? 'text-red-700 dark:text-red-400'
-          : l.startsWith('@@') ? 'text-blue-600'
-            : l.startsWith('diff ') ? 'mt-2 font-semibold' : ''
-  return (
-    <pre className="mt-2 max-h-96 overflow-auto rounded bg-neutral-50 p-2 text-xs dark:bg-neutral-950">
-      {diff.split('\n').map((l, i) => <div key={i} className={color(l)}>{l || ' '}</div>)}
-    </pre>
   )
 }

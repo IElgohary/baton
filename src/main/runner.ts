@@ -5,6 +5,7 @@ import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
+import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 
 export interface RunnerDeps {
   db: Db
@@ -38,6 +39,8 @@ interface Active {
   killReason: string | null
   /** False when the user moved/deleted the card mid-session: don't touch it afterwards. */
   route: boolean
+  /** False when killed for card move/delete/follow-up interruption: don't overwrite task status. */
+  updateStatus: boolean
   /** False after Stop: set the status but keep the card in its column. */
   move: boolean
 }
@@ -53,6 +56,7 @@ export function createRunner(d: RunnerDeps) {
     if (!a) return
     a.killReason ??= reason
     a.route = route
+    a.updateStatus = route
     a.stop?.(reason)
   }
 
@@ -118,22 +122,25 @@ export function createRunner(d: RunnerDeps) {
     try {
       const task = d.db.getTask(taskId)
       const col = d.db.getColumn(task.column_id)
-      if (!col || !col.trigger) { // trigger removed while queued
+      const isPrSession = task.pr_number != null
+      if (!col || (!col.trigger && !isPrSession)) { // trigger removed while queued
         d.db.setStatus(taskId, 'idle')
         return changed()
       }
+      // A new column = a new session. Answers, "Run again", and PR follow-ups continue the last session.
+      const last = resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession ? d.db.listRuns(taskId)[0] : undefined)) : undefined
       // The card's own harness/model wins; a model only carries over from the column if the harness does too.
-      const harnessId = task.harness ?? col.trigger.harness
-      const trigger = { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
+      const harnessId = task.harness ?? col.trigger?.harness ?? last?.harness ?? d.harnesses[0]?.id ?? ''
+      const trigger = col.trigger
+        ? { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
+        : { harness: harnessId, model: task.model ?? last?.model ?? '', permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
-      // A new column = a new session. Answers and "Run again" continue the column's last session.
-      const last = resume ? d.db.lastRun(taskId, col.id) : undefined
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
-      a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: true, move: true }
+      a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
       // New work isn't merged yet; auto-start has done its job once a session runs.
@@ -174,8 +181,11 @@ export function createRunner(d: RunnerDeps) {
       })
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
+      // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const firstTurn = message !== undefined
-        ? (reuse ? message : `${prompt}\n\nYou asked the user: ${last?.question ?? ''}\nTheir answer: ${message}${rules}`)
+        ? (isPrSession
+          ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
+          : (reuse ? message : `${prompt}\n\nYou asked the user: ${last?.question ?? ''}\nTheir answer: ${message}${rules}`))
         : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
 
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
@@ -190,6 +200,10 @@ export function createRunner(d: RunnerDeps) {
         onSessionId: (id) => d.db.setRunSession(runId, id),
         onArtifact: (x) => {
           d.db.saveArtifact({ task_id: taskId, run_id: runId, column_id: col.id, ...x })
+          if (x.name === PR_COMMENTS_ARTIFACT) {
+            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
+            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
+          }
           changed()
         }
       })
@@ -240,7 +254,7 @@ export function createRunner(d: RunnerDeps) {
   function finish(taskId: number, a: Active, o: Marker) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
-      if (o.type === 'question' && a.route && !a.killReason) {
+      if (o.type === 'question' && a.updateStatus && !a.killReason) {
         // Session stays open (ended_at NULL) until the user answers; it doesn't hold a concurrency slot.
         d.db.setRunQuestion(a.runId, o.text)
         d.db.setStatus(taskId, 'waiting')
@@ -249,10 +263,10 @@ export function createRunner(d: RunnerDeps) {
       } else {
         const ok = o.type === 'done'
         let summary = o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text
-        if (a.route) {
+        if (a.updateStatus) {
           const task = d.db.getTask(taskId)
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
-          const trigger = d.db.getColumn(a.columnId)?.trigger
+          const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
           const next = ok ? trigger?.onSuccess : trigger?.onFailure
           const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
           let to = nextCol?.board_id === task.board_id ? nextCol : undefined
@@ -297,6 +311,52 @@ export function createRunner(d: RunnerDeps) {
   return {
     /** A task landed in a column (moved or created): start a new session if it has a trigger. */
     onEnter: (taskId: number) => enter(taskId, false),
+    /** Start a one-off session on a task (e.g. from the PRs view) in its existing worktree without requiring a column trigger. */
+    startAdhoc(taskId: number, opts: { harness: string; model: string; permission: 'read' | 'full'; prompt: string }) {
+      if (active.has(taskId)) return
+      const harness = d.harnesses.find((h) => h.id === opts.harness)
+      if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
+      const bin = d.resolveBin(harness.id)
+      if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
+      const task = d.db.getTask(taskId)
+      if (!task.worktree_path) throw new Error('Task has no worktree')
+
+      const runId = d.db.createRun({ task_id: taskId, column_id: task.column_id, harness: opts.harness, model: opts.model })
+      const a: Active = { stop: null, forceStop: null, runId, columnId: task.column_id, killReason: null, route: false, updateStatus: true, move: false }
+      active.set(taskId, a)
+      if (task.status !== 'queued') d.db.setStatus(taskId, 'queued')
+      d.db.setStatus(taskId, 'running')
+      changed()
+
+      const record = (e: SessionEvent) => {
+        d.db.appendEvent(runId, e)
+        d.push({ type: 'session', runId, taskId, event: e })
+      }
+      const settings = d.db.getSettings()
+      const firstTurn = opts.prompt + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
+      record({ kind: 'info', text: `Started ${harness.name} session · ${opts.model || 'default model'} · ${opts.permission === 'read' ? 'read-only' : 'full-auto'} · ${task.worktree_path}` })
+      const session = startSession({
+        harness, bin, cwd: task.worktree_path, model: opts.model, permission: opts.permission,
+        firstTurn,
+        maxTurns: settings.maxTurns,
+        idleTimeoutMin: settings.idleTimeoutMin,
+        spawn: d.spawn,
+        onEvent: record,
+        onSessionId: (id) => d.db.setRunSession(runId, id),
+        onArtifact: (x) => {
+          d.db.saveArtifact({ task_id: taskId, run_id: runId, column_id: task.column_id, ...x })
+          if (x.name === PR_COMMENTS_ARTIFACT) {
+            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
+            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
+          }
+          changed()
+        }
+      })
+      a.stop = session.kill
+      a.forceStop = session.forceKill
+      if (a.killReason) session.kill(a.killReason)
+      void session.result.then((res) => finish(taskId, a, res))
+    },
     /** "Run again": continue the task's last session in its current column. */
     retry: (taskId: number) => {
       d.db.setTaskState(taskId, { failure_bounces: 0 })
@@ -305,6 +365,17 @@ export function createRunner(d: RunnerDeps) {
     /** Send the user's answer to the session paused on a question. */
     answer(taskId: number, text: string) {
       if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')
+      d.db.enqueue(taskId, true, text)
+      changed()
+      pump()
+    },
+    /** Send a follow-up message to a PR session (running, finished, or after a guide), resuming the session. */
+    followUp(taskId: number, text: string) {
+      const task = d.db.getTask(taskId)
+      if (task.pr_number == null && !task.worktree_path && d.db.listRuns(taskId).length === 0) {
+        throw new Error('This task has no session to follow up on')
+      }
+      if (active.has(taskId)) kill(taskId, 'Interrupted by follow-up', false)
       d.db.enqueue(taskId, true, text)
       changed()
       pump()

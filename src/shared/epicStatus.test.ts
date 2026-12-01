@@ -31,6 +31,7 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id'>): Ta
     branch: null,
     worktree_path: null,
     pr_url: null,
+    pr_number: null,
     merged_at: null,
     published_at: null,
     finished_at: null,
@@ -46,6 +47,7 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id'>): Ta
     failure_bounces: 0,
     harness: null,
     model: null,
+    pr_comment_drafts: null,
     ...overrides,
   }
 }

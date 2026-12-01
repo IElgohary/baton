@@ -9,6 +9,7 @@ import type { BoardData, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { call, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
+import { ReviewGuideViewer } from './ReviewGuideViewer'
 import { StatusBadge } from './StatusBadge'
 import { TaskDialog } from './TaskDialog'
 
@@ -63,18 +64,28 @@ interface Props {
   /** Show only this epic's tasks (new tasks join it). */
   epicFilter: number | null
   enabledStatuses: readonly EpicStatus[]
+  initialOpenTask?: number | null
+  onInitialOpenTaskHandled?: () => void
 }
 
 /** Per-card extras: its epic. */
 export type Meta = Map<number, { epic?: Epic }>
 
-export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses }: Props) {
+export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
   const { board, columns, tasks } = data
   const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id) }]))
   const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
   const [editColumn, setEditColumn] = useState<Column | null>(null)
   const [openTask, setOpenTask] = useState<number | null>(null)
+  const [reviewGuide, setReviewGuide] = useState<{ taskId: number; artifactName?: string; fromTaskDialog: boolean } | null>(null)
+
+  useEffect(() => {
+    if (initialOpenTask != null) {
+      setOpenTask(initialOpenTask)
+      onInitialOpenTaskHandled?.()
+    }
+  }, [initialOpenTask, onInitialOpenTaskHandled])
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
 
   function onDragEnd({ active, over }: DragEndEvent) {
@@ -109,6 +120,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const draggedTask = dragging && kind(dragging) === 't' ? tasks.find((t) => t.id === num(dragging)) : null
   const draggedColumn = dragging && kind(dragging) === 'c' ? columns.find((c) => c.id === num(dragging)) : null
   const task = openTask ? tasks.find((t) => t.id === openTask) : null
+  const guideTask = reviewGuide ? tasks.find((t) => t.id === reviewGuide.taskId) : null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -132,7 +144,41 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       {editColumn && (
         <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} act={act} onClose={() => setEditColumn(null)} />
       )}
-      {task && <TaskDialog task={task} board={board} tasks={tasks} columns={columns} epics={data.epics} harnesses={harnesses} act={act} onClose={() => setOpenTask(null)} />}
+      {task && (
+        <TaskDialog
+          task={task}
+          board={board}
+          tasks={tasks}
+          columns={columns}
+          epics={data.epics}
+          harnesses={harnesses}
+          act={act}
+          onOpenReviewGuide={(artifactName) => {
+            setOpenTask(null)
+            setReviewGuide({ taskId: task.id, artifactName, fromTaskDialog: true })
+          }}
+          onClose={() => setOpenTask(null)}
+        />
+      )}
+      {reviewGuide && guideTask && (
+        <ReviewGuideViewer
+          task={guideTask}
+          board={board}
+          columns={columns}
+          act={act}
+          initialArtifactName={reviewGuide.artifactName}
+          onBack={
+            reviewGuide.fromTaskDialog
+              ? () => {
+                  const tid = reviewGuide.taskId
+                  setReviewGuide(null)
+                  setOpenTask(tid)
+                }
+              : undefined
+          }
+          onClose={() => setReviewGuide(null)}
+        />
+      )}
     </div>
   )
 }
@@ -250,7 +296,37 @@ export function CardView({ task, meta }: { task: Task; meta: Meta }) {
         <div className="flex-1 text-sm">{task.title}</div>
         <StatusBadge status={task.status} />
         {task.merged_at && <span className={badgeClass}>merged</span>}
-        {task.pr_url && <span className={badgeClass}>PR</span>}
+        {task.pr_number != null ? (
+          task.pr_url ? (
+            <button
+              type="button"
+              className={`${badgeClass} hover:underline`}
+              title={task.pr_url}
+              onClick={(e) => {
+                e.stopPropagation()
+                void call('openPr', task.id)
+              }}
+            >
+              PR #{task.pr_number}
+            </button>
+          ) : (
+            <span className={badgeClass}>PR #{task.pr_number}</span>
+          )
+        ) : (
+          task.pr_url && (
+            <button
+              type="button"
+              className={`${badgeClass} hover:underline`}
+              title={task.pr_url}
+              onClick={(e) => {
+                e.stopPropagation()
+                void call('openPr', task.id)
+              }}
+            >
+              PR
+            </button>
+          )
+        )}
         {task.published_at && <span className={badgeClass}>published</span>}
         {task.finished_at && <span className={badgeClass}>finished</span>}
         {task.finish_error && <span className="text-xs text-red-600" title={task.finish_error}>⚠ finish failed</span>}

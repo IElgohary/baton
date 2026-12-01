@@ -14,6 +14,21 @@ test('valid calls pass', () => {
   expect(() => checkArgs('answerBreakdown', [1, 'yes'])).not.toThrow()
   expect(() => checkArgs('seenEpic', [1])).not.toThrow()
   expect(() => checkArgs('openExternal', ['https://a'])).not.toThrow()
+  expect(() => checkArgs('listPrs', [1])).not.toThrow()
+  expect(() => checkArgs('listPrs', [1, {}])).not.toThrow()
+  expect(() => checkArgs('listPrs', [1, { includeClosed: true }])).not.toThrow()
+  expect(() => checkArgs('updatePrCommentDraft', [1, 'draft-1', { body: 'Updated' }])).not.toThrow()
+  expect(() => checkArgs('updatePrCommentDraft', [1, 'draft-1', { status: 'approved' }])).not.toThrow()
+  expect(() => checkArgs('updatePrCommentDraft', [1, 'draft-1', { body: 'Updated', status: 'discarded' }])).not.toThrow()
+  expect(() => checkArgs('postPrComment', [1, 'draft-1'])).not.toThrow()
+  expect(() => checkArgs('postAllPrComments', [1])).not.toThrow()
+  expect(() => checkArgs('getChanges', [1])).not.toThrow()
+  expect(() => checkArgs('getChanges', [1, true])).not.toThrow()
+  expect(() => checkArgs('getChanges', [1, false])).not.toThrow()
+  expect(() => checkArgs('addPrCommentDraft', [1, { kind: 'general', body: 'LGTM' }])).not.toThrow()
+  expect(() => checkArgs('addPrCommentDraft', [1, { kind: 'inline', path: 'src/a.ts', line: 10, side: 'RIGHT', body: 'Fix', status: 'approved' }])).not.toThrow()
+  expect(() => checkArgs('submitPrReview', [1, { event: 'APPROVE' }])).not.toThrow()
+  expect(() => checkArgs('submitPrReview', [1, { event: 'REQUEST_CHANGES', body: 'Needs tests' }])).not.toThrow()
 })
 
 test('malformed calls are rejected before reaching the method', () => {
@@ -32,7 +47,27 @@ test('malformed calls are rejected before reaching the method', () => {
     ['answerBreakdown', ['1', 'yes']], ['answerBreakdown', [1, null]], ['answerBreakdown', [1, 'x'.repeat(300_000)]],
     ['answerBreakdown', [1]], ['answerBreakdown', [1, 'yes', 'extra']],
     ['seenEpic', []], ['seenEpic', [0]], ['seenEpic', ['1']], ['seenEpic', [1, 'extra']],
-    ['openExternal', [123]]
+    ['openExternal', [123]],
+    ['listPrs', [0]], ['listPrs', [1, { includeClosed: 'yes' }]],
+    ['listPrs', [1, { extra: true }]], ['listPrs', [1, {}, 'extra']],
+    ['updatePrCommentDraft', [0, 'd1', { body: 'x' }]],
+    ['updatePrCommentDraft', [1, 123, { body: 'x' }]],
+    ['updatePrCommentDraft', [1, 'd1', { status: 'invalid' }]],
+    ['updatePrCommentDraft', [1, 'd1', { extra: true }]],
+    ['updatePrCommentDraft', [1, 'd1']],
+    ['postPrComment', [0, 'd1']],
+    ['postPrComment', [1, 123]],
+    ['postPrComment', [1]],
+    ['postAllPrComments', [0]],
+    ['postAllPrComments', ['1']],
+    ['getChanges', [1, 'yes']], ['getChanges', [1, 1]], ['getChanges', [1, true, 'extra']],
+    ['addPrCommentDraft', [0, { kind: 'general', body: 'x' }]],
+    ['addPrCommentDraft', [1, { kind: 'nope', body: 'x' }]],
+    ['addPrCommentDraft', [1, { kind: 'general' }]],
+    ['addPrCommentDraft', [1, { kind: 'inline', path: 'a.ts', line: 0, body: 'x' }]],
+    ['submitPrReview', [0, { event: 'APPROVE' }]],
+    ['submitPrReview', [1, { event: 'MERGE' }]],
+    ['submitPrReview', [1, {}]]
   ]
   for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 60)}`).toThrow(/Invalid arguments/)
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)

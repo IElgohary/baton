@@ -60,6 +60,8 @@ export interface Task {
   merge_base: string | null
   /** Set once finished by opening a pull request. */
   pr_url: string | null
+  /** PR number when the card was created from a pull request. */
+  pr_number: number | null
   /** Set once finished by pushing the branch (publish mode). */
   published_at: string | null
   /** Set once a finish ran in notify mode: the card is done, nothing was merged, pushed or opened. */
@@ -76,6 +78,45 @@ export interface Task {
   attention: Attention | null
   /** Consecutive automatic onFailure bounces for this task. */
   failure_bounces: number
+  /** Proposed PR comments awaiting review/approval. */
+  pr_comment_drafts: PrCommentDraft[] | null
+}
+
+export type PrCommentDraftKind = 'general' | 'inline'
+export type PrCommentDraftSide = 'LEFT' | 'RIGHT'
+export type PrCommentDraftStatus = 'draft' | 'approved' | 'posted' | 'discarded'
+
+export interface PrCommentDraft {
+  id: string
+  kind: PrCommentDraftKind
+  path?: string
+  line?: number
+  side?: PrCommentDraftSide
+  body: string
+  status: PrCommentDraftStatus
+  url?: string
+  error?: string
+}
+
+export type PrReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'
+
+export interface AddPrCommentInput {
+  kind: PrCommentDraftKind
+  path?: string
+  line?: number
+  side?: PrCommentDraftSide
+  body: string
+  status?: 'draft' | 'approved'
+}
+
+export interface SubmitPrReviewInput {
+  event: PrReviewEvent
+  body?: string
+}
+
+export interface SubmitPrReviewResult {
+  url: string
+  postedCount: number
 }
 
 export type Attention = 'question' | 'done' | 'failed'
@@ -194,3 +235,58 @@ export type PushEvent =
   | { type: 'changed' }
   | { type: 'session'; runId: number; taskId: number; event: SessionEvent }
   | { type: 'breakdown'; epicId: number; event: SessionEvent }
+
+export type PrState = 'OPEN' | 'CLOSED' | 'MERGED'
+export type PrCheckStatus = 'pending' | 'passing' | 'failing' | 'none'
+export type PrReviewDecision = 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED'
+
+export interface PrSummary {
+  number: number
+  title: string
+  author: string
+  headRefName: string
+  headRepositoryOwner: string
+  isCrossRepository: boolean
+  state: PrState
+  checks: PrCheckStatus
+  reviewDecision: PrReviewDecision | null
+  updatedAt: string
+  url: string
+}
+
+export interface ReviewComment {
+  id: string
+  author: 'agent' | 'user'
+  file?: string
+  line?: number
+  severity?: 'info' | 'warning' | 'issue'
+  body: string
+  createdAt?: string
+  stepId?: string
+}
+
+export interface ReviewGuideHunkRef {
+  file: string
+  startLine?: number
+  endLine?: number
+}
+
+export interface ReviewGuideStep {
+  id: string
+  title: string
+  description: string
+  files: string[]
+  hunks?: ReviewGuideHunkRef[]
+  comments: ReviewComment[]
+}
+
+export interface ReviewGuide {
+  summary?: string
+  steps: ReviewGuideStep[]
+}
+
+export interface ReviewGuideData {
+  guide: ReviewGuide | null
+  diff: string
+  comments: ReviewComment[]
+}

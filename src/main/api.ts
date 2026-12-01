@@ -1,8 +1,12 @@
+import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { existsSync } from 'node:fs'
-import { NOTIFY_KINDS, type Column, type DraftTask, type FinishMode, type HarnessInfo, type Settings, type Trigger } from '../shared/types'
+import { normalizeGuidePath } from '../shared/reviewGuide'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger } from '../shared/types'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
+import type { Prs } from './prs'
+import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
@@ -13,6 +17,8 @@ export interface ApiDeps {
   runner: Runner
   breakdowns: Breakdowns
   finisher: Finisher
+  prs: Prs
+  reviewGuides?: ReviewGuides
   git: Git
   harnesses: Harness[]
   exec: (bin: string, args: string[]) => Promise<ExecResult>
@@ -58,6 +64,83 @@ export function createApi(d: ApiDeps) {
     // boards
     listBoards: () => d.db.listBoards(),
     getBoard: (id: number) => d.db.getBoard(id),
+    listPrs: (boardId: number, opts?: { includeClosed?: boolean }) =>
+      d.prs.list(d.db.getBoard(boardId).board.repo_path, opts),
+    getPrContext: (boardId: number, number: number) => d.prs.getPrContext(boardId, number),
+    async openPrSession(boardId: number, number: number, harness: string, model: string) {
+      if (!d.harnesses.some((h) => h.id === harness)) throw new Error(`Unknown harness "${harness}"`)
+      const res = await d.prs.getPrContext(boardId, number)
+      if (!res.reused) {
+        d.db.updateTask(res.task.id, { harness, model: model || null })
+        d.runner.startAdhoc(res.task.id, {
+          harness,
+          model,
+          permission: 'full',
+          prompt: res.seedPrompt ?? res.task.description
+        })
+      }
+      return { task: d.db.getTask(res.task.id), reused: res.reused }
+    },
+    startReviewGuide: (boardId: number, number: number, opts: ReviewGuideOptions) => {
+      if (!d.reviewGuides) throw new Error('Review guides are not configured')
+      return d.reviewGuides.start(boardId, number, opts)
+    },
+    addPrCommentDraft(taskId: number, input: AddPrCommentInput): PrCommentDraft {
+      const task = d.db.getTask(taskId)
+      if (!task) throw new Error(`Task ${taskId} not found`)
+      if (task.pr_number == null) throw new Error(`Task ${taskId} is not linked to a PR`)
+      const body = input.body.trim()
+      if (!body) throw new Error('PR comment body cannot be empty')
+      if (input.kind !== 'general' && input.kind !== 'inline') {
+        throw new Error(`Invalid PR comment kind "${String(input.kind)}"`)
+      }
+      let path: string | undefined
+      let line: number | undefined
+      let side: 'LEFT' | 'RIGHT' | undefined
+      if (input.kind === 'inline') {
+        path = typeof input.path === 'string' ? normalizeGuidePath(input.path) : ''
+        line = typeof input.line === 'number' && Number.isInteger(input.line) && input.line > 0 ? input.line : undefined
+        if (!path || line === undefined) throw new Error('Inline PR comment requires path and positive line number')
+        side = input.side === 'LEFT' ? 'LEFT' : 'RIGHT'
+      }
+      const status = input.status === 'draft' ? 'draft' : 'approved'
+      const draft: PrCommentDraft = {
+        id: randomUUID(),
+        kind: input.kind,
+        ...(path !== undefined ? { path } : {}),
+        ...(line !== undefined ? { line } : {}),
+        ...(side !== undefined ? { side } : {}),
+        body,
+        status
+      }
+      const next = [...(task.pr_comment_drafts ?? []), draft]
+      d.db.setPrCommentDrafts(taskId, next)
+      return draft
+    },
+    updatePrCommentDraft(
+      taskId: number,
+      draftId: string,
+      patch: { body?: string; status?: import('../shared/types').PrCommentDraftStatus }
+    ) {
+      return d.db.updatePrCommentDraft(taskId, draftId, patch)
+    },
+    async postPrComment(taskId: number, draftId: string): Promise<void> {
+      if (!d.prs) throw new Error('PRs not configured')
+      await d.prs.postTaskComment(taskId, draftId)
+    },
+    async postAllPrComments(taskId: number): Promise<void> {
+      if (!d.prs) throw new Error('PRs not configured')
+      const task = d.db.getTask(taskId)
+      if (!task) throw new Error(`Task ${taskId} not found`)
+      const approved = (task.pr_comment_drafts ?? []).filter((draft) => draft.status === 'approved')
+      for (const draft of approved) {
+        await d.prs.postTaskComment(taskId, draft.id)
+      }
+    },
+    async submitPrReview(taskId: number, input: SubmitPrReviewInput) {
+      if (!d.prs) throw new Error('PRs not configured')
+      return d.prs.submitTaskReview(taskId, input)
+    },
     async newBoard(): Promise<number | null> {
       const dir = await d.pickDirectory()
       if (!dir) return null
@@ -137,20 +220,49 @@ export function createApi(d: ApiDeps) {
       if (!text.trim()) throw new Error('Answer is empty')
       d.runner.answer(id, text.trim())
     },
+    followUpTask(id: number, text: string) {
+      if (!text.trim()) throw new Error('Follow-up message is empty')
+      d.runner.followUp(id, text.trim())
+    },
     listArtifacts: (taskId: number) => d.db.listArtifacts(taskId),
     stopTask: (id: number) => d.runner.stop(id),
     listRuns: (taskId: number) => d.db.listRuns(taskId),
     getRunEvents: (runId: number) => d.db.runEvents(runId),
     finishTask: (id: number) => d.finisher.finish(id),
     removeWorktree: (id: number) => d.finisher.cleanup(id),
-    /** The task's changes vs the base branch (from its worktree, or its branch once the worktree is gone). */
-    async getChanges(id: number): Promise<string> {
+    /** The task's changes vs the base branch (or PR base ref for PR cards). */
+    async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
+      const opts = { ignoreWhitespace, maxChars: 1_000_000 }
       const t = d.db.getTask(id)
       const { board } = d.db.getBoard(t.board_id)
-      if (t.worktree_path && existsSync(t.worktree_path)) return d.git.diff(t.worktree_path, board.base_branch)
-      if (!t.branch) return '(no branch yet)'
-      // After a local merge base...branch is empty: diff from where the branch left base instead.
-      return t.merge_base ? d.git.diffRange(board.repo_path, t.merge_base, t.branch) : d.git.diffBranch(board.repo_path, board.base_branch, t.branch)
+      let base = board.base_branch
+      if (t.pr_number != null) {
+        const prBase = d.prs?.resolvePrBaseRef
+          ? await d.prs.resolvePrBaseRef(board.repo_path, t.pr_number).catch(() => null)
+          : null
+        if (prBase) {
+          base = prBase
+        } else if (d.prs?.getPrDiff) {
+          const ghDiff = await d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars).catch(() => null)
+          if (ghDiff) return ghDiff
+        }
+      }
+      let diff: string
+      if (t.worktree_path && existsSync(t.worktree_path)) {
+        diff = await d.git.diff(t.worktree_path, base, opts)
+      } else if (!t.branch) {
+        return '(no branch yet)'
+      } else {
+        // After a local merge base...branch is empty: diff from where the branch left base instead.
+        diff = t.merge_base
+          ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
+          : await d.git.diffBranch(board.repo_path, base, t.branch, opts)
+      }
+      if (t.pr_number != null && diff === '(no changes)' && d.prs?.getPrDiff) {
+        const ghDiff = await d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars).catch(() => null)
+        if (ghDiff) return ghDiff
+      }
+      return diff
     },
     openPr(id: number) {
       const url = d.db.getTask(id).pr_url
