@@ -9,8 +9,10 @@ import type { BoardData, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { call, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
+import { Modal } from './Modal'
 import { ReviewGuideViewer } from './ReviewGuideViewer'
-import { StatusBadge } from './StatusBadge'
+import { ATTENTION, TONE } from './status'
+import { Pill, StatusBadge } from './StatusBadge'
 import { TaskDialog } from './TaskDialog'
 
 // dnd ids: c<id> = column (sortable), b<id> = column body (drop target), t<id> = task
@@ -32,6 +34,16 @@ const tasksIn = (tasks: Task[], columnId: number) =>
   tasks.filter((t) => t.column_id === columnId && !t.archived_at).sort((a, b) => a.position - b.position)
 const archivedIn = (tasks: Task[], columnId: number) =>
   tasks.filter((t) => t.column_id === columnId && t.archived_at).sort((a, b) => b.archived_at!.localeCompare(a.archived_at!) || b.id - a.id)
+
+/** Columns the user folded into a narrow strip, remembered per column in this browser. */
+const COLLAPSED = 'collapsedColumns'
+export function loadCollapsed(): number[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLLAPSED) ?? '[]')
+    return Array.isArray(v) ? v.filter(Number.isInteger) : []
+  } catch { return [] }
+}
+const saveCollapsed = (ids: number[]) => { try { localStorage.setItem(COLLAPSED, JSON.stringify(ids)) } catch { /* ignore */ } }
 
 /** Same reordering the main process does, applied locally so the drop doesn't flicker. */
 export function moveLocal(tasks: Task[], id: number, columnId: number, index: number): Task[] {
@@ -78,6 +90,12 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const [dragging, setDragging] = useState<string | null>(null)
   const [editColumn, setEditColumn] = useState<Column | null>(null)
   const [openTask, setOpenTask] = useState<number | null>(null)
+  const [collapsed, setCollapsed] = useState<number[]>(loadCollapsed)
+  const toggleCollapsed = (id: number) => setCollapsed((c) => {
+    const next = c.includes(id) ? c.filter((x) => x !== id) : [...c, id]
+    saveCollapsed(next)
+    return next
+  })
   const [reviewGuide, setReviewGuide] = useState<{ taskId: number; artifactName?: string; fromTaskDialog: boolean } | null>(null)
 
   useEffect(() => {
@@ -132,6 +150,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           <SortableContext items={columns.map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
             {columns.map((c) => (
               <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter}
+                collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
                 onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
             ))}
           </SortableContext>
@@ -186,67 +205,113 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   )
 }
 
-export function BoardHeader({ data: { board }, act }: { data: BoardData; act: Act }) {
-  const [branches, setBranches] = useState<string[]>([])
-  const loadBranches = () => act(call('listBranches', board.id)).then((b) => b && setBranches(b))
-  useEffect(() => { loadBranches() }, [board.id])
+const FINISH_MODES: { value: FinishMode; label: string }[] = [
+  { value: 'pr', label: 'pull request (stacked for epics)' },
+  { value: 'merge', label: 'local merge' },
+  { value: 'publish', label: 'publish branch' },
+  { value: 'notify', label: 'notify only' }
+]
+
+/** Board name, repo, a one-line summary of its settings, and the button that opens them. */
+export function BoardHeader({ data, act }: { data: BoardData; act: Act }) {
+  const { board } = data
+  const [settings, setSettings] = useState(false)
+  const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
   return (
     <header className="flex items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
       <InlineEdit value={board.name} className="shrink-0 text-lg font-semibold" onSave={(v) => act(call('renameBoard', board.id, v))} />
       <span className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={board.repo_path}>{board.repo_path}</span>
-      <label className="flex shrink-0 items-center gap-1 text-xs text-neutral-500" title="Branch tasks start from (and merge or target PRs into)">
-        base:
-        <select className="max-w-48 rounded border border-neutral-300 bg-transparent px-1 py-0.5 font-mono dark:border-neutral-700"
-          value={board.base_branch} onFocus={loadBranches}
-          onChange={(e) => act(call('updateBaseBranch', board.id, e.target.value))}>
-          {!branches.includes(board.base_branch) && <option value={board.base_branch}>{board.base_branch}{branches.length ? ' (missing)' : ''}</option>}
-          {branches.map((b) => <option key={b} value={b}>{b}</option>)}
-        </select>
-      </label>
-      <label className="flex shrink-0 items-center gap-1 text-xs text-neutral-500" title="What happens when a task enters a finish column">
-        finish:
-        <select className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 dark:border-neutral-700" value={board.finish_mode}
-          onChange={(e) => act(call('setFinishMode', board.id, e.target.value as FinishMode))}>
-          <option value="pr">pull request (stacked for epics)</option>
-          <option value="merge">local merge</option>
-          <option value="publish">publish branch</option>
-          <option value="notify">notify only</option>
-        </select>
-      </label>
-      <button className="btn-danger shrink-0 whitespace-nowrap" onClick={() => {
-        if (confirm(`Delete board "${board.name}" and all its tasks? Their worktree folders are removed (leftover work is committed to each branch first; branches stay).`)) act(call('deleteBoard', board.id))
-      }}>Delete board</button>
+      <button className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
+        title="Board settings: base branch, finish mode, delete" onClick={() => setSettings(true)}>
+        <code>{board.base_branch}</code><span>·</span><span>{mode}</span><span className="text-sm">⚙</span>
+      </button>
+      {settings && <BoardSettings data={data} act={act} onClose={() => setSettings(false)} />}
     </header>
   )
 }
 
-function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, onEdit, onOpenTask }: {
-  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null; onEdit: () => void; onOpenTask: (id: number) => void
+/** Everything about the board itself in one place; deleting it lives here, out of the way. */
+export function BoardSettings({ data: { board }, act, onClose }: { data: BoardData; act: Act; onClose: () => void }) {
+  const [branches, setBranches] = useState<string[]>([])
+  const loadBranches = () => act(call('listBranches', board.id)).then((b) => b && setBranches(b))
+  useEffect(() => { loadBranches() }, [board.id])
+  return (
+    <Modal title={`Board settings: ${board.name}`} onClose={onClose}>
+      <div className="flex flex-col gap-4">
+        <label title="Branch tasks start from (and merge or target PRs into)">
+          <span className="label">Base branch</span>
+          <select className="input font-mono" value={board.base_branch} onFocus={loadBranches}
+            onChange={(e) => act(call('updateBaseBranch', board.id, e.target.value))}>
+            {!branches.includes(board.base_branch) && <option value={board.base_branch}>{board.base_branch}{branches.length ? ' (missing)' : ''}</option>}
+            {branches.map((b) => <option key={b} value={b}>{b}</option>)}
+          </select>
+          <span className="mt-1 block text-xs text-neutral-500">New tasks and epic planning start from the latest <code>origin/{board.base_branch}</code>.</span>
+        </label>
+        <label title="What happens when a task enters a finish column">
+          <span className="label">When a card is finished</span>
+          <select className="input" value={board.finish_mode}
+            onChange={(e) => act(call('setFinishMode', board.id, e.target.value as FinishMode))}>
+            {FINISH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+          </select>
+        </label>
+        <div className="flex items-center gap-3 rounded-md border border-red-200 p-3 dark:border-red-900/60">
+          <div className="flex-1 text-sm">
+            <div className="font-medium">Delete this board</div>
+            <div className="text-xs text-neutral-500">Removes its tasks and worktree folders. Leftover work is committed to each branch first; branches stay.</div>
+          </div>
+          <button className="btn-danger shrink-0" onClick={async () => {
+            if (!confirm(`Delete board "${board.name}" and all its tasks?`)) return
+            if (await act(call('deleteBoard', board.id).then(() => true))) onClose()
+          }}>Delete board</button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
+  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
+  collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
 }) {
   const sortable = useSortable({ id: `c${column.id}` })
   const [showArchived, setShowArchived] = useState(false)
   const body = useDroppable({ id: `b${column.id}` })
   const t = column.trigger
+  const style = { transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition, opacity: sortable.isDragging ? 0.4 : 1 }
+  const needsYou = tasks.filter((x) => x.attention === 'question').length
+
+  if (collapsed) { // a narrow strip: still a drop target, click to open it again
+    return (
+      <section ref={sortable.setNodeRef} style={style} className="flex w-10 shrink-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900">
+        <div ref={body.setNodeRef} {...sortable.attributes} {...sortable.listeners} onClick={onToggleCollapsed} title={`Expand ${column.name}`}
+          className={`flex flex-1 cursor-pointer flex-col items-center gap-2 rounded-lg py-3 hover:bg-neutral-200 dark:hover:bg-neutral-800 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
+          <span className="text-xs text-neutral-500">{tasks.length}</span>
+          {needsYou > 0 && <span className={`size-2 rounded-full ${TONE.attention.dot}`} title={`${needsYou} waiting for your answer`} />}
+          <span className="text-sm font-semibold [writing-mode:vertical-rl]">{t ? '⚡ ' : ''}{column.name}</span>
+        </div>
+      </section>
+    )
+  }
+
   return (
-    <section ref={sortable.setNodeRef}
-      style={{ transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition, opacity: sortable.isDragging ? 0.4 : 1 }}
-      className="flex w-72 shrink-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900">
-      <div {...sortable.attributes} {...sortable.listeners} className="cursor-grab px-3 pt-3 pb-2">
+    <section ref={sortable.setNodeRef} style={style} className="flex w-72 shrink-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900">
+      <div {...sortable.attributes} {...sortable.listeners} className="group cursor-grab px-3 pt-3 pb-2">
         <div className="flex items-center gap-2">
           <InlineEdit value={column.name} className="text-sm font-semibold" onSave={(v) => act(call('updateColumn', column.id, { name: v }))} />
           <span className="text-xs text-neutral-500">{tasks.length}</span>
-          {column.is_done ? <span className="text-xs text-green-600" title="Done column">✓</span> : null}
-          {column.finish_on_enter ? <span className="text-xs text-purple-600" title="Finishes cards that enter (per the board's finish mode)">⇡ finish</span> : null}
+          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done column: cards here count as finished">✓</span> : null}
+          {column.finish_on_enter ? <span className="text-xs text-neutral-500" title="Finishes cards that enter (per the board's finish mode)">⇡</span> : null}
           <div className="flex-1" />
           {column.is_done && tasks.length > 0 ? (
-            <button className="text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100"
+            <button className="text-xs text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
               title="Hide this column's cards. They keep their history and can be restored." onClick={() => act(call('archiveDone', column.id))}>Archive all</button>
           ) : null}
+          <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100" title="Collapse column" onClick={onToggleCollapsed}>‹</button>
           <button className="text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100" title="Configure column" onClick={onEdit}>⚙</button>
         </div>
         {t && (
-          <div className="mt-1 truncate text-xs text-indigo-600 dark:text-indigo-400" title={t.prompt}>
-            ⚡ {t.harness} · {t.model || 'default'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
+          <div className="mt-1 truncate text-xs text-neutral-500" title={t.prompt}>
+            <span className="text-amber-500">⚡</span> {t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
           </div>
         )}
       </div>
@@ -281,68 +346,40 @@ function SortableCard({ task, meta, onOpen }: { task: Task; meta: Meta; onOpen: 
   )
 }
 
-/** Ring and dot for a card with news the user hasn't opened yet. */
-const ATTENTION = {
-  question: { ring: 'ring-2 ring-amber-400', dot: 'bg-amber-500 animate-pulse', label: 'Waiting for your answer' },
-  failed: { ring: 'ring-2 ring-red-400', dot: 'bg-red-500', label: 'Failed: open it to see why' },
-  done: { ring: 'ring-2 ring-green-400', dot: 'bg-green-500', label: 'Finished: not opened yet' }
+/** Ring for a card with news the user hasn't opened yet, in the shared status colors. */
+const RING: Record<NonNullable<Task['attention']>, string> = {
+  question: 'ring-2 ring-amber-400',
+  failed: 'ring-2 ring-red-400',
+  done: 'ring-2 ring-green-400'
 }
 
+/** Where the card's work went, if it has been finished: one pill. */
+function finishState(task: Task): string | null {
+  if (task.merged_at) return 'Merged'
+  if (task.pr_number != null || task.pr_url) return task.pr_number != null ? `PR #${task.pr_number}` : 'PR'
+  if (task.published_at) return 'Published'
+  if (task.finished_at) return 'Finished'
+  return null
+}
+
+/** A card: its title and one status line. The epic is the colored left edge. */
 export function CardView({ task, meta }: { task: Task; meta: Meta }) {
-  const m = meta.get(task.id)
+  const epic = meta.get(task.id)?.epic
+  const finish = finishState(task)
   const a = task.attention ? ATTENTION[task.attention] : null
-  const badgeClass = "rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-medium text-purple-800 dark:bg-purple-950 dark:text-purple-300"
+  const pr = task.pr_url
   return (
-    <div className={`relative cursor-pointer rounded-md border border-neutral-200 bg-white p-2.5 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${a?.ring ?? ''}`}>
-      {a && <span title={a.label} className={`absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full ${a.dot}`} />}
-      <div className="flex items-start gap-2">
-        <div className="flex-1 text-sm">{task.title}</div>
-        <StatusBadge status={task.status} />
-        {task.merged_at && <span className={badgeClass}>merged</span>}
-        {task.pr_number != null ? (
-          task.pr_url ? (
-            <button
-              type="button"
-              className={`${badgeClass} hover:underline`}
-              title={task.pr_url}
-              onClick={(e) => {
-                e.stopPropagation()
-                void call('openPr', task.id)
-              }}
-            >
-              PR #{task.pr_number}
-            </button>
-          ) : (
-            <span className={badgeClass}>PR #{task.pr_number}</span>
-          )
-        ) : (
-          task.pr_url && (
-            <button
-              type="button"
-              className={`${badgeClass} hover:underline`}
-              title={task.pr_url}
-              onClick={(e) => {
-                e.stopPropagation()
-                void call('openPr', task.id)
-              }}
-            >
-              PR
-            </button>
-          )
-        )}
-        {task.published_at && <span className={badgeClass}>published</span>}
-        {task.finished_at && <span className={badgeClass}>finished</span>}
-        {task.finish_error && <span className="text-xs text-red-600" title={task.finish_error}>⚠ finish failed</span>}
-      </div>
-      {task.description && <div className="mt-1 truncate text-xs text-neutral-500">{task.description.split('\n')[0]}</div>}
-      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-neutral-500 empty:hidden">
-        {m?.epic && (
-          <span className="flex items-center gap-1 rounded-full px-1.5 py-0.5" style={{ background: m.epic.color + '22', color: m.epic.color }}>
-            <span className="h-1.5 w-1.5 rounded-full" style={{ background: m.epic.color }} />{m.epic.title}
-          </span>
-        )}
-        {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 blocked{task.auto_start ? ' · auto-start' : ''}</span>}
-        {task.artifacts > 0 && <span>📎 {task.artifacts}</span>}
+    <div title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
+      style={epic ? { borderLeftColor: epic.color } : undefined}
+      className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-2.5 py-2 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
+      <div className="text-sm leading-snug">{task.title}</div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500 empty:hidden">
+        {!(finish && task.status === 'succeeded') && <StatusBadge status={task.status} />}
+        {finish && (pr
+          ? <button type="button" className="hover:underline" title={pr} onClick={(e) => { e.stopPropagation(); void call('openPr', task.id) }}><Pill tone="neutral" label={finish} /></button>
+          : <Pill tone="neutral" label={finish} />)}
+        {task.finish_error && <span className={TONE.danger.text} title={task.finish_error}>⚠ finish failed</span>}
+        {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 {task.auto_start ? 'auto-start' : 'blocked'}</span>}
       </div>
     </div>
   )
