@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ArtifactView, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
+import { ArtifactView, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
 import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
@@ -295,11 +295,13 @@ describe('TaskDialog side panel', () => {
   }
   /** The header (title, status, primary action), before the tabs. */
   const header = (task: Partial<Task>, runs: Run[] = []) => render(task, runs).split('role="tablist"')[0]
+  /** The composer pinned under the conversation. */
+  const footer = (task: Partial<Task>, runs: Run[] = []) => render(task, runs).split('<footer')[1]
   const render = (task: Partial<Task>, runs: Run[] = []) => renderToStaticMarkup(
     <TaskDialog task={{ ...base, ...task }} tasks={[base]} columns={[build]} board={board} epics={[]} runs={runs} act={(p) => p} onClose={() => {}} />)
   const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, ...o } as Run)
 
-  it('shows the one action that matters: finish or run again when idle, stop when running, the answer box when asked', () => {
+  it('shows the buttons that matter: finish or run again when idle, stop when running', () => {
     const idle = header({})
     expect(idle).toContain('⇡ Open PR')
     expect(idle).toContain('↻ Run Build again')
@@ -308,8 +310,9 @@ describe('TaskDialog side panel', () => {
     expect(running).toContain('■ Stop')
     expect(running).toContain('Working in Build…')
     expect(running).not.toContain('⇡ Open PR')
-    expect(header({ status: 'waiting' }, [run({ question: 'Which color?' })])).toContain('Which color?')
-    expect(header({ pr_number: 7 } as Partial<Task>)).toContain('Follow-up message')
+    const waiting = [run({ question: 'Which color?' })]
+    expect(header({ status: 'waiting' }, waiting)).toContain('Waiting for your answer below')
+    expect(header({ status: 'waiting' }, waiting)).not.toContain('Which color?') // the question sits by the composer
     expect(header({ pr_url: 'https://x/pull/1', finished_at: 't' })).toContain('⇡ Update PR') // a PR can take new commits
   })
 
@@ -328,5 +331,28 @@ describe('TaskDialog side panel', () => {
     expect(idle).not.toContain('>Save<')
     expect(idle).toMatch(/aria-selected="true"[^>]*>Overview/)
     expect(render({ status: 'running' })).toMatch(/aria-selected="true"[^>]*>Activity/)
+  })
+
+  it('puts the question and every message in one composer under the conversation', () => {
+    const waiting = footer({ status: 'waiting' }, [run({ question: 'Which color?' })])
+    expect(waiting).toContain('The agent asks')
+    expect(waiting).toContain('Which color?')
+    expect(waiting).toContain('>Answer<')
+    const running = footer({ status: 'running' }, [run({})])
+    expect(running).toContain('Steer session')
+    expect(running).toContain('>Steer<')
+    expect(footer({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Ask a follow-up, request draft comments')
+    expect(header({ pr_number: 7, pr_url: 'https://x/pull/7' } as Partial<Task>)).not.toContain('⇡ Update PR') // a review card's headline isn't pushing
+    const never = footer({}) // no session yet: only a new one
+    expect(never).toContain('>Start session<')
+    expect(never).not.toContain('Continue session')
+  })
+})
+
+describe('composerModes', () => {
+  it('answers a question first, continues an existing session, and can always start a new one', () => {
+    expect(composerModes('Which?', true)).toEqual(['answer', 'new'])
+    expect(composerModes(null, true)).toEqual(['continue', 'new'])
+    expect(composerModes(null, false)).toEqual(['new'])
   })
 })

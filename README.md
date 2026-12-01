@@ -21,6 +21,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 - **Dependencies.** A blocked card waits, then moves to the next ⚡ column and starts once all its blockers have succeeded. Its worktree merges in the blockers' branches first.
 - **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies.
 - **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable).
+- **Talk to any card's agent.** A composer under each card's conversation answers the agent's question, steers a running session (the current turn stops and it continues with your message), follows up on a finished one, or starts a new session with your instruction, in any column.
 - **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
 
 ## Screenshots

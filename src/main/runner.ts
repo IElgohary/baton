@@ -123,27 +123,31 @@ export function createRunner(d: RunnerDeps) {
       const task = d.db.getTask(taskId)
       const col = d.db.getColumn(task.column_id)
       const isPrSession = task.pr_number != null
-      if (!col || (!col.trigger && !isPrSession)) { // trigger removed while queued
+      // The user's own message (an answer, a follow-up, or a new session's instruction) runs in any column.
+      const fromUser = message !== undefined
+      const fresh = fromUser && !resume // "New session": the message is the instruction, nothing is resumed
+      if (!col || (!col.trigger && !isPrSession && !fromUser)) { // trigger removed while queued
         d.db.setStatus(taskId, 'idle')
         return changed()
       }
       // A new column = a new session. Answers, "Run again", and PR follow-ups continue the last session.
-      const last = resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession ? d.db.listRuns(taskId)[0] : undefined)) : undefined
+      const last = resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession || fromUser ? d.db.listRuns(taskId)[0] : undefined)) : undefined
       // The card's own harness/model wins; a model only carries over from the column (or last run) if the harness does
       // too. `||`, not `??`: a run saved without a session (a PR review guide) has harness ''. Default: the first
       // installed harness, like the pickers in the UI.
       const harnessId = task.harness || col.trigger?.harness || last?.harness ||
         (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
-      const trigger = col.trigger
+      const trigger = col.trigger && !fresh
         ? { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
-        : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
+        : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : harnessId === col.trigger?.harness ? col.trigger.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
-      a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
+      // A new session the user started stays in its column; everything else routes like the column says.
+      a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
       // New work isn't merged yet; auto-start has done its job once a session runs.
@@ -185,11 +189,16 @@ export function createRunner(d: RunnerDeps) {
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
-      const firstTurn = message !== undefined
-        ? (isPrSession
-          ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
-          : (reuse ? message : `${prompt}\n\nYou asked the user: ${last?.question ?? ''}\nTheir answer: ${message}${rules}`))
-        : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
+      const context = `Task: ${task.title}\n\n${task.description}`
+      const firstTurn = fresh
+        ? `${context}\n\nInstruction from the user:\n${message}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
+        : message !== undefined
+          ? (isPrSession
+            ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
+            : reuse ? message
+              : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${message}${rules}`
+                : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
+          : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
 
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
@@ -372,7 +381,10 @@ export function createRunner(d: RunnerDeps) {
       changed()
       pump()
     },
-    /** Send a follow-up message to a PR session (running, finished, or after a guide), resuming the session. */
+    /**
+     * Send a message to a card's latest session, resuming it; a running session is interrupted first (steering).
+     * Works on any card that has had a session, in any column.
+     */
     followUp(taskId: number, text: string) {
       const task = d.db.getTask(taskId)
       if (task.pr_number == null && !task.worktree_path && d.db.listRuns(taskId).length === 0) {
@@ -380,6 +392,14 @@ export function createRunner(d: RunnerDeps) {
       }
       if (active.has(taskId)) kill(taskId, 'Interrupted by follow-up', false)
       d.db.enqueue(taskId, true, text)
+      changed()
+      pump()
+    },
+    /** Start a fresh session on any card with the user's instruction; one still running is stopped first. */
+    newSession(taskId: number, text: string) {
+      if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
+      d.db.closeOpenRuns(taskId, 'Replaced by a new session')
+      d.db.enqueue(taskId, false, text)
       changed()
       pump()
     },
