@@ -343,6 +343,9 @@ describe('TaskDialog side panel', () => {
     expect(running).toContain('>Steer<')
     expect(footer({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Ask a follow-up, request draft comments')
     expect(header({ pr_number: 7, pr_url: 'https://x/pull/7' } as Partial<Task>)).not.toContain('⇡ Update PR') // a review card's headline isn't pushing
+    expect(header({ pr_number: 7 } as Partial<Task>)).toContain('Generate review guide') // also after "Start session"
+    expect(header({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Generate review guide')
+    expect(header({})).not.toContain('review guide') // only PR cards
     const never = footer({}) // no session yet: only a new one
     expect(never).toContain('>Start session<')
     expect(never).not.toContain('Continue session')

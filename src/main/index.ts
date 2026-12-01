@@ -89,7 +89,7 @@ app.whenReady().then(async () => {
     return exec(bin, args, { cwd, timeoutMs: 120_000 })
   }
   const prs = createPrs({ gh, db, git })
-  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn })
+  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot: join(app.getPath('userData'), 'worktrees') })
   const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh })
   const api = createApi({
     db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
@@ -121,12 +121,13 @@ app.whenReady().then(async () => {
   // process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
-    if (quitting || (!runner.activeCount() && !breakdowns.runningCount())) return
+    if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount())) return
     quitting = true
     e.preventDefault()
     runner.killAll()
     breakdowns.killAll()
-    setTimeout(() => { runner.killAll({ force: true }); breakdowns.killAll({ force: true }); app.quit() }, 1500)
+    reviewGuides.killAll()
+    setTimeout(() => { runner.killAll({ force: true }); breakdowns.killAll({ force: true }); reviewGuides.killAll({ force: true }); app.quit() }, 1500)
   })
 
   // Packaged builds get build/icon.icns from the bundle; in dev, show it in the Dock/window too.
