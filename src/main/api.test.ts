@@ -60,7 +60,7 @@ test('deleteBoard stops the breakdown sessions of its epics', async () => {
   const stopped: number[] = []
   const api = createApi({
     db, harnesses: [fake],
-    runner: { forget: () => {} } as never,
+    runner: { forget: () => {}, pause: () => {}, resume: () => {}, waitForIdle: async () => true, pump: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
     finisher: { cleanup: async () => {} } as never, prs: {} as never,
     git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,

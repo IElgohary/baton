@@ -183,13 +183,59 @@ test('events emitted after the run is deleted are dropped; no throw, no partial 
   expect(before.some((e) => e.kind === 'user')).toBe(true)
   expect(before.length).toBeGreaterThan(0)
 
-  // Remove the run while the session is still streaming (deleteTask cascades runs + run_events).
+  // Detach the session (as deleteTask does) before removing the run while it is still streaming.
+  runner.forget(id)
   db.deleteTask(id)
   expect(db.listRuns(id)).toHaveLength(0)
 
   const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
   expect(() => child.stdout.emit('data', line)).not.toThrow()
   expect(db.runEvents(run!.id)).toEqual([]) // no partial transcript left behind
+})
+
+test('forget detaches recording before the cascade: late events are dropped before and after delete', () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #8: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 8, pr_url: 'https://example.test/o/r/pull/8', branch: 'feat/pr-8', worktree_path: worktree })
+
+  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  const [run] = db.listRuns(id)
+  const before = db.runEvents(run!.id).length
+  expect(before).toBeGreaterThan(0)
+
+  // Detach: the run still exists, so only the detached flag can explain the dropped event.
+  runner.forget(id)
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toHaveLength(before)
+
+  // Delete the task and stream again: record() must be a no-op, not an FK error.
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([])
+})
+
+test('waitForIdle is bounded while running and released when the session finishes', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-idle-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #9: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 9, pr_url: 'https://example.test/o/r/pull/9', branch: 'feat/pr-9', worktree_path: worktree })
+
+  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  const t0 = Date.now()
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(false) // never exits: bounded, doesn't hang
+  expect(Date.now() - t0).toBeLessThan(2000)
+  expect(runner.isActive(id)).toBe(true)
+
+  // Finishing the session releases the waiter immediately.
+  child.stdout.emit('data', JSON.stringify({ t: 'end', v: 'ok\n[DONE]' }) + '\n')
+  child.emit('close', 0)
+  await until(() => !runner.isActive(id))
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(true)
 })
 
 test('concurrency limit queues extra tasks', async () => {
