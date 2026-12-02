@@ -106,8 +106,7 @@ export function createReviewGuides(d: ReviewGuideDeps) {
         await d.git.checkoutRef(board.repo_path, await d.git.fetchPrRef(board.repo_path, prNumber), dir)
         runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model })
         const record = (event: SessionEvent) => {
-          d.db.appendEvent(runId, event)
-          d.push({ type: 'session', runId, taskId: task.id, event })
+          if (d.db.appendEvent(runId, event)) d.push({ type: 'session', runId, taskId: task.id, event })
         }
         record({ kind: 'info', text: `Started ${harness.name} review guide · ${opts.model || 'default model'} · read-only · PR #${prNumber} head` })
 
@@ -154,6 +153,9 @@ export function createReviewGuides(d: ReviewGuideDeps) {
       }
       return { taskId: task.id, artifact: REVIEW_ARTIFACT }
     },
+
+    /** Before deleting the card: stop its guide (its late writes to the gone rows are no-ops or caught). */
+    forget: (taskId: number) => running.get(taskId)?.kill('Card deleted'),
 
     /** App quitting: stop every guide session (`force` = SIGKILL). */
     killAll({ force = false } = {}) {

@@ -106,6 +106,15 @@ describe('createReviewGuides', () => {
     expect(db.listArtifacts(id)).toHaveLength(0)
   })
 
+  test('deleting the card stops its guide', async () => {
+    const { db, id, root, calls, guides } = setup()
+    await guides.start(1, 42, { harness: 'fake', model: 'hang' }) // never answers on its own
+    guides.forget(id) // as api.deleteTask does, before the row goes
+    db.deleteTask(id)
+    await until(() => guides.runningCount() === 0)
+    expect(calls).toContain(`remove ${join(root, '1', `guide-${id}`)}`) // its checkout is cleaned up
+  })
+
   test('a new card uses the context it was created with; one guide per card at a time', async () => {
     const { db, id, calls, guides } = setup(false)
     await guides.start(1, 42, { harness: 'fake', model: 'slow' })

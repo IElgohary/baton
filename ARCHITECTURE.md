@@ -74,13 +74,17 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 5. **Messages from the user.** The queue entry's message says what to send: an answer (resume, after a question), a follow-up (resume the card's latest session; a running one is interrupted first, which is how steering works), or a new session (`runner.newSession`: no resume, the message is the instruction, full-auto, and the card stays in its column). These run in any column, ⚡ or not.
 6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
 
+**Deleting a card or a board.** `api.deleteTask` / `api.deleteBoard` tear a session down before any row disappears: `runner.forget` **detaches** it (late `record` / `onSessionId` / `onArtifact` calls become no-ops), drops a follow-up queued behind it (so the exit doesn't start a fresh session), the process is killed, and the caller waits (bounded by `stopWaitMs`) for it to actually exit. Only then is the worktree removed and the task (or board) row deleted, cascading to `runs` and `run_events`. A running review guide on the card is killed too (`reviewGuides.forget`). `deleteBoard` also pauses the queue first, so a queued task on the board cannot start mid-teardown. `db.appendEvent` is the last line of defence: it drops an event whose run is already gone (returns `false` and warns) instead of letting a racing stdout line trip the `run_events → runs` foreign key.
+
 ## Verify cards
 
 Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
 
 ## Review guides
 
-`reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time.
+`reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time; deleting the card kills its guide.
+
+The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
 
 ## Finishing
 

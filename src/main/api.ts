@@ -100,12 +100,7 @@ export function createApi(d: ApiDeps) {
       const res = await d.prs.getPrContext(boardId, number)
       if (!res.reused) {
         d.db.updateTask(res.task.id, { harness, model: model || null })
-        d.runner.startAdhoc(res.task.id, {
-          harness,
-          model,
-          permission: 'full',
-          prompt: res.seedPrompt ?? res.task.description
-        })
+        d.runner.startAdhoc(res.task.id)
       }
       return { task: d.db.getTask(res.task.id), reused: res.reused }
     },
@@ -192,12 +187,19 @@ export function createApi(d: ApiDeps) {
     /** Removes the board's worktree folders too (leftover work is committed; branches stay in the repo). */
     async deleteBoard(id: number) {
       const { tasks, epics } = d.db.getBoard(id)
-      epics.forEach((e) => d.breakdowns.stop(e.id))
-      tasks.forEach((t) => d.runner.forget(t.id))
-      await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id, { waitForStop: true }).catch(() => {})))
-      tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
-      epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
-      d.db.deleteBoard(id)
+      d.runner.pause() // don't start a queued task on the board that is being torn down
+      try {
+        epics.forEach((e) => d.breakdowns.stop(e.id))
+        tasks.forEach((t) => { d.runner.forget(t.id); d.reviewGuides?.forget(t.id) }) // detach + kill every session before any row is deleted
+        await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id))) // bounded: a stuck harness can't hang the delete
+        await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id).catch(() => {}))) // best-effort; refuses fast if still active
+        tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
+        epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
+        d.db.deleteBoard(id)
+      } finally {
+        d.runner.resume()
+      }
+      d.runner.pump()
     },
 
     // columns
@@ -228,8 +230,10 @@ export function createApi(d: ApiDeps) {
     },
     /** Removes the task's worktree too (leftover work is committed; the branch stays in the repo). */
     async deleteTask(id: number) {
-      d.runner.forget(id)
-      await d.finisher.cleanup(id, { waitForStop: true }).catch(() => {}) // a missing/broken worktree mustn't block deleting
+      d.runner.forget(id) // detach + kill before anything is cascade-deleted
+      d.reviewGuides?.forget(id)
+      await d.runner.waitForIdle(id) // wait for the process to actually exit (bounded), not just activeWaitMs
+      await d.finisher.cleanup(id).catch(() => {}) // best-effort; a missing/broken worktree mustn't block deleting
       d.attachments?.removeTaskFiles(id)
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now

@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { PassThrough } from 'node:stream'
+import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger } from '../shared/types'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
@@ -39,7 +41,24 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number } = {}) {
+/** A ChildProcess the test drives by hand: emit fake-harness JSON lines on `stdout`. */
+function manualChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: PassThrough
+    stderr: PassThrough
+    stdin: PassThrough
+    pid: number
+    kill: (signal?: NodeJS.Signals) => boolean
+  }
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.stdin = new PassThrough()
+  child.pid = 4242
+  child.kill = () => true
+  return child
+}
+
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; spawn?: RunnerDeps['spawn'] } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -56,7 +75,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
   const deps: RunnerDeps = {
-    db, harnesses: [fake], spawn,
+    db, harnesses: [fake], spawn: o.spawn ?? spawn,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name,
@@ -147,6 +166,83 @@ test('"Run again" continues the same session', async () => {
   expect(runs).toHaveLength(1)
   expect(runs[0].id).toBe(run.id)
   expect(db.runEvents(runs[0].id)).toContainEqual({ kind: 'text', text: `resumed:${run.session_id}` })
+})
+
+test('events emitted after the run is deleted are dropped; no throw, no partial transcript', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #7: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://example.test/o/r/pull/7', branch: 'feat/pr-7', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
+  const [run] = db.listRuns(id)
+  expect(run).toBeDefined()
+
+  // Normal recording is persisted in order: the info "Started …" line, then the user turn.
+  const before = db.runEvents(run!.id)
+  expect(before[0]).toMatchObject({ kind: 'info' })
+  expect(before.some((e) => e.kind === 'user')).toBe(true)
+  expect(before.length).toBeGreaterThan(0)
+
+  // Detach the session (as deleteTask does) before removing the run while it is still streaming.
+  runner.forget(id)
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([]) // no partial transcript left behind
+})
+
+test('forget detaches recording before the cascade: late events are dropped before and after delete', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #8: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 8, pr_url: 'https://example.test/o/r/pull/8', branch: 'feat/pr-8', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
+  const [run] = db.listRuns(id)
+  const before = db.runEvents(run!.id).length
+  expect(before).toBeGreaterThan(0)
+
+  // Detach: the run still exists, so only the detached flag can explain the dropped event.
+  runner.forget(id)
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toHaveLength(before)
+
+  // Delete the task and stream again: record() must be a no-op, not an FK error.
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([])
+})
+
+test('waitForIdle is bounded while running and released when the session finishes', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-idle-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #9: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 9, pr_url: 'https://example.test/o/r/pull/9', branch: 'feat/pr-9', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  const t0 = Date.now()
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(false) // never exits: bounded, doesn't hang
+  expect(Date.now() - t0).toBeLessThan(2000)
+  expect(runner.isActive(id)).toBe(true)
+
+  // Finishing the session releases the waiter immediately.
+  child.stdout.emit('data', JSON.stringify({ t: 'end', v: 'ok\n[DONE]' }) + '\n')
+  child.emit('close', 0)
+  await until(() => !runner.isActive(id))
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(true)
 })
 
 test('concurrency limit queues extra tasks', async () => {
@@ -550,7 +646,8 @@ test('followUp on a PR card resumes the same session and retains PR draft/approv
   const id = db.createTask(boardId, backlog.id, 'PR #42: Fix bug', 'PR context for #42')
   db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', branch: 'feat/pr-42', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'PR context for #42' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -575,12 +672,8 @@ test('PR session output with gh/post attempt and pre-approved pr-comments.json c
 
   // Model 'echo' echoes the prompt; we also verify parsePrCommentDrafts with forceDraftStatus
   // via an artifact event or direct runner behavior:
-  runner.startAdhoc(id, {
-    harness: 'fake',
-    model: 'ok',
-    permission: 'full',
-    prompt: 'Attempted gh pr comment 43 --body "bypass"'
-  })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -739,4 +832,21 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
   expect(encoded[5].attachments).toEqual([])
   expect(encoded[5].text).not.toContain('late-spec.md')
+})
+
+test('a PR session (startAdhoc) waits for a free slot instead of exceeding maxConcurrency', async () => {
+  const { db, boardId, backlog, runner } = setup({ maxConcurrency: 1 })
+  const busy = db.createTask(boardId, backlog.id, 'busy', 'x')
+  db.setTaskState(busy, { pr_number: 1, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-busy-')) })
+  db.updateTask(busy, { harness: 'fake', model: 'slow' })
+  runner.startAdhoc(busy)
+  const id = db.createTask(boardId, backlog.id, 'PR #2', 'seed')
+  db.setTaskState(id, { pr_number: 2, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-wait-')) })
+  db.updateTask(id, { harness: 'fake', model: 'ok' })
+  runner.startAdhoc(id)
+
+  expect(runner.activeCount()).toBe(1)
+  expect(db.getTask(id).status).toBe('queued')
+  await until(() => db.getTask(id).status === 'succeeded') // starts once the slot frees up
+  expect(db.getTask(busy).status).toBe('succeeded')
 })

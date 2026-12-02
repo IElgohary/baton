@@ -542,7 +542,17 @@ export function createDb(file: string) {
     /** Reopen a finished session so "Run again" continues it. */
     reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
-    appendEvent: (id: number, e: SessionEvent) => void run('INSERT INTO run_events (run_id, event) VALUES (?, ?)', id, JSON.stringify(e)),
+    /** Append one session event; drops it (and warns) if the run no longer exists. Returns whether it was persisted. */
+    appendEvent: (id: number, e: SessionEvent): boolean => {
+      // `INSERT ... SELECT ... WHERE EXISTS` is atomic and never trips the FK when the run is gone.
+      const info = run('INSERT INTO run_events (run_id, event) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM runs WHERE id = ?)',
+        id, JSON.stringify(e), id)
+      if (Number(info.changes) === 0) {
+        console.warn(`appendEvent: dropped session event for missing run ${id}`)
+        return false
+      }
+      return true
+    },
     /** Ids of the attachments already sent in a run's user turns. */
     sentAttachmentIds: (runId: number): number[] => all<{ id: number }>(
       `SELECT DISTINCT json_extract(j.value, '$.id') AS id FROM run_events e, json_each(e.event, '$.attachments') j

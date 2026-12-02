@@ -12,6 +12,7 @@ import { createFinisher } from './finish'
 import { createPrs } from './prs'
 import { createReviewGuides } from './reviewGuide'
 import { createDb } from './db'
+import { onProcessError } from './crash'
 import { createGit } from './git'
 import { harnesses } from './harnesses'
 import { adoptLoginShellPath, exec, which } from './proc'
@@ -34,6 +35,21 @@ const appUrl = process.env.ELECTRON_RENDERER_URL ?? pathToFileURL(rendererFile).
 
 let win: BrowserWindow | null = null
 const rawPush = (e: PushEvent) => win?.webContents.send('push', e)
+
+// Top-level guard: after startup, an uncaught throw from a callback (e.g. a session's onEvent) is logged
+// and the app keeps running. Before startup finishes, the error is fatal so a broken init is visible.
+let started = false
+const guard = (kind: 'uncaughtException' | 'unhandledRejection') => (err: unknown) => {
+  onProcessError(kind, err, {
+    started,
+    exit: (code) => {
+      dialog.showErrorBox('Baton failed to start', err instanceof Error ? (err.stack ?? err.message) : String(err))
+      app.exit(code)
+    }
+  })
+}
+process.on('uncaughtException', guard('uncaughtException'))
+process.on('unhandledRejection', guard('unhandledRejection'))
 
 /** Run a command (a harness's interactive sign-in) in a new terminal window. */
 async function openTerminal(argv: string[]) {
@@ -163,6 +179,7 @@ app.whenReady().then(async () => {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else win.loadFile(rendererFile)
+  started = true // startup is done; later uncaught errors are contained by the guard above
 })
 
 app.on('window-all-closed', () => app.quit())

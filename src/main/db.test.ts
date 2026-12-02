@@ -113,6 +113,20 @@ test('session events round-trip; reopen clears the result', () => {
   expect(db.listRuns(t)[0]).toMatchObject({ ended_at: null, ok: null, summary: null })
 })
 
+test('appendEvent on a deleted run is dropped, not thrown', () => {
+  const { db, id, cols } = setup()
+  const t = db.createTask(id, cols[1].id, 't')
+  const r = db.createRun({ task_id: t, column_id: cols[1].id, harness: 'h', model: 'm' })
+  expect(db.appendEvent(r, { kind: 'info', text: 'kept' })).toBe(true)
+  expect(db.runEvents(r)).toEqual([{ kind: 'info', text: 'kept' }])
+  db.deleteTask(t) // cascades runs + run_events
+  expect(db.listRuns(t)).toHaveLength(0)
+
+  expect(() => db.appendEvent(r, { kind: 'info', text: 'after delete' })).not.toThrow()
+  expect(db.appendEvent(r, { kind: 'info', text: 'again' })).toBe(false)
+  expect(db.runEvents(r)).toEqual([]) // nothing persisted for the missing run
+})
+
 test('epics: tasks join an epic; deleting the epic keeps its tasks', () => {
   const { db, id, cols } = setup()
   const e = db.createEpic(id, 'Auth', 'Login & signup', '#ff0000')
