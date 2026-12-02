@@ -29,6 +29,21 @@ test('valid calls pass', () => {
   expect(() => checkArgs('addPrCommentDraft', [1, { kind: 'inline', path: 'src/a.ts', line: 10, side: 'RIGHT', body: 'Fix', status: 'approved' }])).not.toThrow()
   expect(() => checkArgs('submitPrReview', [1, { event: 'APPROVE' }])).not.toThrow()
   expect(() => checkArgs('submitPrReview', [1, { event: 'REQUEST_CHANGES', body: 'Needs tests' }])).not.toThrow()
+  expect(() => checkArgs('listTaskAttachments', [1])).not.toThrow()
+  expect(() => checkArgs('listEpicAttachments', [1])).not.toThrow()
+  expect(() => checkArgs('pickTaskAttachments', [1])).not.toThrow()
+  expect(() => checkArgs('pickEpicAttachments', [1])).not.toThrow()
+  expect(() => checkArgs('addTaskAttachment', [1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }])).not.toThrow()
+  expect(() => checkArgs('addEpicAttachment', [1, { name: 'a.pdf', mimeType: 'application/pdf', dataBase64: 'JVBERg==' }])).not.toThrow()
+  expect(() => checkArgs('pickStagedAttachments', ['task', 1])).not.toThrow()
+  expect(() => checkArgs('stageAttachment', ['epic', 1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }])).not.toThrow()
+  expect(() => checkArgs('deleteAttachment', [1])).not.toThrow()
+  expect(() => checkArgs('getAttachmentPreview', [1])).not.toThrow()
+  expect(() => checkArgs('openAttachment', [1])).not.toThrow()
+  expect(() => checkArgs('answerQuestion', [1, '', [1, 2]])).not.toThrow()
+  expect(() => checkArgs('followUpTask', [1, 'steer', [3]])).not.toThrow()
+  expect(() => checkArgs('newTaskSession', [1, 'go', [4]])).not.toThrow()
+  expect(() => checkArgs('answerBreakdown', [1, 'yes', [5]])).not.toThrow()
 })
 
 test('malformed calls are rejected before reaching the method', () => {
@@ -67,7 +82,13 @@ test('malformed calls are rejected before reaching the method', () => {
     ['addPrCommentDraft', [1, { kind: 'inline', path: 'a.ts', line: 0, body: 'x' }]],
     ['submitPrReview', [0, { event: 'APPROVE' }]],
     ['submitPrReview', [1, { event: 'MERGE' }]],
-    ['submitPrReview', [1, {}]]
+    ['submitPrReview', [1, {}]],
+    ['addTaskAttachment', [1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==', extra: 1 }]],
+    ['addTaskAttachment', [0, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }]],
+    ['stageAttachment', ['board', 1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }]],
+    ['pickStagedAttachments', ['other', 1]],
+    ['answerQuestion', [1, 'hi', ['bad']]],
+    ['followUpTask', [1, 'hi', [0]]]
   ]
   for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 60)}`).toThrow(/Invalid arguments/)
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)

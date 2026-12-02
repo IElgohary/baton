@@ -379,6 +379,7 @@ export function CardView({ task, meta }: { task: Task; meta: Meta }) {
           ? <button type="button" className="hover:underline" title={pr} onClick={(e) => { e.stopPropagation(); void call('openPr', task.id) }}><Pill tone="neutral" label={finish} /></button>
           : <Pill tone="neutral" label={finish} />)}
         {task.finish_error && <span className={TONE.danger.text} title={task.finish_error}>⚠ finish failed</span>}
+        {(task.attachment_count ?? 0) > 0 && <span title={`${task.attachment_count} attached file${task.attachment_count === 1 ? '' : 's'}`}>📎 {task.attachment_count}</span>}
         {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 {task.auto_start ? 'auto-start' : 'blocked'}</span>}
       </div>
     </div>

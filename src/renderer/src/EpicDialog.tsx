@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -22,6 +23,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
+  const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
@@ -45,13 +47,30 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }, [epic.description])
 
   useEffect(() => {
-    const load = () => act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
+    const load = () => {
+      act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
+      act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+    }
     load()
     return onPush((e) => {
       if (e.type === 'changed') load()
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
+
+  const uploadEpicFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addEpicAttachment', epic.id, f))
+    if (added.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const pickEpicFiles = async () => {
+    const added = await act(call('pickEpicAttachments', epic.id))
+    if (added?.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const removeEpicAttachment = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setAttachments((cur) => cur.filter((x) => x.id !== id))
+  }
+  const epicDrop = useFileDrop(uploadEpicFiles)
   const savedDraft = JSON.stringify(epic.draft)
   useEffect(() => setDraft(JSON.parse(savedDraft)), [savedDraft]) // a finished breakdown delivers a new draft; refetches don't reset edits
 
@@ -112,11 +131,24 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
             <input type="color" className="h-8 w-12 cursor-pointer rounded" value={color} onChange={(e) => setColor(e.target.value)} />
           </label>
         </div>
-        <label>
-          <span className="label">Description</span>
-          <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
-            value={description} onChange={(e) => setDescription(e.target.value)} />
-        </label>
+        <div {...epicDrop.dropProps}
+          className={`flex flex-col gap-2 rounded-md transition-colors ${epicDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
+          <label>
+            <span className="label">Description</span>
+            <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
+              value={description} onChange={(e) => setDescription(e.target.value)}
+              onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadEpicFiles(files) }} />
+          </label>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
+              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => void pickEpicFiles()}>📎 Attach photo or doc</button>
+            </div>
+            {attachments.length > 0
+              ? <AttachmentList attachments={attachments} onRemove={(id) => void removeEpicAttachment(id)} act={act} />
+              : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
+          </div>
+        </div>
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
@@ -143,7 +175,8 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
           {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
           {bd.question && (
             <div className="mt-2">
-              <AnswerBox question={bd.question} onSend={(text) => act(call('answerBreakdown', epic.id, text).then(() => true))}
+              <AnswerBox question={bd.question} target={{ kind: 'epic', id: epic.id }} act={act}
+                onSend={(text, attachmentIds) => act(call('answerBreakdown', epic.id, text, attachmentIds).then(() => true))}
                 onDiscard={() => act(call('stopBreakdown', epic.id))} />
             </div>
           )}

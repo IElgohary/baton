@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
+import { createAttachments } from './attachments'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import type { HarnessAttachment } from './harnesses/types'
 
 /** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
 function checkouts(opts: { fail?: string } = {}) {
@@ -245,4 +247,43 @@ test('a failed checkout (e.g. fetch) is the epic error, and starting again retri
   bd.start(epic, 'fake', 'draft') // retry is allowed
   await waitFor(() => !bd.get(epic).running)
   expect(c.calls.filter((x) => x.startsWith('checkout'))).toHaveLength(2)
+})
+
+test('brainstorm & answer pass epic and message attachments to the harness', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'spy')
+  const epicId = db.createEpic(boardId, 'Auth', 'Spec', '#000')
+  const c = checkouts()
+  const attachments = createAttachments({ db, rootDir: join(c.worktreeRoot, 'att') })
+  const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
+  const spy = {
+    ...fake,
+    id: 'spy',
+    encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
+      encoded.push({ text, attachments: atts })
+      return fake.encodeTurn(text, atts)
+    }
+  }
+  const bd = createBreakdowns({ ...c, db, harnesses: [spy], attachments, resolveBin: () => process.execPath, spawn, push: () => {} })
+
+  const epicDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'epic', {
+    name: 'flow.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  bd.startBrainstorm(epicId, 'spy', 'brainstorm')
+  await waitFor(() => bd.get(epicId).question !== null)
+  expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id])
+  expect(encoded[0].text).toContain('flow.png')
+
+  const ansDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'staged', {
+    name: 'providers.txt', mimeType: 'text/plain', dataBase64: Buffer.from('GitHub').toString('base64')
+  })
+  bd.answer(epicId, '', [ansDoc.id])
+  await waitFor(() => !bd.get(epicId).running)
+  expect(encoded[1].attachments?.map((a) => a.id)).toEqual([ansDoc.id])
+  expect(encoded[1].text).toContain('providers.txt')
+  const userEvents = bd.get(epicId).events.filter((e) => e.kind === 'user')
+  expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['flow.png'])
+  expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['providers.txt'])
 })
