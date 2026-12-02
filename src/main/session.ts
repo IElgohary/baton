@@ -63,6 +63,16 @@ const killGroup = (pid: number | undefined, signal: NodeJS.Signals) => {
   if (pid) try { process.kill(-pid, signal) } catch { /* already gone */ }
 }
 
+/** A caller callback (onEvent/onArtifact/onSessionId/onDone) must never take the process down. */
+const safe = <T>(what: string, fn: () => T, fallback: T): T => {
+  try {
+    return fn()
+  } catch (e) {
+    console.error(`session ${what} callback failed:`, e)
+    return fallback
+  }
+}
+
 export interface SessionSpec {
   harness: Harness
   bin: string
@@ -121,14 +131,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   const send = (text: string) => {
     turns++
     turnText = ''
-    s.onEvent({ kind: 'user', text })
+    safe('onEvent', () => s.onEvent({ kind: 'user', text }), undefined)
     child.stdin!.write(s.harness.encodeTurn(text) + '\n')
     touch()
   }
   const end = (o: Marker) => {
     if (outcome) return
     outcome = o
-    if (o.type === 'question') s.onEvent({ kind: 'question', text: o.text })
+    if (o.type === 'question') safe('onEvent', () => s.onEvent({ kind: 'question', text: o.text }), undefined)
     child.stdin!.end()
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
@@ -137,12 +147,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     // Artifacts may be in streamed messages or only in the final reply: take both, last version per name.
     const saved = new Map(extractArtifacts(turnText + '\n' + e.response).artifacts.map((x) => [x.name, x]))
     for (const x of saved.values()) {
-      s.onArtifact(x)
-      s.onEvent({ kind: 'artifact', name: x.name })
+      safe('onArtifact', () => s.onArtifact(x), undefined)
+      safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
     }
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
-    const fix = m?.type === 'done' && turns < s.maxTurns ? s.onDone?.(m.text) : null
+    const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
+      ? safe('onDone', () => s.onDone!(m.text), null)
+      : null
     if (fix) return send(fix)
     if (m) return end(m)
     if (turns >= s.maxTurns) {
@@ -156,10 +168,11 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   const onLine = (l: string) => {
     if (!l.trim()) return
     for (const e of parser.line(l)) {
-      if (e.kind === 'session') { s.onSessionId(e.id); continue }
+      if (e.kind === 'session') { safe('onSessionId', () => s.onSessionId(e.id), undefined); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
       if (e.kind === 'text') turnText += e.text
-      s.onEvent(e)
+      // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
+      safe('onEvent', () => s.onEvent(e), undefined)
       if (e.kind === 'turn_end') onTurnEnd(e)
     }
   }
@@ -174,7 +187,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
     touch()
     if (stderr.length < 64_000) stderr += chunk
-    s.onEvent({ kind: 'info', text: chunk.trimEnd() })
+    safe('onEvent', () => s.onEvent({ kind: 'info', text: chunk.trimEnd() }), undefined)
   })
 
   for (const line of s.harness.startup ?? []) child.stdin!.write(line + '\n')
