@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ArtifactView, closesPanel, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
-import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
+import type { Artifact, Attachment, Board, Column, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -349,6 +349,21 @@ describe('TaskDialog side panel', () => {
     const never = footer({}) // no session yet: only a new one
     expect(never).toContain('>Start session<')
     expect(never).not.toContain('Continue session')
+    expect(never).toContain('Attach file')
+  })
+
+  it('renders task attachments in Overview', () => {
+    const atts: Attachment[] = [
+      { id: 1, task_id: 1, epic_id: null, scope: 'task', name: 'mockup.png', mime_type: 'image/png', size: 2048, created_at: '2026-01-01' },
+      { id: 2, task_id: 1, epic_id: null, scope: 'task', name: 'spec.pdf', mime_type: 'application/pdf', size: 4096, created_at: '2026-01-01' }
+    ]
+    const html = renderToStaticMarkup(
+      <TaskDialog task={base} tasks={[base]} columns={[build]} board={board} epics={[]} attachments={atts} act={(p) => p} onClose={() => {}} />
+    )
+    expect(html).toContain('Attachments (2)')
+    expect(html).toContain('mockup.png')
+    expect(html).toContain('spec.pdf')
+    expect(html).toContain('Attach photo or doc')
   })
 })
 

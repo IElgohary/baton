@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { claude } from './claude'
@@ -73,4 +74,35 @@ test('probe reads `claude auth status`', async () => {
     .toMatchObject({ version: '2.1.325 (Claude Code)', loggedIn: true, detail: 'Signed in (claude.ai)', models: expect.arrayContaining(['opus', 'sonnet']) })
   expect(await run(JSON.stringify({ loggedIn: false }), 1)).toMatchObject({ loggedIn: false, detail: expect.stringContaining('claude auth login') })
   expect(await run('not json', 1)).toMatchObject({ loggedIn: false })
+})
+
+test('sessionArgs passes --add-dir and encodeTurn embeds base64 images and PDFs before text', () => {
+  const args = claude.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1'] })
+  expect(args.slice(-2)).toEqual(['--add-dir', '/tmp/att-1'].length ? expect.any(Array) : [])
+  const idx = args.indexOf('--add-dir')
+  expect(idx).toBeGreaterThan(-1)
+  expect(args[idx + 1]).toBe('/tmp/att-1')
+
+  const dir = mkdtempSync(join(tmpdir(), 'baton-claude-att-'))
+  const imgPath = join(dir, 'shot.png')
+  const pdfPath = join(dir, 'spec.pdf')
+  const txtPath = join(dir, 'notes.txt')
+  writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4'))
+  writeFileSync(txtPath, 'hello')
+
+  const payload = JSON.parse(claude.encodeTurn('Look at these', [
+    { id: 1, name: 'shot.png', mimeType: 'image/png', size: 4, path: imgPath },
+    { id: 2, name: 'spec.pdf', mimeType: 'application/pdf', size: 8, path: pdfPath },
+    { id: 3, name: 'notes.txt', mimeType: 'text/plain', size: 5, path: txtPath }
+  ]))
+  expect(payload.message.content).toEqual([
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64') } },
+    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: Buffer.from('%PDF-1.4').toString('base64') } },
+    { type: 'text', text: 'Look at these' }
+  ])
+
+  // Text-only attachments keep plain string content
+  const plain = JSON.parse(claude.encodeTurn('Read notes', [{ id: 3, name: 'notes.txt', mimeType: 'text/plain', size: 5, path: txtPath }]))
+  expect(plain.message.content).toBe('Read notes')
 })

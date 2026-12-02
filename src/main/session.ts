@@ -1,6 +1,6 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import type { Permission, SessionEvent } from '../shared/types'
-import type { Harness } from './harnesses/types'
+import type { Attachment, Permission, SessionEvent } from '../shared/types'
+import type { Harness, HarnessAttachment } from './harnesses/types'
 
 export type Spawn = (bin: string, args: string[], opts: SpawnOptions) => ChildProcess
 
@@ -71,7 +71,11 @@ export interface SessionSpec {
   permission: Permission
   /** Harness session id to continue. */
   resume?: string
+  /** Extra directories the harness may read (e.g. task/epic attachments). */
+  addDirs?: string[]
   firstTurn: string
+  /** Photos and documents sent on the first turn. */
+  firstTurnAttachments?: HarnessAttachment[]
   maxTurns: number
   /** Kill the session after this many minutes without output. */
   idleTimeoutMin: number
@@ -89,7 +93,7 @@ export interface SessionSpec {
  * `result` resolves once the process is gone. A question ends the session too (it's resumable).
  */
 export function startSession(s: SessionSpec): { kill: (reason: string) => void; forceKill: () => void; result: Promise<Marker> } {
-  const child = s.spawn(s.bin, s.harness.sessionArgs({ model: s.model, permission: s.permission, resume: s.resume }), {
+  const child = s.spawn(s.bin, s.harness.sessionArgs({ model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs }), {
     cwd: s.cwd,
     env: { ...process.env, ...s.harness.env },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -115,14 +119,19 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     idle = setTimeout(() => kill(`No output for ${idleMin} min — killed`), idleMs)
   }
 
+  const toPublic = (a: HarnessAttachment): Attachment => a.attachment ?? {
+    id: a.id, task_id: null, epic_id: null, scope: 'message',
+    name: a.name, mime_type: a.mimeType, size: a.size, created_at: ''
+  }
+
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
   let outcome: Marker | null = null
-  const send = (text: string) => {
+  const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
-    s.onEvent({ kind: 'user', text })
-    child.stdin!.write(s.harness.encodeTurn(text) + '\n')
+    s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) })
+    child.stdin!.write(s.harness.encodeTurn(text, attachments) + '\n')
     touch()
   }
   const end = (o: Marker) => {
@@ -178,7 +187,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   })
 
   for (const line of s.harness.startup ?? []) child.stdin!.write(line + '\n')
-  send(s.firstTurn)
+  send(s.firstTurn, s.firstTurnAttachments)
   const result = new Promise<number | null>((resolve) => {
     child.on('error', (e) => { stderr += e.message; resolve(null) })
     child.on('close', (c) => resolve(c))

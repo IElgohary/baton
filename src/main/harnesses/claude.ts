@@ -1,4 +1,4 @@
-import type { Harness, ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_PDF_BYTES, readInlineBase64, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
 /**
  * Read-only: only Claude Code's built-in read tools exist in the session (Bash, Edit, Write, Agent… are
@@ -42,7 +42,7 @@ export const claude: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume }) {
+  sessionArgs({ model, permission, resume, addDirs }) {
     return [
       '-p',
       '--input-format', 'stream-json',
@@ -53,12 +53,26 @@ export const claude: Harness = {
       '--permission-prompts', 'none',
       ...(model ? ['--model', model] : []),
       ...(resume ? ['--resume', resume] : []),
+      ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set.
       ...(permission === 'full' ? ['--permission-mode', 'bypassPermissions'] : READ_ONLY_ARGS)
     ]
   },
 
-  encodeTurn: (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }),
+  encodeTurn(text: string, attachments?: HarnessAttachment[]) {
+    const blocks: unknown[] = []
+    for (const a of attachments ?? []) {
+      if (INLINE_IMAGE_MIMES.has(a.mimeType)) {
+        const data = readInlineBase64(a.path, MAX_INLINE_IMAGE_BYTES)
+        if (data) blocks.push({ type: 'image', source: { type: 'base64', media_type: a.mimeType, data } })
+      } else if (a.mimeType === 'application/pdf') {
+        const data = readInlineBase64(a.path, MAX_INLINE_PDF_BYTES)
+        if (data) blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } })
+      }
+    }
+    const content = blocks.length > 0 ? [...blocks, { type: 'text', text }] : text
+    return JSON.stringify({ type: 'user', message: { role: 'user', content } })
+  },
 
   promptNote: (permission) => permission !== 'full'
     ? '\n\n(Read-only session: only the Read, Grep and Glob tools are available. You cannot edit files or run commands.)'

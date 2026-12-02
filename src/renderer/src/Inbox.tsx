@@ -68,9 +68,12 @@ export function Inbox({ items, act, onOpen }: { items: InboxItem[]; act: Act; on
                       </div>
                       {canAnswer && answering === key(i) && (
                         <AnswerBox question={i.detail!}
+                          target={{ kind: i.kind, id: i.id }} act={act}
                           onDiscard={() => setAnswering(null)} discardLabel="Cancel"
-                          onSend={async (text) => {
-                            const sent = await act(call(i.kind === 'task' ? 'answerQuestion' : 'answerBreakdown', i.id, text).then(() => true))
+                          onSend={async (text, attachmentIds) => {
+                            const method = i.kind === 'task' ? 'answerQuestion' : 'answerBreakdown'
+                            const p = attachmentIds?.length ? call(method, i.id, text, attachmentIds) : call(method, i.id, text)
+                            const sent = await act(p.then(() => true))
                             if (sent) setAnswering(null)
                             return sent
                           }} />

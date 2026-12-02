@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger, type UploadAttachmentInput } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
+import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -24,6 +25,8 @@ export interface ApiDeps {
   harnesses: Harness[]
   exec: (bin: string, args: string[]) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
+  attachments?: Attachments
+  pickAttachments?: () => Promise<string[]>
   pickDirectory: () => Promise<string | null>
   openPath: (path: string) => Promise<void>
   /** Open an http(s) URL in the browser. */
@@ -57,6 +60,19 @@ export function createApi(d: ApiDeps) {
     const column = d.db.getBoard(epic.board_id).columns.find(isVerifyColumn)
     if (!column) throw new Error(`${NO_VERIFY_COLUMN} Add one (Ad-hoc, with a ⚡ trigger) first.`)
     return column
+  }
+
+  const requireAttachments = () => {
+    if (!d.attachments) throw new Error('Attachments are not configured')
+    return d.attachments
+  }
+  async function pickAttachmentsInto(target: AttachmentTarget, scope: AttachmentScope): Promise<Attachment[]> {
+    const store = requireAttachments()
+    if (!d.pickAttachments) throw new Error('File picker is not configured')
+    if (target.kind === 'task') d.db.getTask(target.id)
+    else if (!d.db.getEpic(target.id)) throw new Error(`Epic ${target.id} not found`)
+    const paths = await d.pickAttachments()
+    return paths.map((p) => store.saveFromPath(target, scope, p))
   }
 
   /** Renderer input is untrusted: check the whole trigger, and only an explicit 'full' may run unrestricted. */
@@ -179,6 +195,8 @@ export function createApi(d: ApiDeps) {
       epics.forEach((e) => d.breakdowns.stop(e.id))
       tasks.forEach((t) => d.runner.forget(t.id))
       await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id, { waitForStop: true }).catch(() => {})))
+      tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
+      epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
       d.db.deleteBoard(id)
     },
 
@@ -212,6 +230,7 @@ export function createApi(d: ApiDeps) {
     async deleteTask(id: number) {
       d.runner.forget(id)
       await d.finisher.cleanup(id, { waitForStop: true }).catch(() => {}) // a missing/broken worktree mustn't block deleting
+      d.attachments?.removeTaskFiles(id)
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
     },
@@ -228,19 +247,38 @@ export function createApi(d: ApiDeps) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
     archiveDone: (columnId: number) => d.db.archiveDone(columnId),
-    answerQuestion(id: number, text: string) {
-      if (!text.trim()) throw new Error('Answer is empty')
-      d.runner.answer(id, text.trim())
+    answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
+      if (attachmentIds.length) d.runner.answer(id, text.trim(), attachmentIds)
+      else d.runner.answer(id, text.trim())
     },
     /** A fresh session on the card with the user's instruction (any column; the card stays where it is). */
-    newTaskSession(id: number, text: string) {
-      if (!text.trim()) throw new Error('Write an instruction for the new session')
-      d.runner.newSession(id, text.trim())
+    newTaskSession(id: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Write an instruction for the new session')
+      if (attachmentIds.length) d.runner.newSession(id, text.trim(), attachmentIds)
+      else d.runner.newSession(id, text.trim())
     },
-    followUpTask(id: number, text: string) {
-      if (!text.trim()) throw new Error('Follow-up message is empty')
-      d.runner.followUp(id, text.trim())
+    followUpTask(id: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Follow-up message is empty')
+      if (attachmentIds.length) d.runner.followUp(id, text.trim(), attachmentIds)
+      else d.runner.followUp(id, text.trim())
     },
+    // attachments
+    listTaskAttachments: (taskId: number) => requireAttachments().listTask(taskId),
+    listEpicAttachments: (epicId: number) => requireAttachments().listEpic(epicId),
+    pickTaskAttachments: (taskId: number) => pickAttachmentsInto({ kind: 'task', id: taskId }, 'task'),
+    pickEpicAttachments: (epicId: number) => pickAttachmentsInto({ kind: 'epic', id: epicId }, 'epic'),
+    addTaskAttachment: (taskId: number, file: UploadAttachmentInput) =>
+      requireAttachments().saveFromBase64({ kind: 'task', id: taskId }, 'task', file),
+    addEpicAttachment: (epicId: number, file: UploadAttachmentInput) =>
+      requireAttachments().saveFromBase64({ kind: 'epic', id: epicId }, 'epic', file),
+    pickStagedAttachments: (kind: 'task' | 'epic', targetId: number) =>
+      pickAttachmentsInto({ kind, id: targetId }, 'staged'),
+    stageAttachment: (kind: 'task' | 'epic', targetId: number, file: UploadAttachmentInput) =>
+      requireAttachments().saveFromBase64({ kind, id: targetId }, 'staged', file),
+    deleteAttachment: (id: number) => requireAttachments().remove(id),
+    getAttachmentPreview: (id: number) => requireAttachments().getPreviewDataUrl(id),
+    openAttachment: (id: number) => d.openPath(requireAttachments().getFilePath(id)),
     listArtifacts: (taskId: number) => d.db.listArtifacts(taskId),
     stopTask: (id: number) => d.runner.stop(id),
     listRuns: (taskId: number) => d.db.listRuns(taskId),
@@ -309,6 +347,7 @@ export function createApi(d: ApiDeps) {
     updateEpic: (id: number, patch: { title?: string; description?: string; color?: string }) => d.db.updateEpic(id, patch),
     deleteEpic(id: number) {
       d.breakdowns.stop(id)
+      d.attachments?.removeEpicFiles(id)
       d.db.deleteEpic(id)
     },
     /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */
@@ -321,9 +360,10 @@ export function createApi(d: ApiDeps) {
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
-    answerBreakdown(epicId: number, text: string) {
-      if (!text.trim()) throw new Error('Answer is empty')
-      d.breakdowns.answer(epicId, text.trim())
+    answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
+      if (attachmentIds.length) d.breakdowns.answer(epicId, text.trim(), attachmentIds)
+      else d.breakdowns.answer(epicId, text.trim())
     },
     stopBreakdown: (epicId: number) => d.breakdowns.stop(epicId),
     discardDraft(epicId: number) {

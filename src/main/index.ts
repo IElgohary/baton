@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { createApi } from './api'
+import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
@@ -55,6 +56,8 @@ app.whenReady().then(async () => {
 
   const db = createDb(join(app.getPath('userData'), 'baton.db'))
   db.recover()
+  const attachments = createAttachments({ db, rootDir: join(app.getPath('userData'), 'attachments') })
+  attachments.cleanupStaged()
   const activeNotifications = new Set<Notification>()
   const notify = (kind: NotifyKind, title: string, body: string) => {
     if (!db.getSettings().notifications[kind]) return
@@ -77,12 +80,12 @@ app.whenReady().then(async () => {
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
   const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push,
+    db, harnesses, git, spawn, resolveBin, push, attachments,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot: join(app.getPath('userData'), 'worktrees')
   })
-  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, worktreeRoot: join(app.getPath('userData'), 'worktrees') })
+  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot: join(app.getPath('userData'), 'worktrees') })
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.' }
@@ -92,7 +95,20 @@ app.whenReady().then(async () => {
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot: join(app.getPath('userData'), 'worktrees') })
   const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh })
   const api = createApi({
-    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
+    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    pickAttachments: async () => {
+      const r = await dialog.showOpenDialog({
+        properties: ['openFile', 'multiSelections'],
+        message: 'Attach photos or documents',
+        filters: [
+          { name: 'Photos & Documents', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic', 'pdf', 'md', 'txt', 'json', 'csv', 'yaml', 'yml', 'xml', 'html', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'log'] },
+          { name: 'Photos', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic'] },
+          { name: 'Documents', extensions: ['pdf', 'md', 'txt', 'json', 'csv', 'yaml', 'yml', 'xml', 'html', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'log'] },
+          { name: 'All Files', extensions: ['*'] }
+        ]
+      })
+      return r.canceled ? [] : r.filePaths
+    },
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]

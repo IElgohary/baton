@@ -1,4 +1,4 @@
-import type { Harness, ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineBase64, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
 /** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
 const READ_ONLY_ARGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve']
@@ -48,7 +48,15 @@ export const pi: Harness = {
 
   startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
 
-  encodeTurn: (text) => JSON.stringify({ type: 'prompt', message: text }),
+  encodeTurn(text: string, attachments?: HarnessAttachment[]) {
+    const images: { type: 'image'; data: string; mimeType: string }[] = []
+    for (const a of attachments ?? []) {
+      if (!INLINE_IMAGE_MIMES.has(a.mimeType)) continue
+      const data = readInlineBase64(a.path, MAX_INLINE_IMAGE_BYTES)
+      if (data) images.push({ type: 'image', data, mimeType: a.mimeType })
+    }
+    return JSON.stringify(images.length > 0 ? { type: 'prompt', message: text, images } : { type: 'prompt', message: text })
+  },
 
   promptNote: (permission) => permission !== 'full'
     ? '\n\n(Read-only session: only the read, grep, find and ls tools are available. You cannot edit files or run commands.)'
