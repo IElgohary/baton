@@ -69,13 +69,30 @@ test('deleteBoard stops the breakdown sessions of its epics and the review guide
     runner: { forget: () => {}, pause: () => {}, resume: () => {}, waitForIdle: async () => true, pump: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
     reviewGuides: { forget: (id: number) => guides.push(id) } as never,
-    finisher: { cleanup: async () => {} } as never, prs: {} as never,
+    finisher: { cleanup: async () => {}, removeEpicWorktree: async () => {} } as never, prs: {} as never,
     git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
   await api.deleteBoard(boardId)
   expect(stopped).toEqual([epic])
   expect(guides).toEqual([card])
+})
+
+test('deleteEpic removes the epic combined worktree before deleting', async () => {
+  const { db, boardId } = setup()
+  const epic = db.createEpic(boardId, 'e', 'd', '#000000')
+  const removed: number[] = []
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: { stop: () => {} } as never,
+    finisher: { removeEpicWorktree: async (id: number) => { removed.push(id) } } as never, prs: {} as never,
+    git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+  await api.deleteEpic(epic)
+  expect(removed).toEqual([epic])
+  expect(db.getEpic(epic)).toBeUndefined()
 })
 
 test('startBrainstorm and answerBreakdown delegate to the breakdown session', () => {

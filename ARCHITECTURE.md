@@ -13,7 +13,7 @@ src/main/runner.ts                  createRunner(deps): queue, per-task sessions
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
 src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup
+src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
 src/main/proc.ts                    exec without a shell, login-shell PATH, which
 src/main/security.ts                isAppUrl(): what counts as the app's own page
@@ -90,7 +90,7 @@ The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) q
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
 
-In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification.
+In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification. The card also offers **Finish & remove worktree**, which commits any leftover work to the branch and then deletes the folder. Once every (non-verify) task in an epic is finished, notify mode creates one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic; it is removed from the epic dialog or with the epic.
 
 In `merge`, `pr`, and `publish` modes:
 

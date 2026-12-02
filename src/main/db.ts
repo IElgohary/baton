@@ -117,7 +117,9 @@ const STEPS: Step[] = [
     CREATE INDEX IF NOT EXISTS attachments_task_scope ON attachments (task_id, scope, id);
     CREATE INDEX IF NOT EXISTS attachments_epic_scope ON attachments (epic_id, scope, id);`)
     addColumn('tasks', 'queued_attachments_json', 'TEXT')
-  }
+  },
+  // 14: notify-mode combined epic worktree (all finished task branches merged into one folder)
+  ({ addColumn }) => { addColumn('epics', 'worktree_path', 'TEXT') }
 ]
 
 /**
@@ -231,6 +233,7 @@ export function createDb(file: string) {
   const toEpic = ({ draft_json, ...e }: Row): Epic => ({
     ...e,
     attention: (e.attention as Attention | null) ?? null,
+    worktree_path: (e.worktree_path as string | null) ?? null,
     draft: draft_json ? JSON.parse(draft_json as string) : null
   }) as Epic
   const blockersOf = (taskId: number) =>
@@ -436,8 +439,9 @@ export function createDb(file: string) {
     }),
     setEpicDraft: (id: number, draft: DraftTask[] | null) =>
       void run('UPDATE epics SET draft_json = ? WHERE id = ?', draft ? JSON.stringify(draft) : null, id),
-    setEpicState(id: number, patch: { attention?: Attention | null }) {
+    setEpicState(id: number, patch: { attention?: Attention | null; worktree_path?: string | null }) {
       if (patch.attention !== undefined) run('UPDATE epics SET attention = ? WHERE id = ?', patch.attention, id)
+      if (patch.worktree_path !== undefined) run('UPDATE epics SET worktree_path = ? WHERE id = ?', patch.worktree_path, id)
     },
     /** Approve a breakdown: create its tasks (first column, in order) with their dependencies. Returns the new ids. */
     createTasksFromDraft(epicId: number, draft: DraftTask[]): number[] {
