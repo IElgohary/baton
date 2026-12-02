@@ -50,10 +50,11 @@ function setup() {
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const child = manualChild()
+  let spawns = 0
   const deps: RunnerDeps = {
     db,
     harnesses: [fake],
-    spawn: (() => child) as unknown as RunnerDeps['spawn'],
+    spawn: (() => { spawns++; return child }) as unknown as RunnerDeps['spawn'],
     git: {
       ensureWorktree: async () => {},
       freeBranch: async (_r, n) => n,
@@ -96,7 +97,7 @@ function setup() {
     openExternal: async () => {},
     openTerminal: async () => {}
   })
-  return { db, runner, api, child, boardId }
+  return { db, runner, api, child, boardId, spawns: () => spawns }
 }
 
 /** Capture the main process logs a broken session would write (the crash, or a dropped-event warning). */
@@ -173,4 +174,19 @@ test('PRs screen: stop a running session, then a late line is still safe', async
   // Stop only requests the kill; the run still exists, so a late line is persisted (no FK issue).
   expect(() => child.stdout.emit('data', textLine('after stop'))).not.toThrow()
   expect(db.runEvents(run!.id).some((e) => e.kind === 'text' && e.text === 'after stop')).toBe(true)
+})
+
+test('PRs screen: a follow-up queued behind the running session does not start once the card is deleted', async () => {
+  const { runner, api, child, boardId, spawns } = setup()
+
+  const { task } = await api.openPrSession(boardId, 1, 'fake', 'ok')
+  runner.followUp(task.id, 'steer') // interrupts the session and queues the follow-up behind it
+  expect(spawns()).toBe(1)
+
+  const deleting = api.deleteTask(task.id)
+  child.emit('exit', 0); child.emit('close', 0) // the old session exits mid-delete, which pumps the queue
+  await deleting
+
+  expect(spawns()).toBe(1) // no fresh, undetached session for a card that is being deleted
+  expect(runner.isActive(task.id)).toBe(false)
 })

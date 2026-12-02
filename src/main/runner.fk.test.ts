@@ -13,7 +13,7 @@ import { createRunner, type RunnerDeps } from './runner'
  * "Uncaught Exception: Error: FOREIGN KEY constraint failed" from appendEvent
  * (`INSERT INTO run_events (run_id, event) VALUES (?, ?)`, src/main/db.ts:515).
  *
- * Trigger (confirmed): `api.deleteTask`/`api.deleteBoard` kill the session
+ * Trigger (confirmed, pre-fix): `api.deleteTask`/`api.deleteBoard` kill the session
  * (`runner.forget`) and then call `finisher.cleanup(id, { waitForStop: true })`,
  * but swallow cleanup's "still running" refusal with `.catch(() => {})` and delete
  * the row anyway (src/main/api.ts). Deleting the task cascades runs (and, through

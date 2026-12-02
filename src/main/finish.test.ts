@@ -226,23 +226,14 @@ test('auto-finish notifies its result; a finish the user started does not', asyn
   expect(notes[1]).toMatch(/^Couldn't finish: broken \| /)
 })
 
-test('cleanup with waitForStop gives up on a never-stopping session instead of hanging', async () => {
-  const { finisher, task, setActive } = setup('merge')
-  const id = await task('feat')
-  setActive(new Set([id])) // the session never exits (activeWaitMs is 300 in this setup)
-  const t0 = Date.now()
-  await expect(finisher.cleanup(id, { waitForStop: true })).rejects.toThrow(/still running/)
-  expect(Date.now() - t0).toBeLessThan(5000)
-})
-
-test('cleanup with waitForStop waits for a just-killed session, then removes the worktree (deleting a task)', async () => {
+test('cleanup refuses while a session runs, then removes the worktree once it has exited', async () => {
   const { db, finisher, task, setActive } = setup('merge')
   const id = await task('feat', { uncommitted: true })
   const wt = db.getTask(id).worktree_path!
   setActive(new Set([id]))
-  setTimeout(() => setActive(new Set()), 100)
   await expect(finisher.cleanup(id)).rejects.toThrow(/still running/)
-  await finisher.cleanup(id, { waitForStop: true })
+  setActive(new Set())
+  await finisher.cleanup(id)
   expect(existsSync(wt)).toBe(false)
 })
 

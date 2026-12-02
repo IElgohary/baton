@@ -196,12 +196,8 @@ export function createFinisher(d: FinisherDeps) {
       return p
     },
 
-    /**
-     * Delete the task's worktree folder, committing leftover work to its branch first. Refused while a session
-     * runs, unless `waitForStop` (deleting the task: its session was just killed and is exiting).
-     */
-    async cleanup(taskId: number, { waitForStop = false } = {}) {
-      for (let waited = 0; waitForStop && d.isActive(taskId) && waited < (d.activeWaitMs ?? 15_000); waited += 200) await sleep(200)
+    /** Delete the task's worktree folder, committing leftover work to its branch first. Refused while a session runs. */
+    async cleanup(taskId: number) {
       const t = d.db.getTask(taskId)
       if (d.isActive(taskId)) throw new Error('An agent session is still running for this task.')
       if (!t.worktree_path) return

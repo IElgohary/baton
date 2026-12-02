@@ -91,7 +91,7 @@ export function createRunner(d: RunnerDeps) {
   }
 
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
-  let paused = false // a board is being torn down: don't start queued work until it is gone
+  let paused = 0 // boards being torn down: don't start queued work until they are gone (a count: deletes can overlap)
 
   function enter(taskId: number, resume: boolean) {
     kill(taskId, 'Card moved while running', false)
@@ -447,8 +447,8 @@ export function createRunner(d: RunnerDeps) {
     /** Re-check blocked tasks (e.g. after dependencies changed). */
     pump,
     /** Stop the queue while a board is torn down so queued tasks on it can't start mid-delete. */
-    pause: () => { paused = true },
-    resume: () => { paused = false },
+    pause: () => { paused++ },
+    resume: () => { paused-- },
     /** True once the task has no active session; bounded by `stopWaitMs` so a stuck harness can't hang a delete. */
     waitForIdle,
     /** Stop a running, queued or waiting task; it stays in its column, marked failed. */
@@ -469,6 +469,8 @@ export function createRunner(d: RunnerDeps) {
     forget(taskId: number) {
       const a = active.get(taskId)
       if (a) a.detached = true // stop every DB write before any row is cascade-deleted
+      // A queued follow-up would otherwise start a fresh, undetached session as soon as this one exits.
+      if (d.db.getTask(taskId).status === 'queued') d.db.setStatus(taskId, 'idle')
       kill(taskId, 'Task deleted', false)
     },
     /** App quitting: SIGTERM every session; `force` = SIGKILL whatever is still alive. */
