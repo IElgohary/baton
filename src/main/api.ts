@@ -249,19 +249,16 @@ export function createApi(d: ApiDeps) {
     archiveDone: (columnId: number) => d.db.archiveDone(columnId),
     answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
-      if (attachmentIds.length) d.runner.answer(id, text.trim(), attachmentIds)
-      else d.runner.answer(id, text.trim())
+      d.runner.answer(id, text.trim(), attachmentIds)
     },
     /** A fresh session on the card with the user's instruction (any column; the card stays where it is). */
     newTaskSession(id: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Write an instruction for the new session')
-      if (attachmentIds.length) d.runner.newSession(id, text.trim(), attachmentIds)
-      else d.runner.newSession(id, text.trim())
+      d.runner.newSession(id, text.trim(), attachmentIds)
     },
     followUpTask(id: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Follow-up message is empty')
-      if (attachmentIds.length) d.runner.followUp(id, text.trim(), attachmentIds)
-      else d.runner.followUp(id, text.trim())
+      d.runner.followUp(id, text.trim(), attachmentIds)
     },
     // attachments
     listTaskAttachments: (taskId: number) => requireAttachments().listTask(taskId),
@@ -362,8 +359,7 @@ export function createApi(d: ApiDeps) {
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
     answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
-      if (attachmentIds.length) d.breakdowns.answer(epicId, text.trim(), attachmentIds)
-      else d.breakdowns.answer(epicId, text.trim())
+      d.breakdowns.answer(epicId, text.trim(), attachmentIds)
     },
     stopBreakdown: (epicId: number) => d.breakdowns.stop(epicId),
     discardDraft(epicId: number) {

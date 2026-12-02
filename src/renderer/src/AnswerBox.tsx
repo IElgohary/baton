@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import type { Attachment, UploadAttachmentInput } from '../../shared/types'
+import type { Attachment } from '../../shared/types'
 import { call, type Act } from './api'
-import { AttachmentList, pasteFilesFromEvent, useFileDrop } from './Attachments'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Markdown } from './Markdown'
 
 const IS_MAC = navigator.userAgent.includes('Mac')
@@ -9,7 +9,7 @@ const IS_MAC = navigator.userAgent.includes('Mac')
 interface Props {
   question: string
   /** Resolves truthy once the answer was sent; the typed text is kept otherwise. */
-  onSend: (text: string, attachmentIds?: number[]) => Promise<unknown>
+  onSend: (text: string, attachmentIds: number[]) => Promise<unknown>
   /** Optional target so the user can attach photos/documents while answering. */
   target?: { kind: 'task' | 'epic'; id: number }
   act?: Act
@@ -25,13 +25,9 @@ export function AnswerBox({ question, onSend, target, act, onDiscard, discardLab
   const [sending, setSending] = useState(false)
   const canAttach = Boolean(target && act)
 
-  const stageFiles = async (files: UploadAttachmentInput[]) => {
+  const stageFiles = async (files: File[]) => {
     if (!target || !act) return
-    const added: Attachment[] = []
-    for (const f of files) {
-      const a = await act(call('stageAttachment', target.kind, target.id, f))
-      if (a) added.push(a)
-    }
+    const added = await uploadFiles(act, files, (f) => call('stageAttachment', target.kind, target.id, f))
     if (added.length) setStaged((cur) => [...cur, ...added])
   }
   const pickStaged = async () => {
@@ -52,7 +48,7 @@ export function AnswerBox({ question, onSend, target, act, onDiscard, discardLab
     setSending(true)
     try {
       const ids = staged.map((a) => a.id)
-      const ok = ids.length ? await onSend(text, ids) : await onSend(text)
+      const ok = await onSend(text, ids)
       if (ok) { setText(''); setStaged([]) }
     } finally { setSending(false) }
   }
@@ -68,7 +64,7 @@ export function AnswerBox({ question, onSend, target, act, onDiscard, discardLab
       )}
       <textarea autoFocus className="input h-20" placeholder={`Your answer… (${IS_MAC ? '⌘↵' : 'Ctrl+Enter'} to send)`} value={text}
         onChange={(e) => setText(e.target.value)}
-        onPaste={(e) => { if (canAttach) void pasteFilesFromEvent(e).then((files) => files && stageFiles(files)) }}
+        onPaste={(e) => { const files = canAttach ? pastedFiles(e) : null; if (files) void stageFiles(files) }}
         onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) void send() }} />
       <div className="mt-2 flex items-center justify-end gap-2">
         {canAttach && (

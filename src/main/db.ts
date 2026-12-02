@@ -537,6 +537,10 @@ export function createDb(file: string) {
     reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
     appendEvent: (id: number, e: SessionEvent) => void run('INSERT INTO run_events (run_id, event) VALUES (?, ?)', id, JSON.stringify(e)),
+    /** Ids of the attachments already sent in a run's user turns. */
+    sentAttachmentIds: (runId: number): number[] => all<{ id: number }>(
+      `SELECT DISTINCT json_extract(j.value, '$.id') AS id FROM run_events e, json_each(e.event, '$.attachments') j
+       WHERE e.run_id = ? AND json_extract(e.event, '$.kind') = 'user'`, runId).map((r) => r.id),
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),

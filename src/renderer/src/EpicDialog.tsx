@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, UploadAttachmentInput } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
-import { AttachmentList, pasteFilesFromEvent, useFileDrop } from './Attachments'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -58,12 +58,8 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
     })
   }, [epic.id, act])
 
-  const uploadEpicFiles = async (files: UploadAttachmentInput[]) => {
-    const added: Attachment[] = []
-    for (const f of files) {
-      const a = await act(call('addEpicAttachment', epic.id, f))
-      if (a) added.push(a)
-    }
+  const uploadEpicFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addEpicAttachment', epic.id, f))
     if (added.length) setAttachments((cur) => [...cur, ...added])
   }
   const pickEpicFiles = async () => {
@@ -141,7 +137,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
             <span className="label">Description</span>
             <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
               value={description} onChange={(e) => setDescription(e.target.value)}
-              onPaste={(e) => { void pasteFilesFromEvent(e).then((files) => files && uploadEpicFiles(files)) }} />
+              onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadEpicFiles(files) }} />
           </label>
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between">
@@ -180,9 +176,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
           {bd.question && (
             <div className="mt-2">
               <AnswerBox question={bd.question} target={{ kind: 'epic', id: epic.id }} act={act}
-                onSend={(text, attachmentIds) => act((attachmentIds?.length
-                  ? call('answerBreakdown', epic.id, text, attachmentIds)
-                  : call('answerBreakdown', epic.id, text)).then(() => true))}
+                onSend={(text, attachmentIds) => act(call('answerBreakdown', epic.id, text, attachmentIds).then(() => true))}
                 onDiscard={() => act(call('stopBreakdown', epic.id))} />
             </div>
           )}

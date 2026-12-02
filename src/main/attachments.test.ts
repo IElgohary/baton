@@ -8,9 +8,9 @@ import {
   formatAttachmentsSection,
   formatUserTurn,
   inferMimeType,
-  MAX_ATTACHMENT_BYTES,
   safeFilename
 } from './attachments'
+import { MAX_ATTACHMENT_BYTES } from '../shared/attachments'
 import { createDb } from './db'
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64')

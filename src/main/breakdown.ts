@@ -124,8 +124,6 @@ interface EpicSession extends Breakdown {
   repo: string
   /** The session's checkout of the board's base branch; kept while it waits for an answer (resume needs the same dir). */
   cwd: string
-  /** Extra directories allowed for harness file-read tools (the epic's attachment directory). */
-  addDirs?: string[]
 }
 
 /**
@@ -186,7 +184,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       session = startSession({
         harness, bin, cwd: s.cwd, model: s.model, permission: 'read',
         resume,
-        addDirs: s.addDirs,
+        addDirs: d.attachments?.readDirs(null, epicId),
         firstTurn,
         firstTurnAttachments,
         maxTurns: settings.maxTurns,
@@ -295,14 +293,13 @@ export function createBreakdowns(d: BreakdownDeps) {
     const attSection = formatAttachmentsSection('Attached files for this epic', epicAttachments)
     const basePrompt = mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description)
     const promptBase = attSection ? `${basePrompt}\n\n${attSection}` : basePrompt
-    const addDirs = d.attachments ? [d.attachments.ensureEpicDir(epicId)] : undefined
 
     const s: EpicSession = {
       running: true, events: [], error: null, question: null, mode,
       sessionId: null, harnessId: harness.id, model,
       promptBase, epicAttachments,
       qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null,
-      repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`), addDirs
+      repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`)
     }
     state.set(epicId, s)
     d.db.setEpicState(epicId, { attention: null })

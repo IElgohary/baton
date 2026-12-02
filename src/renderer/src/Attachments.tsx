@@ -1,15 +1,10 @@
 import { useEffect, useState, type ClipboardEvent, type DragEvent } from 'react'
+import { formatBytes, MAX_ATTACHMENT_BYTES } from '../../shared/attachments'
 import type { Attachment, UploadAttachmentInput } from '../../shared/types'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 
 export const isImageAttachment = (a: Pick<Attachment, 'mime_type'>) => a.mime_type.startsWith('image/')
-
-export function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
 
 /** Bounded LRU cache for attachment image data URLs so memory never grows unbounded. */
 export function createPreviewCache(maxEntries = 32, maxChars = 24 * 1024 * 1024) {
@@ -76,24 +71,36 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
-export async function readUploadFiles(files: FileList | File[]): Promise<UploadAttachmentInput[]> {
-  const list = Array.from(files)
-  return Promise.all(list.map(async (f, idx) => {
-    const buf = new Uint8Array(await f.arrayBuffer())
-    const ext = f.type.startsWith('image/') ? f.type.split('/')[1].replace('jpeg', 'jpg') : 'bin'
-    const name = f.name?.trim() || `pasted-${idx + 1}.${ext}`
-    return { name, mimeType: f.type || 'application/octet-stream', dataBase64: bytesToBase64(buf) }
-  }))
+/** Read one picked, dropped, or pasted file for upload; too-large files fail before being read into memory. */
+async function toUpload(f: File, idx: number): Promise<UploadAttachmentInput> {
+  if (f.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`File "${f.name}" is too large (${formatBytes(f.size)}; max ${formatBytes(MAX_ATTACHMENT_BYTES)})`)
+  }
+  const buf = new Uint8Array(await f.arrayBuffer())
+  const ext = f.type.startsWith('image/') ? f.type.split('/')[1].replace('jpeg', 'jpg') : 'bin'
+  const name = f.name?.trim() || `pasted-${idx + 1}.${ext}`
+  return { name, mimeType: f.type || 'application/octet-stream', dataBase64: bytesToBase64(buf) }
 }
 
-export async function pasteFilesFromEvent(e: ClipboardEvent): Promise<UploadAttachmentInput[] | null> {
+/** Upload files one by one; a failure (e.g. too large) is shown by `act` and skips only that file. */
+export async function uploadFiles(act: Act, files: File[], upload: (file: UploadAttachmentInput) => Promise<Attachment>): Promise<Attachment[]> {
+  const added: Attachment[] = []
+  for (const [i, f] of files.entries()) {
+    const a = await act(toUpload(f, i).then(upload))
+    if (a) added.push(a)
+  }
+  return added
+}
+
+/** The files pasted into a text field, or null to let the paste through as text. */
+export function pastedFiles(e: ClipboardEvent): File[] | null {
   const files = e.clipboardData?.files
   if (!files || files.length === 0) return null
   e.preventDefault()
-  return readUploadFiles(files)
+  return Array.from(files)
 }
 
-export function useFileDrop(onFiles: (files: UploadAttachmentInput[]) => void | Promise<void>) {
+export function useFileDrop(onFiles: (files: File[]) => void | Promise<void>) {
   const [dragging, setDragging] = useState(false)
   const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files')
   return {
@@ -108,7 +115,7 @@ export function useFileDrop(onFiles: (files: UploadAttachmentInput[]) => void | 
         setDragging(false)
         if (!e.dataTransfer?.files?.length) return
         e.preventDefault()
-        void readUploadFiles(e.dataTransfer.files).then(onFiles)
+        void onFiles(Array.from(e.dataTransfer.files))
       }
     }
   }
@@ -151,7 +158,7 @@ export function AttachmentList({
       {lightbox && (
         <Modal
           wide
-          title={`${lightbox.attachment.name} · ${formatFileSize(lightbox.attachment.size)}`}
+          title={`${lightbox.attachment.name} · ${formatBytes(lightbox.attachment.size)}`}
           onClose={() => setLightbox(null)}
           footer={
             <>
@@ -187,7 +194,7 @@ function AttachmentItem({
 }) {
   const preview = useAttachmentPreview(a)
   const isImg = isImageAttachment(a)
-  const title = `${a.name} (${formatFileSize(a.size)})`
+  const title = `${a.name} (${formatBytes(a.size)})`
 
   if (isImg) {
     const sizeCls = compact ? 'h-11 w-11' : 'h-14 w-14'
@@ -222,7 +229,7 @@ function AttachmentItem({
       <button type="button" onClick={onOpenExternal} className="flex min-w-0 items-center gap-1 hover:underline">
         <span aria-hidden="true">📄</span>
         <span className="max-w-44 truncate font-medium">{a.name}</span>
-        <span className="shrink-0 text-[11px] text-neutral-500">{formatFileSize(a.size)}</span>
+        <span className="shrink-0 text-[11px] text-neutral-500">{formatBytes(a.size)}</span>
       </button>
       {onRemove && (
         <button

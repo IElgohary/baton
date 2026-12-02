@@ -732,7 +732,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   runner.followUp(taskId, 'Also check the new spec')
   await until(() => encoded.length === 5 && db.getTask(taskId).status === 'succeeded')
   expect(encoded[4].attachments?.map((a) => a.id)).toEqual([lateTaskDoc.id])
-  expect(encoded[4].text).toContain('Newly attached files for this task')
+  expect(encoded[4].text).toContain('Newly attached files')
   expect(encoded[4].text).toContain('late-spec.md')
 
   runner.followUp(taskId, 'One more tweak')

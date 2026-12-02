@@ -179,15 +179,11 @@ export function createRunner(d: RunnerDeps) {
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
       // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
-      const sentInReuse = reuse
-        ? new Set(d.db.runEvents(reuse.id).flatMap((e) => (e.kind === 'user' && e.attachments ? e.attachments.map((a) => a.id) : [])))
-        : null
+      const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
-      const addDirs = d.attachments
-        ? [d.attachments.ensureTaskDir(taskId), ...(task.epic_id ? [d.attachments.ensureEpicDir(task.epic_id)] : [])]
-        : undefined
+      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
       let prompt = render(trigger.prompt, {
         'task.title': task.title,
         'task.description': task.description,
@@ -211,7 +207,7 @@ export function createRunner(d: RunnerDeps) {
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
-      const newContextSection = reuse ? formatAttachmentsSection('Newly attached files for this task', newContextAtts) : ''
+      const newContextSection = reuse ? formatAttachmentsSection('Newly attached files', newContextAtts) : ''
       const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
       const userTurnText = newContextSection
         ? (rawUserTurnText ? `${rawUserTurnText}\n\n${newContextSection}` : newContextSection)
@@ -378,9 +374,7 @@ export function createRunner(d: RunnerDeps) {
       const taskAtts = d.attachments?.resolveTask(taskId) ?? []
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
-      const addDirs = d.attachments
-        ? [d.attachments.ensureTaskDir(taskId), ...(task.epic_id ? [d.attachments.ensureEpicDir(task.epic_id)] : [])]
-        : undefined
+      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
       const firstTurn = formatUserTurn(opts.prompt, contextAtts) + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
       record({ kind: 'info', text: `Started ${harness.name} session · ${opts.model || 'default model'} · ${opts.permission === 'read' ? 'read-only' : 'full-auto'} · ${task.worktree_path}` })
       const session = startSession({

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Attachment, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task, UploadAttachmentInput } from '../../shared/types'
+import type { Artifact, Attachment, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
-import { AttachmentList, pasteFilesFromEvent, useFileDrop } from './Attachments'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
 import { DiffView } from './DiffView'
@@ -89,12 +89,8 @@ export function TaskDialog({
     })
   }, [task.id, act])
 
-  const uploadTaskFiles = async (files: UploadAttachmentInput[]) => {
-    const added: Attachment[] = []
-    for (const f of files) {
-      const a = await act(call('addTaskAttachment', task.id, f))
-      if (a) added.push(a)
-    }
+  const uploadTaskFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addTaskAttachment', task.id, f))
     if (added.length) setAttachments((cur) => [...cur, ...added])
   }
   const pickTaskFiles = async () => {
@@ -199,7 +195,7 @@ export function TaskDialog({
               <span className="label">Description</span>
               <textarea className="input h-40" value={description} placeholder="What should the agents do?"
                 onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription}
-                onPaste={(e) => { void pasteFilesFromEvent(e).then((files) => files && uploadTaskFiles(files)) }} />
+                onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadTaskFiles(files) }} />
             </label>
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
@@ -550,12 +546,8 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
   const running = task.status === 'running' || task.status === 'queued'
   const steer = mode === 'continue' && running
 
-  const stageFiles = async (files: UploadAttachmentInput[]) => {
-    const added: Attachment[] = []
-    for (const f of files) {
-      const a = await act(call('stageAttachment', 'task', task.id, f))
-      if (a) added.push(a)
-    }
+  const stageFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('stageAttachment', 'task', task.id, f))
     if (added.length) setStaged((cur) => [...cur, ...added])
   }
   const pickStaged = async () => {
@@ -582,8 +574,7 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
     setSending(true)
     const name = mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
     const ids = staged.map((a) => a.id)
-    const p = ids.length ? call(name, task.id, t, ids) : call(name, task.id, t)
-    const ok = await act(p.then(() => true))
+    const ok = await act(call(name, task.id, t, ids).then(() => true))
     setSending(false)
     if (ok) { setText(''); setStaged([]); setPicked(null); onSent?.() }
   }
@@ -613,7 +604,7 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
         <button type="button" className="btn px-2" title="Attach photo or document" aria-label="Attach file" onClick={() => void pickStaged()}>📎</button>
         <textarea aria-label="Message" className="input max-h-48 min-h-16 flex-1 resize-y" rows={2} placeholder={`${placeholder} (${IS_MAC ? '⌘↵' : 'Ctrl+Enter'})`}
           value={text} onChange={(e) => setText(e.target.value)}
-          onPaste={(e) => { void pasteFilesFromEvent(e).then((files) => files && stageFiles(files)) }}
+          onPaste={(e) => { const files = pastedFiles(e); if (files) void stageFiles(files) }}
           onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) { e.preventDefault(); void send() } }} />
         <button className="btn-primary" disabled={!canSend} onClick={() => void send()}>{button}</button>
       </div>

@@ -1,71 +1,29 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
+import { formatBytes, MAX_ATTACHMENT_BYTES } from '../shared/attachments'
 import type { Attachment, AttachmentScope, UploadAttachmentInput } from '../shared/types'
 import type { Db, StoredAttachment } from './db'
 import { detectMagicMime, type HarnessAttachment } from './harnesses/types'
 
 export { detectMagicMime }
 
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024 // 20 MB
 export const MAX_PREVIEW_BYTES = 10 * 1024 * 1024 // 10 MB
 
-export const INLINE_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
 export const PREVIEW_IMAGE_MIME_TYPES = new Set([
   'image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp', 'image/avif'
 ])
 
+/** Types the file header can't reveal: image formats the UI can still preview, and common text documents. */
 const EXT_MIME: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.bmp': 'image/bmp',
-  '.ico': 'image/x-icon',
-  '.tif': 'image/tiff',
-  '.tiff': 'image/tiff',
-  '.heic': 'image/heic',
-  '.heif': 'image/heif',
   '.avif': 'image/avif',
-  '.pdf': 'application/pdf',
+  '.heic': 'image/heic',
   '.md': 'text/markdown',
-  '.markdown': 'text/markdown',
   '.txt': 'text/plain',
-  '.log': 'text/plain',
   '.csv': 'text/csv',
-  '.tsv': 'text/tab-separated-values',
-  '.json': 'application/json',
-  '.jsonl': 'application/x-ndjson',
-  '.yaml': 'text/yaml',
-  '.yml': 'text/yaml',
-  '.xml': 'application/xml',
-  '.html': 'text/html',
-  '.htm': 'text/html',
-  '.rtf': 'application/rtf',
-  '.doc': 'application/msword',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xls': 'application/vnd.ms-excel',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.ppt': 'application/vnd.ms-powerpoint',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.sql': 'application/sql',
-  '.ts': 'text/plain',
-  '.tsx': 'text/plain',
-  '.js': 'text/javascript',
-  '.jsx': 'text/javascript',
-  '.py': 'text/x-python',
-  '.go': 'text/plain',
-  '.rs': 'text/plain',
-  '.java': 'text/plain',
-  '.rb': 'text/plain',
-  '.sh': 'text/x-shellscript',
-  '.css': 'text/css',
-  '.scss': 'text/plain',
-  '.toml': 'text/plain',
-  '.ini': 'text/plain',
-  '.env': 'text/plain'
+  '.json': 'application/json'
 }
 
 export function inferMimeType(name: string, declaredMime = '', buf?: Buffer): string {
@@ -82,12 +40,6 @@ export function safeFilename(name: string): string {
   const base = basename(name.trim()).replace(/[\0/\\:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim()
   if (!base || base === '.' || base === '..') return 'attachment'
   return base.slice(0, 180)
-}
-
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 export function formatAttachmentsSection(heading: string, atts: HarnessAttachment[]): string {
@@ -176,8 +128,11 @@ export function createAttachments({ db, rootDir }: { db: Db; rootDir: string }) 
   return {
     dirForTask: (taskId: number) => dirFor({ kind: 'task', id: taskId }),
     dirForEpic: (epicId: number) => dirFor({ kind: 'epic', id: epicId }),
-    ensureTaskDir: (taskId: number) => ensureDir({ kind: 'task', id: taskId }),
-    ensureEpicDir: (epicId: number) => ensureDir({ kind: 'epic', id: epicId }),
+    /** Attachment folders that exist for a task and its epic, for the harness's --add-dir (none: nothing to read). */
+    readDirs(taskId: number | null, epicId: number | null): string[] {
+      const dirs = [taskId ? dirFor({ kind: 'task', id: taskId }) : null, epicId ? dirFor({ kind: 'epic', id: epicId }) : null]
+      return dirs.filter((dir): dir is string => dir !== null && existsSync(dir))
+    },
     listTask: (taskId: number): Attachment[] => db.listTaskAttachments(taskId).map(db.toPublicAttachment),
     listEpic: (epicId: number): Attachment[] => db.listEpicAttachments(epicId).map(db.toPublicAttachment),
     resolveTask: (taskId: number): HarnessAttachment[] => resolveStored(db.listTaskAttachments(taskId)),

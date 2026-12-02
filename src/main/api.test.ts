@@ -99,7 +99,7 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   expect(answers).toEqual([])
 
   api.answerBreakdown(epic, '  use sqlite  ')
-  expect(answers).toEqual([[epic, 'use sqlite']])
+  expect(answers).toEqual([[epic, 'use sqlite', []]])
 })
 
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
