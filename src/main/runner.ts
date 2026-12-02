@@ -115,8 +115,7 @@ export function createRunner(d: RunnerDeps) {
     let a: Active | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a) return
-      d.db.appendEvent(a.runId, event)
-      d.push({ type: 'session', runId: a.runId, taskId, event })
+      if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
     }
 
     try {
@@ -290,8 +289,7 @@ export function createRunner(d: RunnerDeps) {
               to = undefined
               const limitMsg = `Stopped: reached failure-bounce limit (${maxFailureBounces}).`
               const event = { kind: 'info' as const, text: limitMsg }
-              d.db.appendEvent(a.runId, event)
-              d.push({ type: 'session', runId: a.runId, taskId, event })
+              if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
               summary = summary ? `${summary}\n${limitMsg}` : limitMsg
             }
           }
@@ -341,8 +339,7 @@ export function createRunner(d: RunnerDeps) {
       changed()
 
       const record = (e: SessionEvent) => {
-        d.db.appendEvent(runId, e)
-        d.push({ type: 'session', runId, taskId, event: e })
+        if (d.db.appendEvent(runId, e)) d.push({ type: 'session', runId, taskId, event: e })
       }
       const settings = d.db.getSettings()
       const firstTurn = opts.prompt + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
