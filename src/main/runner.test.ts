@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { expect, test } from 'vitest'
 import type { PushEvent, Trigger } from '../shared/types'
 import { createDb } from './db'
@@ -37,7 +39,24 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number } = {}) {
+/** A ChildProcess the test drives by hand: emit fake-harness JSON lines on `stdout`. */
+function manualChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: PassThrough
+    stderr: PassThrough
+    stdin: PassThrough
+    pid: number
+    kill: (signal?: NodeJS.Signals) => boolean
+  }
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.stdin = new PassThrough()
+  child.pid = 4242
+  child.kill = () => true
+  return child
+}
+
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; spawn?: RunnerDeps['spawn'] } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -54,7 +73,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
   const deps: RunnerDeps = {
-    db, harnesses: [fake], spawn,
+    db, harnesses: [fake], spawn: o.spawn ?? spawn,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name,
@@ -145,6 +164,32 @@ test('"Run again" continues the same session', async () => {
   expect(runs).toHaveLength(1)
   expect(runs[0].id).toBe(run.id)
   expect(db.runEvents(runs[0].id)).toContainEqual({ kind: 'text', text: `resumed:${run.session_id}` })
+})
+
+test('events emitted after the run is deleted are dropped; no throw, no partial transcript', () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #7: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://example.test/o/r/pull/7', branch: 'feat/pr-7', worktree_path: worktree })
+
+  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  const [run] = db.listRuns(id)
+  expect(run).toBeDefined()
+
+  // Normal recording is persisted in order: the info "Started …" line, then the user turn.
+  const before = db.runEvents(run!.id)
+  expect(before[0]).toMatchObject({ kind: 'info' })
+  expect(before.some((e) => e.kind === 'user')).toBe(true)
+  expect(before.length).toBeGreaterThan(0)
+
+  // Remove the run while the session is still streaming (deleteTask cascades runs + run_events).
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([]) // no partial transcript left behind
 })
 
 test('concurrency limit queues extra tasks', async () => {
