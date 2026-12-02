@@ -286,8 +286,10 @@ function PrimaryAction({ task, board, column, busy, act, guide }: {
   }
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  // Notify mode: finishing normally keeps the worktree, so offer a second action that removes it.
+  const canFinishAndRemove = !busy && board.finish_mode === 'notify' && !!task.branch && task.pr_number == null && !!task.worktree_path
   const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canRun && !guide && !task.finish_error) return null
+  if (!busy && !canFinish && !canFinishAndRemove && !canRun && !guide && !task.finish_error) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -301,6 +303,12 @@ function PrimaryAction({ task, board, column, busy, act, guide }: {
         {canFinish && (
           <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+        {canFinishAndRemove && (
+          <button className="btn" disabled={working} title="Mark finished and delete the worktree folder; leftover work is committed to the branch first"
+            onClick={async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }}>
+            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>
@@ -637,6 +645,7 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
 export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
   const [working, setWorking] = useState(false)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
+  const finishAndRemove = async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }
   if (!task.branch) return null // never ran: nothing to finish
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
@@ -657,6 +666,12 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
         {canFinishAgain(board, task) && (
           <button className="btn-primary" disabled={busy || working} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+        {board.finish_mode === 'notify' && task.worktree_path && (
+          <button className="btn" disabled={busy || working} onClick={finishAndRemove}
+            title="Mark finished and delete the worktree folder; leftover work is committed to the branch first">
+            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>

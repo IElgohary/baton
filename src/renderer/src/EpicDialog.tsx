@@ -150,6 +150,21 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
           </div>
         </div>
 
+        {epic.worktree_path && (
+          <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+            <div className="mb-2 text-sm font-semibold">Combined worktree</div>
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <code className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={epic.worktree_path}>{epic.worktree_path}</code>
+              <button className="btn" onClick={() => act(call('openEpicWorktree', epic.id))}>Open worktree</button>
+              <button className="btn" onClick={() => navigator.clipboard.writeText(epic.worktree_path!)}>Copy path</button>
+              <button className="btn" onClick={() => {
+                if (confirm('Remove the combined worktree? The task branches are kept.')) act(call('removeEpicWorktree', epic.id))
+              }}>Remove worktree</button>
+            </div>
+            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Created in notify mode once every task is done.</p>
+          </section>
+        )}
+
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
           <div className="flex items-end gap-3">

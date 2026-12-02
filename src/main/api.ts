@@ -193,6 +193,7 @@ export function createApi(d: ApiDeps) {
         tasks.forEach((t) => { d.runner.forget(t.id); d.reviewGuides?.forget(t.id) }) // detach + kill every session before any row is deleted
         await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id))) // bounded: a stuck harness can't hang the delete
         await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id).catch(() => {}))) // best-effort; refuses fast if still active
+        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // notify-mode combined epic worktrees
         tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
         epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
         d.db.deleteBoard(id)
@@ -285,6 +286,8 @@ export function createApi(d: ApiDeps) {
     listRuns: (taskId: number) => d.db.listRuns(taskId),
     getRunEvents: (runId: number) => d.db.runEvents(runId),
     finishTask: (id: number) => d.finisher.finish(id),
+    /** Notify mode only: mark the task finished and delete its worktree (leftover work is committed to the branch). */
+    finishTaskAndRemoveWorktree: (id: number) => d.finisher.finishAndCleanup(id),
     removeWorktree: (id: number) => d.finisher.cleanup(id),
     /** The task's changes vs the base branch (or PR base ref for PR cards). */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
@@ -346,9 +349,17 @@ export function createApi(d: ApiDeps) {
     createEpic: (boardId: number, title: string, description = '', color = '#6366f1') =>
       d.db.createEpic(boardId, title.trim() || 'Untitled epic', description, color),
     updateEpic: (id: number, patch: { title?: string; description?: string; color?: string }) => d.db.updateEpic(id, patch),
-    deleteEpic(id: number) {
+    /** Open a notify-mode epic's combined worktree (all finished task branches merged). */
+    openEpicWorktree(epicId: number) {
+      const p = d.db.getEpic(epicId)?.worktree_path
+      if (!p) throw new Error('This epic has no combined worktree')
+      return d.openPath(p)
+    },
+    removeEpicWorktree: (epicId: number) => d.finisher.removeEpicWorktree(epicId),
+    async deleteEpic(id: number) {
       d.breakdowns.stop(id)
       d.attachments?.removeEpicFiles(id)
+      await d.finisher.removeEpicWorktree(id).catch(() => {}) // a missing/broken worktree mustn't block deleting
       d.db.deleteEpic(id)
     },
     /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */

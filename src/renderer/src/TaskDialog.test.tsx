@@ -115,6 +115,24 @@ describe('FinishPanel', () => {
     )
     expect(finishedHtml).toContain('✓ finished')
   })
+
+  it('notify mode offers a finish-and-remove-worktree action only when there is a worktree', () => {
+    const notifyHtml = renderToStaticMarkup(
+      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
+    )
+    expect(notifyHtml).toContain('✓ Mark finished')
+    expect(notifyHtml).toContain('Finish &amp; remove worktree')
+
+    const noWorktreeHtml = renderToStaticMarkup(
+      <FinishPanel task={{ ...baseTask, worktree_path: null }} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
+    )
+    expect(noWorktreeHtml).not.toContain('Finish &amp; remove worktree')
+
+    const mergeHtml = renderToStaticMarkup(
+      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'merge' }} busy={false} act={dummyAct} />
+    )
+    expect(mergeHtml).not.toContain('Finish &amp; remove worktree')
+  })
 })
 
 describe('TaskDialog Copy path button', () => {

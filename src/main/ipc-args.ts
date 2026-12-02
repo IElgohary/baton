@@ -77,6 +77,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   listRuns: [id],
   getRunEvents: [id],
   finishTask: [id],
+  finishTaskAndRemoveWorktree: [id],
   removeWorktree: [id],
   getChanges: [id, opt(bool)],
   openPr: [id],
@@ -97,6 +98,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   approveDraft: [id, arrayOf(draftTask), opt(bool)],
   addVerifyTask: [id],
   addAdhocColumn: [id],
+  openEpicWorktree: [id],
+  removeEpicWorktree: [id],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],

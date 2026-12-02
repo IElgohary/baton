@@ -159,6 +159,8 @@ export interface Epic {
   title: string
   description: string
   color: string
+  /** Notify-mode only: one worktree holding every finished task branch merged, for reviewing the whole epic. */
+  worktree_path: string | null
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null
   /** Something happened the user hasn't looked at yet (cleared when they view/open the epic or start a new session). */
