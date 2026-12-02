@@ -11,7 +11,7 @@ import { createRunner, type RunnerDeps } from './runner'
 
 /**
  * Integration regression test for the PRs-screen "Start session" path:
- * `api.openPrSession` → `runner.startAdhoc` → (start/stop/delete/board-delete).
+ * `api.openPrSession` → `runner.startAdhoc` (queue) → `start` → (start/stop/delete/board-delete).
  *
  * The crash was "Uncaught Exception: Error: FOREIGN KEY constraint failed" from
  * `db.appendEvent` (`INSERT INTO run_events (run_id, event) VALUES (?, ?)`,
@@ -21,7 +21,7 @@ import { createRunner, type RunnerDeps } from './runner'
  *
  * `runner.fk.test.ts` guards the lower-level runner + `db.deleteTask` ordering.
  * This file drives the real API entry point (`api.openPrSession`, `api.deleteTask`,
- * `api.deleteBoard`, `api.stopTask`) with a real `runner.startAdhoc`, so it covers
+ * `api.deleteBoard`, `api.stopTask`) with a real runner, so it covers
  * the exact code path the PRs screen exercises.
  */
 
@@ -113,10 +113,11 @@ function captureLogs() {
 }
 
 test('PRs screen: start a session on a PR, then delete the task while it streams — no FK error', async () => {
-  const { db, runner, api, child, boardId } = setup()
+  const { db, runner, api, child, boardId, spawns } = setup()
 
   // The PRs screen's "Start session" button.
   const { task } = await api.openPrSession(boardId, 1, 'fake', 'ok')
+  await vi.waitFor(() => expect(spawns()).toBe(1)) // queued → spawned
   expect(runner.isActive(task.id)).toBe(true)
   const [run] = db.listRuns(task.id)
   expect(run).toBeDefined()
@@ -142,9 +143,10 @@ test('PRs screen: start a session on a PR, then delete the task while it streams
 })
 
 test('PRs screen: start a session on a PR, then delete the board while it streams — no FK error', async () => {
-  const { db, runner, api, child, boardId } = setup()
+  const { db, runner, api, child, boardId, spawns } = setup()
 
   const { task } = await api.openPrSession(boardId, 1, 'fake', 'ok')
+  await vi.waitFor(() => expect(spawns()).toBe(1)) // queued → spawned
   expect(runner.isActive(task.id)).toBe(true)
   const [run] = db.listRuns(task.id)
   child.stdout.emit('data', textLine('working'))
@@ -164,9 +166,10 @@ test('PRs screen: start a session on a PR, then delete the board while it stream
 })
 
 test('PRs screen: stop a running session, then a late line is still safe', async () => {
-  const { db, runner, api, child, boardId } = setup()
+  const { db, runner, api, child, boardId, spawns } = setup()
 
   const { task } = await api.openPrSession(boardId, 1, 'fake', 'ok')
+  await vi.waitFor(() => expect(spawns()).toBe(1)) // queued → spawned
   expect(runner.isActive(task.id)).toBe(true)
   const [run] = db.listRuns(task.id)
 
@@ -180,6 +183,7 @@ test('PRs screen: a follow-up queued behind the running session does not start o
   const { runner, api, child, boardId, spawns } = setup()
 
   const { task } = await api.openPrSession(boardId, 1, 'fake', 'ok')
+  await vi.waitFor(() => expect(spawns()).toBe(1)) // queued → spawned
   runner.followUp(task.id, 'steer') // interrupts the session and queues the follow-up behind it
   expect(spawns()).toBe(1)
 

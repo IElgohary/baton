@@ -389,58 +389,16 @@ export function createRunner(d: RunnerDeps) {
   return {
     /** A task landed in a column (moved or created): start a new session if it has a trigger. */
     onEnter: (taskId: number) => enter(taskId, false),
-    /** Start a one-off session on a task (e.g. from the PRs view) in its existing worktree without requiring a column trigger. */
-    startAdhoc(taskId: number, opts: { harness: string; model: string; permission: 'read' | 'full'; prompt: string }) {
+    /**
+     * Start a PR card's first session (the PRs view's "Start session"). It goes through the queue like any other
+     * session, so it respects the concurrency limit and a board teardown; `start` runs it with the card's
+     * harness/model, full-auto, on the card's description (the PR seed prompt), in its existing worktree.
+     */
+    startAdhoc(taskId: number) {
       if (active.has(taskId)) return
-      const harness = d.harnesses.find((h) => h.id === opts.harness)
-      if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
-      const bin = d.resolveBin(harness.id)
-      if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
-      const task = d.db.getTask(taskId)
-      if (!task.worktree_path) throw new Error('Task has no worktree')
-
-      const runId = d.db.createRun({ task_id: taskId, column_id: task.column_id, harness: opts.harness, model: opts.model })
-      const a: Active = { stop: null, forceStop: null, runId, columnId: task.column_id, killReason: null, route: false, updateStatus: true, move: false, detached: false }
-      active.set(taskId, a)
-      if (task.status !== 'queued') d.db.setStatus(taskId, 'queued')
-      d.db.setStatus(taskId, 'running')
+      d.db.enqueue(taskId, false)
       changed()
-
-      const record = (e: SessionEvent) => {
-        if (a.detached) return
-        if (d.db.appendEvent(runId, e)) d.push({ type: 'session', runId, taskId, event: e })
-      }
-      const settings = d.db.getSettings()
-      const taskAtts = d.attachments?.resolveTask(taskId) ?? []
-      const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
-      const contextAtts = dedupeAttachments(epicAtts, taskAtts)
-      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
-      const firstTurn = formatUserTurn(opts.prompt, contextAtts) + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
-      record({ kind: 'info', text: `Started ${harness.name} session · ${opts.model || 'default model'} · ${opts.permission === 'read' ? 'read-only' : 'full-auto'} · ${task.worktree_path}` })
-      const session = startSession({
-        harness, bin, cwd: task.worktree_path, model: opts.model, permission: opts.permission,
-        addDirs,
-        firstTurn,
-        firstTurnAttachments: contextAtts,
-        maxTurns: settings.maxTurns,
-        idleTimeoutMin: settings.idleTimeoutMin,
-        spawn: d.spawn,
-        onEvent: record,
-        onSessionId: (id) => { if (!a.detached) d.db.setRunSession(runId, id) },
-        onArtifact: (x) => {
-          if (a.detached) return
-          d.db.saveArtifact({ task_id: taskId, run_id: runId, column_id: task.column_id, ...x })
-          if (x.name === PR_COMMENTS_ARTIFACT) {
-            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
-            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
-          }
-          changed()
-        }
-      })
-      a.stop = session.kill
-      a.forceStop = session.forceKill
-      if (a.killReason) session.kill(a.killReason)
-      void session.result.then((res) => finish(taskId, a, res))
+      pump()
     },
     /** "Run again": continue the task's last session in its current column. */
     retry: (taskId: number) => {

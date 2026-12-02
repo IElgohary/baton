@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { fake } from '../../test/fake-harness'
 import { createDb } from './db'
 import { createRunner, type RunnerDeps } from './runner'
@@ -22,7 +22,7 @@ import { createRunner, type RunnerDeps } from './runner'
  * runs inside the stdout `'data'` handler the throw becomes an uncaught
  * main-process exception.
  *
- * A PR session always has a persisted run: `startAdhoc` calls `db.createRun` before
+ * A PR session always has a persisted run: `start` calls `db.createRun` before
  * defining `record`/emitting anything (src/main/runner.ts), so the FK failure is
  * necessarily "run was deleted", never "run never created".
  */
@@ -44,7 +44,7 @@ function manualChild() {
   return child
 }
 
-test('deleting a task while a PR session is still streaming does not throw FOREIGN KEY', () => {
+test('deleting a task while a PR session is still streaming does not throw FOREIGN KEY', async () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
@@ -75,10 +75,13 @@ test('deleting a task while a PR session is still streaming does not throw FOREI
   db.setTaskState(id, { pr_number: 1, pr_url: 'https://example.test/o/r/pull/1', branch: 'feat/pr-1', worktree_path: worktree })
 
   // (a) PRs-screen path: a writable ad-hoc session.
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
 
-  // startAdhoc persists a run synchronously, before any event: a PR session can
+  // The run is created synchronously, before any event: a PR session can
   // never start with no persisted run, so the FK error must be a deleted run.
+  expect(db.listRuns(id)).toHaveLength(1)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
   const [run] = db.listRuns(id)
   expect(run).toBeDefined()
   expect(db.runEvents(run!.id).length).toBeGreaterThan(0)

@@ -58,20 +58,24 @@ test('createTask refuses a column from another board', () => {
   expect(db.getBoard(other).tasks).toEqual([])
 })
 
-test('deleteBoard stops the breakdown sessions of its epics', async () => {
-  const { db, boardId } = setup()
+test('deleteBoard stops the breakdown sessions of its epics and the review guides of its cards', async () => {
+  const { db, boardId, col } = setup()
   const epic = db.createEpic(boardId, 'e', 'd', '#000000')
+  const card = db.createTask(boardId, col.id, 'PR #1')
   const stopped: number[] = []
+  const guides: number[] = []
   const api = createApi({
     db, harnesses: [fake],
     runner: { forget: () => {}, pause: () => {}, resume: () => {}, waitForIdle: async () => true, pump: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
+    reviewGuides: { forget: (id: number) => guides.push(id) } as never,
     finisher: { cleanup: async () => {} } as never, prs: {} as never,
     git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
   await api.deleteBoard(boardId)
   expect(stopped).toEqual([epic])
+  expect(guides).toEqual([card])
 })
 
 test('startBrainstorm and answerBreakdown delegate to the breakdown session', () => {
@@ -180,7 +184,7 @@ test('openPrSession reuses the card on second call without spawning a second see
   const db = createDb(':memory:')
   const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
   const colId = db.getBoard(boardId).columns[0].id
-  const startAdhocCalls: Array<{ taskId: number; opts: { harness: string; model: string; permission: string; prompt: string } }> = []
+  const startAdhocCalls: number[] = []
   let createdTaskId: number | null = null
 
   const api = createApi({
@@ -193,9 +197,7 @@ test('openPrSession reuses the card on second call without spawning a second see
       stop: () => {},
       forget: () => {},
       pump: () => {},
-      startAdhoc: (taskId: number, opts: { harness: string; model: string; permission: string; prompt: string }) => {
-        startAdhocCalls.push({ taskId, opts })
-      }
+      startAdhoc: (taskId: number) => { startAdhocCalls.push(taskId) }
     } as never,
     breakdowns: {} as never,
     finisher: {} as never,
@@ -221,12 +223,7 @@ test('openPrSession reuses the card on second call without spawning a second see
   expect(first.reused).toBe(false)
   expect(first.task.harness).toBe('fake')
   expect(first.task.model).toBe('custom-model')
-  expect(startAdhocCalls).toEqual([
-    {
-      taskId: first.task.id,
-      opts: { harness: 'fake', model: 'custom-model', permission: 'full', prompt: 'Seed prompt' }
-    }
-  ])
+  expect(startAdhocCalls).toEqual([first.task.id])
 
   const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
   expect(second.reused).toBe(true)

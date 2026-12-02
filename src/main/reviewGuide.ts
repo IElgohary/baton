@@ -154,6 +154,9 @@ export function createReviewGuides(d: ReviewGuideDeps) {
       return { taskId: task.id, artifact: REVIEW_ARTIFACT }
     },
 
+    /** Before deleting the card: stop its guide (its late writes to the gone rows are no-ops or caught). */
+    forget: (taskId: number) => running.get(taskId)?.kill('Card deleted'),
+
     /** App quitting: stop every guide session (`force` = SIGKILL). */
     killAll({ force = false } = {}) {
       for (const s of running.values()) force ? s.forceKill() : s.kill('Interrupted (app closed)')

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger } from '../shared/types'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
@@ -168,14 +168,16 @@ test('"Run again" continues the same session', async () => {
   expect(db.runEvents(runs[0].id)).toContainEqual({ kind: 'text', text: `resumed:${run.session_id}` })
 })
 
-test('events emitted after the run is deleted are dropped; no throw, no partial transcript', () => {
+test('events emitted after the run is deleted are dropped; no throw, no partial transcript', async () => {
   const child = manualChild()
   const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
   const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
   const id = db.createTask(boardId, backlog.id, 'PR #7: fix', 'ctx')
   db.setTaskState(id, { pr_number: 7, pr_url: 'https://example.test/o/r/pull/7', branch: 'feat/pr-7', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
   const [run] = db.listRuns(id)
   expect(run).toBeDefined()
 
@@ -195,14 +197,16 @@ test('events emitted after the run is deleted are dropped; no throw, no partial 
   expect(db.runEvents(run!.id)).toEqual([]) // no partial transcript left behind
 })
 
-test('forget detaches recording before the cascade: late events are dropped before and after delete', () => {
+test('forget detaches recording before the cascade: late events are dropped before and after delete', async () => {
   const child = manualChild()
   const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
   const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
   const id = db.createTask(boardId, backlog.id, 'PR #8: fix', 'ctx')
   db.setTaskState(id, { pr_number: 8, pr_url: 'https://example.test/o/r/pull/8', branch: 'feat/pr-8', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
   const [run] = db.listRuns(id)
   const before = db.runEvents(run!.id).length
   expect(before).toBeGreaterThan(0)
@@ -227,7 +231,8 @@ test('waitForIdle is bounded while running and released when the session finishe
   const id = db.createTask(boardId, backlog.id, 'PR #9: fix', 'ctx')
   db.setTaskState(id, { pr_number: 9, pr_url: 'https://example.test/o/r/pull/9', branch: 'feat/pr-9', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'seed' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   const t0 = Date.now()
   await expect(runner.waitForIdle(id, 50)).resolves.toBe(false) // never exits: bounded, doesn't hang
   expect(Date.now() - t0).toBeLessThan(2000)
@@ -641,7 +646,8 @@ test('followUp on a PR card resumes the same session and retains PR draft/approv
   const id = db.createTask(boardId, backlog.id, 'PR #42: Fix bug', 'PR context for #42')
   db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', branch: 'feat/pr-42', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'PR context for #42' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -666,12 +672,8 @@ test('PR session output with gh/post attempt and pre-approved pr-comments.json c
 
   // Model 'echo' echoes the prompt; we also verify parsePrCommentDrafts with forceDraftStatus
   // via an artifact event or direct runner behavior:
-  runner.startAdhoc(id, {
-    harness: 'fake',
-    model: 'ok',
-    permission: 'full',
-    prompt: 'Attempted gh pr comment 43 --body "bypass"'
-  })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -830,4 +832,21 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
   expect(encoded[5].attachments).toEqual([])
   expect(encoded[5].text).not.toContain('late-spec.md')
+})
+
+test('a PR session (startAdhoc) waits for a free slot instead of exceeding maxConcurrency', async () => {
+  const { db, boardId, backlog, runner } = setup({ maxConcurrency: 1 })
+  const busy = db.createTask(boardId, backlog.id, 'busy', 'x')
+  db.setTaskState(busy, { pr_number: 1, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-busy-')) })
+  db.updateTask(busy, { harness: 'fake', model: 'slow' })
+  runner.startAdhoc(busy)
+  const id = db.createTask(boardId, backlog.id, 'PR #2', 'seed')
+  db.setTaskState(id, { pr_number: 2, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-wait-')) })
+  db.updateTask(id, { harness: 'fake', model: 'ok' })
+  runner.startAdhoc(id)
+
+  expect(runner.activeCount()).toBe(1)
+  expect(db.getTask(id).status).toBe('queued')
+  await until(() => db.getTask(id).status === 'succeeded') // starts once the slot frees up
+  expect(db.getTask(busy).status).toBe('succeeded')
 })
