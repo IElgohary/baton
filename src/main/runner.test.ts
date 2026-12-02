@@ -724,4 +724,19 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   runner.retry(taskId)
   await until(() => encoded.length === 4 && db.getTask(taskId).status === 'succeeded')
   expect(encoded[3].attachments).toEqual([])
+
+  // A new task attachment added after the session started IS listed and sent once on the next resumed follow-up, not repeated after
+  const lateTaskDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'late-spec.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# Late').toString('base64')
+  })
+  runner.followUp(taskId, 'Also check the new spec')
+  await until(() => encoded.length === 5 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[4].attachments?.map((a) => a.id)).toEqual([lateTaskDoc.id])
+  expect(encoded[4].text).toContain('Newly attached files for this task')
+  expect(encoded[4].text).toContain('late-spec.md')
+
+  runner.followUp(taskId, 'One more tweak')
+  await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[5].attachments).toEqual([])
+  expect(encoded[5].text).not.toContain('late-spec.md')
 })

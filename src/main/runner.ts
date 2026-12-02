@@ -178,6 +178,11 @@ export function createRunner(d: RunnerDeps) {
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
+      const sentInReuse = reuse
+        ? new Set(d.db.runEvents(reuse.id).flatMap((e) => (e.kind === 'user' && e.attachments ? e.attachments.map((a) => a.id) : [])))
+        : null
+      const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
       const addDirs = d.attachments
@@ -206,7 +211,11 @@ export function createRunner(d: RunnerDeps) {
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
-      const userTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
+      const newContextSection = reuse ? formatAttachmentsSection('Newly attached files for this task', newContextAtts) : ''
+      const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
+      const userTurnText = newContextSection
+        ? (rawUserTurnText ? `${rawUserTurnText}\n\n${newContextSection}` : newContextSection)
+        : rawUserTurnText
       const firstTurn = fresh
         ? `${context}\n\nInstruction from the user:\n${userTurnText}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
         : message !== undefined
@@ -217,7 +226,7 @@ export function createRunner(d: RunnerDeps) {
                 : `${prompt}\n\nMessage from the user:\n${userTurnText}${rules}`)
           : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       const firstTurnAttachments: HarnessAttachment[] =
-        reuse ? msgAtts : dedupeAttachments(contextAtts, msgAtts)
+        reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
