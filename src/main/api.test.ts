@@ -1,5 +1,9 @@
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { createApi } from './api'
+import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 
@@ -95,7 +99,7 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   expect(answers).toEqual([])
 
   api.answerBreakdown(epic, '  use sqlite  ')
-  expect(answers).toEqual([[epic, 'use sqlite']])
+  expect(answers).toEqual([[epic, 'use sqlite', []]])
 })
 
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
@@ -373,4 +377,72 @@ test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing c
   expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
   expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
   expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
+})
+
+test('attachments API manages task, epic, and staged photos/docs and allows attachment-only answers/steering', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[0]
+  const taskId = db.createTask(boardId, col.id, 'Task')
+  const epicId = db.createEpic(boardId, 'Epic', 'd', '#000000')
+  const attachments = createAttachments({ db, rootDir: mkdtempSync(join(tmpdir(), 'baton-api-att-')) })
+
+  const srcDir = mkdtempSync(join(tmpdir(), 'baton-api-src-'))
+  const docPath = join(srcDir, 'spec.md')
+  writeFileSync(docPath, '# Spec')
+
+  const calls: unknown[][] = []
+  const opened: string[] = []
+  const api = createApi({
+    db, harnesses: [fake], attachments,
+    pickAttachments: async () => [docPath],
+    runner: {
+      pump: () => {}, onEnter: () => {}, forget: () => {},
+      answer: (...a: unknown[]) => calls.push(['answer', ...a]),
+      followUp: (...a: unknown[]) => calls.push(['followUp', ...a]),
+      newSession: (...a: unknown[]) => calls.push(['newSession', ...a])
+    } as never,
+    breakdowns: {
+      stop: () => {},
+      answer: (...a: unknown[]) => calls.push(['breakdownAnswer', ...a])
+    } as never,
+    finisher: { cleanup: async () => {} } as never, prs: {} as never, git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async (p) => { opened.push(p) }, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  const picked = await api.pickTaskAttachments(taskId)
+  expect(picked).toHaveLength(1)
+  expect(api.listTaskAttachments(taskId)).toHaveLength(1)
+
+  const epicPhoto = api.addEpicAttachment(epicId, {
+    name: 'wireframe.png',
+    mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  expect(api.listEpicAttachments(epicId)).toHaveLength(1)
+  expect(api.getAttachmentPreview(epicPhoto.id)).toMatch(/^data:image\/png;base64,/)
+  await api.openAttachment(picked[0].id)
+  expect(opened).toHaveLength(1)
+
+  const stagedTask = api.stageAttachment('task', taskId, { name: 'err.txt', mimeType: 'text/plain', dataBase64: Buffer.from('err').toString('base64') })
+  const stagedEpic = api.stageAttachment('epic', epicId, { name: 'note.txt', mimeType: 'text/plain', dataBase64: Buffer.from('note').toString('base64') })
+  expect(api.listTaskAttachments(taskId)).toHaveLength(1) // staged is separate
+
+  api.answerQuestion(taskId, '  ', [stagedTask.id])
+  api.followUpTask(taskId, 'see attached', [stagedTask.id])
+  api.newTaskSession(taskId, '', [stagedTask.id])
+  api.answerBreakdown(epicId, '', [stagedEpic.id])
+  expect(calls).toEqual([
+    ['answer', taskId, '', [stagedTask.id]],
+    ['followUp', taskId, 'see attached', [stagedTask.id]],
+    ['newSession', taskId, '', [stagedTask.id]],
+    ['breakdownAnswer', epicId, '', [stagedEpic.id]]
+  ])
+
+  expect(() => api.answerQuestion(taskId, '   ')).toThrow(/empty/)
+  expect(() => api.followUpTask(taskId, '   ')).toThrow(/empty/)
+
+  api.deleteAttachment(epicPhoto.id)
+  expect(api.listEpicAttachments(epicId)).toEqual([])
 })

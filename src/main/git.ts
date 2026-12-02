@@ -46,6 +46,14 @@ export function createGit(exec: Exec) {
     return (await git(repo, 'merge-base', '--is-ancestor', base, remote)).code === 0 ? remote : base
   }
 
+  /** A fresh detached checkout of `ref` at `dir` (for read-only sessions), replacing whatever was there. */
+  const checkoutRef = async (repo: string, ref: string, dir: string): Promise<void> => {
+    await git(repo, 'worktree', 'remove', '--force', dir)
+    await git(repo, 'worktree', 'prune')
+    const r = await git(repo, 'worktree', 'add', '--detach', dir, ref)
+    if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
+  }
+
   return {
     /** Top-level dir of the repo containing `dir`, or null if it isn't a git repo. */
     async root(dir: string): Promise<string | null> {
@@ -182,10 +190,18 @@ export function createGit(exec: Exec) {
      * planning. Replaces whatever was there. Throws if the fetch fails.
      */
     async checkoutBase(repo: string, base: string, dir: string): Promise<void> {
-      await git(repo, 'worktree', 'remove', '--force', dir)
-      await git(repo, 'worktree', 'prune')
-      const r = await git(repo, 'worktree', 'add', '--detach', dir, await startPoint(repo, base))
-      if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
+      await checkoutRef(repo, await startPoint(repo, base), dir)
+    },
+    checkoutRef,
+    /**
+     * Fetch a PR's head into `refs/baton/pr/<n>` and return that ref. Not a branch, so git never refuses because the
+     * PR's branch is checked out in a card's worktree.
+     */
+    async fetchPrRef(repo: string, prNumber: number): Promise<string> {
+      const ref = `refs/baton/pr/${prNumber}`
+      const r = await git(repo, 'fetch', 'origin', `+pull/${prNumber}/head:${ref}`)
+      if (r.code !== 0) throw new Error(`Could not fetch PR #${prNumber} from origin: ${r.stderr.trim()}`)
+      return ref
     },
     /**
      * Create the worktree at `dir` on `branch` unless it already exists. A new branch starts from the latest

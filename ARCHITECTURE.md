@@ -11,6 +11,7 @@ src/main/db.ts                      createDb(path): schema, versioned upgrades, 
 src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
+src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
 src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
@@ -39,6 +40,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question |
 | `run_events` | the session transcript, one normalized event per row |
 | `artifacts` | documents agents saved, one per task and name |
+| `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
 
 ## Sessions
@@ -77,6 +79,10 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 ## Verify cards
 
 Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
+
+## Review guides
+
+`reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time.
 
 ## Finishing
 

@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { NotifyKind, PushEvent, SessionEvent } from '../shared/types'
+import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
-import type { Harness } from './harnesses/types'
+import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 
@@ -15,6 +16,8 @@ export interface RunnerDeps {
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
   worktreeRoot: string
+  /** Persistent attachment store (optional in unit tests). */
+  attachments?: Attachments
   push: (e: PushEvent) => void
   /** Desktop notification (e.g. the agent asked a question). */
   notify?: (kind: NotifyKind, title: string, body: string) => void
@@ -142,7 +145,7 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
-  async function start({ taskId, resume, message }: Queued) {
+  async function start({ taskId, resume, message, attachmentIds = [] }: Queued) {
     let a: Active | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a || a.detached) return
@@ -201,11 +204,23 @@ export function createRunner(d: RunnerDeps) {
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
-      const prompt = render(trigger.prompt, {
+      const taskAtts = d.attachments?.resolveTask(taskId) ?? []
+      const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
+      const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
+      const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
+      const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
+      const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
+      const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
+      const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
+      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
+      let prompt = render(trigger.prompt, {
         'task.title': task.title,
         'task.description': task.description,
+        'task.attachments': taskAttSection,
         'epic.title': epic?.title ?? '',
         'epic.description': epic?.description ?? '',
+        'epic.attachments': epicAttSection,
         'prev.summary': d.db.lastSummary(taskId),
         'column.name': col.name,
         'board.name': board.name,
@@ -216,25 +231,36 @@ export function createRunner(d: RunnerDeps) {
         artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
+      if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
+      if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
-      const context = `Task: ${task.title}\n\n${task.description}`
+      const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
+      const newContextSection = reuse ? formatAttachmentsSection('Newly attached files', newContextAtts) : ''
+      const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
+      const userTurnText = newContextSection
+        ? (rawUserTurnText ? `${rawUserTurnText}\n\n${newContextSection}` : newContextSection)
+        : rawUserTurnText
       const firstTurn = fresh
-        ? `${context}\n\nInstruction from the user:\n${message}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
+        ? `${context}\n\nInstruction from the user:\n${userTurnText}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
         : message !== undefined
           ? (isPrSession
-            ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
-            : reuse ? message
-              : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${message}${rules}`
-                : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
+            ? (reuse ? `${userTurnText}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${userTurnText}`)
+            : reuse ? userTurnText
+              : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${userTurnText}${rules}`
+                : `${prompt}\n\nMessage from the user:\n${userTurnText}${rules}`)
           : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
+      const firstTurnAttachments: HarnessAttachment[] =
+        reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
         resume: reuse?.session_id ?? undefined,
+        addDirs,
         firstTurn,
+        firstTurnAttachments,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
@@ -385,11 +411,17 @@ export function createRunner(d: RunnerDeps) {
         if (d.db.appendEvent(runId, e)) d.push({ type: 'session', runId, taskId, event: e })
       }
       const settings = d.db.getSettings()
-      const firstTurn = opts.prompt + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
+      const taskAtts = d.attachments?.resolveTask(taskId) ?? []
+      const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
+      const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
+      const firstTurn = formatUserTurn(opts.prompt, contextAtts) + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
       record({ kind: 'info', text: `Started ${harness.name} session · ${opts.model || 'default model'} · ${opts.permission === 'read' ? 'read-only' : 'full-auto'} · ${task.worktree_path}` })
       const session = startSession({
         harness, bin, cwd: task.worktree_path, model: opts.model, permission: opts.permission,
+        addDirs,
         firstTurn,
+        firstTurnAttachments: contextAtts,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
@@ -416,9 +448,10 @@ export function createRunner(d: RunnerDeps) {
       enter(taskId, true)
     },
     /** Send the user's answer to the session paused on a question. */
-    answer(taskId: number, text: string) {
+    answer(taskId: number, text: string, attachmentIds: number[] = []) {
       if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')
-      d.db.enqueue(taskId, true, text)
+      if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
+      d.db.enqueue(taskId, true, text, attachmentIds)
       changed()
       pump()
     },
@@ -426,21 +459,23 @@ export function createRunner(d: RunnerDeps) {
      * Send a message to a card's latest session, resuming it; a running session is interrupted first (steering).
      * Works on any card that has had a session, in any column.
      */
-    followUp(taskId: number, text: string) {
+    followUp(taskId: number, text: string, attachmentIds: number[] = []) {
       const task = d.db.getTask(taskId)
       if (task.pr_number == null && !task.worktree_path && d.db.listRuns(taskId).length === 0) {
         throw new Error('This task has no session to follow up on')
       }
+      if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Interrupted by follow-up', false)
-      d.db.enqueue(taskId, true, text)
+      d.db.enqueue(taskId, true, text, attachmentIds)
       changed()
       pump()
     },
     /** Start a fresh session on any card with the user's instruction; one still running is stopped first. */
-    newSession(taskId: number, text: string) {
+    newSession(taskId: number, text: string, attachmentIds: number[] = []) {
+      if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
       d.db.closeOpenRuns(taskId, 'Replaced by a new session')
-      d.db.enqueue(taskId, false, text)
+      d.db.enqueue(taskId, false, text, attachmentIds)
       changed()
       pump()
     },

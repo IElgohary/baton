@@ -57,3 +57,8 @@ test('fails closed: an unexpected permission value gets the read-only rules', ()
   expect(args).not.toContain('--dangerously-skip-permissions')
   expect(args).toContain('--settings')
 })
+
+test('sessionArgs forwards --add-dir for attachments', () => {
+  const args = antigravity.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1', '/tmp/att-2'] })
+  expect(args).toEqual(expect.arrayContaining(['--add-dir', '/tmp/att-1', '--add-dir', '/tmp/att-2']))
+})

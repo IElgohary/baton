@@ -6,8 +6,10 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test } from 'vitest'
 import type { PushEvent, Trigger } from '../shared/types'
+import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
 
@@ -729,4 +731,103 @@ test('followUp steers a running session on any card: the turn is interrupted and
   expect(db.listRuns(id)[0].summary).toBe('Go left instead')
   expect(db.runEvents(run.id).some((e) => e.kind === 'text' && e.text === `resumed:${run.session_id}`)).toBe(true)
   expect(db.getTask(id).column_id).toBe(backlog.id)
+})
+
+test('runner passes task, epic, steering, and answer attachments to the harness and records them in transcript events', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
+  const boardId = db.createBoard('b', '/repo', 'main', 'spy')
+  const [backlog, plan] = db.getBoard(boardId).columns
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}}', onSuccess: null, onFailure: null } })
+
+  const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
+  const seenAddDirs: (string[] | undefined)[] = []
+  const spy = {
+    ...fake,
+    id: 'spy',
+    sessionArgs: (o: Parameters<typeof fake.sessionArgs>[0]) => {
+      seenAddDirs.push(o.addDirs)
+      return fake.sessionArgs(o)
+    },
+    encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
+      encoded.push({ text, attachments: atts })
+      return fake.encodeTurn(text, atts)
+    }
+  }
+  const root = mkdtempSync(join(tmpdir(), 'baton-runner-att-'))
+  const attachments = createAttachments({ db, rootDir: join(root, 'attachments') })
+  const runner = createRunner({
+    db, harnesses: [spy], attachments, spawn,
+    git: {
+      ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
+      freeBranch: async (_r, name) => name, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
+      merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}
+    },
+    resolveBin: () => process.execPath,
+    worktreeRoot: join(root, 'wt'),
+    push: () => {}
+  })
+
+  const epicId = db.createEpic(boardId, 'E', 'Epic desc', '#000000')
+  const taskId = db.createTask(boardId, backlog.id, 'UI Fix')
+  db.updateTask(taskId, { epic_id: epicId })
+
+  const epicDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'epic', {
+    name: 'prd.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# PRD').toString('base64')
+  })
+  const taskImg = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'mockup.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+
+  db.moveTask(taskId, plan.id, 0)
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'waiting')
+
+  expect(seenAddDirs[0]).toEqual([attachments.dirForTask(taskId), attachments.dirForEpic(epicId)])
+  expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id, taskImg.id])
+  expect(encoded[0].text).toContain('mockup.png')
+  expect(encoded[0].text).toContain('prd.md')
+
+  // Answer the question with only a staged screenshot (empty text)
+  const answerImg = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'staged', {
+    name: 'choice.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  runner.answer(taskId, '', [answerImg.id])
+  await until(() => db.getTask(taskId).status === 'succeeded')
+  expect(encoded[1].attachments?.map((a) => a.id)).toEqual([answerImg.id])
+  const userEvents = db.runEvents(db.listRuns(taskId)[0].id).filter((e) => e.kind === 'user')
+  expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['prd.md', 'mockup.png'])
+  expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['choice.png'])
+
+  // Follow-up (steering) with a new document
+  const steerDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'staged', {
+    name: 'notes.txt', mimeType: 'text/plain', dataBase64: Buffer.from('extra').toString('base64')
+  })
+  runner.followUp(taskId, 'Check this too', [steerDoc.id])
+  await until(() => encoded.length === 3 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[2].attachments?.map((a) => a.id)).toEqual([steerDoc.id])
+  expect(encoded[2].text).toContain('Check this too')
+  expect(encoded[2].text).toContain('notes.txt')
+
+  // Resumed "Run again" does NOT re-send persistent task/epic attachments (only message attachments, which is [])
+  runner.retry(taskId)
+  await until(() => encoded.length === 4 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[3].attachments).toEqual([])
+
+  // A new task attachment added after the session started IS listed and sent once on the next resumed follow-up, not repeated after
+  const lateTaskDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'late-spec.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# Late').toString('base64')
+  })
+  runner.followUp(taskId, 'Also check the new spec')
+  await until(() => encoded.length === 5 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[4].attachments?.map((a) => a.id)).toEqual([lateTaskDoc.id])
+  expect(encoded[4].text).toContain('Newly attached files')
+  expect(encoded[4].text).toContain('late-spec.md')
+
+  runner.followUp(taskId, 'One more tweak')
+  await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[5].attachments).toEqual([])
+  expect(encoded[5].text).not.toContain('late-spec.md')
 })
