@@ -482,6 +482,12 @@ export function createDb(file: string) {
       const row = get<{ id: number }>('SELECT * FROM tasks WHERE board_id = ? AND pr_number = ? LIMIT 1', boardId, prNumber)
       return row ? this.getTask(row.id) : undefined
     },
+    /** The card already working on `branch`, if any (a PR can exist before the card recorded its number). */
+    findTaskByBranch(boardId: number, branch: string): Task | undefined {
+      if (!branch) return undefined
+      const row = get<{ id: number }>('SELECT * FROM tasks WHERE board_id = ? AND branch = ? LIMIT 1', boardId, branch)
+      return row ? this.getTask(row.id) : undefined
+    },
     setPrCommentDrafts(taskId: number, drafts: PrCommentDraft[] | null) {
       mustTask(taskId)
       run('UPDATE tasks SET pr_comment_drafts_json = ? WHERE id = ?', drafts && drafts.length > 0 ? JSON.stringify(drafts) : null, taskId)
