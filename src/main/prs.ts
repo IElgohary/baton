@@ -302,7 +302,7 @@ export function applyPrCommentDraftPatch(
 
 export function createPrs(d: {
   gh: GhRunner
-  db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'createTask' | 'setTaskState' | 'getTask'> &
+  db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'findTaskByBranch' | 'createTask' | 'setTaskState' | 'getTask'> &
     Partial<Pick<Db, 'setPrCommentDrafts'>>
   git?: Pick<Git, 'fetchPrHead' | 'ensureWorktree'> & Partial<Pick<Git, 'hasRef' | 'fetchBranch'>>
   worktreeRoot?: string
@@ -419,6 +419,16 @@ export function createPrs(d: {
       if (columns.length === 0) throw new Error('Board has no columns')
 
       const { raw, context } = await loadContext(repoPath, number)
+
+      // The card may predate the PR link (e.g. an opened PR the card never recorded), so a branch match
+      // is the same card. Reuse it rather than fetching into a branch that is still checked out in its worktree.
+      const byBranch = d.db.findTaskByBranch(boardId, raw.headRefName)
+      if (byBranch) {
+        if (byBranch.pr_number !== number || byBranch.pr_url !== (raw.url || null)) {
+          d.db.setTaskState(byBranch.id, { pr_number: number, pr_url: raw.url || null })
+        }
+        return { task: d.db.getTask(byBranch.id), reused: true }
+      }
 
       const seedPrompt = buildPrSeedPrompt(context)
 
