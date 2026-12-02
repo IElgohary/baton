@@ -5,6 +5,17 @@ export const INLINE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif
 export const MAX_INLINE_IMAGE_BYTES = 3_700_000
 export const MAX_INLINE_PDF_BYTES = 10_000_000
 
+/** Detect PNG, JPEG, GIF, WEBP, or PDF from actual file header bytes (never trusts extensions). */
+export function detectMagicMime(buf: Buffer): string | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf'
+  return null
+}
+
 export interface HarnessAttachment {
   id: number
   name: string
@@ -14,12 +25,22 @@ export interface HarnessAttachment {
   attachment?: Attachment
 }
 
-/** Read an attachment as base64 if it exists on disk and stays within `maxBytes`. */
-export function readInlineBase64(filePath: string, maxBytes: number): string | null {
+/**
+ * Read an attachment as base64 only if it exists, stays within `maxBytes`, and its magic bytes match
+ * one of `allowedMimes`. Misnamed or corrupt files return null so callers fall back to path-only listing.
+ */
+export function readInlineMedia(
+  filePath: string,
+  allowedMimes: ReadonlySet<string>,
+  maxBytes: number
+): { mediaType: string; data: string } | null {
   if (!existsSync(filePath)) return null
   const st = statSync(filePath)
   if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null
-  return readFileSync(filePath).toString('base64')
+  const buf = readFileSync(filePath)
+  const mediaType = detectMagicMime(buf)
+  if (!mediaType || !allowedMimes.has(mediaType)) return null
+  return { mediaType, data: buf.toString('base64') }
 }
 
 export interface ExecResult {

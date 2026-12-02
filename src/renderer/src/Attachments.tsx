@@ -11,7 +11,41 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-const previewCache = new Map<number, string | null>()
+/** Bounded LRU cache for attachment image data URLs so memory never grows unbounded. */
+export function createPreviewCache(maxEntries = 32, maxChars = 24 * 1024 * 1024) {
+  const map = new Map<number, string | null>()
+  let totalChars = 0
+  const evict = (id: number) => {
+    const prev = map.get(id)
+    if (prev) totalChars -= prev.length
+    map.delete(id)
+  }
+  return {
+    has: (id: number) => map.has(id),
+    get(id: number): string | null | undefined {
+      if (!map.has(id)) return undefined
+      const v = map.get(id)!
+      map.delete(id)
+      map.set(id, v)
+      return v
+    },
+    set(id: number, value: string | null) {
+      if (map.has(id)) evict(id)
+      const len = value?.length ?? 0
+      if (len > maxChars) return // single huge preview: skip caching rather than evicting everything
+      map.set(id, value)
+      totalChars += len
+      while (map.size > maxEntries || totalChars > maxChars) {
+        const oldest = map.keys().next().value
+        if (oldest === undefined) break
+        evict(oldest)
+      }
+    },
+    size: () => map.size
+  }
+}
+
+const previewCache = createPreviewCache()
 
 function useAttachmentPreview(a: Attachment): string | null | undefined {
   const isImg = isImageAttachment(a)
@@ -20,7 +54,8 @@ function useAttachmentPreview(a: Attachment): string | null | undefined {
   )
   useEffect(() => {
     if (!isImg) { setUrl(null); return }
-    if (previewCache.has(a.id)) { setUrl(previewCache.get(a.id)); return }
+    const cached = previewCache.get(a.id)
+    if (cached !== undefined) { setUrl(cached); return }
     if (typeof window === 'undefined' || !window.api) return
     let alive = true
     void call('getAttachmentPreview', a.id).then((res) => {

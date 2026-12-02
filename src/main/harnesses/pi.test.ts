@@ -69,23 +69,30 @@ test('probe parses the `pi --list-models` table into provider/model ids', async 
   expect(p).toMatchObject({ version: '1.5.2', loggedIn: true, models: ['litellm/moonshotai.kimi-k3', 'openrouter/qwen/qwen3-coder'] })
 })
 
-test('encodeTurn includes base64 images for supported image types and omits non-image docs', () => {
+test('encodeTurn includes base64 images only when magic bytes match and omits misnamed or non-image docs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'baton-pi-att-'))
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
   const imgPath = join(dir, 'shot.png')
+  const fakePngPath = join(dir, 'fake.png')
   const txtPath = join(dir, 'spec.md')
-  writeFileSync(imgPath, Buffer.from([1, 2, 3, 4]))
+  writeFileSync(imgPath, pngBytes)
+  writeFileSync(fakePngPath, 'not a png')
   writeFileSync(txtPath, '# spec')
 
   const withImg = JSON.parse(pi.encodeTurn('Check image', [
-    { id: 1, name: 'shot.png', mimeType: 'image/png', size: 4, path: imgPath },
-    { id: 2, name: 'spec.md', mimeType: 'text/markdown', size: 6, path: txtPath }
+    { id: 1, name: 'shot.png', mimeType: 'image/png', size: pngBytes.length, path: imgPath },
+    { id: 2, name: 'fake.png', mimeType: 'image/png', size: 9, path: fakePngPath },
+    { id: 3, name: 'spec.md', mimeType: 'text/markdown', size: 6, path: txtPath }
   ]))
   expect(withImg).toEqual({
     type: 'prompt',
     message: 'Check image',
-    images: [{ type: 'image', data: Buffer.from([1, 2, 3, 4]).toString('base64'), mimeType: 'image/png' }]
+    images: [{ type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' }]
   })
 
-  const docOnly = JSON.parse(pi.encodeTurn('Check doc', [{ id: 2, name: 'spec.md', mimeType: 'text/markdown', size: 6, path: txtPath }]))
+  const docOnly = JSON.parse(pi.encodeTurn('Check doc', [
+    { id: 2, name: 'fake.png', mimeType: 'image/png', size: 9, path: fakePngPath },
+    { id: 3, name: 'spec.md', mimeType: 'text/markdown', size: 6, path: txtPath }
+  ]))
   expect(docOnly).toEqual({ type: 'prompt', message: 'Check doc' })
 })

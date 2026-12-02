@@ -719,4 +719,9 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   expect(encoded[2].attachments?.map((a) => a.id)).toEqual([steerDoc.id])
   expect(encoded[2].text).toContain('Check this too')
   expect(encoded[2].text).toContain('notes.txt')
+
+  // Resumed "Run again" does NOT re-send persistent task/epic attachments (only message attachments, which is [])
+  runner.retry(taskId)
+  await until(() => encoded.length === 4 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[3].attachments).toEqual([])
 })

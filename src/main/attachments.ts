@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writ
 import { basename, extname, join, resolve } from 'node:path'
 import type { Attachment, AttachmentScope, UploadAttachmentInput } from '../shared/types'
 import type { Db, StoredAttachment } from './db'
-import type { HarnessAttachment } from './harnesses/types'
+import { detectMagicMime, type HarnessAttachment } from './harnesses/types'
+
+export { detectMagicMime }
 
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024 // 20 MB
 export const MAX_PREVIEW_BYTES = 10 * 1024 * 1024 // 10 MB
@@ -64,17 +66,6 @@ const EXT_MIME: Record<string, string> = {
   '.toml': 'text/plain',
   '.ini': 'text/plain',
   '.env': 'text/plain'
-}
-
-/** Detect PNG, JPEG, GIF, WEBP, or PDF from file header bytes. */
-export function detectMagicMime(buf: Buffer): string | null {
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
-    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png'
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
-  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif'
-  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
-  if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf'
-  return null
 }
 
 export function inferMimeType(name: string, declaredMime = '', buf?: Buffer): string {

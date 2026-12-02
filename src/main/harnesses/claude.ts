@@ -1,4 +1,6 @@
-import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_PDF_BYTES, readInlineBase64, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_PDF_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+
+const INLINE_PDF_MIMES = new Set(['application/pdf'])
 
 /**
  * Read-only: only Claude Code's built-in read tools exist in the session (Bash, Edit, Write, Agent… are
@@ -62,12 +64,14 @@ export const claude: Harness = {
   encodeTurn(text: string, attachments?: HarnessAttachment[]) {
     const blocks: unknown[] = []
     for (const a of attachments ?? []) {
-      if (INLINE_IMAGE_MIMES.has(a.mimeType)) {
-        const data = readInlineBase64(a.path, MAX_INLINE_IMAGE_BYTES)
-        if (data) blocks.push({ type: 'image', source: { type: 'base64', media_type: a.mimeType, data } })
-      } else if (a.mimeType === 'application/pdf') {
-        const data = readInlineBase64(a.path, MAX_INLINE_PDF_BYTES)
-        if (data) blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } })
+      const img = readInlineMedia(a.path, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES)
+      if (img) {
+        blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } })
+        continue
+      }
+      const pdf = readInlineMedia(a.path, INLINE_PDF_MIMES, MAX_INLINE_PDF_BYTES)
+      if (pdf) {
+        blocks.push({ type: 'document', source: { type: 'base64', media_type: pdf.mediaType, data: pdf.data } })
       }
     }
     const content = blocks.length > 0 ? [...blocks, { type: 'text', text }] : text

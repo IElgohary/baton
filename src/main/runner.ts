@@ -217,7 +217,7 @@ export function createRunner(d: RunnerDeps) {
                 : `${prompt}\n\nMessage from the user:\n${userTurnText}${rules}`)
           : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       const firstTurnAttachments: HarnessAttachment[] =
-        message !== undefined && reuse && !fresh ? msgAtts : dedupeAttachments(contextAtts, msgAtts)
+        reuse ? msgAtts : dedupeAttachments(contextAtts, msgAtts)
 
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
