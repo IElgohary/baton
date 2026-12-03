@@ -1,4 +1,6 @@
 import { existsSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import type { ExecResult } from './harnesses/types'
 
 type Exec = (bin: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<ExecResult>
@@ -45,11 +47,26 @@ export function createGit(exec: Exec) {
     const remote = `origin/${base}`
     return (await git(repo, 'merge-base', '--is-ancestor', base, remote)).code === 0 ? remote : base
   }
+  /** Delete a worktree folder (the branch is kept), falling back to `rm` if git leaves files behind. */
+  const removeWorktree = async (repo: string, dir: string): Promise<void> => {
+    if (existsSync(dir)) {
+      const r = await git(repo, 'worktree', 'remove', '--force', '--force', dir)
+      if (existsSync(dir)) {
+        if (resolve(dir) === resolve(repo)) throw new Error(`git worktree remove failed: ${r.stderr.trim()}`)
+        try {
+          await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+        } catch (e) {
+          const detail = e instanceof Error ? e.message : String(e)
+          throw new Error(`git worktree remove failed: ${r.stderr.trim() || detail}`)
+        }
+      }
+    }
+    await git(repo, 'worktree', 'prune')
+  }
 
   /** A fresh detached checkout of `ref` at `dir` (for read-only sessions), replacing whatever was there. */
   const checkoutRef = async (repo: string, ref: string, dir: string): Promise<void> => {
-    await git(repo, 'worktree', 'remove', '--force', dir)
-    await git(repo, 'worktree', 'prune')
+    await removeWorktree(repo, dir)
     const r = await git(repo, 'worktree', 'add', '--detach', dir, ref)
     if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
   }
@@ -171,12 +188,7 @@ export function createGit(exec: Exec) {
       await git(repo, 'merge', '--abort')
       throw new Error(`Merging ${branch} into ${base} failed${/CONFLICT/.test(r.stdout) ? ' with conflicts' : ''}; nothing was changed.\n${(r.stdout + r.stderr).trim().slice(0, 600)}`)
     },
-    /** Delete a worktree folder (the branch is kept). */
-    async removeWorktree(repo: string, dir: string): Promise<void> {
-      const r = await git(repo, 'worktree', 'remove', '--force', dir)
-      if (r.code !== 0 && existsSync(dir)) throw new Error(`git worktree remove failed: ${r.stderr.trim()}`)
-      await git(repo, 'worktree', 'prune')
-    },
+    removeWorktree,
     /** Fetch a PR's head ref into local `branch` without checking it out in the main repo. */
     async fetchPrHead(repo: string, prNumber: number, branch: string): Promise<void> {
       const r = await git(repo, 'fetch', 'origin', `pull/${prNumber}/head:${branch}`)
