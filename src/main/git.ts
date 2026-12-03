@@ -6,9 +6,16 @@ type Exec = (bin: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) =>
 export interface DiffOpts {
   ignoreWhitespace?: boolean
   maxChars?: number
+  /**
+   * Immutable comparison point for a card's own changes (the SHA its work started from). Used verbatim instead of
+   * `merge-base(base, HEAD)`, so inherited blocker commits or newer base commits can never widen the diff.
+   */
+  from?: string
 }
 
 const DEFAULT_MAX_DIFF_CHARS = 100_000
+
+const BASELINE_SHA_RE = /^[0-9a-f]{4,64}$/i
 
 function capDiff(out: string, maxChars = DEFAULT_MAX_DIFF_CHARS): string {
   return out.length > maxChars ? out.slice(0, maxChars) + '\n… (diff truncated)' : out || '(no changes)'
@@ -46,6 +53,20 @@ export function createGit(exec: Exec) {
     return (await git(repo, 'merge-base', '--is-ancestor', base, remote)).code === 0 ? remote : base
   }
 
+  /**
+   * Resolve an explicit, immutable baseline to a commit that is an ancestor of `tip`. Anything else fails closed: a
+   * fallback range could show work the card does not own (blocker branches, newer base commits, stale refs).
+   */
+  const baselineCommit = async (repo: string, from: string, tip: string): Promise<string> => {
+    const unavailable = (why: string) =>
+      new Error(`This card's recorded baseline ${from} ${why}, so its changes can't be shown without including unrelated work.`)
+    if (!BASELINE_SHA_RE.test(from)) throw unavailable('is not a commit SHA')
+    const sha = (await git(repo, 'rev-parse', '--verify', '--quiet', `${from}^{commit}`)).stdout.trim()
+    if (!sha) throw unavailable('is no longer in this repository')
+    if ((await git(repo, 'merge-base', '--is-ancestor', sha, tip)).code !== 0) throw unavailable(`is not part of ${tip}'s history`)
+    return sha
+  }
+
   return {
     /** Top-level dir of the repo containing `dir`, or null if it isn't a git repo. */
     async root(dir: string): Promise<string | null> {
@@ -63,16 +84,18 @@ export function createGit(exec: Exec) {
     /** Local branch names, most recently committed first. */
     branches: async (repo: string) =>
       (await git(repo, 'for-each-ref', '--sort=-committerdate', '--format=%(refname:short)', 'refs/heads')).stdout.split('\n').filter(Boolean),
-    /** Changes in `dir` since it branched off `base`: committed + uncommitted, plus untracked file names. */
+    /**
+     * Changes in `dir` since `base` (legacy) or since the card's immutable baseline (`opts.from`): committed,
+     * staged and unstaged tracked changes. Untracked scratch files are deliberately not listed.
+     */
     async diff(dir: string, base: string, opts?: DiffOpts): Promise<string> {
       const flags = ['--no-ext-diff', ...(opts?.ignoreWhitespace ? ['-w'] : [])]
-      const mb = (await git(dir, 'merge-base', base, 'HEAD')).stdout.trim() || base
-      const d = (await git(dir, 'diff', ...flags, mb)).stdout
-      const untracked = (await git(dir, 'ls-files', '--others', '--exclude-standard')).stdout.trim()
-      const out = d + (untracked ? `\nNew untracked files:\n${untracked}\n` : '')
-      return capDiff(out, opts?.maxChars)
+      const from = opts?.from
+        ? await baselineCommit(dir, opts.from, 'HEAD')
+        : (await git(dir, 'merge-base', base, 'HEAD')).stdout.trim() || base
+      return capDiff((await git(dir, 'diff', ...flags, from)).stdout, opts?.maxChars)
     },
-    /** Changes on `branch` since it left `base` (for tasks whose worktree was removed). */
+    /** Legacy fallback for cards with no recorded baseline: changes on `branch` since it left `base`. */
     diffBranch: async (repo: string, base: string, branch: string, opts?: DiffOpts) => {
       const flags = ['--no-ext-diff', ...(opts?.ignoreWhitespace ? ['-w'] : [])]
       return capDiff((await git(repo, 'diff', ...flags, `${base}...${branch}`)).stdout, opts?.maxChars)
@@ -121,10 +144,13 @@ export function createGit(exec: Exec) {
     remoteHasBranch: async (repo: string, branch: string) =>
       // Full ref: a bare name is tail-matched, so `main` would also match refs/heads/team/main.
       (await git(repo, 'ls-remote', '--exit-code', '--heads', 'origin', `refs/heads/${branch}`)).code !== 2,
-    mergeBase: async (repo: string, a: string, b: string) => (await git(repo, 'merge-base', a, b)).stdout.trim(),
-    /** `git diff from to` (e.g. a merged task: from its recorded merge-base to its branch). */
+    /**
+     * `git diff from to`. `from` must be an immutable baseline and an ancestor of `to`: without that it is not the
+     * card's own starting point, so the range fails closed instead of showing unrelated work.
+     */
     diffRange: async (repo: string, from: string, to: string, opts?: DiffOpts) => {
       const flags = ['--no-ext-diff', ...(opts?.ignoreWhitespace ? ['-w'] : [])]
+      await baselineCommit(repo, from, to)
       return capDiff((await git(repo, 'diff', ...flags, from, to)).stdout, opts?.maxChars)
     },
     /**

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -203,4 +203,79 @@ test('checkoutBase: a detached checkout of the freshly fetched base, replacing a
   await git.checkoutBase(dir, 'main', wt) // second planning run: up to date again
   expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
   expect(sh(wt, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
+})
+
+/**
+ * M0 (main) ← blocker B: adds skills/blocker.md; card T: merges B, then adds card.txt.
+ * Returns the card worktree and its post-blocker baseline (what the runner records before the agent starts).
+ */
+async function blockerGraph() {
+  const git = createGit(exec)
+  const dir = repo()
+  const tag = dir.split('/').pop()
+  const blocker = join(dir, '..', `${tag}-b`), card = join(dir, '..', `${tag}-t`)
+  await git.ensureWorktree(dir, 'main', 'baton/1-b', blocker)
+  mkdirSync(join(blocker, 'skills'), { recursive: true })
+  writeFileSync(join(blocker, 'skills/blocker.md'), 'blocker\n')
+  await git.commitAll(blocker, 'blocker work')
+  await git.ensureWorktree(dir, 'main', 'baton/2-t', card)
+  expect(await git.merge(card, 'baton/1-b')).toMatchObject({ ok: true })
+  const baseline = await git.headSha(card) // base + prepared blocker context
+  writeFileSync(join(card, 'card.txt'), 'card\n')
+  await git.commitAll(card, 'card work')
+  return { git, dir, blocker, card, baseline }
+}
+
+test('diff from the post-blocker baseline: only the card own changes, never blocker or newer base work', async () => {
+  const { git, dir, card, baseline } = await blockerGraph()
+  // The base branch moves on: the blocker lands there, plus unrelated work the card never touched.
+  sh(dir, 'merge', '-q', '--no-ff', '-m', 'merge blocker', 'baton/1-b')
+  mkdirSync(join(dir, 'docs'), { recursive: true })
+  writeFileSync(join(dir, 'docs/unrelated.md'), 'unrelated\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'unrelated docs')
+
+  const diff = await git.diff(card, 'main', { from: baseline })
+  expect(diff).toContain('card.txt')
+  expect(diff).not.toContain('skills/blocker.md') // inherited cleanly merged blocker work is not the card's
+  expect(diff).not.toContain('docs/unrelated.md') // a moving base branch can't add or delete files here
+
+  // Same baseline, same answer, no matter how far base moves afterwards.
+  writeFileSync(join(dir, 'more.md'), 'more\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'more')
+  expect(await git.diff(card, 'main', { from: baseline })).toBe(diff)
+})
+
+test('diff ignores untracked scratch files but keeps tracked, uncommitted card changes', async () => {
+  const { git, card, baseline } = await blockerGraph()
+  mkdirSync(join(card, 'skills'), { recursive: true })
+  writeFileSync(join(card, 'skills/scratch.md'), 'scratch\n')
+  writeFileSync(join(card, 'scratch.md'), 'scratch\n')
+  expect(await git.diff(card, 'main', { from: baseline })).not.toMatch(/scratch/)
+
+  writeFileSync(join(card, 'card.txt'), 'card edited\n') // tracked, not committed
+  const diff = await git.diff(card, 'main', { from: baseline })
+  expect(diff).toContain('+card edited')
+  expect(diff).not.toMatch(/scratch/)
+})
+
+test('diff fails closed on a missing or non-ancestor baseline instead of showing unrelated work', async () => {
+  const { git, dir, card } = await blockerGraph()
+  await expect(git.diff(card, 'main', { from: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' })).rejects.toThrow(/recorded baseline .* no longer in this repository/)
+  writeFileSync(join(dir, 'later.md'), 'later\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'later')
+  const later = sh(dir, 'rev-parse', 'HEAD').trim()
+  await expect(git.diff(card, 'main', { from: later })).rejects.toThrow(/not part of HEAD's history/)
+  await expect(git.diff(card, 'main', { from: '--output=/tmp/x' })).rejects.toThrow(/not a commit SHA/)
+})
+
+test('diffRange from the baseline shows the card own changes only; a non-ancestor baseline fails closed', async () => {
+  const { git, dir, baseline } = await blockerGraph()
+  const diff = await git.diffRange(dir, baseline, 'baton/2-t')
+  expect(diff).toContain('card.txt')
+  expect(diff).not.toContain('skills/blocker.md')
+  expect(diff).not.toContain('a.txt')
+  writeFileSync(join(dir, 'later.md'), 'later\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'later')
+  const unrelated = sh(dir, 'rev-parse', 'HEAD').trim()
+  await expect(git.diffRange(dir, unrelated, 'baton/2-t')).rejects.toThrow(/recorded baseline/)
 })

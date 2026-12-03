@@ -255,11 +255,14 @@ export function createApi(d: ApiDeps) {
       if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
       if (t.worktree_path && existsSync(t.worktree_path)) {
-        diff = await d.git.diff(t.worktree_path, board.base_branch, opts)
+        // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
+        // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
+        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
-        // After a local merge base...branch is empty: diff from where the branch left base instead.
+        // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
+        // one keep the old moving-merge-base fallback).
         diff = t.merge_base
           ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
           : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
