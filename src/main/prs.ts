@@ -4,10 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
   PrCheckStatus,
+  PrComment,
   PrCommentDraft,
   PrCommentDraftKind,
   PrCommentDraftSide,
   PrCommentDraftStatus,
+  PrDetails,
+  PrDetailsComment,
+  PrDetailsReview,
+  PrInlineComment,
+  PrReview,
   PrReviewDecision,
   PrReviewEvent,
   PrState,
@@ -119,15 +125,108 @@ const PR_VIEW_FIELDS = [
   'isCrossRepository'
 ].join(',')
 
-export interface PrComment {
-  author: string
-  body: string
+/** Only the fields the read-only details view needs. */
+const PR_DETAILS_FIELDS = ['title', 'body', 'comments', 'reviews'].join(',')
+
+interface RawPrDetailsView {
+  title?: string | null
+  body?: string | null
+  comments?: Array<{
+    id?: string | number
+    author?: { login?: string } | null
+    body?: string | null
+    createdAt?: string | null
+    url?: string | null
+  }> | null
+  reviews?: Array<{
+    id?: string | number
+    author?: { login?: string } | null
+    state?: string | null
+    body?: string | null
+    submittedAt?: string | null
+  }> | null
 }
 
-export interface PrReview {
-  author: string
-  state: string
-  body: string
+interface RawInlineComment {
+  id?: number | null
+  path?: string | null
+  line?: number | null
+  original_line?: number | null
+  side?: string | null
+  user?: { login?: string } | null
+  body?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  html_url?: string | null
+  diff_hunk?: string | null
+  commit_id?: string | null
+  start_line?: number | null
+  original_start_line?: number | null
+  in_reply_to_id?: number | null
+}
+
+const optionalText = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
+const optionalId = (v: unknown): string | undefined =>
+  typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined
+const optionalNumber = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
+const nullableNumber = (v: unknown): number | null => (typeof v === 'number' ? v : null)
+
+/** Drop undefined values so optional metadata is absent rather than present-but-undefined. */
+function omitUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
+}
+
+/** Normalize one `gh pr view --json comments` entry, tolerating missing optional fields. */
+function mapDetailsComment(raw: NonNullable<RawPrDetailsView['comments']>[number]): PrDetailsComment {
+  return omitUndefined({
+    author: raw.author?.login ?? '',
+    body: raw.body ?? '',
+    id: optionalId(raw.id),
+    createdAt: optionalText(raw.createdAt),
+    url: optionalText(raw.url)
+  })
+}
+
+/** Normalize one `gh pr view --json reviews` entry, tolerating missing optional fields. */
+function mapDetailsReview(raw: NonNullable<RawPrDetailsView['reviews']>[number]): PrDetailsReview {
+  return omitUndefined({
+    author: raw.author?.login ?? '',
+    state: raw.state ?? '',
+    body: raw.body ?? '',
+    id: optionalId(raw.id),
+    submittedAt: optionalText(raw.submittedAt)
+  })
+}
+
+/** Normalize one inline comment from the REST pull comments endpoint, keeping both current and original lines. */
+function mapInlineComment(raw: RawInlineComment): PrInlineComment {
+  return omitUndefined({
+    id: typeof raw.id === 'number' ? raw.id : 0,
+    path: raw.path ?? '',
+    line: nullableNumber(raw.line),
+    original_line: nullableNumber(raw.original_line),
+    side: raw.side === 'LEFT' ? 'LEFT' : 'RIGHT',
+    author: raw.user?.login ?? '',
+    body: raw.body ?? '',
+    created_at: optionalText(raw.created_at),
+    updated_at: optionalText(raw.updated_at),
+    html_url: optionalText(raw.html_url),
+    diff_hunk: optionalText(raw.diff_hunk),
+    commit_id: optionalText(raw.commit_id),
+    start_line: optionalNumber(raw.start_line),
+    original_start_line: optionalNumber(raw.original_start_line),
+    in_reply_to_id: optionalNumber(raw.in_reply_to_id)
+  })
+}
+
+/** Parse a JSON array response, tolerating malformed/empty output instead of crashing the view. */
+function parseJsonArray<T>(text: string): T[] {
+  try {
+    const parsed = JSON.parse(text) as unknown
+    return Array.isArray(parsed) ? (parsed as T[]) : []
+  } catch {
+    return []
+  }
 }
 
 export interface PrContext {
@@ -439,6 +538,46 @@ export function createPrs(d: {
         context,
         seedPrompt,
         reused: false
+      }
+    },
+
+    /**
+     * Read-only PR metadata, reviews and inline comments for a card already linked to a PR. Unlike getPrContext it
+     * never creates a task, touches a worktree, or changes anything on GitHub.
+     */
+    async getPrDetails(taskId: number): Promise<PrDetails> {
+      if (!d.db) throw new Error('db is required for getPrDetails')
+      const task = d.db.getTask(taskId)
+      if (!task) throw new Error(`Task ${taskId} not found`)
+      if (task.pr_number == null) throw new Error(`Task ${taskId} is not linked to a PR`)
+      const board = d.db.getBoard(task.board_id)
+      if (!board) throw new Error(`Board ${task.board_id} not found`)
+
+      const repoPath = board.board.repo_path
+      const number = task.pr_number
+
+      const viewRes = await d.gh(['pr', 'view', String(number), '--json', PR_DETAILS_FIELDS], repoPath)
+      if (viewRes.code !== 0) throw mapGhError(viewRes)
+
+      let view: RawPrDetailsView = {}
+      try {
+        view = JSON.parse(viewRes.stdout) as RawPrDetailsView
+      } catch {
+        view = {}
+      }
+
+      const inlineRes = await d.gh(
+        ['api', `repos/{owner}/{repo}/pulls/${number}/comments`],
+        repoPath
+      )
+      if (inlineRes.code !== 0) throw mapGhError(inlineRes)
+
+      return {
+        title: view.title ?? '',
+        body: view.body ?? '',
+        comments: (view.comments ?? []).map(mapDetailsComment),
+        reviews: (view.reviews ?? []).map(mapDetailsReview),
+        inlineComments: parseJsonArray<RawInlineComment>(inlineRes.stdout).map(mapInlineComment)
       }
     },
 
