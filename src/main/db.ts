@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -100,7 +100,26 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
-  }
+  },
+  // 13: file attachments (photos and documents) on tasks, epics, and queued/sent user turns
+  ({ exec, addColumn }) => {
+    exec(`CREATE TABLE IF NOT EXISTS attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+      epic_id INTEGER REFERENCES epics(id) ON DELETE CASCADE,
+      scope TEXT NOT NULL,
+      name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      storage_key TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS attachments_task_scope ON attachments (task_id, scope, id);
+    CREATE INDEX IF NOT EXISTS attachments_epic_scope ON attachments (epic_id, scope, id);`)
+    addColumn('tasks', 'queued_attachments_json', 'TEXT')
+  },
+  // 14: notify-mode combined epic worktree (all finished task branches merged into one folder)
+  ({ addColumn }) => { addColumn('epics', 'worktree_path', 'TEXT') }
 ]
 
 /**
@@ -121,8 +140,9 @@ const resolved = (x: string) => `(${x}.status = 'succeeded' OR (SELECT is_done F
 /** SQL: a blocker of task `t` that isn't resolved yet. The one definition of "blocked", for the runner and the UI. */
 const UNRESOLVED_BLOCKER = `SELECT 1 FROM task_deps d JOIN tasks b ON b.id = d.blocked_by_id WHERE d.task_id = t.id AND NOT ${resolved('b')}`
 
-/** Tasks with their artifact count, blockers, and blocked/resolved state. */
+/** Tasks with their artifact count, attachment count, blockers, and blocked/resolved state. */
 const TASKS = `SELECT t.*, (SELECT count(*) FROM artifacts a WHERE a.task_id = t.id) AS artifacts,
+  (SELECT count(*) FROM attachments at WHERE at.task_id = t.id AND at.scope = 'task') AS attachment_count,
   (SELECT group_concat(blocked_by_id) FROM task_deps d WHERE d.task_id = t.id) AS blocked_by,
   EXISTS (${UNRESOLVED_BLOCKER}) AS blocked, ${resolved('t')} AS resolved FROM tasks t`
 
@@ -157,6 +177,10 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
 }
 
 type Row = Record<string, unknown>
+
+export interface StoredAttachment extends Attachment {
+  storage_key: string
+}
 
 export function createDb(file: string) {
   const db = new DatabaseSync(file)
@@ -197,7 +221,9 @@ export function createDb(file: string) {
   }
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
-  const toTask = ({ pr_comment_drafts_json, ...r }: Row): Task => ({
+  const toAttachment = ({ storage_key: _sk, ...a }: StoredAttachment): Attachment => a
+  const toStoredAttachment = (r: Row): StoredAttachment => r as unknown as StoredAttachment
+  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, ...r }: Row): Task => ({
     ...r,
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
     blocked: !!r.blocked,
@@ -207,6 +233,7 @@ export function createDb(file: string) {
   const toEpic = ({ draft_json, ...e }: Row): Epic => ({
     ...e,
     attention: (e.attention as Attention | null) ?? null,
+    worktree_path: (e.worktree_path as string | null) ?? null,
     draft: draft_json ? JSON.parse(draft_json as string) : null
   }) as Epic
   const blockersOf = (taskId: number) =>
@@ -412,8 +439,9 @@ export function createDb(file: string) {
     }),
     setEpicDraft: (id: number, draft: DraftTask[] | null) =>
       void run('UPDATE epics SET draft_json = ? WHERE id = ?', draft ? JSON.stringify(draft) : null, id),
-    setEpicState(id: number, patch: { attention?: Attention | null }) {
+    setEpicState(id: number, patch: { attention?: Attention | null; worktree_path?: string | null }) {
       if (patch.attention !== undefined) run('UPDATE epics SET attention = ? WHERE id = ?', patch.attention, id)
+      if (patch.worktree_path !== undefined) run('UPDATE epics SET worktree_path = ? WHERE id = ?', patch.worktree_path, id)
     },
     /** Approve a breakdown: create its tasks (first column, in order) with their dependencies. Returns the new ids. */
     createTasksFromDraft(epicId: number, draft: DraftTask[]): number[] {
@@ -456,6 +484,12 @@ export function createDb(file: string) {
     },
     findTaskByPr(boardId: number, prNumber: number): Task | undefined {
       const row = get<{ id: number }>('SELECT * FROM tasks WHERE board_id = ? AND pr_number = ? LIMIT 1', boardId, prNumber)
+      return row ? this.getTask(row.id) : undefined
+    },
+    /** The card already working on `branch`, if any (a PR can exist before the card recorded its number). */
+    findTaskByBranch(boardId: number, branch: string): Task | undefined {
+      if (!branch) return undefined
+      const row = get<{ id: number }>('SELECT * FROM tasks WHERE board_id = ? AND branch = ? LIMIT 1', boardId, branch)
       return row ? this.getTask(row.id) : undefined
     },
     setPrCommentDrafts(taskId: number, drafts: PrCommentDraft[] | null) {
@@ -512,7 +546,21 @@ export function createDb(file: string) {
     /** Reopen a finished session so "Run again" continues it. */
     reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
-    appendEvent: (id: number, e: SessionEvent) => void run('INSERT INTO run_events (run_id, event) VALUES (?, ?)', id, JSON.stringify(e)),
+    /** Append one session event; drops it (and warns) if the run no longer exists. Returns whether it was persisted. */
+    appendEvent: (id: number, e: SessionEvent): boolean => {
+      // `INSERT ... SELECT ... WHERE EXISTS` is atomic and never trips the FK when the run is gone.
+      const info = run('INSERT INTO run_events (run_id, event) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM runs WHERE id = ?)',
+        id, JSON.stringify(e), id)
+      if (Number(info.changes) === 0) {
+        console.warn(`appendEvent: dropped session event for missing run ${id}`)
+        return false
+      }
+      return true
+    },
+    /** Ids of the attachments already sent in a run's user turns. */
+    sentAttachmentIds: (runId: number): number[] => all<{ id: number }>(
+      `SELECT DISTINCT json_extract(j.value, '$.id') AS id FROM run_events e, json_each(e.event, '$.attachments') j
+       WHERE e.run_id = ? AND json_extract(e.event, '$.kind') = 'user'`, runId).map((r) => r.id),
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
@@ -604,6 +652,69 @@ export function createDb(file: string) {
       run('DELETE FROM review_comments WHERE id = ?', id)
     },
 
+    // attachments
+    addAttachment(a: {
+      task_id: number | null
+      epic_id: number | null
+      scope: AttachmentScope
+      name: string
+      mime_type: string
+      size: number
+      storage_key: string
+    }): StoredAttachment {
+      const id = Number(run(
+        'INSERT INTO attachments (task_id, epic_id, scope, name, mime_type, size, storage_key) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        a.task_id, a.epic_id, a.scope, a.name, a.mime_type, a.size, a.storage_key
+      ).lastInsertRowid)
+      return toStoredAttachment(get<Row>('SELECT * FROM attachments WHERE id = ?', id)!)
+    },
+    getAttachment(id: number): StoredAttachment | undefined {
+      const r = get<Row>('SELECT * FROM attachments WHERE id = ?', id)
+      return r && toStoredAttachment(r)
+    },
+    listTaskAttachments: (taskId: number): StoredAttachment[] =>
+      all<Row>("SELECT * FROM attachments WHERE task_id = ? AND scope = 'task' ORDER BY id", taskId).map(toStoredAttachment),
+    listEpicAttachments: (epicId: number): StoredAttachment[] =>
+      all<Row>("SELECT * FROM attachments WHERE epic_id = ? AND scope = 'epic' ORDER BY id", epicId).map(toStoredAttachment),
+    listAttachmentsByIds(ids: number[]): StoredAttachment[] {
+      const unique = [...new Set(ids)]
+      if (!unique.length) return []
+      const rows = all<Row>(`SELECT * FROM attachments WHERE id IN (${unique.map(() => '?').join(',')})`, ...unique).map(toStoredAttachment)
+      const byId = new Map(rows.map((r) => [r.id, r]))
+      return unique.map((id) => byId.get(id)).filter((r): r is StoredAttachment => Boolean(r))
+    },
+    /** Promote staged attachments to 'message' for a specific task or epic, verifying ownership. */
+    promoteAttachments(ids: number[], target: { taskId?: number; epicId?: number }): StoredAttachment[] {
+      const unique = [...new Set(ids)]
+      if (!unique.length) return []
+      return tx(() => {
+        const items = unique.map((id) => {
+          const r = get<Row>('SELECT * FROM attachments WHERE id = ?', id)
+          if (!r) throw new Error(`Attachment ${id} not found`)
+          const a = toStoredAttachment(r)
+          if (target.taskId !== undefined && a.task_id !== target.taskId) throw new Error('Attachment does not belong to this task')
+          if (target.epicId !== undefined && a.epic_id !== target.epicId) throw new Error('Attachment does not belong to this epic')
+          if (a.scope === 'staged') run("UPDATE attachments SET scope = 'message' WHERE id = ?", a.id)
+          return { ...a, scope: a.scope === 'staged' ? 'message' as const : a.scope }
+        })
+        return items
+      })
+    },
+    deleteAttachment(id: number): StoredAttachment | undefined {
+      const r = get<Row>('SELECT * FROM attachments WHERE id = ?', id)
+      if (!r) return undefined
+      run('DELETE FROM attachments WHERE id = ?', id)
+      return toStoredAttachment(r)
+    },
+    deleteStagedAttachments(): StoredAttachment[] {
+      return tx(() => {
+        const rows = all<Row>("SELECT * FROM attachments WHERE scope = 'staged'").map(toStoredAttachment)
+        run("DELETE FROM attachments WHERE scope = 'staged'")
+        return rows
+      })
+    },
+    toPublicAttachment: toAttachment,
+
     lastSummary(taskId: number): string {
       return get<{ summary: string }>('SELECT summary FROM runs WHERE task_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1',
         taskId)?.summary ?? ''
@@ -619,14 +730,20 @@ export function createDb(file: string) {
 
     // queue: tasks with status 'queued', first in first out
     /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). */
-    enqueue(taskId: number, resume: boolean, message: string | null = null) {
+    enqueue(taskId: number, resume: boolean, message: string | null = null, attachmentIds: number[] = []) {
       mustTask(taskId) // every status may be queued (see NEXT_STATUS)
       run(`UPDATE tasks SET status = 'queued', attention = NULL, queued_at = (SELECT COALESCE(MAX(queued_at), 0) + 1 FROM tasks),
-           queued_resume = ?, queued_message = ? WHERE id = ?`, resume ? 1 : 0, message, taskId)
+           queued_resume = ?, queued_message = ?, queued_attachments_json = ? WHERE id = ?`,
+        resume ? 1 : 0, message, attachmentIds.length ? JSON.stringify(attachmentIds) : null, taskId)
     },
-    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null }>(
-      "SELECT id, queued_resume, queued_message FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
-    ).map((r) => ({ taskId: r.id, resume: r.queued_resume === 1, message: r.queued_message ?? undefined }))
+    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null; queued_attachments_json: string | null }>(
+      "SELECT id, queued_resume, queued_message, queued_attachments_json FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
+    ).map((r) => ({
+      taskId: r.id,
+      resume: r.queued_resume === 1,
+      message: r.queued_message ?? undefined,
+      ...(r.queued_attachments_json ? { attachmentIds: JSON.parse(r.queued_attachments_json) as number[] } : {})
+    }))
   }
 }
 

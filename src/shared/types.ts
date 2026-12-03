@@ -46,6 +46,8 @@ export interface Task {
   status: TaskStatus
   /** Number of artifacts saved for this task. */
   artifacts: number
+  /** Number of files attached to this task. */
+  attachment_count?: number
   /** Ids of tasks that must be resolved before this task's trigger runs. */
   blocked_by: number[]
   /** A blocker is still unresolved (computed). */
@@ -160,6 +162,8 @@ export interface Epic {
   title: string
   description: string
   color: string
+  /** Notify-mode only: one worktree holding every finished task branch merged, for reviewing the whole epic. */
+  worktree_path: string | null
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null
   /** Something happened the user hasn't looked at yet (cleared when they view/open the epic or start a new session). */
@@ -187,9 +191,31 @@ export interface Artifact {
   updated_at: string
 }
 
+/** Where an attached file belongs: persistent on a task/epic, sent in a user turn, or staged before sending. */
+export type AttachmentScope = 'task' | 'epic' | 'message' | 'staged'
+
+/** Metadata for a photo or document attached by the user. */
+export interface Attachment {
+  id: number
+  task_id: number | null
+  epic_id: number | null
+  scope: AttachmentScope
+  name: string
+  mime_type: string
+  size: number
+  created_at: string
+}
+
+/** Payload sent from renderer when uploading a dropped or pasted file. */
+export interface UploadAttachmentInput {
+  name: string
+  mimeType: string
+  dataBase64: string
+}
+
 /** One entry of a session transcript, normalized across harnesses. */
 export type SessionEvent =
-  | { kind: 'user'; text: string } // a turn the app sent
+  | { kind: 'user'; text: string; attachments?: Attachment[] } // a turn the app sent
   | { kind: 'text'; text: string } // assistant text (streamed in chunks)
   | { kind: 'thinking'; text: string } // assistant reasoning, when the harness streams it
   | { kind: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }

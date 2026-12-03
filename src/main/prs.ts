@@ -401,7 +401,7 @@ export function applyPrCommentDraftPatch(
 
 export function createPrs(d: {
   gh: GhRunner
-  db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'createTask' | 'setTaskState' | 'getTask'> &
+  db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'findTaskByBranch' | 'createTask' | 'setTaskState' | 'getTask'> &
     Partial<Pick<Db, 'setPrCommentDrafts'>>
   git?: Pick<Git, 'fetchPrHead' | 'ensureWorktree'> & Partial<Pick<Git, 'hasRef' | 'fetchBranch'>>
   worktreeRoot?: string
@@ -426,6 +426,57 @@ export function createPrs(d: {
     }
   }
 
+  /** The PR as gh reports it now: title, body, files, reviews, comments, checks and diff. */
+  async function loadContext(repoPath: string, number: number) {
+    const viewRes = await d.gh(['pr', 'view', String(number), '--json', PR_VIEW_FIELDS], repoPath)
+    if (viewRes.code !== 0) throw mapGhError(viewRes)
+
+    const raw = JSON.parse(viewRes.stdout) as {
+      title: string
+      body?: string | null
+      url?: string
+      headRefName: string
+      baseRefName: string
+      files?: Array<{ path?: string }> | null
+      comments?: Array<{ author?: { login?: string } | null; body?: string | null }> | null
+      reviews?: Array<{ author?: { login?: string } | null; state?: string | null; body?: string | null }> | null
+      statusCheckRollup?: RawCheckItem[] | null
+      isCrossRepository?: boolean
+    }
+
+    if (raw.isCrossRepository) {
+      throw new Error("Fork PRs aren't supported yet")
+    }
+
+    const diffRes = await d.gh(['pr', 'diff', String(number)], repoPath)
+    if (diffRes.code !== 0) throw mapGhError(diffRes)
+
+    const rawDiff = diffRes.stdout
+    const diffTruncated = rawDiff.length > MAX_DIFF_CHARS
+    const diff = diffTruncated
+      ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} of ${rawDiff.length} characters]`
+      : rawDiff
+
+    const context: PrContext = {
+      number,
+      title: raw.title,
+      body: raw.body ?? '',
+      headRefName: raw.headRefName,
+      baseRefName: raw.baseRefName,
+      files: (raw.files ?? []).map((f) => f.path ?? '').filter(Boolean),
+      comments: (raw.comments ?? []).map((c) => ({ author: c.author?.login ?? '', body: c.body ?? '' })),
+      reviews: (raw.reviews ?? []).map((r) => ({
+        author: r.author?.login ?? '',
+        state: r.state ?? '',
+        body: r.body ?? ''
+      })),
+      checks: summarizeChecks(raw.statusCheckRollup),
+      diff,
+      diffTruncated
+    }
+    return { raw, context }
+  }
+
   return {
     async list(repoPath: string, opts: { includeClosed?: boolean } = {}): Promise<PrSummary[]> {
       const state = opts.includeClosed ? 'all' : 'open'
@@ -448,6 +499,12 @@ export function createPrs(d: {
       }))
     },
 
+    /** Fresh context for a PR (e.g. a review guide on a card that already exists). */
+    async prContext(boardId: number, number: number): Promise<PrContext> {
+      if (!d.db) throw new Error('DB is required for prContext')
+      return (await loadContext(d.db.getBoard(boardId).board.repo_path, number)).context
+    },
+
     async getPrContext(boardId: number, number: number): Promise<PrContextResult> {
       if (!d.db || !d.git) throw new Error('DB and Git helpers are required for getPrContext')
 
@@ -460,51 +517,16 @@ export function createPrs(d: {
       const repoPath = board.repo_path
       if (columns.length === 0) throw new Error('Board has no columns')
 
-      const viewRes = await d.gh(['pr', 'view', String(number), '--json', PR_VIEW_FIELDS], repoPath)
-      if (viewRes.code !== 0) throw mapGhError(viewRes)
+      const { raw, context } = await loadContext(repoPath, number)
 
-      const raw = JSON.parse(viewRes.stdout) as {
-        title: string
-        body?: string | null
-        url?: string
-        headRefName: string
-        baseRefName: string
-        files?: Array<{ path?: string }> | null
-        comments?: Array<{ author?: { login?: string } | null; body?: string | null }> | null
-        reviews?: Array<{ author?: { login?: string } | null; state?: string | null; body?: string | null }> | null
-        statusCheckRollup?: RawCheckItem[] | null
-        isCrossRepository?: boolean
-      }
-
-      if (raw.isCrossRepository) {
-        throw new Error("Fork PRs aren't supported yet")
-      }
-
-      const diffRes = await d.gh(['pr', 'diff', String(number)], repoPath)
-      if (diffRes.code !== 0) throw mapGhError(diffRes)
-
-      const rawDiff = diffRes.stdout
-      const diffTruncated = rawDiff.length > MAX_DIFF_CHARS
-      const diff = diffTruncated
-        ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} of ${rawDiff.length} characters]`
-        : rawDiff
-
-      const context: PrContext = {
-        number,
-        title: raw.title,
-        body: raw.body ?? '',
-        headRefName: raw.headRefName,
-        baseRefName: raw.baseRefName,
-        files: (raw.files ?? []).map((f) => f.path ?? '').filter(Boolean),
-        comments: (raw.comments ?? []).map((c) => ({ author: c.author?.login ?? '', body: c.body ?? '' })),
-        reviews: (raw.reviews ?? []).map((r) => ({
-          author: r.author?.login ?? '',
-          state: r.state ?? '',
-          body: r.body ?? ''
-        })),
-        checks: summarizeChecks(raw.statusCheckRollup),
-        diff,
-        diffTruncated
+      // The card may predate the PR link (e.g. an opened PR the card never recorded), so a branch match
+      // is the same card. Reuse it rather than fetching into a branch that is still checked out in its worktree.
+      const byBranch = d.db.findTaskByBranch(boardId, raw.headRefName)
+      if (byBranch) {
+        if (byBranch.pr_number !== number || byBranch.pr_url !== (raw.url || null)) {
+          d.db.setTaskState(byBranch.id, { pr_number: number, pr_url: raw.url || null })
+        }
+        return { task: d.db.getTask(byBranch.id), reused: true }
       }
 
       const seedPrompt = buildPrSeedPrompt(context)

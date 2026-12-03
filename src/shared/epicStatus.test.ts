@@ -58,6 +58,7 @@ function makeEpic(overrides: Partial<Epic> & Pick<Epic, 'id'>): Epic {
     title: `Epic ${overrides.id}`,
     description: '',
     color: '#000000',
+    worktree_path: null,
     draft: null,
     attention: null,
     ...overrides,

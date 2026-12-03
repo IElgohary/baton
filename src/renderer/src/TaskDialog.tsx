@@ -3,6 +3,7 @@ import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shar
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
 import type {
   Artifact,
+  Attachment,
   Board,
   Column,
   Epic,
@@ -14,6 +15,7 @@ import type {
   Task
 } from '../../shared/types'
 import { call, onPush, type Act } from './api'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
 import { DiffViewer, type DiffLayout, type DiffNavigationTarget, type DiffViewerEntry } from './DiffViewer'
@@ -30,7 +32,8 @@ interface Props {
   epics: Epic[]
   /** For the card's own harness/model picker. */
   harnesses?: HarnessInfo[]
-  /** Optional initial artifacts/runs for synchronous rendering in tests. */
+  /** Optional initial attachments/artifacts/runs for synchronous rendering in tests. */
+  attachments?: Attachment[]
   artifacts?: Artifact[]
   runs?: Run[]
   /** Optional initial diff state for synchronous rendering in tests. */
@@ -126,6 +129,7 @@ export function TaskDialog({
   columns,
   epics,
   harnesses = [],
+  attachments: initialAttachments,
   artifacts: initialArtifacts,
   runs: initialRuns,
   initialDiff,
@@ -140,6 +144,7 @@ export function TaskDialog({
   const [description, setDescription] = useState(task.description)
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
   const [diff, setDiff] = useState<DiffState>(() =>
@@ -191,6 +196,7 @@ export function TaskDialog({
     const load = () => {
       act(call('listRuns', task.id)).then((r) => r && setRuns(r))
       act(call('listArtifacts', task.id)).then((a) => a && setArtifacts(a))
+      act(call('listTaskAttachments', task.id)).then((a) => a && setAttachments(a))
     }
     load()
     // Runs are listed without transcripts, so reloading them is cheap; each SessionView loads and streams its own.
@@ -199,6 +205,20 @@ export function TaskDialog({
       if (e.type === 'session' && e.taskId === task.id && !runsRef.current.some((r) => r.id === e.runId)) load() // a new session
     })
   }, [task.id, act])
+
+  const uploadTaskFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addTaskAttachment', task.id, f))
+    if (added.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const pickTaskFiles = async () => {
+    const added = await act(call('pickTaskAttachments', task.id))
+    if (added?.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const removeTaskAttachment = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setAttachments((cur) => cur.filter((x) => x.id !== id))
+  }
+  const overviewDrop = useFileDrop(uploadTaskFiles)
 
   const diffRequest = useRef(0)
   const loadDiff = () => {
@@ -331,7 +351,12 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} />
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act}
+          guide={task.pr_number != null ? {
+            exists: primaryGuide !== null,
+            harness: task.harness || column?.trigger?.harness || (harnesses.find((h) => h.path) ?? harnesses[0])?.id || '',
+            onStarted: () => setTab('activity')
+          } : undefined} />
 
         <nav className="-mb-px flex gap-4 text-sm" role="tablist">
           {tabs.map((t) => (
@@ -345,11 +370,24 @@ export function TaskDialog({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
-          <label>
-            <span className="label">Description</span>
-            <textarea className="input h-40" value={description} placeholder="What should the agents do?"
-              onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription} />
-          </label>
+          <div {...overviewDrop.dropProps}
+            className={`flex flex-col gap-2 rounded-md transition-colors ${overviewDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
+            <label>
+              <span className="label">Description</span>
+              <textarea className="input h-40" value={description} placeholder="What should the agents do?"
+                onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription}
+                onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadTaskFiles(files) }} />
+            </label>
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
+                <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => void pickTaskFiles()}>📎 Attach photo or doc</button>
+              </div>
+              {attachments.length > 0
+                ? <AttachmentList attachments={attachments} onRemove={(id) => void removeTaskAttachment(id)} act={act} />
+                : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
+            </div>
+          </div>
           <div className="flex flex-wrap gap-3">
             <label className="w-56">
               <span className="label">Epic</span>
@@ -444,23 +482,44 @@ export function TaskDialog({
 }
 
 /** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
-function PrimaryAction({ task, board, column, busy, act }: {
+function PrimaryAction({ task, board, column, busy, act, guide }: {
   task: Task; board: Board; column?: Column; busy: boolean; act: Act
+  /** PR cards: generate (or redo) the review guide with this agent. */
+  guide?: { exists: boolean; harness: string; onStarted: () => void }
 }) {
   const [working, setWorking] = useState(false)
+  const [guiding, setGuiding] = useState(false)
+  async function startGuide() {
+    setGuiding(true)
+    const ok = await act(call('startReviewGuide', board.id, task.pr_number!, { harness: guide!.harness, model: task.model ?? '' }).then(() => true))
+    setGuiding(false)
+    if (ok) guide!.onStarted()
+  }
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  // Notify mode: finishing normally keeps the worktree, so offer a second action that removes it.
+  const canFinishAndRemove = !busy && board.finish_mode === 'notify' && !!task.branch && task.pr_number == null && !!task.worktree_path
   const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canRun && !task.finish_error) return null
+  if (!busy && !canFinish && !canFinishAndRemove && !canRun && !guide && !task.finish_error) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
+        {guide && (
+          <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
+            onClick={() => void startGuide()}>{guiding ? 'Starting…' : guide.exists ? '↻ Regenerate review guide' : '🧭 Generate review guide'}</button>
+        )}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
         {canFinish && (
           <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+        {canFinishAndRemove && (
+          <button className="btn" disabled={working} title="Mark finished and delete the worktree folder; leftover work is committed to the branch first"
+            onClick={async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }}>
+            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>
@@ -750,9 +809,24 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
   const [picked, setPicked] = useState<ComposerMode | null>(null)
   const mode = picked && modes.includes(picked) ? picked : modes[0]
   const [text, setText] = useState('')
+  const [staged, setStaged] = useState<Attachment[]>([])
   const [sending, setSending] = useState(false)
   const running = task.status === 'running' || task.status === 'queued'
   const steer = mode === 'continue' && running
+
+  const stageFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('stageAttachment', 'task', task.id, f))
+    if (added.length) setStaged((cur) => [...cur, ...added])
+  }
+  const pickStaged = async () => {
+    const added = await act(call('pickStagedAttachments', 'task', task.id))
+    if (added?.length) setStaged((cur) => [...cur, ...added])
+  }
+  const removeStaged = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setStaged((cur) => cur.filter((x) => x.id !== id))
+  }
+  const drop = useFileDrop(stageFiles)
 
   const placeholder = mode === 'answer' ? 'Your answer…'
     : mode === 'new' ? `Instructions for a new session with ${agent}…`
@@ -760,19 +834,21 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
         : task.pr_number != null ? 'Ask a follow-up, request draft comments, or refine the review…'
           : 'Follow up on the last session…'
   const button = sending ? 'Sending…' : mode === 'answer' ? 'Answer' : mode === 'new' ? 'Start session' : steer ? 'Steer' : 'Send'
+  const canSend = (text.trim().length > 0 || staged.length > 0) && !sending
 
   async function send() {
     const t = text.trim()
-    if (!t || sending) return
+    if ((!t && staged.length === 0) || sending) return
     setSending(true)
     const name = mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
-    const ok = await act(call(name, task.id, t).then(() => true))
+    const ids = staged.map((a) => a.id)
+    const ok = await act(call(name, task.id, t, ids).then(() => true))
     setSending(false)
-    if (ok) { setText(''); setPicked(null); onSent?.() }
+    if (ok) { setText(''); setStaged([]); setPicked(null); onSent?.() }
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div {...drop.dropProps} className={`flex flex-col gap-2 rounded-md transition-colors ${drop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
       {question && mode === 'answer' && (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/40">
           <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">The agent asks</div>
@@ -789,11 +865,16 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
           ))}
         </div>
       )}
+      {staged.length > 0 && (
+        <AttachmentList compact attachments={staged} onRemove={(id) => void removeStaged(id)} act={act} />
+      )}
       <div className="flex items-end gap-2">
+        <button type="button" className="btn px-2" title="Attach photo or document" aria-label="Attach file" onClick={() => void pickStaged()}>📎</button>
         <textarea aria-label="Message" className="input max-h-48 min-h-16 flex-1 resize-y" rows={2} placeholder={`${placeholder} (${IS_MAC ? '⌘↵' : 'Ctrl+Enter'})`}
           value={text} onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => { const files = pastedFiles(e); if (files) void stageFiles(files) }}
           onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) { e.preventDefault(); void send() } }} />
-        <button className="btn-primary" disabled={!text.trim() || sending} onClick={() => void send()}>{button}</button>
+        <button className="btn-primary" disabled={!canSend} onClick={() => void send()}>{button}</button>
       </div>
     </div>
   )
@@ -1012,6 +1093,7 @@ export function ChangesTab({
 export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
   const [working, setWorking] = useState(false)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
+  const finishAndRemove = async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }
   if (!task.branch) return null // never ran: nothing to finish
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
@@ -1032,6 +1114,12 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
         {canFinishAgain(board, task) && (
           <button className="btn-primary" disabled={busy || working} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+        {board.finish_mode === 'notify' && task.worktree_path && (
+          <button className="btn" disabled={busy || working} onClick={finishAndRemove}
+            title="Mark finished and delete the worktree folder; leftover work is committed to the branch first">
+            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>

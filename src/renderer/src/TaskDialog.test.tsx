@@ -24,6 +24,7 @@ import type { DiffLayout } from './DiffViewer'
 import type {
   AddPrCommentInput,
   Artifact,
+  Attachment,
   Board,
   Column,
   PrCommentDraft,
@@ -145,6 +146,24 @@ describe('FinishPanel', () => {
       <FinishPanel task={{ ...baseTask, finished_at: '2026-01-01T00:00:00Z' }} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
     )
     expect(finishedHtml).toContain('✓ finished')
+  })
+
+  it('notify mode offers a finish-and-remove-worktree action only when there is a worktree', () => {
+    const notifyHtml = renderToStaticMarkup(
+      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
+    )
+    expect(notifyHtml).toContain('✓ Mark finished')
+    expect(notifyHtml).toContain('Finish &amp; remove worktree')
+
+    const noWorktreeHtml = renderToStaticMarkup(
+      <FinishPanel task={{ ...baseTask, worktree_path: null }} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
+    )
+    expect(noWorktreeHtml).not.toContain('Finish &amp; remove worktree')
+
+    const mergeHtml = renderToStaticMarkup(
+      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'merge' }} busy={false} act={dummyAct} />
+    )
+    expect(mergeHtml).not.toContain('Finish &amp; remove worktree')
   })
 })
 
@@ -374,9 +393,27 @@ describe('TaskDialog side panel', () => {
     expect(running).toContain('>Steer<')
     expect(footer({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Ask a follow-up, request draft comments')
     expect(header({ pr_number: 7, pr_url: 'https://x/pull/7' } as Partial<Task>)).not.toContain('⇡ Update PR') // a review card's headline isn't pushing
+    expect(header({ pr_number: 7 } as Partial<Task>)).toContain('Generate review guide') // also after "Start session"
+    expect(header({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Generate review guide')
+    expect(header({})).not.toContain('review guide') // only PR cards
     const never = footer({}) // no session yet: only a new one
     expect(never).toContain('>Start session<')
     expect(never).not.toContain('Continue session')
+    expect(never).toContain('Attach file')
+  })
+
+  it('renders task attachments in Overview', () => {
+    const atts: Attachment[] = [
+      { id: 1, task_id: 1, epic_id: null, scope: 'task', name: 'mockup.png', mime_type: 'image/png', size: 2048, created_at: '2026-01-01' },
+      { id: 2, task_id: 1, epic_id: null, scope: 'task', name: 'spec.pdf', mime_type: 'application/pdf', size: 4096, created_at: '2026-01-01' }
+    ]
+    const html = renderToStaticMarkup(
+      <TaskDialog task={base} tasks={[base]} columns={[build]} board={board} epics={[]} attachments={atts} act={(p) => p} onClose={() => {}} />
+    )
+    expect(html).toContain('Attachments (2)')
+    expect(html).toContain('mockup.png')
+    expect(html).toContain('spec.pdf')
+    expect(html).toContain('Attach photo or doc')
   })
 })
 
@@ -733,7 +770,6 @@ describe('closesPanel', () => {
     expect(closesPanel(null, panel(null))).toBe(false)
   })
 })
-
 describe('TaskDialog inline PR comment composer and go-to-file navigation', () => {
   const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
   const column: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }

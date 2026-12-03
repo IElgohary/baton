@@ -228,6 +228,8 @@ function fakeDb(existingTask?: Task) {
     }),
     findTaskByPr: (boardId: number, prNumber: number) =>
       [...tasks.values()].find((t) => t.board_id === boardId && t.pr_number === prNumber),
+    findTaskByBranch: (boardId: number, branch: string) =>
+      [...tasks.values()].find((t) => t.board_id === boardId && t.branch === branch),
     createTask: (boardId: number, columnId: number, title: string, description = '') => {
       const id = nextId++
       tasks.set(id, {
@@ -392,6 +394,70 @@ describe('getPrContext', () => {
     expect(res.reused).toBe(true)
     expect(res.task.id).toBe(existing)
     expect(calls).toHaveLength(0)
+  })
+
+  it('reuses an existing card for the same branch when the PR link was never recorded', async () => {
+    const existing = fakeDb().createTask(1, 1, 'Existing card', 'desc')
+    const db = fakeDb({
+      id: existing,
+      board_id: 1,
+      epic_id: null,
+      column_id: 1,
+      position: 0,
+      title: 'Existing card',
+      description: 'desc',
+      branch: 'baton/113-block-axis',
+      worktree_path: '/tmp/wt/113',
+      status: 'succeeded',
+      artifacts: 0,
+      blocked_by: [],
+      blocked: false,
+      resolved: false,
+      auto_start: 0,
+      merged_at: null,
+      merge_base: null,
+      pr_url: null,
+      pr_number: null,
+      published_at: null,
+      finished_at: null,
+      harness: null,
+      model: null,
+      attention: null,
+      finish_error: null,
+      archived_at: null,
+      failure_bounces: 0,
+      pr_comment_drafts: null
+    })
+    const { gh } = fakeGh((args) => {
+      if (args[1] === 'view') {
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            title: 'Block axis slack notification',
+            body: '',
+            url: 'https://github.com/o/r/pull/1576',
+            headRefName: 'baton/113-block-axis',
+            baseRefName: 'main',
+            files: [],
+            comments: [],
+            reviews: [],
+            statusCheckRollup: [],
+            isCrossRepository: false
+          })
+        }
+      }
+      return { code: 0, stderr: '', stdout: '' }
+    })
+    const git = fakeGit()
+    const prs = createPrs({ gh, db, git })
+
+    const res = await prs.getPrContext(1, 1576)
+    expect(res.reused).toBe(true)
+    expect(res.task.id).toBe(existing)
+    expect(res.task.pr_number).toBe(1576)
+    expect(res.task.pr_url).toBe('https://github.com/o/r/pull/1576')
+    expect(git.fetched).toHaveLength(0) // never fetches into the branch checked out in the card's worktree
   })
 
   it("rejects fork PRs with 'Fork PRs aren't supported yet'", async () => {

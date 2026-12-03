@@ -1,4 +1,6 @@
 import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { isVerifyColumn } from '../shared/columns'
 import type { Board, PushEvent, Task } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
@@ -6,7 +8,9 @@ import type { ExecResult } from './harnesses/types'
 
 export interface FinisherDeps {
   db: Db
-  git: Pick<Git, 'isDirty' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'push' | 'mergeIntoBase' | 'removeWorktree'>
+  git: Pick<Git, 'isDirty' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree' | 'checkoutBase' | 'merge' | 'abortMerge'>
+  /** Where task worktrees live; notify-mode combined epic worktrees are created under it too. */
+  worktreeRoot: string
   /** Runs the GitHub CLI (`gh`) in `cwd`. */
   gh: (args: string[], cwd: string) => Promise<ExecResult>
   /** True while an agent session is running for the task. */
@@ -24,7 +28,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
  * Finishing a task: commit leftover work, then get it into the base branch per the board's finish mode —
  * a local `--no-ff` merge, a pull request, a pushed branch (publish), or nothing at all (notify only).
  * Epic tasks in PR mode get *stacked* PRs: the PR targets the branch holding its unmerged blockers' work.
- * Afterwards the worktree is removed (except in notify mode); the branch is kept.
+ * Afterwards the worktree is removed (notify mode keeps it, unless finished with `cleanup`); the branch is kept.
+ * Notify mode also builds one combined worktree per epic once every task is finished.
  */
 export function createFinisher(d: FinisherDeps) {
   const inflight = new Map<number, Promise<void>>() // taskId → running finish (a second call joins it)
@@ -91,8 +96,39 @@ export function createFinisher(d: FinisherDeps) {
     ].filter(Boolean).join('\n\n')
   }
 
+  /**
+   * Notify mode only: once every non-verify task of an epic is finished, create one worktree at
+   * `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic.
+   * Created once; the user removes it (or it goes with the epic). Failures here never fail the finish itself.
+   */
+  async function ensureEpicWorktree(epicId: number): Promise<void> {
+    try {
+      const epic = d.db.getEpic(epicId)
+      if (!epic || epic.worktree_path) return
+      const { board, columns, tasks } = d.db.getBoard(epic.board_id)
+      if (board.finish_mode !== 'notify') return
+      const epicTasks = tasks.filter((t) => t.epic_id === epicId)
+      const verifyColumns = new Set(columns.filter(isVerifyColumn).map((c) => c.id))
+      const doneColumns = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
+      const real = epicTasks.filter((t) => !verifyColumns.has(t.column_id))
+      const finished = (t: Task) => t.finished_at != null || doneColumns.has(t.column_id)
+      if (!real.length || !real.every(finished)) return
+      const branches = epicTasks.map((t) => t.branch).filter((b): b is string => !!b)
+      if (!branches.length) return
+      const dir = join(d.worktreeRoot, String(board.id), `epic-${epicId}-combined`)
+      await d.git.checkoutBase(board.repo_path, board.base_branch, dir)
+      for (const branch of branches) {
+        const r = await d.git.merge(dir, branch)
+        if (!r.ok && r.conflicts.length) await d.git.abortMerge(dir) // a conflicting branch is skipped, the rest still merge
+      }
+      d.db.setEpicState(epicId, { worktree_path: dir })
+    } catch (e) {
+      console.error('combined epic worktree failed', e)
+    }
+  }
+
   /** Returns what happened, for the notification; null if there was nothing to finish. */
-  async function run(taskId: number, auto: boolean): Promise<string | null> {
+  async function run(taskId: number, auto: boolean, cleanup: boolean): Promise<string | null> {
     // Auto-finish (card entered a finish column): a session killed by that move may still be exiting.
     for (let waited = 0; auto && d.isActive(taskId) && waited < (d.activeWaitMs ?? 15_000); waited += 200) await sleep(200)
     // Re-finishing is fine: new commits get merged again / pushed to the open PR.
@@ -106,7 +142,19 @@ export function createFinisher(d: FinisherDeps) {
 
     if (board.finish_mode === 'notify') {
       d.db.setTaskState(taskId, { finished_at: new Date().toISOString() })
-      return t.worktree_path ? `Worktree ready at ${t.worktree_path}` : `Branch ready: ${t.branch}`
+      if (!cleanup) {
+        if (t.epic_id) await ensureEpicWorktree(t.epic_id)
+        return t.worktree_path ? `Worktree ready at ${t.worktree_path}` : `Branch ready: ${t.branch}`
+      }
+      // "Finish & remove worktree": save leftover work to the branch, then delete the folder (the branch stays).
+      const worktree = t.worktree_path && existsSync(t.worktree_path) ? t.worktree_path : null
+      if (worktree && await d.git.isDirty(worktree)) await d.git.commitAll(worktree, t.title)
+      if (worktree && !d.isActive(taskId)) {
+        await d.git.removeWorktree(board.repo_path, worktree)
+        d.db.setTaskState(taskId, { worktree_path: null })
+      }
+      if (t.epic_id) await ensureEpicWorktree(t.epic_id)
+      return worktree ? `Finished: removed the worktree, kept ${t.branch}` : `Branch ready: ${t.branch}`
     }
 
     const worktree = t.worktree_path && existsSync(t.worktree_path) ? t.worktree_path : null
@@ -167,14 +215,15 @@ export function createFinisher(d: FinisherDeps) {
   return {
     /**
      * Finish a task; throws with a readable reason (also stored on the task). `auto` = triggered by a finish
-     * column: waits for a just-killed session and quietly skips tasks that never ran.
+     * column: waits for a just-killed session and quietly skips tasks that never ran. `cleanup` = notify mode's
+     * "finish & remove worktree": save leftover work to the branch, then delete the folder.
      */
-    finish(taskId: number, { auto = false } = {}): Promise<void> {
+    finish(taskId: number, { auto = false, cleanup = false } = {}): Promise<void> {
       const running = inflight.get(taskId)
       if (running) return running
       const task = d.db.getTask(taskId)
       const repo = d.db.getBoard(task.board_id).board.repo_path
-      const p = withRepoLock(repo, () => run(taskId, auto))
+      const p = withRepoLock(repo, () => run(taskId, auto, cleanup))
         .then((done) => {
           d.db.setTaskState(taskId, { finish_error: null })
           if (auto && done) {
@@ -196,12 +245,13 @@ export function createFinisher(d: FinisherDeps) {
       return p
     },
 
-    /**
-     * Delete the task's worktree folder, committing leftover work to its branch first. Refused while a session
-     * runs, unless `waitForStop` (deleting the task: its session was just killed and is exiting).
-     */
-    async cleanup(taskId: number, { waitForStop = false } = {}) {
-      for (let waited = 0; waitForStop && d.isActive(taskId) && waited < (d.activeWaitMs ?? 15_000); waited += 200) await sleep(200)
+    /** Notify mode: finish the task and remove its worktree (leftover work is committed to the branch first). */
+    finishAndCleanup(taskId: number): Promise<void> {
+      return this.finish(taskId, { cleanup: true })
+    },
+
+    /** Delete the task's worktree folder, committing leftover work to its branch first. Refused while a session runs. */
+    async cleanup(taskId: number) {
       const t = d.db.getTask(taskId)
       if (d.isActive(taskId)) throw new Error('An agent session is still running for this task.')
       if (!t.worktree_path) return
@@ -210,6 +260,15 @@ export function createFinisher(d: FinisherDeps) {
       }
       await d.git.removeWorktree(d.db.getBoard(t.board_id).board.repo_path, t.worktree_path)
       d.db.setTaskState(taskId, { worktree_path: null })
+      changed()
+    },
+
+    /** Delete a notify-mode epic's combined worktree (the task branches are kept). */
+    async removeEpicWorktree(epicId: number) {
+      const epic = d.db.getEpic(epicId)
+      if (!epic?.worktree_path) return
+      await d.git.removeWorktree(d.db.getBoard(epic.board_id).board.repo_path, epic.worktree_path)
+      d.db.setEpicState(epicId, { worktree_path: null })
       changed()
     }
   }
