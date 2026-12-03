@@ -11,7 +11,7 @@ import {
   type ParsedFileDiff
 } from '../../shared/diff'
 import { normalizeGuidePath, type CommentSeverity, type ReviewGuideComment } from '../../shared/reviewGuide'
-import type { PrCommentDraft, PrCommentDraftSide, PrCommentDraftStatus } from '../../shared/types'
+import type { PrCommentDraft, PrCommentDraftSide, PrCommentDraftStatus, PrInlineComment } from '../../shared/types'
 import {
   detectLanguage,
   ensureLanguageLoaded,
@@ -113,6 +113,33 @@ function targetForLine(line: DiffLine): InlineDraftTarget | null {
   return line.newLine !== null ? { line: line.newLine, side: 'RIGHT' } : null
 }
 
+/** A draft without an explicit side is anchored like a RIGHT comment, matching how drafts are created. */
+function draftSide(draft: PrCommentDraft): PrCommentDraftSide {
+  return draft.side === 'LEFT' ? 'LEFT' : 'RIGHT'
+}
+
+/**
+ * Find the diff line a comment on `side` at `line` belongs to. LEFT prefers a deletion line (its `oldLine` is the
+ * commented line), RIGHT prefers an addition line (its `newLine` is). Context lines work for both sides.
+ */
+function lineForSide(
+  lines: readonly DiffLine[],
+  line: number,
+  side: PrCommentDraftSide
+): DiffLine | undefined {
+  if (side === 'LEFT') {
+    return lines.find((l) => l.oldLine === line && l.kind === 'del') ?? lines.find((l) => l.oldLine === line)
+  }
+  return lines.find((l) => l.newLine === line && l.kind === 'add') ?? lines.find((l) => l.newLine === line)
+}
+
+function pushTo<T>(map: Map<DiffLine, T[]>, line: DiffLine, item: T): void {
+  const list = map.get(line)
+  if (list) list.push(item)
+  else map.set(line, [item])
+}
+
+/** Drafts with no line, or a line outside the visible hunks, stay in `unanchored` so nothing is hidden. */
 function anchorPrDrafts(
   visibleHunks: readonly DiffHunk[],
   drafts: readonly PrCommentDraft[]
@@ -122,21 +149,46 @@ function anchorPrDrafts(
   const allLines = visibleHunks.flatMap((h) => h.lines)
 
   for (const draft of drafts) {
-    if (draft.line == null) continue
     const target =
-      draft.side === 'LEFT'
-        ? allLines.find((l) => l.oldLine === draft.line && l.kind === 'del') ??
-          allLines.find((l) => l.oldLine === draft.line)
-        : allLines.find((l) => l.newLine === draft.line)
-    if (target) {
-      const list = byLine.get(target)
-      if (list) list.push(draft)
-      else byLine.set(target, [draft])
-    } else {
-      unanchored.push(draft)
-    }
+      draft.line == null ? undefined : lineForSide(allLines, draft.line, draftSide(draft))
+    if (target) pushTo(byLine, target, draft)
+    else unanchored.push(draft)
   }
   return { byLine, unanchored }
+}
+
+/**
+ * Anchor GitHub inline review comments by file, line and side. An outdated comment (`line === null`) falls back to
+ * `original_line`; anything that still cannot be placed stays in `unanchored`.
+ */
+function anchorPrInlineComments(
+  visibleHunks: readonly DiffHunk[],
+  comments: readonly PrInlineComment[]
+): { byLine: Map<DiffLine, PrInlineComment[]>; unanchored: PrInlineComment[] } {
+  const byLine = new Map<DiffLine, PrInlineComment[]>()
+  const unanchored: PrInlineComment[] = []
+  const allLines = visibleHunks.flatMap((h) => h.lines)
+
+  for (const comment of comments) {
+    const line = comment.line ?? comment.original_line
+    const target = line == null ? undefined : lineForSide(allLines, line, prInlineCommentSide(comment))
+    if (target) pushTo(byLine, target, comment)
+    else unanchored.push(comment)
+  }
+  return { byLine, unanchored }
+}
+
+function prInlineCommentSide(comment: PrInlineComment): PrCommentDraftSide {
+  return comment.side === 'LEFT' ? 'LEFT' : 'RIGHT'
+}
+
+/** Where a comment was written, and whether GitHub no longer tracks it to the current diff. */
+function prInlineCommentLine(comment: PrInlineComment): number | null {
+  return comment.line ?? comment.original_line
+}
+
+function prInlineCommentIsOutdated(comment: PrInlineComment): boolean {
+  return comment.line == null && comment.original_line != null
 }
 
 const DRAFT_STATUS_BADGE: Record<PrCommentDraftStatus, string> = {
@@ -174,7 +226,14 @@ function PrDraftCallout({
   }
 
   return (
-    <div className="my-1.5 rounded-md border border-emerald-300 bg-emerald-50/85 px-3 py-2 font-sans text-xs whitespace-normal text-neutral-900 shadow-2xs dark:border-emerald-800/80 dark:bg-emerald-950/40 dark:text-neutral-100">
+    <div
+      data-diff-callout="pr-draft"
+      data-draft-id={draft.id}
+      data-draft-status={draft.status}
+      data-side={draftSide(draft)}
+      data-line={draft.line ?? undefined}
+      className="my-1.5 rounded-md border border-emerald-300 bg-emerald-50/85 px-3 py-2 font-sans text-xs whitespace-normal text-neutral-900 shadow-2xs dark:border-emerald-800/80 dark:bg-emerald-950/40 dark:text-neutral-100"
+    >
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="rounded bg-emerald-200/80 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-emerald-950 uppercase dark:bg-emerald-900/80 dark:text-emerald-200">
@@ -182,8 +241,7 @@ function PrDraftCallout({
           </span>
           {draft.line != null && (
             <span className="font-mono text-[11px] opacity-75">
-              Line {draft.line}
-              {draft.side === 'LEFT' ? ' (LEFT)' : ''}
+              Line {draft.line} ({draftSide(draft)})
             </span>
           )}
           <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${DRAFT_STATUS_BADGE[draft.status]}`}>
@@ -285,6 +343,70 @@ function PrDraftCallout({
         </div>
       ) : (
         <Markdown text={draft.body} className="text-xs leading-relaxed" />
+      )}
+    </div>
+  )
+}
+
+/**
+ * A GitHub inline review comment, rendered read-only at its line. Drafts get the editable `PrDraftCallout`; this is
+ * someone else's comment, so the only action is opening it on GitHub.
+ */
+function PrInlineCommentCallout({
+  comment,
+  onOpenExternal
+}: {
+  comment: PrInlineComment
+  onOpenExternal?: (url: string) => void
+}) {
+  const line = prInlineCommentLine(comment)
+  const side = prInlineCommentSide(comment)
+  const outdated = prInlineCommentIsOutdated(comment)
+
+  return (
+    <div
+      data-diff-callout="github-inline-comment"
+      data-comment-id={comment.id}
+      data-side={side}
+      data-line={line ?? undefined}
+      data-outdated={outdated ? 'true' : undefined}
+      className="my-1.5 rounded-md border border-indigo-300 bg-indigo-50/85 px-3 py-2 font-sans text-xs whitespace-normal text-neutral-900 shadow-2xs dark:border-indigo-800/80 dark:bg-indigo-950/40 dark:text-neutral-100"
+    >
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="rounded bg-indigo-200/80 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-indigo-950 uppercase dark:bg-indigo-900/80 dark:text-indigo-200">
+            Review comment
+          </span>
+          {comment.author && (
+            <span className="rounded bg-black/5 px-1.5 py-0.5 text-[11px] font-medium dark:bg-white/10">
+              @{comment.author}
+            </span>
+          )}
+          {line != null && (
+            <span className="font-mono text-[11px] opacity-75">
+              Line {line} ({side})
+            </span>
+          )}
+          {outdated && (
+            <span className="rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-medium text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
+              Outdated
+            </span>
+          )}
+        </div>
+        {comment.html_url && onOpenExternal && (
+          <button
+            type="button"
+            onClick={() => onOpenExternal(comment.html_url!)}
+            className="rounded border border-indigo-300 px-2 py-0.5 text-[11px] text-indigo-700 hover:bg-indigo-100 dark:border-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950"
+          >
+            View on GitHub
+          </button>
+        )}
+      </div>
+      {comment.body.trim() ? (
+        <Markdown text={comment.body} className="text-xs leading-relaxed" />
+      ) : (
+        <p className="text-xs opacity-75">No comment text.</p>
       )}
     </div>
   )
@@ -471,6 +593,7 @@ function UnifiedHunkSection({
   highlightedLines,
   commentsByLine,
   draftsByLine,
+  prCommentsByLine,
   composing,
   onStartCompose,
   onSubmitCompose,
@@ -485,6 +608,7 @@ function UnifiedHunkSection({
   highlightedLines: ReadonlySet<DiffLine>
   commentsByLine: ReadonlyMap<DiffLine, ReviewGuideComment[]>
   draftsByLine: ReadonlyMap<DiffLine, PrCommentDraft[]>
+  prCommentsByLine: ReadonlyMap<DiffLine, PrInlineComment[]>
   composing: InlineDraftTarget | null
   onStartCompose?: (target: InlineDraftTarget) => void
   onSubmitCompose?: (target: InlineDraftTarget, body: string) => Promise<void>
@@ -511,6 +635,7 @@ function UnifiedHunkSection({
         const highlighted = highlightedLines.has(line)
         const lineComments = commentsByLine.get(line)
         const lineDrafts = draftsByLine.get(line)
+        const linePrComments = prCommentsByLine.get(line)
         const target = targetForLine(line)
         const isComposing =
           Boolean(composing && target && composing.line === target.line && composing.side === target.side)
@@ -573,11 +698,21 @@ function UnifiedHunkSection({
                 <CodeLine line={line} tokens={tokenMap.get(line)} inlineSpans={inlineSpansMap.get(line)} />
               </td>
             </tr>
-            {((lineComments && lineComments.length > 0) || (lineDrafts && lineDrafts.length > 0) || isComposing) && (
-              <tr className="bg-neutral-50/70 dark:bg-neutral-950/60">
+            {((lineComments && lineComments.length > 0) ||
+              (lineDrafts && lineDrafts.length > 0) ||
+              (linePrComments && linePrComments.length > 0) ||
+              isComposing) && (
+              <tr
+                data-diff-anchor="line"
+                data-file={filePath}
+                className="bg-neutral-50/70 dark:bg-neutral-950/60"
+              >
                 <td colSpan={4} className="border-y border-neutral-200/70 px-4 py-1 dark:border-neutral-800">
                   {lineComments?.map((c) => (
                     <CommentCallout key={c.id} comment={c} />
+                  ))}
+                  {linePrComments?.map((c) => (
+                    <PrInlineCommentCallout key={c.id} comment={c} onOpenExternal={onOpenExternal} />
                   ))}
                   {lineDrafts?.map((d) => (
                     <PrDraftCallout
@@ -612,6 +747,7 @@ function SplitHunkSection({
   highlightedLines,
   commentsByLine,
   draftsByLine,
+  prCommentsByLine,
   composing,
   onStartCompose,
   onSubmitCompose,
@@ -626,6 +762,7 @@ function SplitHunkSection({
   highlightedLines: ReadonlySet<DiffLine>
   commentsByLine: ReadonlyMap<DiffLine, ReviewGuideComment[]>
   draftsByLine: ReadonlyMap<DiffLine, PrCommentDraft[]>
+  prCommentsByLine: ReadonlyMap<DiffLine, PrInlineComment[]>
   composing: InlineDraftTarget | null
   onStartCompose?: (target: InlineDraftTarget) => void
   onSubmitCompose?: (target: InlineDraftTarget, body: string) => Promise<void>
@@ -655,8 +792,30 @@ function SplitHunkSection({
         const rightComments = !isSharedContext && row.right ? commentsByLine.get(row.right) : undefined
 
         const sharedDrafts = isSharedContext ? draftsByLine.get(row.left!) : undefined
-        const leftDrafts = !isSharedContext && row.left ? draftsByLine.get(row.left) : undefined
-        const rightDrafts = !isSharedContext && row.right ? draftsByLine.get(row.right) : undefined
+        // Side-aware content: LEFT goes in the old column, RIGHT (and side-less drafts) in the new one, even on
+        // context lines where both columns show the same DiffLine.
+        const leftDrafts = isSharedContext
+          ? (sharedDrafts ?? []).filter((d) => draftSide(d) === 'LEFT')
+          : row.left
+            ? draftsByLine.get(row.left)
+            : undefined
+        const rightDrafts = isSharedContext
+          ? (sharedDrafts ?? []).filter((d) => draftSide(d) === 'RIGHT')
+          : row.right
+            ? draftsByLine.get(row.right)
+            : undefined
+
+        const sharedPrComments = isSharedContext ? prCommentsByLine.get(row.left!) : undefined
+        const leftPrComments = isSharedContext
+          ? (sharedPrComments ?? []).filter((c) => prInlineCommentSide(c) === 'LEFT')
+          : row.left
+            ? prCommentsByLine.get(row.left)
+            : undefined
+        const rightPrComments = isSharedContext
+          ? (sharedPrComments ?? []).filter((c) => prInlineCommentSide(c) === 'RIGHT')
+          : row.right
+            ? prCommentsByLine.get(row.right)
+            : undefined
 
         const leftTarget = row.left ? targetForLine(row.left) : null
         const rightTarget = row.right ? targetForLine(row.right) : null
@@ -768,22 +927,11 @@ function SplitHunkSection({
               </td>
             </tr>
 
-            {((sharedComments && sharedComments.length > 0) ||
-              (sharedDrafts && sharedDrafts.length > 0) ||
-              (isSharedContext && isComposingRight)) && (
+            {((sharedComments && sharedComments.length > 0) || (isSharedContext && isComposingRight)) && (
               <tr className="bg-neutral-50/70 dark:bg-neutral-950/60">
                 <td colSpan={6} className="border-y border-neutral-200/70 px-4 py-1 dark:border-neutral-800">
                   {sharedComments?.map((c) => (
                     <CommentCallout key={c.id} comment={c} />
-                  ))}
-                  {sharedDrafts?.map((d) => (
-                    <PrDraftCallout
-                      key={d.id}
-                      draft={d}
-                      onUpdate={onUpdatePrDraft}
-                      onPost={onPostPrDraft}
-                      onOpenExternal={onOpenExternal}
-                    />
                   ))}
                   {isSharedContext && isComposingRight && composing && onSubmitCompose && onCancelCompose && (
                     <InlineCommentComposer
@@ -801,12 +949,25 @@ function SplitHunkSection({
               (rightComments && rightComments.length > 0) ||
               (leftDrafts && leftDrafts.length > 0) ||
               (rightDrafts && rightDrafts.length > 0) ||
+              (leftPrComments && leftPrComments.length > 0) ||
+              (rightPrComments && rightPrComments.length > 0) ||
               isComposingLeft ||
               (!isSharedContext && isComposingRight)) && (
-              <tr className="bg-neutral-50/70 dark:bg-neutral-950/60">
-                <td colSpan={3} className="border-y border-r border-neutral-200/70 px-3 py-1 align-top dark:border-neutral-800">
+              <tr
+                data-diff-anchor="line"
+                data-file={filePath}
+                className="bg-neutral-50/70 dark:bg-neutral-950/60"
+              >
+                <td
+                  data-side="LEFT"
+                  colSpan={3}
+                  className="border-y border-r border-neutral-200/70 px-3 py-1 align-top dark:border-neutral-800"
+                >
                   {leftComments?.map((c) => (
                     <CommentCallout key={c.id} comment={c} />
+                  ))}
+                  {leftPrComments?.map((c) => (
+                    <PrInlineCommentCallout key={c.id} comment={c} onOpenExternal={onOpenExternal} />
                   ))}
                   {leftDrafts?.map((d) => (
                     <PrDraftCallout
@@ -826,9 +987,16 @@ function SplitHunkSection({
                     />
                   )}
                 </td>
-                <td colSpan={3} className="border-y border-neutral-200/70 px-3 py-1 align-top dark:border-neutral-800">
+                <td
+                  data-side="RIGHT"
+                  colSpan={3}
+                  className="border-y border-neutral-200/70 px-3 py-1 align-top dark:border-neutral-800"
+                >
                   {rightComments?.map((c) => (
                     <CommentCallout key={c.id} comment={c} />
+                  ))}
+                  {rightPrComments?.map((c) => (
+                    <PrInlineCommentCallout key={c.id} comment={c} onOpenExternal={onOpenExternal} />
                   ))}
                   {rightDrafts?.map((d) => (
                     <PrDraftCallout
@@ -865,6 +1033,7 @@ export interface FileDiffCardProps {
   highlightedLines: ReadonlySet<DiffLine>
   comments: readonly ReviewGuideComment[]
   prDrafts?: readonly PrCommentDraft[]
+  prInlineComments?: readonly PrInlineComment[]
   layout: DiffLayout
   defaultCollapsed?: boolean
   viewed: boolean
@@ -883,6 +1052,7 @@ export function FileDiffCard({
   highlightedLines,
   comments,
   prDrafts = [],
+  prInlineComments = [],
   layout,
   defaultCollapsed = false,
   viewed,
@@ -926,7 +1096,6 @@ export function FileDiffCard({
         (d) =>
           d.kind === 'inline' &&
           d.path &&
-          d.line != null &&
           d.status !== 'discarded' &&
           (fileDiff ? matchesDiffFile(fileDiff, d.path) : normalizeGuidePath(d.path) === normalizeGuidePath(file))
       ),
@@ -935,6 +1104,21 @@ export function FileDiffCard({
   const { byLine: draftsByLine, unanchored: unanchoredDrafts } = useMemo(
     () => anchorPrDrafts(displayedHunks, filePrDrafts),
     [displayedHunks, filePrDrafts]
+  )
+  const filePrInlineComments = useMemo(
+    () =>
+      prInlineComments.filter((c) =>
+        c.path
+          ? fileDiff
+            ? matchesDiffFile(fileDiff, c.path)
+            : normalizeGuidePath(c.path) === normalizeGuidePath(file)
+          : false
+      ),
+    [prInlineComments, fileDiff, file]
+  )
+  const { byLine: prCommentsByLine, unanchored: unanchoredPrComments } = useMemo(
+    () => anchorPrInlineComments(displayedHunks, filePrInlineComments),
+    [displayedHunks, filePrInlineComments]
   )
 
   const handleSubmitCompose = onAddPrComment
@@ -1018,6 +1202,12 @@ export function FileDiffCard({
           </span>
         )}
 
+        {filePrInlineComments.length > 0 && (
+          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
+            Review: {filePrInlineComments.length}
+          </span>
+        )}
+
         <label className="ml-1 flex cursor-pointer select-none items-center gap-1.5 rounded border border-neutral-300 bg-white px-2 py-0.5 text-xs text-neutral-700 hover:bg-neutral-50 dark:border-neutral-700 dark:bg-neutral-950 dark:text-neutral-300">
           <input
             type="checkbox"
@@ -1035,10 +1225,17 @@ export function FileDiffCard({
 
       {!collapsed && (
         <div>
-          {(unanchored.length > 0 || unanchoredDrafts.length > 0) && (
-            <div className="border-b border-neutral-200 bg-neutral-50/80 px-4 py-2 dark:border-neutral-800 dark:bg-neutral-950/60">
+          {(unanchored.length > 0 || unanchoredDrafts.length > 0 || unanchoredPrComments.length > 0) && (
+            <div
+              data-diff-anchor="file"
+              data-file={file}
+              className="border-b border-neutral-200 bg-neutral-50/80 px-4 py-2 dark:border-neutral-800 dark:bg-neutral-950/60"
+            >
               {unanchored.map((c) => (
                 <CommentCallout key={c.id} comment={c} />
+              ))}
+              {unanchoredPrComments.map((c) => (
+                <PrInlineCommentCallout key={c.id} comment={c} onOpenExternal={onOpenExternal} />
               ))}
               {unanchoredDrafts.map((d) => (
                 <PrDraftCallout
@@ -1085,6 +1282,7 @@ export function FileDiffCard({
                       highlightedLines={highlightedLines}
                       commentsByLine={byLine}
                       draftsByLine={draftsByLine}
+                      prCommentsByLine={prCommentsByLine}
                       composing={composing}
                       onStartCompose={onAddPrComment ? (t) => setComposing(t) : undefined}
                       onSubmitCompose={handleSubmitCompose}
@@ -1118,6 +1316,7 @@ export function FileDiffCard({
                       highlightedLines={highlightedLines}
                       commentsByLine={byLine}
                       draftsByLine={draftsByLine}
+                      prCommentsByLine={prCommentsByLine}
                       composing={composing}
                       onStartCompose={onAddPrComment ? (t) => setComposing(t) : undefined}
                       onSubmitCompose={handleSubmitCompose}
@@ -1148,12 +1347,56 @@ export interface DiffViewerEntry {
   defaultCollapsed?: boolean
 }
 
+const NO_HIGHLIGHTED_LINES: ReadonlySet<DiffLine> = new Set<DiffLine>()
+
+function entryCoversFile(entry: DiffViewerEntry, filePath: string): boolean {
+  return entry.fileDiff
+    ? matchesDiffFile(entry.fileDiff, filePath)
+    : normalizeGuidePath(entry.file) === normalizeGuidePath(filePath)
+}
+
+/**
+ * PR comments can outlive the local diff (or point at a file this step didn't touch). Add a comment-only card for
+ * those paths so their fallback area stays visible instead of the comment silently disappearing.
+ */
+function commentOnlyEntries(
+  entries: readonly DiffViewerEntry[],
+  prDrafts: readonly PrCommentDraft[],
+  prInlineComments: readonly PrInlineComment[]
+): DiffViewerEntry[] {
+  const paths: string[] = []
+  const addPath = (path: string | undefined) => {
+    if (!path) return
+    const normalized = normalizeGuidePath(path)
+    if (!normalized) return
+    if (entries.some((e) => entryCoversFile(e, path))) return
+    if (paths.some((p) => normalizeGuidePath(p) === normalized)) return
+    paths.push(path)
+  }
+
+  for (const comment of prInlineComments) addPath(comment.path)
+  for (const draft of prDrafts) {
+    if (draft.kind === 'inline' && draft.status !== 'discarded') addPath(draft.path)
+  }
+
+  return paths.map((file) => ({
+    file,
+    fileDiff: null,
+    visibleHunks: [],
+    hiddenHunkCount: 0,
+    highlightedLines: NO_HIGHLIGHTED_LINES,
+    comments: [],
+    defaultCollapsed: false
+  }))
+}
+
 export function DiffViewer({
   entries,
   layout,
   viewedFiles,
   onToggleViewed,
   prDrafts = [],
+  prInlineComments = [],
   onAddPrComment,
   onUpdatePrDraft,
   onPostPrDraft,
@@ -1164,12 +1407,18 @@ export function DiffViewer({
   viewedFiles: ReadonlySet<string>
   onToggleViewed: (file: string) => void
   prDrafts?: readonly PrCommentDraft[]
+  prInlineComments?: readonly PrInlineComment[]
   onAddPrComment?: (input: { path: string; line: number; side: PrCommentDraftSide; body: string }) => Promise<void> | void
   onUpdatePrDraft?: (draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }) => Promise<void> | void
   onPostPrDraft?: (draftId: string) => Promise<void> | void
   onOpenExternal?: (url: string) => void
 }) {
-  if (entries.length === 0) {
+  const allEntries = useMemo(
+    () => [...entries, ...commentOnlyEntries(entries, prDrafts, prInlineComments)],
+    [entries, prDrafts, prInlineComments]
+  )
+
+  if (allEntries.length === 0) {
     return (
       <div className="rounded-lg border border-dashed border-neutral-300 bg-white/60 p-6 text-center text-sm text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900/40">
         No changed files to display for this view.
@@ -1179,7 +1428,7 @@ export function DiffViewer({
 
   return (
     <div className="flex flex-col gap-4">
-      {entries.map((entry) => (
+      {allEntries.map((entry) => (
         <FileDiffCard
           key={entry.file}
           file={entry.file}
@@ -1189,6 +1438,7 @@ export function DiffViewer({
           highlightedLines={entry.highlightedLines}
           comments={entry.comments}
           prDrafts={prDrafts}
+          prInlineComments={prInlineComments}
           layout={layout}
           defaultCollapsed={entry.defaultCollapsed}
           viewed={viewedFiles.has(entry.file)}

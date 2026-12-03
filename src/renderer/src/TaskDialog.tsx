@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Epic, HarnessInfo, PrDetails, Run, SessionEvent, Task } from '../../shared/types'
+import type {
+  Artifact,
+  Board,
+  Column,
+  Epic,
+  HarnessInfo,
+  PrDetails,
+  PrInlineComment,
+  Run,
+  SessionEvent,
+  Task
+} from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
@@ -25,6 +36,8 @@ interface Props {
   initialDiff?: string
   initialDiffError?: string
   initialDiffLayout?: DiffLayout
+  /** Optional initial PR details for synchronous rendering in tests. */
+  initialPrDetails?: PrDetailsState
   busy?: boolean
   act: Act
   onOpenReviewGuide?: (artifactName: string) => void
@@ -117,6 +130,7 @@ export function TaskDialog({
   initialDiff,
   initialDiffError,
   initialDiffLayout,
+  initialPrDetails,
   act,
   onOpenReviewGuide,
   onClose
@@ -136,7 +150,7 @@ export function TaskDialog({
   )
   const [diffLayout, setDiffLayout] = useState<DiffLayout>(() => initialDiffLayout ?? readDiffLayout())
   const [viewedFiles, setViewedFiles] = useState<Set<string>>(() => new Set())
-  const [prDetails, setPrDetails] = useState<PrDetailsState>({ status: 'loading' })
+  const [prDetails, setPrDetails] = useState<PrDetailsState>(() => initialPrDetails ?? { status: 'loading' })
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
@@ -361,6 +375,7 @@ export function TaskDialog({
               viewedFiles={viewedFiles}
               onToggleViewed={toggleFileViewed}
               onRetry={loadDiff}
+              prInlineComments={prDetails.status === 'loaded' ? prDetails.details.inlineComments : []}
             />
           </div>
         )}
@@ -770,7 +785,8 @@ export function ChangesTab({
   onLayoutChange,
   viewedFiles,
   onToggleViewed,
-  onRetry
+  onRetry,
+  prInlineComments = []
 }: {
   task: Task
   board: Board
@@ -782,8 +798,17 @@ export function ChangesTab({
   viewedFiles: ReadonlySet<string>
   onToggleViewed: (file: string) => void
   onRetry: () => void
+  /** GitHub inline review comments, anchored to their file/line/side in the diff. */
+  prInlineComments?: readonly PrInlineComment[]
 }) {
   const entries = useMemo(() => (diff.status === 'loaded' ? buildChangesEntries(diff.rawDiff) : []), [diff])
+  // Only inline drafts belong next to their diff line; general ones stay in the PR drafts panel.
+  const inlinePrDrafts = useMemo(
+    () => (task.pr_comment_drafts ?? []).filter((d) => d.kind === 'inline' && d.status !== 'discarded'),
+    [task.pr_comment_drafts]
+  )
+  const canEditPrComments = task.pr_number != null
+  const hasPrCommentContent = inlinePrDrafts.length > 0 || prInlineComments.length > 0
 
   return (
     <div className="flex flex-col gap-3">
@@ -820,18 +845,35 @@ export function ChangesTab({
         </div>
       )}
 
-      {diff.status === 'loaded' && entries.length === 0 && (
+      {diff.status === 'loaded' && entries.length === 0 && !hasPrCommentContent && (
         <div className="rounded-md border border-dashed border-neutral-300 p-6 text-center text-sm text-neutral-500 dark:border-neutral-800">
           No changes found for this task.
         </div>
       )}
 
-      {diff.status === 'loaded' && entries.length > 0 && (
+      {diff.status === 'loaded' && (entries.length > 0 || hasPrCommentContent) && (
         <DiffViewer
           entries={entries}
           layout={layout}
           viewedFiles={viewedFiles}
           onToggleViewed={onToggleViewed}
+          prDrafts={inlinePrDrafts}
+          prInlineComments={prInlineComments}
+          onUpdatePrDraft={
+            canEditPrComments
+              ? async (draftId, patch) => {
+                  await act(call('updatePrCommentDraft', task.id, draftId, patch))
+                }
+              : undefined
+          }
+          onPostPrDraft={
+            canEditPrComments
+              ? async (draftId) => {
+                  await act(call('postPrComment', task.id, draftId))
+                }
+              : undefined
+          }
+          onOpenExternal={(url) => void act(call('openExternal', url))}
         />
       )}
     </div>
