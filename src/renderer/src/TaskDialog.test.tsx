@@ -20,7 +20,7 @@ import {
 } from './TaskDialog'
 import { ensureLanguageLoaded } from './highlight'
 import type { DiffLayout } from './DiffViewer'
-import type { Artifact, Board, Column, PrDetails, Run, Task } from '../../shared/types'
+import type { Artifact, Board, Column, PrCommentDraft, PrDetails, PrInlineComment, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -523,6 +523,87 @@ index 0000000..3333333
     expect(html).toContain('Viewed')
     expect(html).toContain('Unified')
     expect(html).toContain('Split')
+  })
+
+  it('anchors GitHub review comments passed to the Changes diff', () => {
+    const inlineComment: PrInlineComment = {
+      id: 9001,
+      path: 'src/app.ts',
+      line: 3,
+      original_line: 3,
+      side: 'RIGHT',
+      author: 'octocat',
+      body: 'This line needs a guard.',
+      html_url: 'https://github.com/o/r/pull/42#discussion_r9001'
+    }
+    const html = renderToStaticMarkup(
+      <ChangesTab
+        task={{ ...task, pr_number: 42 }}
+        board={board}
+        busy={false}
+        act={(p) => p}
+        diff={{ status: 'loaded', rawDiff: sampleDiff }}
+        layout="unified"
+        onLayoutChange={() => {}}
+        viewedFiles={new Set()}
+        onToggleViewed={() => {}}
+        onRetry={() => {}}
+        prInlineComments={[inlineComment]}
+      />
+    )
+
+    expect(html).toContain('data-comment-id="9001"')
+    expect(html).toContain('data-diff-anchor="line"')
+    expect(html).toContain('data-line="3"')
+    expect(html).toContain('data-side="RIGHT"')
+    expect(html).toContain('@octocat')
+    expect(html).toContain('This line needs a guard.')
+  })
+
+  it('renders loaded PR inline comments and non-discarded inline drafts with their actions in the TaskDialog diff', () => {
+    const details: PrDetails = {
+      title: 'PR',
+      body: '',
+      comments: [],
+      reviews: [],
+      inlineComments: [
+        {
+          id: 9002,
+          path: 'src/app.ts',
+          line: 2,
+          original_line: 2,
+          side: 'LEFT',
+          author: 'reviewer',
+          body: 'Why remove this?'
+        }
+      ]
+    }
+    const drafts: PrCommentDraft[] = [
+      { id: 'approved-1', kind: 'inline', path: 'src/app.ts', line: 3, side: 'RIGHT', body: 'Keep this short.', status: 'approved' },
+      { id: 'discarded-1', kind: 'inline', path: 'src/app.ts', line: 3, side: 'RIGHT', body: 'Never mind.', status: 'discarded' }
+    ]
+    const html = renderToStaticMarkup(
+      <TaskDialog
+        task={{ ...task, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', pr_comment_drafts: drafts }}
+        tasks={[task]}
+        columns={[column]}
+        board={board}
+        epics={[]}
+        initialDiff={sampleDiff}
+        initialDiffLayout="unified"
+        initialPrDetails={{ status: 'loaded', details }}
+        act={(p) => p}
+        onClose={() => {}}
+      />
+    )
+
+    expect(html).toContain('data-comment-id="9002"')
+    expect(html).toContain('Why remove this?')
+    expect(html).toContain('data-draft-id="approved-1"')
+    expect(html).toContain('data-draft-status="approved"')
+    expect(html).toContain('Keep this short.')
+    for (const action of ['Edit', 'Post', 'Discard']) expect(html).toContain(`>${action}<`)
+    expect(html).not.toContain('data-draft-id="discarded-1"')
   })
 })
 
