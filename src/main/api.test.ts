@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { createApi } from './api'
 import { createDb } from './db'
@@ -263,36 +266,100 @@ test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff hel
   ])
 })
 
-test('getChanges diffs PR cards against the PR base ref and falls back to gh pr diff', async () => {
-  const calls: { fn: string; args: unknown[] }[] = []
+test('getChanges diffs a non-PR card with an existing worktree against the board base branch', async () => {
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-api-worktree-'))
+  try {
+    const calls: { fn: string; args: unknown[] }[] = []
+    const db = createDb(':memory:')
+    const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+    const col = db.getBoard(boardId).columns[1]
+    const task = db.createTask(boardId, col.id, 'worktree-task')
+    db.setTaskState(task, { branch: 'baton/3-worktree', worktree_path: worktree })
+
+    const api = createApi({
+      db, harnesses: [fake],
+      runner: { pump: () => {}, onEnter: () => {} } as never,
+      breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+      git: {
+        diff: async (...args: unknown[]) => { calls.push({ fn: 'diff', args }); return 'worktree-diff' }
+      } as never,
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+      pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+    })
+
+    expect(await api.getChanges(task, true)).toBe('worktree-diff')
+    expect(calls).toEqual([
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000 }] }
+    ])
+  } finally {
+    rmSync(worktree, { recursive: true, force: true })
+  }
+})
+
+test('getChanges uses the GitHub PR diff as the primary source for PR cards', async () => {
+  const gitCalls: { fn: string; args: unknown[] }[] = []
+  const prBaseCalls: unknown[][] = []
+  const prDiffCalls: unknown[][] = []
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const col = db.getBoard(boardId).columns[1]
-  const tStaging = db.createTask(boardId, col.id, 'PR #792')
-  db.setTaskState(tStaging, { branch: 'feat/x', pr_number: 792 })
-  const tFallback = db.createTask(boardId, col.id, 'PR #793')
-  db.setTaskState(tFallback, { branch: 'feat/y', pr_number: 793 })
+  const task = db.createTask(boardId, col.id, 'PR #792')
+  db.setTaskState(task, { branch: 'feat/x', merge_base: 'abc123', pr_number: 792 })
 
   const api = createApi({
     db, harnesses: [fake],
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never,
     prs: {
-      resolvePrBaseRef: async (_repo: string, num: number) => (num === 792 ? 'origin/staging' : null),
-      getPrDiff: async (_repo: string, num: number) => `gh-diff-${num}`
+      resolvePrBaseRef: async (...args: unknown[]) => { prBaseCalls.push(args); return 'origin/staging' },
+      getPrDiff: async (...args: unknown[]) => { prDiffCalls.push(args); return `gh-diff-${args[1]}` }
     } as never,
     git: {
-      diffBranch: async (...args: unknown[]) => { calls.push({ fn: 'diffBranch', args }); return 'pr-git-diff' }
+      diff: async (...args: unknown[]) => { gitCalls.push({ fn: 'diff', args }); return 'local-worktree-diff' },
+      diffBranch: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffBranch', args }); return 'local-branch-diff' },
+      diffRange: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffRange', args }); return 'local-range-diff' }
     } as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
 
-  expect(await api.getChanges(tStaging)).toBe('pr-git-diff')
-  expect(calls).toEqual([
-    { fn: 'diffBranch', args: ['/repo', 'origin/staging', 'feat/x', { ignoreWhitespace: false, maxChars: 1_000_000 }] }
+  expect(await api.getChanges(task)).toBe('gh-diff-792')
+  expect(await api.getChanges(task, true)).toBe('gh-diff-792')
+  expect(prDiffCalls).toEqual([
+    ['/repo', 792, 1_000_000],
+    ['/repo', 792, 1_000_000]
   ])
-  expect(await api.getChanges(tFallback)).toBe('gh-diff-793')
+  expect(prBaseCalls).toEqual([])
+  expect(gitCalls).toEqual([])
+})
+
+test('getChanges propagates gh pr diff errors for PR cards without a local fallback', async () => {
+  const gitCalls: { fn: string; args: unknown[] }[] = []
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const task = db.createTask(boardId, col.id, 'PR #793')
+  db.setTaskState(task, { branch: 'feat/y', pr_number: 793 })
+
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never,
+    prs: {
+      resolvePrBaseRef: async () => 'origin/main',
+      getPrDiff: async () => { throw new Error('GitHub CLI is not authenticated. Run `gh auth login` in your terminal.') }
+    } as never,
+    git: {
+      diff: async (...args: unknown[]) => { gitCalls.push({ fn: 'diff', args }); return 'local-worktree-diff' },
+      diffBranch: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffBranch', args }); return 'local-branch-diff' },
+      diffRange: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffRange', args }); return 'local-range-diff' }
+    } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  await expect(api.getChanges(task)).rejects.toThrow('GitHub CLI is not authenticated. Run `gh auth login` in your terminal.')
+  expect(gitCalls).toEqual([])
 })
 
 test('addPrCommentDraft validates input and stores normalized drafts; submitPrReview delegates to prs', async () => {
