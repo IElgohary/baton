@@ -10,14 +10,17 @@ import {
   FinishPanel,
   finishButtonLabel,
   parseDiffLayout,
+  PrDetailsSections,
   readDiffLayout,
+  shouldLoadPrDetails,
   TaskDialog,
   writeDiffLayout,
-  type DiffState
+  type DiffState,
+  type PrDetailsState
 } from './TaskDialog'
 import { ensureLanguageLoaded } from './highlight'
 import type { DiffLayout } from './DiffViewer'
-import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
+import type { Artifact, Board, Column, PrDetails, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -470,6 +473,36 @@ index 0000000..3333333
     expect(html).toMatch(/--shiki-light/)
   })
 
+  it('shows PR Description and Conversation sections for PR-linked cards only', () => {
+    const renderTask = (overrides: Partial<Task>) => renderToStaticMarkup(
+      <TaskDialog
+        task={{ ...task, ...overrides }}
+        tasks={[task]}
+        columns={[column]}
+        board={board}
+        epics={[]}
+        act={(p) => p}
+        onClose={() => {}}
+      />
+    )
+
+    const prHtml = renderTask({ pr_number: 42, pr_url: 'https://github.com/o/r/pull/42' })
+    expect(prHtml).toContain('>Description</summary>')
+    expect(prHtml).toContain('>Conversation</summary>')
+
+    const plainHtml = renderTask({})
+    expect(plainHtml).not.toContain('>Description</summary>')
+    expect(plainHtml).not.toContain('>Conversation</summary>')
+    expect(plainHtml).toContain('>Description</span>') // the card's own editable description stays
+  })
+
+  it('fetches PR details only when the Changes tab is open on a PR-linked card', () => {
+    expect(shouldLoadPrDetails('changes', 42)).toBe(true)
+    expect(shouldLoadPrDetails('changes', null)).toBe(false)
+    expect(shouldLoadPrDetails('overview', 42)).toBe(false)
+    expect(shouldLoadPrDetails('activity', 42)).toBe(false)
+  })
+
   it('keeps FinishPanel and the parsed diff in the TaskDialog Changes tab', () => {
     const html = renderToStaticMarkup(
       <TaskDialog
@@ -490,6 +523,61 @@ index 0000000..3333333
     expect(html).toContain('Viewed')
     expect(html).toContain('Unified')
     expect(html).toContain('Split')
+  })
+})
+
+
+describe('PR details above the Changes diff', () => {
+  const prDetails: PrDetails = {
+    title: 'Forgot PIN flow',
+    body: 'Adds **forgot PIN** flow with OTP reset.',
+    comments: [
+      { id: 'c1', author: 'octocat', body: 'Looks **good** to me.' },
+      { id: 'c2', author: 'hubot', body: '' }
+    ],
+    reviews: [
+      { id: 'r1', author: 'reviewer', state: 'APPROVED', body: 'Ship it.' },
+      { id: 'r2', author: 'critic', state: 'CHANGES_REQUESTED', body: '' }
+    ],
+    inlineComments: []
+  }
+
+  const renderPr = (state: PrDetailsState) => renderToStaticMarkup(<PrDetailsSections state={state} />)
+
+  it('renders collapsible Description and Conversation with Markdown, authors, and review states', () => {
+    const html = renderPr({ status: 'loaded', details: prDetails })
+    expect(html).toContain('>Description</summary>')
+    expect(html).toContain('>Conversation</summary>')
+    expect(html).toContain('<strong>forgot PIN</strong>')
+    expect(html).toContain('@octocat')
+    expect(html).toContain('Looks <strong>good</strong> to me.')
+    expect(html).toContain('@hubot')
+    expect(html).toContain('No comment text.')
+    expect(html).toContain('@reviewer')
+    expect(html).toContain('APPROVED')
+    expect(html).toContain('@critic')
+    expect(html).toContain('CHANGES_REQUESTED')
+    expect(html).toContain('No review text.')
+    expect(html.indexOf('@octocat')).toBeLessThan(html.indexOf('@reviewer')) // comments, then reviews
+  })
+
+  it('keeps both section shells with explicit loading and error states', () => {
+    const loading = renderPr({ status: 'loading' })
+    expect(loading).toContain('>Description</summary>')
+    expect(loading).toContain('Loading PR description…')
+    expect(loading).toContain('>Conversation</summary>')
+    expect(loading).toContain('Loading conversation…')
+
+    const error = renderPr({ status: 'error', message: 'HTTP 502: Bad Gateway' })
+    expect(error).toContain('>Description</summary>')
+    expect(error).toContain('>Conversation</summary>')
+    expect(error.match(/HTTP 502: Bad Gateway/g)).toHaveLength(2)
+  })
+
+  it('shows explicit empty states when the PR has no description or conversation', () => {
+    const html = renderPr({ status: 'loaded', details: { ...prDetails, body: '', comments: [], reviews: [] } })
+    expect(html).toContain('No description provided.')
+    expect(html).toContain('No comments or reviews yet.')
   })
 })
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
+import type { Artifact, Board, Column, Epic, HarnessInfo, PrDetails, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
@@ -46,6 +46,16 @@ export type DiffState =
   | { status: 'loading' }
   | { status: 'loaded'; rawDiff: string }
   | { status: 'error'; message: string }
+
+export type PrDetailsState =
+  | { status: 'loading' }
+  | { status: 'loaded'; details: PrDetails }
+  | { status: 'error'; message: string }
+
+/** PR context belongs to the Changes tab and only exists for cards linked to a PR. */
+export function shouldLoadPrDetails(tab: Tab, prNumber: number | null | undefined): boolean {
+  return tab === 'changes' && prNumber != null
+}
 
 /** Shared with ReviewGuideViewer so both diff surfaces remember the same layout preference. */
 export const CHANGES_DIFF_LAYOUT_KEY = 'reviewGuide:diffLayout'
@@ -126,6 +136,7 @@ export function TaskDialog({
   )
   const [diffLayout, setDiffLayout] = useState<DiffLayout>(() => initialDiffLayout ?? readDiffLayout())
   const [viewedFiles, setViewedFiles] = useState<Set<string>>(() => new Set())
+  const [prDetails, setPrDetails] = useState<PrDetailsState>({ status: 'loading' })
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
@@ -171,6 +182,26 @@ export function TaskDialog({
     loadDiff()
     return () => { diffRequest.current++ } // ignore a response that arrives after the tab or task changed
   }, [tab, task.id])
+
+  const prDetailsRequest = useRef(0)
+  useEffect(() => {
+    if (!shouldLoadPrDetails(tab, task.pr_number)) return
+    const request = ++prDetailsRequest.current
+    setPrDetails({ status: 'loading' })
+    act(call('getPrDetails', task.id)).then(
+      (details) => {
+        if (request !== prDetailsRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from missing details.
+        if (details === undefined) setPrDetails({ status: 'error', message: 'The PR details request failed.' })
+        else setPrDetails({ status: 'loaded', details })
+      },
+      (err) => {
+        if (request !== prDetailsRequest.current) return
+        setPrDetails({ status: 'error', message: errorMessage(err) })
+      }
+    )
+    return () => { prDetailsRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id, task.pr_number, act])
 
   useEffect(() => { setViewedFiles(new Set()) }, [task.id])
 
@@ -318,6 +349,7 @@ export function TaskDialog({
 
         {task.branch && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
+            {task.pr_number != null && <PrDetailsSections state={prDetails} />}
             <ChangesTab
               task={task}
               board={board}
@@ -669,6 +701,62 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
     case 'notify':
       return '✓ Mark finished'
   }
+}
+
+/** Read-only PR context shown above the diff: the PR description, then its comments and reviews. */
+export function PrDetailsSections({ state }: { state: PrDetailsState }) {
+  const details = state.status === 'loaded' ? state.details : null
+  const status = (loading: string, empty: string) =>
+    state.status === 'loading'
+      ? <p className="text-sm text-neutral-500">{loading}</p>
+      : state.status === 'error'
+        ? <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>
+        : !details
+          ? null
+          : details.body.trim()
+            ? <Markdown text={details.body} className="text-sm" />
+            : <p className="text-sm text-neutral-500">{empty}</p>
+
+  return (
+    <>
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Description</summary>
+        <div className="border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {status('Loading PR description…', 'No description provided.')}
+        </div>
+      </details>
+
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Conversation</summary>
+        <div className="flex flex-col gap-3 border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {state.status === 'loading' && <p className="text-sm text-neutral-500">Loading conversation…</p>}
+          {state.status === 'error' && <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>}
+          {details && details.comments.length === 0 && details.reviews.length === 0 && (
+            <p className="text-sm text-neutral-500">No comments or reviews yet.</p>
+          )}
+          {details?.comments.map((comment, i) => (
+            <div key={`comment-${comment.id ?? i}`} className="border-l-2 border-neutral-200 pl-3 dark:border-neutral-700">
+              <div className="text-xs text-neutral-500"><span className="font-medium text-neutral-700 dark:text-neutral-300">{comment.author ? `@${comment.author}` : 'Unknown author'}</span> commented</div>
+              {comment.body.trim()
+                ? <Markdown text={comment.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No comment text.</p>}
+            </div>
+          ))}
+          {details?.reviews.map((review, i) => (
+            <div key={`review-${review.id ?? i}`} className="border-l-2 border-indigo-200 pl-3 dark:border-indigo-800">
+              <div className="text-xs text-neutral-500">
+                <span className="font-medium text-neutral-700 dark:text-neutral-300">{review.author ? `@${review.author}` : 'Unknown author'}</span> reviewed
+                {review.state && <span className="ml-1.5 rounded bg-neutral-100 px-1.5 py-0.5 font-medium text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{review.state}</span>}
+              </div>
+              {review.body.trim()
+                ? <Markdown text={review.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No review text.</p>}
+            </div>
+          ))}
+        </div>
+      </details>
+    </>
+  )
 }
 
 /** The Changes tab: finish controls, layout toggle, and the parsed diff with explicit loading/error/empty states. */
