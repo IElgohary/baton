@@ -967,4 +967,79 @@ index 1111111..2222222 100644
     expect(changesPanel.textContent).toContain('Finalize review')
     expect(changesPanel.textContent).toContain('Open Review Guide')
   })
+
+  it('generates a review guide from the Changes tab and switches to an Open Review Guide button', async () => {
+    const generatedArtifact: Artifact = {
+      id: 2,
+      task_id: task.id,
+      run_id: 3,
+      column_id: column.id,
+      name: 'review-guide.json',
+      content: JSON.stringify({
+        summary: 'Generated walkthrough.',
+        steps: [
+          {
+            id: 's1',
+            title: 'Step 1',
+            description: 'Check it',
+            files: ['src/app.ts'],
+            hunks: [{ file: 'src/app.ts', startLine: 1, endLine: 4 }],
+            comments: []
+          }
+        ]
+      }),
+      updated_at: '2026-12-03 12:10:00'
+    }
+    let artifactsState: Artifact[] = []
+    installApi(async (channel) => {
+      if (channel === 'startReviewGuide') {
+        artifactsState = [generatedArtifact]
+        return { taskId: task.id, artifactName: generatedArtifact.name }
+      }
+      if (channel === 'listArtifacts') return artifactsState
+      if (channel === 'getChanges') return sampleDiff
+      if (channel === 'getPrDetails') return details
+      return []
+    })
+
+    const onOpenReviewGuide = vi.fn()
+    const harnesses = [
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', models: [] }
+    ]
+
+    mounted = await mountDom(
+      <TaskDialog
+        task={task}
+        tasks={[task]}
+        columns={[column]}
+        board={board}
+        epics={[]}
+        harnesses={harnesses}
+        initialDiff={sampleDiff}
+        initialDiffLayout="unified"
+        act={(p) => p}
+        onOpenReviewGuide={onOpenReviewGuide}
+        onClose={() => {}}
+      />
+    )
+    const { container } = mounted
+    const changesTabBtn = [...container.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.startsWith('Changes'))!
+    await clickDom(changesTabBtn)
+    await flushDom()
+
+    const generateBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Generate review guide')
+    expect(generateBtn).toBeDefined()
+    await clickDom(generateBtn!)
+    await flushDom()
+    await flushDom()
+
+    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '' })
+
+    const openBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Review Guide')
+    expect(openBtn).toBeDefined()
+    expect([...container.querySelectorAll('button')].some((b) => b.textContent === 'Regenerate')).toBe(true)
+
+    await clickDom(openBtn!)
+    expect(onOpenReviewGuide).toHaveBeenCalledWith('review-guide.json')
+  })
 })
