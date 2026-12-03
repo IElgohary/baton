@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -219,4 +219,43 @@ test('fetchPrRef + checkoutRef work while the PR branch is checked out in a card
   expect(readFileSync(join(guide, 'pr.txt'), 'utf8')).toBe('x\n')
   expect(sh(guide, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
   await git.removeWorktree(dir, guide)
+})
+
+test('removeWorktree: falls back to removing leftover directories and prunes worktree metadata', async () => {
+  const dir = repo()
+  const wt = join(dir, '..', `${dir.split('/').pop()}-leftover`)
+  const git = createGit(exec)
+  await git.ensureWorktree(dir, 'main', 'baton/1-leftover', wt)
+
+  // Simulate `git worktree remove` failing mid-way with "Directory not empty" (e.g. a concurrent tool recreating files).
+  const flakyGit = createGit(async (bin, args, opts) => {
+    if (args.includes('worktree') && args.includes('remove')) {
+      return { code: 128, stdout: '', stderr: `error: failed to delete '${wt}': Directory not empty\n` }
+    }
+    return exec(bin, args, opts)
+  })
+  mkdirSync(join(wt, '.vite', 'deps'), { recursive: true })
+  writeFileSync(join(wt, '.vite', 'deps', '_metadata.json'), '{}')
+
+  await flakyGit.removeWorktree(dir, wt)
+  expect(existsSync(wt)).toBe(false)
+  expect(sh(dir, 'worktree', 'list')).not.toContain(wt)
+  expect(sh(dir, 'branch', '--list', 'baton/1-leftover')).toContain('baton/1-leftover')
+})
+
+test('removeWorktree: removes an orphaned directory that is no longer a registered worktree, and refuses to delete the main repo', async () => {
+  const dir = repo()
+  const git = createGit(exec)
+  const orphan = join(dir, '..', `${dir.split('/').pop()}-orphan`)
+  mkdirSync(join(orphan, '.docker', 'dev', 'xdebug.ini'), { recursive: true })
+
+  await git.removeWorktree(dir, orphan)
+  expect(existsSync(orphan)).toBe(false)
+
+  // Already-gone directory is a clean no-op.
+  await expect(git.removeWorktree(dir, orphan)).resolves.toBeUndefined()
+
+  // Never fall back to deleting the main repo itself.
+  await expect(git.removeWorktree(dir, dir)).rejects.toThrow(/git worktree remove failed/)
+  expect(existsSync(dir)).toBe(true)
 })
