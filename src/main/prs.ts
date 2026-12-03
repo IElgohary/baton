@@ -527,10 +527,10 @@ export function createPrs(d: {
       return null
     },
 
-    /** Fetch the PR's unified diff directly via `gh pr diff` (fallback when local base ref is unavailable or PR is merged). */
-    async getPrDiff(repoPath: string, prNumber: number, maxChars = 1_000_000): Promise<string | null> {
+    /** Fetch the PR's unified diff directly via `gh pr diff`; GitHub errors surface to the caller. */
+    async getPrDiff(repoPath: string, prNumber: number, maxChars = 1_000_000): Promise<string> {
       const r = await d.gh(['pr', 'diff', String(prNumber)], repoPath)
-      if (r.code !== 0) return null
+      if (r.code !== 0) throw mapGhError(r)
       return r.stdout.length > maxChars ? r.stdout.slice(0, maxChars) + '\n… (diff truncated)' : r.stdout || '(no changes)'
     },
 
