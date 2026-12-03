@@ -56,7 +56,10 @@ export interface Task {
   auto_start: number
   /** Set once finished by a local merge. */
   merged_at: string | null
-  /** Where the branch left base when it was merged (to still show its changes afterwards). */
+  /**
+   * The card's immutable diff baseline: the worktree commit (base plus blocker context) its own changes are measured
+   * from. Recorded once when the card first runs; finishing never replaces it.
+   */
   merge_base: string | null
   /** Set once finished by opening a pull request. */
   pr_url: string | null

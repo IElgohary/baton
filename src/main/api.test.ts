@@ -266,7 +266,7 @@ test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff hel
   ])
 })
 
-test('getChanges diffs a non-PR card with an existing worktree against the board base branch', async () => {
+test('getChanges diffs a worktree card from its recorded baseline, never from the moving board base', async () => {
   const worktree = mkdtempSync(join(tmpdir(), 'baton-api-worktree-'))
   try {
     const calls: { fn: string; args: unknown[] }[] = []
@@ -274,7 +274,9 @@ test('getChanges diffs a non-PR card with an existing worktree against the board
     const boardId = db.createBoard('b', '/repo', 'main', 'fake')
     const col = db.getBoard(boardId).columns[1]
     const task = db.createTask(boardId, col.id, 'worktree-task')
-    db.setTaskState(task, { branch: 'baton/3-worktree', worktree_path: worktree })
+    db.setTaskState(task, { branch: 'baton/3-worktree', worktree_path: worktree, merge_base: 'abc123' })
+    const legacy = db.createTask(boardId, col.id, 'legacy-worktree-task')
+    db.setTaskState(legacy, { branch: 'baton/4-legacy', worktree_path: worktree }) // no baseline yet
 
     const api = createApi({
       db, harnesses: [fake],
@@ -288,8 +290,11 @@ test('getChanges diffs a non-PR card with an existing worktree against the board
     })
 
     expect(await api.getChanges(task, true)).toBe('worktree-diff')
+    expect(await api.getChanges(legacy, true)).toBe('worktree-diff')
+    // The base branch is only a name now: with a baseline, git.diff compares from that immutable commit.
     expect(calls).toEqual([
-      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000 }] }
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000, from: 'abc123' }] },
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000 }] } // legacy fallback
     ])
   } finally {
     rmSync(worktree, { recursive: true, force: true })
