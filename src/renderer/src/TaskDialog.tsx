@@ -16,7 +16,8 @@ import type {
 import { call, onPush, type Act } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
-import { DiffViewer, type DiffLayout, type DiffViewerEntry } from './DiffViewer'
+import { DiffViewer, type DiffLayout, type DiffNavigationTarget, type DiffViewerEntry } from './DiffViewer'
+import type { PrDiffLocation } from './prDiffLocation'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
 
@@ -150,6 +151,8 @@ export function TaskDialog({
   )
   const [diffLayout, setDiffLayout] = useState<DiffLayout>(() => initialDiffLayout ?? readDiffLayout())
   const [viewedFiles, setViewedFiles] = useState<Set<string>>(() => new Set())
+  const [navigationTarget, setNavigationTarget] = useState<DiffNavigationTarget | null>(null)
+  const navigationRequest = useRef(0)
   const [prDetails, setPrDetails] = useState<PrDetailsState>(() => initialPrDetails ?? { status: 'loading' })
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
@@ -230,6 +233,13 @@ export function TaskDialog({
       else next.add(file)
       return next
     })
+  }
+
+  /** Jump to an inline draft's line in the Changes tab, expanding and highlighting it there. */
+  const goToFile = (location: PrDiffLocation) => {
+    navigationRequest.current += 1
+    setNavigationTarget({ ...location, requestId: navigationRequest.current })
+    setTab('changes')
   }
 
   const saveTitle = () => {
@@ -329,7 +339,7 @@ export function TaskDialog({
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
 
           {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
-            <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} />
+            <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} onGoToFile={goToFile} />
           )}
           {primaryGuide && <GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} />}
 
@@ -375,6 +385,8 @@ export function TaskDialog({
               viewedFiles={viewedFiles}
               onToggleViewed={toggleFileViewed}
               onRetry={loadDiff}
+              onGoToFile={goToFile}
+              navigationTarget={navigationTarget}
               prInlineComments={prDetails.status === 'loaded' ? prDetails.details.inlineComments : []}
             />
           </div>
@@ -786,7 +798,9 @@ export function ChangesTab({
   viewedFiles,
   onToggleViewed,
   onRetry,
-  prInlineComments = []
+  prInlineComments = [],
+  onGoToFile,
+  navigationTarget = null
 }: {
   task: Task
   board: Board
@@ -800,6 +814,10 @@ export function ChangesTab({
   onRetry: () => void
   /** GitHub inline review comments, anchored to their file/line/side in the diff. */
   prInlineComments?: readonly PrInlineComment[]
+  /** Jump from an inline draft callout to its file and line. */
+  onGoToFile?: (location: PrDiffLocation) => void
+  /** A requested jump from elsewhere in the dialog, revealed and highlighted by the diff. */
+  navigationTarget?: DiffNavigationTarget | null
 }) {
   const entries = useMemo(() => (diff.status === 'loaded' ? buildChangesEntries(diff.rawDiff) : []), [diff])
   // Only inline drafts belong next to their diff line; general ones stay in the PR drafts panel.
@@ -874,6 +892,26 @@ export function ChangesTab({
               : undefined
           }
           onOpenExternal={(url) => void act(call('openExternal', url))}
+          onGoToFile={onGoToFile}
+          navigationTarget={navigationTarget}
+          onAddPrComment={
+            canEditPrComments
+              ? async ({ path, line, side, body }) => {
+                  const saved = await act(
+                    call('addPrCommentDraft', task.id, {
+                      kind: 'inline',
+                      path,
+                      line,
+                      side,
+                      body,
+                      status: 'approved'
+                    })
+                  )
+                  // Keep the composer open on failure (act resolves undefined) so the body isn't lost.
+                  if (!saved) throw new Error('Saving the PR comment failed.')
+                }
+              : undefined
+          }
         />
       )}
     </div>
