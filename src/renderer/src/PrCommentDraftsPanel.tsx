@@ -107,7 +107,7 @@ export function PrCommentDraftsPanel({ taskId, prNumber, prUrl, drafts, act, onG
   return (
     <div
       data-pr-comment-drafts-panel=""
-      className="mt-4 rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-700 dark:bg-zinc-800/50"
+      className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-700 dark:bg-zinc-800/50"
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-300">

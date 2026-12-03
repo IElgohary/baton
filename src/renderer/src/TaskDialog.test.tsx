@@ -878,7 +878,7 @@ index 1111111..2222222 100644
     expect(anchorRow?.previousElementSibling?.getAttribute('data-diff-new-line')).toBe('3')
   })
 
-  it('goes to file from the Overview drafts panel: switches to Changes, scrolls to and highlights the line', async () => {
+  it('goes to file from the Changes drafts panel: expands, scrolls to and highlights the line', async () => {
     installApi(async (channel) => {
       if (channel === 'getChanges') return sampleDiff
       if (channel === 'getPrDetails') return details
@@ -891,8 +891,14 @@ index 1111111..2222222 100644
     mounted = await mountDom(dialog({ pr_comment_drafts: [existing] }))
     const { container } = mounted
 
-    // The Overview panel (and the hidden Changes diff) both offer Go to file; the panel one drives navigation.
-    const panelButton = container.querySelector('[data-pr-comment-drafts-panel] [data-go-to-file]')
+    // Drafts panel lives in the Changes tab, not Overview.
+    const panels = [...container.querySelectorAll('[role="tabpanel"]')]
+    const overviewPanel = panels[0]
+    const changesPanel = panels[panels.length - 1]
+    expect(overviewPanel.querySelector('[data-pr-comment-drafts-panel]')).toBeNull()
+    expect(changesPanel.querySelector('[data-pr-comment-drafts-panel]')).not.toBeNull()
+
+    const panelButton = changesPanel.querySelector('[data-pr-comment-drafts-panel] [data-go-to-file]')
     expect(panelButton).not.toBeNull()
 
     // Collapse the card first so navigation has to expand it again.
@@ -911,5 +917,54 @@ index 1111111..2222222 100644
     const target = card?.querySelector('[data-diff-new-line="3"]')
     expect(target?.getAttribute('data-nav-highlight')).toBe('true')
     expect(scrollIntoView).toHaveBeenCalled()
+  })
+
+  it('places the Review Guide banner and PR Comment Drafts / Finalize review section in Changes, not Overview', async () => {
+    const guideArtifact: Artifact = {
+      id: 1,
+      task_id: task.id,
+      run_id: 2,
+      column_id: column.id,
+      name: 'review-guide.json',
+      content: JSON.stringify({
+        summary: 'Guided review.',
+        steps: [
+          {
+            id: 's1',
+            title: 'Step 1',
+            description: 'Check it',
+            files: ['src/app.ts'],
+            hunks: [{ file: 'src/app.ts', startLine: 1, endLine: 4 }],
+            comments: []
+          }
+        ]
+      }),
+      updated_at: '2026-12-03 12:00:00'
+    }
+    installApi(async (channel) => (channel === 'listArtifacts' ? [guideArtifact] : []))
+
+    mounted = await mountDom(
+      <TaskDialog
+        task={task}
+        tasks={[task]}
+        columns={[column]}
+        board={board}
+        epics={[]}
+        artifacts={[guideArtifact]}
+        initialDiff={sampleDiff}
+        initialDiffLayout="unified"
+        act={(p) => p}
+        onOpenReviewGuide={() => {}}
+        onClose={() => {}}
+      />
+    )
+    const panels = [...mounted.container.querySelectorAll('[role="tabpanel"]')]
+    const overviewPanel = panels[0]
+    const changesPanel = panels[panels.length - 1]
+
+    expect(overviewPanel.textContent).not.toContain('Finalize review')
+    expect(overviewPanel.textContent).not.toContain('Open Review Guide')
+    expect(changesPanel.textContent).toContain('Finalize review')
+    expect(changesPanel.textContent).toContain('Open Review Guide')
   })
 })

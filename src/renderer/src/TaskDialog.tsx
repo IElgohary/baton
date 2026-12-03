@@ -195,10 +195,10 @@ export function TaskDialog({
     )
   }
   useEffect(() => {
-    if (tab !== 'changes') return
+    if (tab !== 'changes' || !task.branch) return
     loadDiff()
     return () => { diffRequest.current++ } // ignore a response that arrives after the tab or task changed
-  }, [tab, task.id])
+  }, [tab, task.id, task.branch])
 
   const prDetailsRequest = useRef(0)
   useEffect(() => {
@@ -276,11 +276,13 @@ export function TaskDialog({
     if (await act(call('deleteTask', task.id).then(() => true))) onClose()
   }
 
+  const hasPrReviewSection = task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0
+  const hasChangesTab = Boolean(task.branch || hasPrReviewSection || primaryGuide)
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'activity', label: 'Activity', count: runs.length },
     { id: 'artifacts', label: 'Artifacts', count: artifacts.length },
-    ...(task.branch ? [{ id: 'changes' as const, label: 'Changes' }] : [])
+    ...(hasChangesTab ? [{ id: 'changes' as const, label: 'Changes' }] : [])
   ]
 
   return (
@@ -338,11 +340,6 @@ export function TaskDialog({
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
 
-          {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
-            <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} onGoToFile={goToFile} />
-          )}
-          {primaryGuide && <GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} />}
-
           {task.worktree_path && (
             <div>
               <span className="label">Worktree</span>
@@ -371,24 +368,30 @@ export function TaskDialog({
           ))}
         </div>
 
-        {task.branch && (
+        {hasChangesTab && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
+            {primaryGuide && <GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} />}
+            {hasPrReviewSection && (
+              <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} onGoToFile={goToFile} />
+            )}
             {task.pr_number != null && <PrDetailsSections state={prDetails} />}
-            <ChangesTab
-              task={task}
-              board={board}
-              busy={busy}
-              act={act}
-              diff={diff}
-              layout={diffLayout}
-              onLayoutChange={changeDiffLayout}
-              viewedFiles={viewedFiles}
-              onToggleViewed={toggleFileViewed}
-              onRetry={loadDiff}
-              onGoToFile={goToFile}
-              navigationTarget={navigationTarget}
-              prInlineComments={prDetails.status === 'loaded' ? prDetails.details.inlineComments : []}
-            />
+            {task.branch && (
+              <ChangesTab
+                task={task}
+                board={board}
+                busy={busy}
+                act={act}
+                diff={diff}
+                layout={diffLayout}
+                onLayoutChange={changeDiffLayout}
+                viewedFiles={viewedFiles}
+                onToggleViewed={toggleFileViewed}
+                onRetry={loadDiff}
+                onGoToFile={goToFile}
+                navigationTarget={navigationTarget}
+                prInlineComments={prDetails.status === 'loaded' ? prDetails.details.inlineComments : []}
+              />
+            )}
           </div>
         )}
       </div>
