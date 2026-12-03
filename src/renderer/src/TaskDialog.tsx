@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
+import type { Artifact, Board, Column, Epic, HarnessInfo, PrDetails, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
-import { DiffView } from './DiffView'
+import { DiffViewer, type DiffLayout, type DiffViewerEntry } from './DiffViewer'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
 
@@ -20,6 +21,10 @@ interface Props {
   /** Optional initial artifacts/runs for synchronous rendering in tests. */
   artifacts?: Artifact[]
   runs?: Run[]
+  /** Optional initial diff state for synchronous rendering in tests. */
+  initialDiff?: string
+  initialDiffError?: string
+  initialDiffLayout?: DiffLayout
   busy?: boolean
   act: Act
   onOpenReviewGuide?: (artifactName: string) => void
@@ -37,6 +42,65 @@ export function closesPanel(target: Element | null, panel: Pick<Node, 'contains'
 /** Statuses where the latest session is what you want to see first. */
 const ACTIVITY_FIRST: Task['status'][] = ['queued', 'running', 'waiting', 'failed']
 
+export type DiffState =
+  | { status: 'loading' }
+  | { status: 'loaded'; rawDiff: string }
+  | { status: 'error'; message: string }
+
+export type PrDetailsState =
+  | { status: 'loading' }
+  | { status: 'loaded'; details: PrDetails }
+  | { status: 'error'; message: string }
+
+/** PR context belongs to the Changes tab and only exists for cards linked to a PR. */
+export function shouldLoadPrDetails(tab: Tab, prNumber: number | null | undefined): boolean {
+  return tab === 'changes' && prNumber != null
+}
+
+/** Shared with ReviewGuideViewer so both diff surfaces remember the same layout preference. */
+export const CHANGES_DIFF_LAYOUT_KEY = 'reviewGuide:diffLayout'
+
+export function parseDiffLayout(value: string | null | undefined): DiffLayout {
+  return value === 'split' || value === 'unified' ? value : 'unified'
+}
+
+export function readDiffLayout(): DiffLayout {
+  if (typeof window === 'undefined') return 'unified'
+  try {
+    return parseDiffLayout(window.localStorage.getItem(CHANGES_DIFF_LAYOUT_KEY))
+  } catch {
+    return 'unified'
+  }
+}
+
+export function writeDiffLayout(layout: DiffLayout): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(CHANGES_DIFF_LAYOUT_KEY, layout)
+  } catch {
+    // ignore storage quota or sandbox errors
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+const EMPTY_HIGHLIGHTED_LINES: ReadonlySet<DiffLine> = new Set<DiffLine>()
+
+/** Map parsed diff files to the entries DiffViewer renders. */
+export function buildChangesEntries(rawDiff: string): DiffViewerEntry[] {
+  return parseUnifiedDiff(rawDiff).map((fileDiff: ParsedFileDiff) => ({
+    file: fileDiff.path,
+    fileDiff,
+    visibleHunks: fileDiff.hunks,
+    hiddenHunkCount: 0,
+    highlightedLines: EMPTY_HIGHLIGHTED_LINES,
+    comments: [],
+    defaultCollapsed: false
+  }))
+}
+
 /**
  * A card's details, in a panel beside the board: a header with the one action that matters now, then tabs.
  * Title and description save on blur; everything else saves as you change it.
@@ -50,6 +114,9 @@ export function TaskDialog({
   harnesses = [],
   artifacts: initialArtifacts,
   runs: initialRuns,
+  initialDiff,
+  initialDiffError,
+  initialDiffLayout,
   act,
   onOpenReviewGuide,
   onClose
@@ -60,7 +127,16 @@ export function TaskDialog({
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
-  const [diff, setDiff] = useState<string | null>(null)
+  const [diff, setDiff] = useState<DiffState>(() =>
+    initialDiffError !== undefined
+      ? { status: 'error', message: initialDiffError }
+      : initialDiff !== undefined
+        ? { status: 'loaded', rawDiff: initialDiff }
+        : { status: 'loading' }
+  )
+  const [diffLayout, setDiffLayout] = useState<DiffLayout>(() => initialDiffLayout ?? readDiffLayout())
+  const [viewedFiles, setViewedFiles] = useState<Set<string>>(() => new Set())
+  const [prDetails, setPrDetails] = useState<PrDetailsState>({ status: 'loading' })
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
@@ -84,8 +160,63 @@ export function TaskDialog({
     })
   }, [task.id, act])
 
-  const loadDiff = () => act(call('getChanges', task.id)).then((d) => setDiff(d ?? ''))
-  useEffect(() => { if (tab === 'changes') loadDiff() }, [tab, task.id])
+  const diffRequest = useRef(0)
+  const loadDiff = () => {
+    const request = ++diffRequest.current
+    setDiff({ status: 'loading' })
+    act(call('getChanges', task.id)).then(
+      (d) => {
+        if (request !== diffRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from an empty diff.
+        if (d === undefined) setDiff({ status: 'error', message: 'The changes request failed.' })
+        else setDiff({ status: 'loaded', rawDiff: d })
+      },
+      (err) => {
+        if (request !== diffRequest.current) return
+        setDiff({ status: 'error', message: errorMessage(err) })
+      }
+    )
+  }
+  useEffect(() => {
+    if (tab !== 'changes') return
+    loadDiff()
+    return () => { diffRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id])
+
+  const prDetailsRequest = useRef(0)
+  useEffect(() => {
+    if (!shouldLoadPrDetails(tab, task.pr_number)) return
+    const request = ++prDetailsRequest.current
+    setPrDetails({ status: 'loading' })
+    act(call('getPrDetails', task.id)).then(
+      (details) => {
+        if (request !== prDetailsRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from missing details.
+        if (details === undefined) setPrDetails({ status: 'error', message: 'The PR details request failed.' })
+        else setPrDetails({ status: 'loaded', details })
+      },
+      (err) => {
+        if (request !== prDetailsRequest.current) return
+        setPrDetails({ status: 'error', message: errorMessage(err) })
+      }
+    )
+    return () => { prDetailsRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id, task.pr_number, act])
+
+  useEffect(() => { setViewedFiles(new Set()) }, [task.id])
+
+  const changeDiffLayout = (next: DiffLayout) => {
+    setDiffLayout(next)
+    writeDiffLayout(next)
+  }
+  const toggleFileViewed = (file: string) => {
+    setViewedFiles((prev) => {
+      const next = new Set(prev)
+      if (next.has(file)) next.delete(file)
+      else next.add(file)
+      return next
+    })
+  }
 
   const saveTitle = () => {
     const t = title.trim()
@@ -218,8 +349,19 @@ export function TaskDialog({
 
         {task.branch && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
-            <FinishPanel task={task} board={board} busy={busy} act={act} />
-            {diff === null ? <p className="text-xs text-neutral-500">Loading…</p> : <DiffView diff={diff} />}
+            {task.pr_number != null && <PrDetailsSections state={prDetails} />}
+            <ChangesTab
+              task={task}
+              board={board}
+              busy={busy}
+              act={act}
+              diff={diff}
+              layout={diffLayout}
+              onLayoutChange={changeDiffLayout}
+              viewedFiles={viewedFiles}
+              onToggleViewed={toggleFileViewed}
+              onRetry={loadDiff}
+            />
           </div>
         )}
       </div>
@@ -559,6 +701,141 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
     case 'notify':
       return '✓ Mark finished'
   }
+}
+
+/** Read-only PR context shown above the diff: the PR description, then its comments and reviews. */
+export function PrDetailsSections({ state }: { state: PrDetailsState }) {
+  const details = state.status === 'loaded' ? state.details : null
+  const status = (loading: string, empty: string) =>
+    state.status === 'loading'
+      ? <p className="text-sm text-neutral-500">{loading}</p>
+      : state.status === 'error'
+        ? <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>
+        : !details
+          ? null
+          : details.body.trim()
+            ? <Markdown text={details.body} className="text-sm" />
+            : <p className="text-sm text-neutral-500">{empty}</p>
+
+  return (
+    <>
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Description</summary>
+        <div className="border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {status('Loading PR description…', 'No description provided.')}
+        </div>
+      </details>
+
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Conversation</summary>
+        <div className="flex flex-col gap-3 border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {state.status === 'loading' && <p className="text-sm text-neutral-500">Loading conversation…</p>}
+          {state.status === 'error' && <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>}
+          {details && details.comments.length === 0 && details.reviews.length === 0 && (
+            <p className="text-sm text-neutral-500">No comments or reviews yet.</p>
+          )}
+          {details?.comments.map((comment, i) => (
+            <div key={`comment-${comment.id ?? i}`} className="border-l-2 border-neutral-200 pl-3 dark:border-neutral-700">
+              <div className="text-xs text-neutral-500"><span className="font-medium text-neutral-700 dark:text-neutral-300">{comment.author ? `@${comment.author}` : 'Unknown author'}</span> commented</div>
+              {comment.body.trim()
+                ? <Markdown text={comment.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No comment text.</p>}
+            </div>
+          ))}
+          {details?.reviews.map((review, i) => (
+            <div key={`review-${review.id ?? i}`} className="border-l-2 border-indigo-200 pl-3 dark:border-indigo-800">
+              <div className="text-xs text-neutral-500">
+                <span className="font-medium text-neutral-700 dark:text-neutral-300">{review.author ? `@${review.author}` : 'Unknown author'}</span> reviewed
+                {review.state && <span className="ml-1.5 rounded bg-neutral-100 px-1.5 py-0.5 font-medium text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{review.state}</span>}
+              </div>
+              {review.body.trim()
+                ? <Markdown text={review.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No review text.</p>}
+            </div>
+          ))}
+        </div>
+      </details>
+    </>
+  )
+}
+
+/** The Changes tab: finish controls, layout toggle, and the parsed diff with explicit loading/error/empty states. */
+export function ChangesTab({
+  task,
+  board,
+  busy,
+  act,
+  diff,
+  layout,
+  onLayoutChange,
+  viewedFiles,
+  onToggleViewed,
+  onRetry
+}: {
+  task: Task
+  board: Board
+  busy: boolean
+  act: Act
+  diff: DiffState
+  layout: DiffLayout
+  onLayoutChange: (layout: DiffLayout) => void
+  viewedFiles: ReadonlySet<string>
+  onToggleViewed: (file: string) => void
+  onRetry: () => void
+}) {
+  const entries = useMemo(() => (diff.status === 'loaded' ? buildChangesEntries(diff.rawDiff) : []), [diff])
+
+  return (
+    <div className="flex flex-col gap-3">
+      <FinishPanel task={task} board={board} busy={busy} act={act} />
+
+      <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+        role="group" aria-label="Diff layout">
+        {(['unified', 'split'] as const).map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={layout === option}
+            onClick={() => onLayoutChange(option)}
+            className={`rounded px-2.5 py-0.5 font-medium ${layout === option
+              ? 'bg-white text-neutral-900 shadow-2xs dark:bg-neutral-950 dark:text-neutral-100'
+              : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'}`}
+          >
+            {option === 'unified' ? 'Unified' : 'Split'}
+          </button>
+        ))}
+      </div>
+
+      {diff.status === 'loading' && (
+        <div className="rounded-md border border-neutral-200 p-4 text-center text-sm text-neutral-500 dark:border-neutral-800">
+          Loading changes…
+        </div>
+      )}
+
+      {diff.status === 'error' && (
+        <div className="rounded-md border border-red-200 bg-red-50/60 p-3 text-sm dark:border-red-900/70 dark:bg-red-950/30">
+          <div className="font-medium text-red-800 dark:text-red-300">Could not load changes</div>
+          <p className="mt-1 text-xs whitespace-pre-wrap text-red-700 dark:text-red-400">{diff.message}</p>
+          <button type="button" className="btn mt-2 text-xs" onClick={onRetry}>Retry</button>
+        </div>
+      )}
+
+      {diff.status === 'loaded' && entries.length === 0 && (
+        <div className="rounded-md border border-dashed border-neutral-300 p-6 text-center text-sm text-neutral-500 dark:border-neutral-800">
+          No changes found for this task.
+        </div>
+      )}
+
+      {diff.status === 'loaded' && entries.length > 0 && (
+        <DiffViewer
+          entries={entries}
+          layout={layout}
+          viewedFiles={viewedFiles}
+          onToggleViewed={onToggleViewed}
+        />
+      )}
+    </div>
+  )
 }
 
 /** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
