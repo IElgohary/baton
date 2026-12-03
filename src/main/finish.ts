@@ -170,10 +170,10 @@ export function createFinisher(d: FinisherDeps) {
     } else if (board.finish_mode === 'merge') {
       // Nothing new since the last merge: don't require a clean main checkout for a no-op.
       if (!(await d.git.isAncestor(board.repo_path, t.branch, board.base_branch))) {
-        const mergeBase = await d.git.mergeBase(board.repo_path, board.base_branch, t.branch)
         await d.git.mergeIntoBase(board.repo_path, board.base_branch, t.branch, `Merge task: ${t.title}`)
-        d.db.setTaskState(taskId, { merge_base: mergeBase || null })
       }
+      // The card's diff baseline (`merge_base`) is left untouched: it is the immutable point the card's own changes
+      // are measured from, so the merged card keeps showing only them (never its blockers' work).
       d.db.setTaskState(taskId, { merged_at: new Date().toISOString() })
     } else if (board.finish_mode === 'publish') {
       if (!(await d.git.hasRemote(board.repo_path))) {

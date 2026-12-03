@@ -64,6 +64,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 2. **A session starts.**
    - The task's worktree is created on first use. The branch and folder names are picked so they never collide with leftovers.
    - The blockers' branches are merged into the worktree.
+   - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.

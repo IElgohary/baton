@@ -95,6 +95,7 @@ export function createApi(d: ApiDeps) {
     listPrs: (boardId: number, opts?: { includeClosed?: boolean }) =>
       d.prs.list(d.db.getBoard(boardId).board.repo_path, opts),
     getPrContext: (boardId: number, number: number) => d.prs.getPrContext(boardId, number),
+    getPrDetails: (taskId: number) => d.prs.getPrDetails(taskId),
     async openPrSession(boardId: number, number: number, harness: string, model: string) {
       if (!d.harnesses.some((h) => h.id === harness)) throw new Error(`Unknown harness "${harness}"`)
       const res = await d.prs.getPrContext(boardId, number)
@@ -289,37 +290,25 @@ export function createApi(d: ApiDeps) {
     /** Notify mode only: mark the task finished and delete its worktree (leftover work is committed to the branch). */
     finishTaskAndRemoveWorktree: (id: number) => d.finisher.finishAndCleanup(id),
     removeWorktree: (id: number) => d.finisher.cleanup(id),
-    /** The task's changes vs the base branch (or PR base ref for PR cards). */
+    /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
       const opts = { ignoreWhitespace, maxChars: 1_000_000 }
       const t = d.db.getTask(id)
       const { board } = d.db.getBoard(t.board_id)
-      let base = board.base_branch
-      if (t.pr_number != null) {
-        const prBase = d.prs?.resolvePrBaseRef
-          ? await d.prs.resolvePrBaseRef(board.repo_path, t.pr_number).catch(() => null)
-          : null
-        if (prBase) {
-          base = prBase
-        } else if (d.prs?.getPrDiff) {
-          const ghDiff = await d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars).catch(() => null)
-          if (ghDiff) return ghDiff
-        }
-      }
+      if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
       if (t.worktree_path && existsSync(t.worktree_path)) {
-        diff = await d.git.diff(t.worktree_path, base, opts)
+        // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
+        // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
+        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
-        // After a local merge base...branch is empty: diff from where the branch left base instead.
+        // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
+        // one keep the old moving-merge-base fallback).
         diff = t.merge_base
           ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
-          : await d.git.diffBranch(board.repo_path, base, t.branch, opts)
-      }
-      if (t.pr_number != null && diff === '(no changes)' && d.prs?.getPrDiff) {
-        const ghDiff = await d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars).catch(() => null)
-        if (ghDiff) return ghDiff
+          : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
       }
       return diff
     },

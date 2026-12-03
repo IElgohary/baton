@@ -62,7 +62,9 @@ test('deleting a task while a PR session is still streaming does not throw FOREI
       isDirty: async () => false,
       commitAll: async () => {},
       merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }),
-      abortMerge: async () => {}
+      abortMerge: async () => {},
+      headSha: async () => '0000000000000000000000000000000000000000',
+      isAncestor: async () => true
     },
     resolveBin: () => '/usr/bin/node',
     worktreeRoot: mkdtempSync(join(tmpdir(), 'baton-fk-')),

@@ -58,7 +58,7 @@ function manualChild() {
   return child
 }
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; spawn?: RunnerDeps['spawn'] } = {}) {
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; git?: Partial<RunnerDeps['git']>; spawn?: RunnerDeps['spawn'] } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -74,16 +74,21 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const root = mkdtempSync(join(tmpdir(), 'baton-runner-'))
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
+  const diffs: { dir: string; base: string; from?: string }[] = []
+  const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const deps: RunnerDeps = {
     db, harnesses: [fake], spawn: o.spawn ?? spawn,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name,
-      diff: async () => 'DIFF',
+      diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return 'DIFF' },
       isDirty: async () => false,
       commitAll: async () => {},
       merge: async (dir, branch) => { merges.push([dir, branch]); return { ok: true, changed: true, conflicts: [], error: '' } },
-      abortMerge: async () => {}
+      abortMerge: async () => {},
+      headSha: async (dir) => heads.get(dir) ?? `sha:${dir}`,
+      isAncestor: async (_repo, a, b) => a === b,
+      ...o.git
     },
     resolveBin: () => process.execPath,
     worktreeRoot: root,
@@ -93,7 +98,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const runner = createRunner(deps)
   const trigger = (model: string, prompt = 'go', onSuccess: number | null = null, onFailure: number | null = null): Trigger =>
     ({ harness: 'fake', model, permission: 'read', prompt, onSuccess, onFailure })
-  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, root, restart: () => createRunner(deps) }
+  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, restart: () => createRunner(deps) }
 }
 
 const until = async (cond: () => boolean, ms = 5000) => {
@@ -438,6 +443,100 @@ test('when a blocker succeeds, a parked dependent moves to the next ⚡ column, 
   expect(db.getTask(dep).column_id).toBe(backlog.id)
 })
 
+test('the diff baseline is recorded after blockers are merged, before the agent starts, and reused by {{diff}}', async () => {
+  const order: string[] = []
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      merge: async (_dir, branch) => { order.push(`merge:${branch}`); return { ok: true, changed: false, conflicts: [], error: '' } },
+      headSha: async () => { order.push('head'); return 'MERGED-HEAD' },
+      diff: async (dir, base, opts) => { order.push('diff'); diffs.push({ dir, base, from: opts?.from }); return 'CARD-ONLY-DIFF' }
+    }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'baton/1-blocker' })
+  for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(blocker, s) // resolved earlier
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const dep = db.createTask(boardId, backlog.id, 'dep')
+  db.setBlockers(dep, [blocker])
+  runner.onEnter(dep)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  // Merge happens first; the baseline is HEAD right after it; only then is the diff shown to the agent.
+  expect(order).toEqual(['merge:baton/1-blocker', 'head', 'diff'])
+  expect(db.getTask(dep).merge_base).toBe('MERGED-HEAD')
+  expect(diffs).toEqual([{ dir: db.getTask(dep).worktree_path, base: 'main', from: 'MERGED-HEAD' }])
+  const sent = db.runEvents(db.listRuns(dep)[0].id).find((e) => e.kind === 'user')
+  expect(sent?.kind === 'user' && sent.text).toContain('changes:CARD-ONLY-DIFF')
+})
+
+test('later sessions keep the original baseline, so the card’s own changes accumulate', async () => {
+  let head = 'H1'
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      headSha: async () => head,
+      isAncestor: async (_repo, a, b) => a === b || (a === 'H1' && b === 'H2')
+    }
+  })
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).merge_base).toBe('H1')
+
+  head = 'H2' // the card committed its own work in the first session
+  diffs.length = 0
+  runner.followUp(id, 'more')
+  await until(() => db.listRuns(id)[0].ended_at !== null && db.getTask(id).status === 'succeeded' && diffs.length > 0)
+  expect(db.getTask(id).merge_base).toBe('H1') // untouched: the baseline is immutable
+  expect(diffs.every((c) => c.from === 'H1')).toBe(true)
+})
+
+test('a conflicted blocker merge does not become the baseline (blocker content stays out of the card diff)', async () => {
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      merge: async () => ({ ok: false, changed: false, conflicts: ['a.txt'], error: '' }),
+      headSha: async () => 'CONFLICTING-HEAD'
+    }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'baton/1-blocker' })
+  for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(blocker, s)
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const dep = db.createTask(boardId, backlog.id, 'dep')
+  db.setBlockers(dep, [blocker])
+  runner.onEnter(dep)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  expect(db.getTask(dep).merge_base).toBeNull() // the conflict (blocker content) must not be blamed on the card
+  expect(diffs.every((c) => c.from === undefined)).toBe(true) // legacy range, never an unrelated baseline
+})
+
+test('a baseline that is gone or no longer in the card history is re-established from the worktree', async () => {
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      headSha: async () => 'FRESH-HEAD',
+      isAncestor: async () => false // e.g. the branch was recreated: the old baseline is meaningless
+    }
+  })
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.setTaskState(id, { merge_base: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).merge_base).toBe('FRESH-HEAD')
+  expect(diffs).toEqual([{ dir: db.getTask(id).worktree_path, base: 'main', from: 'FRESH-HEAD' }])
+})
+
 test('a card entering a finish column calls the finish hook (not for ⚡ columns)', async () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
@@ -447,7 +546,7 @@ test('a card entering a finish column calls the finish hook (not for ⚡ columns
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {} },
+    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -763,7 +862,8 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
-      merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}
+      merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
+      headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true
     },
     resolveBin: () => process.execPath,
     worktreeRoot: join(root, 'wt'),

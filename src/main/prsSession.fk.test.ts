@@ -62,7 +62,9 @@ function setup() {
       isDirty: async () => false,
       commitAll: async () => {},
       merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }),
-      abortMerge: async () => {}
+      abortMerge: async () => {},
+      headSha: async () => '0000000000000000000000000000000000000000',
+      isAncestor: async () => true
     },
     resolveBin: () => process.execPath,
     worktreeRoot: mkdtempSync(join(tmpdir(), 'baton-prs-fk-')),

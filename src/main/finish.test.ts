@@ -44,13 +44,15 @@ function setup(mode: FinishMode) {
     }
   })
   /** A task that "ran": worktree on its own branch with one committed file (plus optional blockers merged in). */
-  async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean; empty?: boolean } = {}) {
+  async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean; empty?: boolean; baseline?: boolean } = {}) {
     const id = db.createTask(boardId, backlog.id, title)
     if (o.epic) db.updateTask(id, { epic_id: o.epic })
     if (o.blockers) db.setBlockers(id, o.blockers)
     const branch = `baton/${id}-${title}`, wt = join(root, `wt-${id}`)
     await git.ensureWorktree(repo, 'main', branch, wt)
     for (const b of o.blockers ?? []) await git.merge(wt, db.getTask(b).branch!)
+    // The runner records the card's baseline after merging blockers and before the agent works.
+    if (o.baseline) db.setTaskState(id, { merge_base: await git.headSha(wt) })
     if (!o.empty) writeFileSync(join(wt, `${title}.txt`), `${title}\n`)
     if (!o.uncommitted && !o.empty) await git.commitAll(wt, title)
     db.setTaskState(id, { branch, worktree_path: wt })
@@ -148,13 +150,28 @@ test('auto-finish skips a task that never ran, without an error', async () => {
   await expect(finisher.finish(id)).rejects.toThrow(/no branch/) // a manual finish still explains
 })
 
-test('merge mode: two tasks finishing at once both merge (serialized per repo); merge_base is recorded', async () => {
+test('merge mode: two tasks finishing at once both merge (serialized per repo); the baseline is kept', async () => {
   const { db, repo, finisher, task, git } = setup('merge')
-  const a = await task('a'), b = await task('b')
+  const a = await task('a', { baseline: true }), b = await task('b', { baseline: true })
+  const baseline = db.getTask(a).merge_base
   await Promise.all([finisher.finish(a), finisher.finish(b), finisher.finish(a)])
   expect(db.getTask(a).merged_at && db.getTask(b).merged_at).toBeTruthy()
   const t = db.getTask(a)
+  expect(t.merge_base).toBe(baseline) // finishing never replaces the card's diff baseline
   expect(await git.diffRange(repo, t.merge_base!, t.branch!)).toContain('+a') // changes still viewable after merge
+})
+
+test('merge mode: a finished card still shows only its own change, not its blocker’s', async () => {
+  const { db, boardId, repo, finisher, task, git } = setup('merge')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const blocker = await task('blocker', { epic })
+  const own = await task('own', { epic, blockers: [blocker], baseline: true })
+  const baseline = db.getTask(own).merge_base!
+  await finisher.finish(own)
+  expect(db.getTask(own).merge_base).toBe(baseline)
+  const diff = await git.diffRange(repo, baseline, db.getTask(own).branch!)
+  expect(diff).toContain('own.txt')
+  expect(diff).not.toContain('blocker.txt') // merged-in blocker work is not the card's own change
 })
 
 test('PR mode: a merged PR is not reused — new work gets a new PR', async () => {

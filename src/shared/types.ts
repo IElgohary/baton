@@ -58,7 +58,10 @@ export interface Task {
   auto_start: number
   /** Set once finished by a local merge. */
   merged_at: string | null
-  /** Where the branch left base when it was merged (to still show its changes afterwards). */
+  /**
+   * The card's immutable diff baseline: the worktree commit (base plus blocker context) its own changes are measured
+   * from. Recorded once when the card first runs; finishing never replaces it.
+   */
   merge_base: string | null
   /** Set once finished by opening a pull request. */
   pr_url: string | null
@@ -292,6 +295,63 @@ export interface PrSummary {
   reviewDecision: PrReviewDecision | null
   updatedAt: string
   url: string
+}
+
+/** An issue-style comment on a PR (from `gh pr view --json comments`). */
+export interface PrComment {
+  author: string
+  body: string
+}
+
+/** A submitted review on a PR (from `gh pr view --json reviews`). */
+export interface PrReview {
+  author: string
+  state: string
+  body: string
+}
+
+/** A PR issue comment with the metadata the read-only details view shows. */
+export interface PrDetailsComment extends PrComment {
+  id?: string
+  createdAt?: string
+  url?: string
+}
+
+/** A PR review with the metadata the read-only details view shows. */
+export interface PrDetailsReview extends PrReview {
+  id?: string
+  submittedAt?: string
+}
+
+/**
+ * An inline PR review comment (from the REST pull comments endpoint). `line` is null once the comment is outdated;
+ * `original_line` keeps where it was written.
+ */
+export interface PrInlineComment {
+  id: number
+  path: string
+  line: number | null
+  original_line: number | null
+  side: 'LEFT' | 'RIGHT'
+  author: string
+  body: string
+  created_at?: string
+  updated_at?: string
+  html_url?: string
+  diff_hunk?: string
+  commit_id?: string
+  start_line?: number | null
+  original_start_line?: number | null
+  in_reply_to_id?: number | null
+}
+
+/** Everything the read-only PR details view shows. Fetching it never creates or changes a task. */
+export interface PrDetails {
+  title: string
+  body: string
+  comments: PrDetailsComment[]
+  reviews: PrDetailsReview[]
+  inlineComments: PrInlineComment[]
 }
 
 export interface ReviewComment {

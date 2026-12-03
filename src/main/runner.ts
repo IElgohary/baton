@@ -11,7 +11,7 @@ import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from '.
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
-  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll'>
+  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
@@ -183,8 +183,9 @@ export function createRunner(d: RunnerDeps) {
       a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
-      // New work isn't merged yet; auto-start has done its job once a session runs.
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, merge_base: null, auto_start: 0 })
+      // New work isn't merged yet; auto-start has done its job once a session runs. The card's diff baseline
+      // (`merge_base`) is deliberately kept: it is the immutable point its own changes are measured from.
+      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0 })
       changed()
 
       const harness = d.harnesses.find((h) => h.id === trigger.harness)
@@ -199,8 +200,13 @@ export function createRunner(d: RunnerDeps) {
       for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
       await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
-      const notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
       if (a.killReason) throw new Error(a.killReason)
+      // The card's immutable diff baseline: the worktree as prepared (base plus cleanly merged blocker context). It is
+      // recorded once and kept, so the card's own changes accumulate across sessions while inherited blocker work
+      // stays out. A baseline that no longer exists / no longer contains this worktree is replaced with the current
+      // worktree state, never compared against a moving merge-base (which could expose unrelated changes).
+      const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
@@ -227,7 +233,7 @@ export function createRunner(d: RunnerDeps) {
         branch,
         base: board.base_branch,
         worktree,
-        diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch) : '',
+        diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
         artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
@@ -293,12 +299,30 @@ export function createRunner(d: RunnerDeps) {
   }
 
   /**
+   * The card's immutable diff baseline (`tasks.merge_base`): the worktree commit its own changes are measured from.
+   * Recorded on the first session, after blocker branches were merged; later sessions never replace it. A merge left
+   * in progress by a conflict is not a baseline yet (its content would be blamed on the card), and a baseline that
+   * is gone or no longer an ancestor of the worktree (branch recreated) is re-established from the current state.
+   */
+  async function ensureBaseline(taskId: number, repo: string, worktree: string, conflicted: boolean): Promise<string | null> {
+    const head = await d.git.headSha(worktree)
+    const current = d.db.getTask(taskId).merge_base
+    if (current && (await d.git.isAncestor(repo, current, head).catch(() => false))) return current
+    // A merge left in progress is not a baseline yet: the conflict (and the blocker behind it) would be attributed
+    // to the card. The diff falls back to the legacy range until the merge is resolved and committed.
+    if (conflicted) return null
+    d.db.setTaskState(taskId, { merge_base: head })
+    return head
+  }
+
+  /**
    * Bring blockers' work into this task's worktree: merge each blocker branch (committing a blocker's leftover
    * uncommitted work first). Runs at every session start; already-merged branches are a no-op. Returns notes for
-   * the agent about anything that didn't merge cleanly.
+   * the agent about anything that didn't merge cleanly, and `conflicted` when a merge is left in progress.
    */
   async function mergeBlockers(blockerIds: number[], worktree: string, canResolve: boolean, record: (e: SessionEvent) => void) {
     const notes: string[] = []
+    let conflicted = false
     for (const b of blockerIds.map((id) => d.db.getTask(id))) {
       if (!b.branch) continue // never ran: nothing to merge
       if (b.worktree_path && !active.has(b.id) && await d.git.isDirty(b.worktree_path).catch(() => false)) {
@@ -309,6 +333,7 @@ export function createRunner(d: RunnerDeps) {
       if (r.ok) {
         if (r.changed) record({ kind: 'info', text: `Merged blocker branch ${b.branch} ("${b.title}")` })
       } else if (r.conflicts.length && canResolve) {
+        conflicted = true
         record({ kind: 'info', text: `Merging ${b.branch} conflicted in: ${r.conflicts.join(', ')}` })
         notes.push(`Merging the branch ${b.branch} (from the finished task "${b.title}") into this worktree produced conflicts in: ${r.conflicts.join(', ')}. Resolve them and commit the merge before anything else.`)
       } else {
@@ -317,7 +342,7 @@ export function createRunner(d: RunnerDeps) {
         notes.push(`Note: the changes from the finished task "${b.title}" (branch ${b.branch}) could not be merged into this worktree${r.conflicts.length ? ' because they conflict' : ''}, so they are missing here.`)
       }
     }
-    return notes
+    return { notes, conflicted }
   }
 
   function finish(taskId: number, a: Active, o: Marker) {
