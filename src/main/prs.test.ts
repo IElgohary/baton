@@ -739,6 +739,22 @@ describe('posting PR comment drafts via gh', () => {
     expect(fetchCalls).toEqual(['staging'])
 
     expect(await prs.getPrDiff('/tmp/repo', 792)).toBe('diff --git a/a.ts b/a.ts\n')
+    expect(ghCalls).toEqual([
+      ['pr', 'view', '792', '--json', 'baseRefName'],
+      ['pr', 'diff', '792']
+    ])
+  })
+
+  it('getPrDiff surfaces gh pr diff errors instead of resolving null', async () => {
+    const { gh, calls } = fakeGh(() => ({
+      code: 1,
+      stdout: '',
+      stderr: 'could not find pull request #404'
+    }))
+    const prs = createPrs({ gh })
+
+    await expect(prs.getPrDiff('/tmp/repo', 404)).rejects.toThrow('could not find pull request #404')
+    expect(calls).toEqual([{ args: ['pr', 'diff', '404'], cwd: '/tmp/repo' }])
   })
 
   it('submitTaskReview submits gh pr review when no inline comments are approved', async () => {
