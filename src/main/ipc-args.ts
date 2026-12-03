@@ -90,6 +90,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   // prs
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],
+  getPrDetails: [id],
   openPrSession: [id, id, str, str],
   startReviewGuide: [id, id, shape({ harness: str, model: str })],
   addPrCommentDraft: [
