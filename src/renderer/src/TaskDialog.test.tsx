@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   ArtifactView,
@@ -20,7 +21,18 @@ import {
 } from './TaskDialog'
 import { ensureLanguageLoaded } from './highlight'
 import type { DiffLayout } from './DiffViewer'
-import type { Artifact, Board, Column, PrCommentDraft, PrDetails, PrInlineComment, Run, Task } from '../../shared/types'
+import type {
+  AddPrCommentInput,
+  Artifact,
+  Board,
+  Column,
+  PrCommentDraft,
+  PrDetails,
+  PrInlineComment,
+  Run,
+  Task
+} from '../../shared/types'
+import { clickDom, flushDom, mountDom, typeInto } from './testDom'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -719,5 +731,185 @@ describe('closesPanel', () => {
     expect(closesPanel(el(['[data-card]']), panel(null))).toBe(false) // switches to that card instead
     expect(closesPanel(el(['[aria-modal="true"]']), panel(null))).toBe(false)
     expect(closesPanel(null, panel(null))).toBe(false)
+  })
+})
+
+describe('TaskDialog inline PR comment composer and go-to-file navigation', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
+  const column: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
+  const task: Task = {
+    id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Inline PR task', description: 'd', branch: 'baton/10-x',
+    worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merged_at: null, merge_base: null, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', published_at: null,
+    finished_at: null, finish_error: null, archived_at: null, attention: null
+  }
+  const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
+index 1111111..2222222 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,3 +1,4 @@
+ const a = 1
+-const b = 2
++const b = 3
++const c = 4
+ export { a, b }`
+  const details: PrDetails = { title: 'PR', body: '', comments: [], reviews: [], inlineComments: [] }
+
+  type InvokeHandler = (channel: string, ...args: unknown[]) => Promise<unknown>
+  let mounted: Awaited<ReturnType<typeof mountDom>> | null = null
+  let scrollIntoView: ReturnType<typeof vi.fn>
+
+  const installApi = (handler: InvokeHandler) => {
+    window.api = { invoke: vi.fn(handler), on: () => () => {} }
+  }
+
+  const dialog = (overrides: Partial<Task> = {}) => (
+    <TaskDialog
+      task={{ ...task, ...overrides }}
+      tasks={[task]}
+      columns={[column]}
+      board={board}
+      epics={[]}
+      initialDiff={sampleDiff}
+      initialDiffLayout="unified"
+      act={(p) => p}
+      onClose={() => {}}
+    />
+  )
+
+  const changesTab = (taskOverrides: Partial<Task>) => renderToStaticMarkup(
+    <ChangesTab
+      task={{ ...task, ...taskOverrides }}
+      board={board}
+      busy={false}
+      act={(p) => p}
+      diff={{ status: 'loaded', rawDiff: sampleDiff }}
+      layout="unified"
+      onLayoutChange={() => {}}
+      viewedFiles={new Set()}
+      onToggleViewed={() => {}}
+      onRetry={() => {}}
+    />
+  )
+
+  beforeEach(() => {
+    scrollIntoView = vi.fn()
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      value: scrollIntoView,
+      configurable: true,
+      writable: true
+    })
+  })
+
+  afterEach(async () => {
+    if (mounted) await mounted.unmount()
+    mounted = null
+    delete (window as { api?: unknown }).api
+    delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView
+  })
+
+  it('offers the per-line + composer on PR-linked cards only', () => {
+    const prHtml = changesTab({})
+    expect(prHtml).toContain('aria-label="Add PR comment on src/app.ts line 3"')
+
+    const plainHtml = changesTab({ pr_number: null, pr_url: null })
+    expect(plainHtml).not.toContain('aria-label="Add PR comment')
+  })
+
+  it('submits an approved inline draft with the selected file, line, side and body, then anchors it inline', async () => {
+    let captured: AddPrCommentInput | null = null
+    installApi(async (channel, ...args) => {
+      if (channel === 'addPrCommentDraft') {
+        captured = args[1] as AddPrCommentInput
+        return { id: 'draft-new', ...captured }
+      }
+      if (channel === 'getChanges') return sampleDiff
+      if (channel === 'getPrDetails') return details
+      return []
+    })
+
+    mounted = await mountDom(dialog())
+    const tabs = [...mounted.container.querySelectorAll('[role="tab"]')]
+    await clickDom(tabs.find((t) => t.textContent?.startsWith('Changes'))!)
+    await flushDom()
+
+    const addButton = mounted.container.querySelector('[aria-label="Add PR comment on src/app.ts line 3"]')
+    expect(addButton).not.toBeNull()
+    await clickDom(addButton!)
+
+    const textarea = mounted.container.querySelector('textarea[placeholder="Write an inline PR review comment…"]')
+    expect(textarea).not.toBeNull()
+    await typeInto(textarea as HTMLTextAreaElement, 'Needs a guard.')
+
+    const submit = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent === 'Add comment')
+    expect(submit).toBeDefined()
+    await clickDom(submit!)
+    await flushDom()
+
+    expect(window.api.invoke).toHaveBeenCalledWith('addPrCommentDraft', task.id, {
+      kind: 'inline',
+      path: 'src/app.ts',
+      line: 3,
+      side: 'RIGHT',
+      body: 'Needs a guard.',
+      status: 'approved'
+    })
+    expect(captured).toEqual({
+      kind: 'inline',
+      path: 'src/app.ts',
+      line: 3,
+      side: 'RIGHT',
+      body: 'Needs a guard.',
+      status: 'approved'
+    })
+
+    // The refreshed card data carries the saved draft; it should render on the line that was composed on.
+    const newDraft: PrCommentDraft = {
+      id: 'draft-new', kind: 'inline', path: 'src/app.ts', line: 3, side: 'RIGHT', body: 'Needs a guard.', status: 'approved'
+    }
+    await mounted.rerender(dialog({ pr_comment_drafts: [newDraft] }))
+    await flushDom()
+
+    const callout = mounted.container.querySelector('[data-draft-id="draft-new"]')
+    expect(callout).not.toBeNull()
+    expect(callout!.textContent).toContain('Needs a guard.')
+    expect(callout!.closest('[data-diff-anchor="file"]')).toBeNull()
+    const anchorRow = callout!.closest('tr')
+    expect(anchorRow?.previousElementSibling?.getAttribute('data-diff-new-line')).toBe('3')
+  })
+
+  it('goes to file from the Overview drafts panel: switches to Changes, scrolls to and highlights the line', async () => {
+    installApi(async (channel) => {
+      if (channel === 'getChanges') return sampleDiff
+      if (channel === 'getPrDetails') return details
+      return []
+    })
+    const existing: PrCommentDraft = {
+      id: 'nav-1', kind: 'inline', path: 'src/app.ts', line: 3, side: 'RIGHT', body: 'Look here.', status: 'approved'
+    }
+
+    mounted = await mountDom(dialog({ pr_comment_drafts: [existing] }))
+    const { container } = mounted
+
+    // The Overview panel (and the hidden Changes diff) both offer Go to file; the panel one drives navigation.
+    const panelButton = container.querySelector('[data-pr-comment-drafts-panel] [data-go-to-file]')
+    expect(panelButton).not.toBeNull()
+
+    // Collapse the card first so navigation has to expand it again.
+    await clickDom(container.querySelector('[aria-label="Collapse src/app.ts"]')!)
+    expect(container.querySelector('[aria-label="Expand src/app.ts"]')).not.toBeNull()
+
+    await clickDom(panelButton!)
+    await flushDom()
+    await flushDom()
+
+    const changes = [...container.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.startsWith('Changes'))
+    expect(changes?.getAttribute('aria-selected')).toBe('true')
+
+    const card = container.querySelector('#diff-file-src_app_ts')
+    expect(card?.querySelector('[aria-label="Expand src/app.ts"]')).toBeNull() // expanded
+    const target = card?.querySelector('[data-diff-new-line="3"]')
+    expect(target?.getAttribute('data-nav-highlight')).toBe('true')
+    expect(scrollIntoView).toHaveBeenCalled()
   })
 })

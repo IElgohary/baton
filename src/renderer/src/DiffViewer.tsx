@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   anchorComments,
   inlineDiffSpans,
@@ -21,6 +21,7 @@ import {
   type HighlightToken
 } from './highlight'
 import { Markdown } from './Markdown'
+import { draftLocation, draftSide, type PrDiffLocation } from './prDiffLocation'
 
 export type DiffLayout = 'unified' | 'split'
 
@@ -106,16 +107,19 @@ interface InlineDraftTarget {
   side: PrCommentDraftSide
 }
 
+/** A line the diff should reveal: used by "Go to file" to expand, scroll to and highlight it. */
+export type DiffLineTarget = InlineDraftTarget
+
+/** A requested jump, with a request id so repeating the same jump scrolls again. */
+export interface DiffNavigationTarget extends PrDiffLocation {
+  requestId: number
+}
+
 function targetForLine(line: DiffLine): InlineDraftTarget | null {
   if (line.kind === 'del') {
     return line.oldLine !== null ? { line: line.oldLine, side: 'LEFT' } : null
   }
   return line.newLine !== null ? { line: line.newLine, side: 'RIGHT' } : null
-}
-
-/** A draft without an explicit side is anchored like a RIGHT comment, matching how drafts are created. */
-function draftSide(draft: PrCommentDraft): PrCommentDraftSide {
-  return draft.side === 'LEFT' ? 'LEFT' : 'RIGHT'
 }
 
 /**
@@ -137,6 +141,12 @@ function pushTo<T>(map: Map<DiffLine, T[]>, line: DiffLine, item: T): void {
   const list = map.get(line)
   if (list) list.push(item)
   else map.set(line, [item])
+}
+
+function hunksContainLine(hunks: readonly DiffHunk[], target: DiffLineTarget): boolean {
+  return hunks.some((h) =>
+    h.lines.some((l) => (target.side === 'LEFT' ? l.oldLine : l.newLine) === target.line)
+  )
 }
 
 /** Drafts with no line, or a line outside the visible hunks, stay in `unanchored` so nothing is hidden. */
@@ -202,16 +212,19 @@ function PrDraftCallout({
   draft,
   onUpdate,
   onPost,
-  onOpenExternal
+  onOpenExternal,
+  onGoToFile
 }: {
   draft: PrCommentDraft
   onUpdate?: (draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }) => Promise<void> | void
   onPost?: (draftId: string) => Promise<void> | void
   onOpenExternal?: (url: string) => void
+  onGoToFile?: (location: PrDiffLocation) => void
 }) {
   const [editing, setEditing] = useState(false)
   const [body, setBody] = useState(draft.body)
   const [busy, setBusy] = useState(false)
+  const location = draftLocation(draft)
 
   const saveEdit = async () => {
     const trimmed = body.trim()
@@ -251,6 +264,17 @@ function PrDraftCallout({
 
         {!editing && (
           <div className="flex items-center gap-1.5">
+            {onGoToFile && location && (
+              <button
+                type="button"
+                data-go-to-file=""
+                title={`Go to ${location.path}:${location.line}`}
+                onClick={() => onGoToFile(location)}
+                className="rounded border border-emerald-300 px-2 py-0.5 text-[11px] text-emerald-800 hover:bg-emerald-100 dark:border-emerald-700 dark:text-emerald-300 dark:hover:bg-emerald-950"
+              >
+                Go to file
+              </button>
+            )}
             {draft.status !== 'posted' && onUpdate && (
               <>
                 <button
@@ -591,6 +615,7 @@ function UnifiedHunkSection({
   filePath,
   hunk,
   highlightedLines,
+  navLine,
   commentsByLine,
   draftsByLine,
   prCommentsByLine,
@@ -601,11 +626,13 @@ function UnifiedHunkSection({
   onUpdatePrDraft,
   onPostPrDraft,
   onOpenExternal,
+  onGoToFile,
   readyTick
 }: {
   filePath: string
   hunk: DiffHunk
   highlightedLines: ReadonlySet<DiffLine>
+  navLine: DiffLineTarget | null
   commentsByLine: ReadonlyMap<DiffLine, ReviewGuideComment[]>
   draftsByLine: ReadonlyMap<DiffLine, PrCommentDraft[]>
   prCommentsByLine: ReadonlyMap<DiffLine, PrInlineComment[]>
@@ -616,6 +643,7 @@ function UnifiedHunkSection({
   onUpdatePrDraft?: (draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }) => Promise<void> | void
   onPostPrDraft?: (draftId: string) => Promise<void> | void
   onOpenExternal?: (url: string) => void
+  onGoToFile?: (location: PrDiffLocation) => void
   readyTick: number
 }) {
   const tokenMap = useMemo(() => tokenizeHunkLines(filePath, hunk, readyTick), [filePath, hunk, readyTick])
@@ -662,10 +690,19 @@ function UnifiedHunkSection({
             : line.kind === 'del'
               ? 'text-rose-700 dark:text-rose-400'
               : 'text-neutral-400'
+        const isNavLine = Boolean(
+          navLine &&
+            (navLine.side === 'LEFT' ? line.oldLine === navLine.line : line.newLine === navLine.line)
+        )
 
         return (
           <Fragment key={idx}>
-            <tr className={`group ${rowBg} leading-5`}>
+            <tr
+              className={`group ${rowBg} leading-5 ${isNavLine ? 'ring-2 ring-inset ring-amber-400 dark:ring-amber-500' : ''}`}
+              data-diff-old-line={line.oldLine ?? undefined}
+              data-diff-new-line={line.newLine ?? undefined}
+              data-nav-highlight={isNavLine ? 'true' : undefined}
+            >
               <td
                 className={`w-12 select-none border-r border-neutral-200/70 px-2 text-right font-mono text-[11px] dark:border-neutral-800/80 ${gutterBg} ${highlighted ? 'border-l-[3px] border-l-indigo-500' : ''}`}
               >
@@ -721,6 +758,7 @@ function UnifiedHunkSection({
                       onUpdate={onUpdatePrDraft}
                       onPost={onPostPrDraft}
                       onOpenExternal={onOpenExternal}
+                      onGoToFile={onGoToFile}
                     />
                   ))}
                   {isComposing && composing && onSubmitCompose && onCancelCompose && (
@@ -745,6 +783,7 @@ function SplitHunkSection({
   filePath,
   hunk,
   highlightedLines,
+  navLine,
   commentsByLine,
   draftsByLine,
   prCommentsByLine,
@@ -755,11 +794,13 @@ function SplitHunkSection({
   onUpdatePrDraft,
   onPostPrDraft,
   onOpenExternal,
+  onGoToFile,
   readyTick
 }: {
   filePath: string
   hunk: DiffHunk
   highlightedLines: ReadonlySet<DiffLine>
+  navLine: DiffLineTarget | null
   commentsByLine: ReadonlyMap<DiffLine, ReviewGuideComment[]>
   draftsByLine: ReadonlyMap<DiffLine, PrCommentDraft[]>
   prCommentsByLine: ReadonlyMap<DiffLine, PrInlineComment[]>
@@ -770,6 +811,7 @@ function SplitHunkSection({
   onUpdatePrDraft?: (draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }) => Promise<void> | void
   onPostPrDraft?: (draftId: string) => Promise<void> | void
   onOpenExternal?: (url: string) => void
+  onGoToFile?: (location: PrDiffLocation) => void
   readyTick: number
 }) {
   const tokenMap = useMemo(() => tokenizeHunkLines(filePath, hunk, readyTick), [filePath, hunk, readyTick])
@@ -860,10 +902,18 @@ function SplitHunkSection({
 
         const leftMarker = row.left ? (row.left.kind === 'del' ? '-' : ' ') : ''
         const rightMarker = row.right ? (row.right.kind === 'add' ? '+' : ' ') : ''
+        const leftNavLine = Boolean(navLine?.side === 'LEFT' && row.left && row.left.oldLine === navLine.line)
+        const rightNavLine = Boolean(navLine?.side === 'RIGHT' && row.right && row.right.newLine === navLine.line)
+        const navHighlight = 'ring-2 ring-inset ring-amber-400 dark:ring-amber-500'
 
         return (
           <Fragment key={idx}>
-            <tr className="group leading-5">
+            <tr
+              className="group leading-5"
+              data-diff-old-line={row.left?.oldLine ?? undefined}
+              data-diff-new-line={row.right?.newLine ?? undefined}
+              data-nav-highlight={leftNavLine || rightNavLine ? 'true' : undefined}
+            >
               {/* Left (old) side */}
               <td
                 className={`w-11 select-none border-r border-neutral-200/70 px-1.5 text-right font-mono text-[11px] dark:border-neutral-800/80 ${leftGutter} ${leftHi ? 'border-l-[3px] border-l-indigo-500' : ''}`}
@@ -887,7 +937,7 @@ function SplitHunkSection({
                   leftMarker
                 )}
               </td>
-              <td className={`overflow-x-auto border-r border-neutral-200 px-2 font-mono text-xs whitespace-pre text-neutral-900 dark:border-neutral-800 dark:text-neutral-100 ${leftBg}`}>
+              <td className={`overflow-x-auto border-r border-neutral-200 px-2 font-mono text-xs whitespace-pre text-neutral-900 dark:border-neutral-800 dark:text-neutral-100 ${leftBg} ${leftNavLine ? navHighlight : ''}`}>
                 {row.left ? (
                   <CodeLine line={row.left} tokens={tokenMap.get(row.left)} inlineSpans={row.leftSpans} />
                 ) : (
@@ -918,7 +968,7 @@ function SplitHunkSection({
                   rightMarker
                 )}
               </td>
-              <td className={`overflow-x-auto px-2 font-mono text-xs whitespace-pre text-neutral-900 dark:text-neutral-100 ${rightBg}`}>
+              <td className={`overflow-x-auto px-2 font-mono text-xs whitespace-pre text-neutral-900 dark:text-neutral-100 ${rightBg} ${rightNavLine ? navHighlight : ''}`}>
                 {row.right ? (
                   <CodeLine line={row.right} tokens={tokenMap.get(row.right)} inlineSpans={row.rightSpans} />
                 ) : (
@@ -976,6 +1026,7 @@ function SplitHunkSection({
                       onUpdate={onUpdatePrDraft}
                       onPost={onPostPrDraft}
                       onOpenExternal={onOpenExternal}
+                      onGoToFile={onGoToFile}
                     />
                   ))}
                   {isComposingLeft && composing && onSubmitCompose && onCancelCompose && (
@@ -1005,6 +1056,7 @@ function SplitHunkSection({
                       onUpdate={onUpdatePrDraft}
                       onPost={onPostPrDraft}
                       onOpenExternal={onOpenExternal}
+                      onGoToFile={onGoToFile}
                     />
                   ))}
                   {!isSharedContext && isComposingRight && composing && onSubmitCompose && onCancelCompose && (
@@ -1042,6 +1094,9 @@ export interface FileDiffCardProps {
   onUpdatePrDraft?: (draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }) => Promise<void> | void
   onPostPrDraft?: (draftId: string) => Promise<void> | void
   onOpenExternal?: (url: string) => void
+  onGoToFile?: (location: PrDiffLocation) => void
+  /** A requested jump from outside the diff; only the card that covers its path reacts. */
+  navigationTarget?: DiffNavigationTarget | null
 }
 
 export function FileDiffCard({
@@ -1060,18 +1115,54 @@ export function FileDiffCard({
   onAddPrComment,
   onUpdatePrDraft,
   onPostPrDraft,
-  onOpenExternal
+  onOpenExternal,
+  onGoToFile,
+  navigationTarget
 }: FileDiffCardProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed)
   const [showAllHunks, setShowAllHunks] = useState(false)
   const [readyTick, setReadyTick] = useState(0)
   const [composing, setComposing] = useState<InlineDraftTarget | null>(null)
+  const [navLine, setNavLine] = useState<DiffLineTarget | null>(null)
+  const cardRef = useRef<HTMLElement>(null)
+  const handledNavigation = useRef<number | null>(null)
 
   useEffect(() => {
     setCollapsed(defaultCollapsed)
     setShowAllHunks(false)
     setComposing(null)
   }, [file, defaultCollapsed])
+
+  const coversNavigationTarget = useMemo(() => {
+    if (!navigationTarget) return false
+    return fileDiff
+      ? matchesDiffFile(fileDiff, navigationTarget.path)
+      : normalizeGuidePath(navigationTarget.path) === normalizeGuidePath(file)
+  }, [navigationTarget, fileDiff, file])
+
+  // A "Go to file" request expands this card (and every hunk, if the line is hidden) and marks the line.
+  useEffect(() => {
+    if (!navigationTarget || !coversNavigationTarget) {
+      handledNavigation.current = navigationTarget?.requestId ?? null
+      setNavLine(null)
+      return
+    }
+    if (handledNavigation.current === navigationTarget.requestId) return
+    handledNavigation.current = navigationTarget.requestId
+    const target: DiffLineTarget = { line: navigationTarget.line, side: navigationTarget.side }
+    setCollapsed(false)
+    setNavLine(target)
+    if (!hunksContainLine(visibleHunks, target)) setShowAllHunks(true)
+  }, [navigationTarget, coversNavigationTarget, visibleHunks])
+
+  // The target line is only in the DOM once the card is expanded, so scroll after that render lands.
+  useEffect(() => {
+    if (!navLine) return
+    const side = navLine.side === 'LEFT' ? 'old' : 'new'
+    const line = cardRef.current?.querySelector(`[data-diff-${side}-line="${navLine.line}"]`)
+    const scroller = line instanceof HTMLElement ? line : cardRef.current
+    scroller?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [navLine, collapsed, showAllHunks])
 
   useEffect(() => {
     const lang = detectLanguage(file)
@@ -1134,6 +1225,7 @@ export function FileDiffCard({
 
   return (
     <section
+      ref={cardRef}
       id={fileCardDomId(file)}
       className="overflow-hidden rounded-lg border border-neutral-200 bg-white shadow-2xs dark:border-neutral-800 dark:bg-neutral-900"
     >
@@ -1244,6 +1336,7 @@ export function FileDiffCard({
                   onUpdate={onUpdatePrDraft}
                   onPost={onPostPrDraft}
                   onOpenExternal={onOpenExternal}
+                  onGoToFile={onGoToFile}
                 />
               ))}
             </div>
@@ -1280,6 +1373,7 @@ export function FileDiffCard({
                       filePath={file}
                       hunk={hunk}
                       highlightedLines={highlightedLines}
+                      navLine={navLine}
                       commentsByLine={byLine}
                       draftsByLine={draftsByLine}
                       prCommentsByLine={prCommentsByLine}
@@ -1290,6 +1384,7 @@ export function FileDiffCard({
                       onUpdatePrDraft={onUpdatePrDraft}
                       onPostPrDraft={onPostPrDraft}
                       onOpenExternal={onOpenExternal}
+                      onGoToFile={onGoToFile}
                       readyTick={readyTick}
                     />
                   ))}
@@ -1314,6 +1409,7 @@ export function FileDiffCard({
                       filePath={file}
                       hunk={hunk}
                       highlightedLines={highlightedLines}
+                      navLine={navLine}
                       commentsByLine={byLine}
                       draftsByLine={draftsByLine}
                       prCommentsByLine={prCommentsByLine}
@@ -1324,6 +1420,7 @@ export function FileDiffCard({
                       onUpdatePrDraft={onUpdatePrDraft}
                       onPostPrDraft={onPostPrDraft}
                       onOpenExternal={onOpenExternal}
+                      onGoToFile={onGoToFile}
                       readyTick={readyTick}
                     />
                   ))}
@@ -1400,7 +1497,9 @@ export function DiffViewer({
   onAddPrComment,
   onUpdatePrDraft,
   onPostPrDraft,
-  onOpenExternal
+  onOpenExternal,
+  onGoToFile,
+  navigationTarget = null
 }: {
   entries: readonly DiffViewerEntry[]
   layout: DiffLayout
@@ -1412,6 +1511,10 @@ export function DiffViewer({
   onUpdatePrDraft?: (draftId: string, patch: { body?: string; status?: PrCommentDraftStatus }) => Promise<void> | void
   onPostPrDraft?: (draftId: string) => Promise<void> | void
   onOpenExternal?: (url: string) => void
+  /** Jump from a PR draft callout to its file and line. */
+  onGoToFile?: (location: PrDiffLocation) => void
+  /** Reveals (and highlights) a requested file/line, for example from the Overview drafts panel. */
+  navigationTarget?: DiffNavigationTarget | null
 }) {
   const allEntries = useMemo(
     () => [...entries, ...commentOnlyEntries(entries, prDrafts, prInlineComments)],
@@ -1447,6 +1550,8 @@ export function DiffViewer({
           onUpdatePrDraft={onUpdatePrDraft}
           onPostPrDraft={onPostPrDraft}
           onOpenExternal={onOpenExternal}
+          onGoToFile={onGoToFile}
+          navigationTarget={navigationTarget}
         />
       ))}
     </div>

@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest'
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { PrCommentDraft, PrInlineComment } from '../../shared/types'
 import { DiffViewer } from './DiffViewer'
 import { buildChangesEntries } from './TaskDialog'
+import { clickDom, flushDom, mountDom } from './testDom'
 
 const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -242,5 +244,102 @@ describe('DiffViewer PR comment drafts', () => {
     const anchored = indexOfDraft(html, 'left-1')
     expect(anchored).toBeGreaterThan(leftCell)
     expect(anchored).toBeLessThan(rightCell)
+  })
+})
+
+describe('DiffViewer go-to-file navigation', () => {
+  let scrollIntoView: ReturnType<typeof vi.fn>
+  let mounted: Awaited<ReturnType<typeof mountDom>> | null = null
+
+  beforeEach(() => {
+    scrollIntoView = vi.fn()
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      value: scrollIntoView,
+      configurable: true,
+      writable: true
+    })
+  })
+
+  afterEach(async () => {
+    if (mounted) await mounted.unmount()
+    mounted = null
+    delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView
+  })
+
+  it('offers Go to file on an inline draft callout and emits its location', async () => {
+    const onGoToFile = vi.fn()
+    mounted = await mountDom(
+      <DiffViewer
+        entries={entries}
+        layout="unified"
+        viewedFiles={new Set()}
+        onToggleViewed={() => {}}
+        prDrafts={[draft({ id: 'go-1', path: 'src/app.ts', line: 3, side: 'RIGHT' })]}
+        onGoToFile={onGoToFile}
+      />
+    )
+
+    const button = mounted.container.querySelector('[data-diff-callout="pr-draft"] [data-go-to-file]')
+    expect(button?.textContent).toBe('Go to file')
+    await clickDom(button!)
+
+    expect(onGoToFile).toHaveBeenCalledWith({ path: 'src/app.ts', line: 3, side: 'RIGHT' })
+  })
+
+  it('defaults a side-less draft location to RIGHT', async () => {
+    const onGoToFile = vi.fn()
+    mounted = await mountDom(
+      <DiffViewer
+        entries={entries}
+        layout="unified"
+        viewedFiles={new Set()}
+        onToggleViewed={() => {}}
+        prDrafts={[draft({ id: 'go-leftless', side: undefined, path: 'src/app.ts', line: 3 })]}
+        onGoToFile={onGoToFile}
+      />
+    )
+
+    await clickDom(mounted.container.querySelector('[data-diff-callout="pr-draft"] [data-go-to-file]')!)
+    expect(onGoToFile).toHaveBeenCalledWith({ path: 'src/app.ts', line: 3, side: 'RIGHT' })
+  })
+
+  for (const layout of ['unified', 'split'] as const) {
+    it(`expands a collapsed card, scrolls to and highlights the target line in ${layout} layout`, async () => {
+      const collapsed = entries.map((entry) => ({ ...entry, defaultCollapsed: true }))
+      mounted = await mountDom(
+        <DiffViewer
+          entries={collapsed}
+          layout={layout}
+          viewedFiles={new Set()}
+          onToggleViewed={() => {}}
+          navigationTarget={{ path: 'src/app.ts', line: 3, side: 'RIGHT', requestId: 1 }}
+        />
+      )
+
+      const card = mounted.container.querySelector('#diff-file-src_app_ts')
+      expect(card?.querySelector('[aria-label="Collapse src/app.ts"]')).toBeTruthy() // expanded
+      expect(card?.querySelector('[aria-label="Expand src/app.ts"]')).toBeNull()
+
+      const target = card?.querySelector('[data-diff-new-line="3"]')
+      expect(target?.getAttribute('data-nav-highlight')).toBe('true')
+      await flushDom()
+      expect(scrollIntoView).toHaveBeenCalled()
+      expect(scrollIntoView.mock.contexts.at(-1)).toBe(target)
+    })
+  }
+
+  it('highlights a LEFT navigation target on its deleted line', async () => {
+    mounted = await mountDom(
+      <DiffViewer
+        entries={entries}
+        layout="unified"
+        viewedFiles={new Set()}
+        onToggleViewed={() => {}}
+        navigationTarget={{ path: 'src/app.ts', line: 2, side: 'LEFT', requestId: 7 }}
+      />
+    )
+
+    const target = mounted.container.querySelector('[data-diff-old-line="2"]')
+    expect(target?.getAttribute('data-nav-highlight')).toBe('true')
   })
 })
