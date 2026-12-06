@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test } from 'vitest'
+import type { VerificationCheck } from '../shared/types'
 import { createDb } from './db'
 
 const setup = () => {
@@ -399,4 +400,208 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
     ['task', 'done card', 'done', 'alpha', 'Backlog', null],
     ['epic', 'epic', 'done', 'beta', null, null]
   ])
+})
+
+const verificationCheck = (id: string, patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id, name: id, cmd: 'npm', args: ['test'], cwd: '/repo', env: {}, required: true, timeoutSeconds: 60, ...patch
+})
+
+const fileDb = () => join(mkdtempSync(join(tmpdir(), 'baton-verification-')), 'db.sqlite')
+
+test('verification migration keeps existing boards, columns, tasks and finish modes untouched', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('legacy', '/repo', 'main', 'h', 'pr')
+  const backlog = db.getBoard(boardId).columns[0]
+  db.createTask(boardId, backlog.id, 'existing card')
+  const before = db.getBoard(boardId)
+  db.close()
+
+  const raw = new DatabaseSync(file) // simulate a version-12 database from before verification existed
+  raw.exec(`DROP TABLE verification_runs;
+    DROP TABLE verification_outputs;
+    DROP TABLE verification_overrides;
+    ALTER TABLE boards DROP COLUMN verification_required;
+    ALTER TABLE boards DROP COLUMN verification_checks_json;
+    PRAGMA user_version = 12;`)
+  raw.close()
+
+  db = createDb(file)
+  const after = db.getBoard(boardId)
+  expect(after.board).toMatchObject({ verification_required: 0, verification_checks: [], finish_mode: 'pr' })
+  expect(after.columns).toEqual(before.columns)
+  expect(after.tasks).toEqual(before.tasks)
+  expect(db.listBoards()[0]).toMatchObject({ verification_required: 0, verification_checks: [] })
+  expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 0, verification_checks: [] })
+  db.close()
+})
+
+test('verification config round-trips across reopening the database', () => {
+  const file = fileDb()
+  const checks = [
+    verificationCheck('unit', { name: 'Unit tests', args: ['test', '--run'], env: { CI: '1', NODE_ENV: 'test' }, timeoutSeconds: 120 }),
+    verificationCheck('types', { name: 'Type check', cmd: 'npm', args: ['run', 'typecheck'], required: false, timeoutSeconds: 30 })
+  ]
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: checks })
+  expect(db.getBoard(boardId).board).toMatchObject({ verification_required: 1, verification_checks: checks })
+  db.close()
+
+  db = createDb(file)
+  expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 1, verification_checks: checks })
+  expect(db.listBoards()[0]).toMatchObject({ verification_required: 1, verification_checks: checks })
+  expect(db.getBoard(boardId).board).not.toHaveProperty('verification_checks_json')
+  db.close()
+})
+
+test('verification runs and outputs persist across reopening; output is looked up by output_ref', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  db.saveVerificationOutput({ output_ref: 'run-1-output', board_id: boardId, content: '2 tests failed\n' })
+  const runId = db.saveVerificationRun({
+    board_id: boardId, check_id: 'unit', commit_sha: 'a1b2c3d', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
+    worktree_dirty: 1, outcome: 'failed', exit_code: 1, started_at: '2024-01-01 10:00:00',
+    ended_at: '2024-01-01 10:00:02', output_ref: 'run-1-output'
+  })
+  db.close()
+
+  db = createDb(file)
+  expect(db.listVerificationRuns(boardId)).toEqual([{
+    id: runId, board_id: boardId, check_id: 'unit', commit_sha: 'a1b2c3d', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
+    worktree_dirty: 1, outcome: 'failed', exit_code: 1, started_at: '2024-01-01 10:00:00',
+    ended_at: '2024-01-01 10:00:02', output_ref: 'run-1-output'
+  }])
+  expect(db.getVerificationOutput('run-1-output')).toMatchObject({ board_id: boardId, content: '2 tests failed\n' })
+  expect(db.getVerificationOutput('missing')).toBeUndefined()
+  expect(db.listVerificationOutputs(boardId)).toMatchObject([{ output_ref: 'run-1-output', content: '2 tests failed\n' }])
+  db.close()
+})
+
+test('recover closes an interrupted verification run as not_run while keeping its evidence', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const runId = db.saveVerificationRun({
+    board_id: boardId, check_id: 'unit', commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
+    worktree_dirty: 0, outcome: 'environment_blocked', exit_code: 2, ended_at: null, output_ref: 'out-9'
+  })
+  db.close()
+
+  db = createDb(file)
+  expect(db.listVerificationRuns(boardId)[0]).toMatchObject({ id: runId, ended_at: null, outcome: 'environment_blocked' })
+  db.recover()
+  expect(db.listVerificationRuns(boardId)[0]).toMatchObject({
+    id: runId, commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo/wt', worktree_dirty: 0,
+    outcome: 'not_run', exit_code: null, output_ref: 'out-9'
+  })
+  expect(db.listVerificationRuns(boardId)[0].ended_at).not.toBeNull()
+  db.close()
+})
+
+test('verification overrides save, read and clear without deleting run evidence', () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const runId = db.saveVerificationRun({
+    board_id: boardId, check_id: 'unit', commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo',
+    worktree_dirty: 0, outcome: 'failed', exit_code: 1, ended_at: '2024-01-01 10:00:00'
+  })
+  const overrideId = db.saveVerificationOverride({
+    board_id: boardId, check_id: 'unit', actor: 'Islam', reason: 'Staging credentials unavailable', commit_sha: 'abc123'
+  })
+  expect(db.listVerificationOverrides(boardId)).toMatchObject([{
+    id: overrideId, board_id: boardId, check_id: 'unit', actor: 'Islam', reason: 'Staging credentials unavailable', commit_sha: 'abc123'
+  }])
+  // Re-recording the same board/check/revision replaces the reason rather than duplicating it.
+  db.saveVerificationOverride({ board_id: boardId, check_id: 'unit', actor: 'Islam', reason: 'Updated reason', commit_sha: 'abc123' })
+  expect(db.listVerificationOverrides(boardId)).toMatchObject([{ actor: 'Islam', reason: 'Updated reason' }])
+  db.clearVerificationOverride(boardId, 'unit')
+  expect(db.listVerificationOverrides(boardId)).toEqual([])
+  expect(db.listVerificationRuns(boardId).map((r) => r.id)).toEqual([runId])
+  db.close()
+})
+
+test('deleting a board cascades its verification runs, outputs and overrides', () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  db.saveVerificationOutput({ output_ref: 'out', board_id: boardId, content: 'log' })
+  db.saveVerificationRun({
+    board_id: boardId, check_id: 'unit', commit_sha: 'abc', cmd: 'npm', args: [], cwd: '/repo',
+    worktree_dirty: 0, outcome: 'passed', exit_code: 0, ended_at: '2024-01-01 10:00:00', output_ref: 'out'
+  })
+  db.saveVerificationOverride({ board_id: boardId, check_id: 'unit', actor: 'a', reason: 'r', commit_sha: 'abc' })
+  db.deleteBoard(boardId)
+  expect(db.listVerificationRuns(boardId)).toEqual([])
+  expect(db.listVerificationOutputs(boardId)).toEqual([])
+  expect(db.listVerificationOverrides(boardId)).toEqual([])
+  expect(db.getVerificationOutput('out')).toBeUndefined()
+  db.close()
+})
+
+test('verification step migration adds verify_json and keeps legacy columns at null', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const build = db.getBoard(boardId).columns.find((c) => c.name === 'Build')!
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE columns DROP COLUMN verify_json; PRAGMA user_version = 13;')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getBoard(boardId).columns.every((c) => c.verify === null)).toBe(true)
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.updateColumn(build.id, { trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  expect(db.getColumn(build.id)).toMatchObject({ trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  db.close()
+})
+
+test('column verification is mutually exclusive with an agent trigger and finish_on_enter, and switches atomically', () => {
+  const { db, id, cols } = setup()
+  const [, plan, build, review, done] = cols
+  db.updateColumn(build.id, { trigger: null, verify: { onSuccess: review.id, onFailure: done.id } })
+  expect(db.getColumn(build.id)).toMatchObject({ trigger: null, verify: { onSuccess: review.id, onFailure: done.id } })
+  expect(() => db.updateColumn(build.id, { trigger: plan.trigger })).toThrow(/both run an agent/)
+  expect(() => db.updateColumn(build.id, { finish_on_enter: 1 })).toThrow(/finish cards/)
+  expect(() => db.updateColumn(build.id, { verify: { onSuccess: 999, onFailure: null } })).toThrow(/not a column/)
+  // Switching back in one patch is allowed.
+  db.updateColumn(build.id, { trigger: plan.trigger, verify: null })
+  expect(db.getColumn(build.id)).toMatchObject({ trigger: plan.trigger, verify: null })
+})
+
+test('deleting a column clears only dangling verification routes', () => {
+  const { db, id, cols } = setup()
+  const [, plan, build, review, done] = cols
+  const verify = db.addColumn(id, 'Verify')
+  db.updateColumn(verify, { verify: { onSuccess: review.id, onFailure: done.id } })
+  db.deleteColumn(review.id)
+  expect(db.getColumn(verify)!.verify).toEqual({ onSuccess: null, onFailure: done.id })
+  expect(db.getColumn(plan.id)!.trigger).not.toBeNull()
+  expect(db.getColumn(build.id)!.trigger).not.toBeNull()
+})
+
+test('verification columns are runnable stages for advancing, nextTriggerColumn and draft parking', () => {
+  const { db, id, cols } = setup()
+  const [backlog, plan, build] = cols
+  const verify = db.addColumn(id, 'Verify')
+  db.moveColumn(verify, 1) // Backlog, Verify, Plan, Build, Review, Done, Ad-hoc
+  db.updateColumn(verify, { verify: { onSuccess: build.id, onFailure: null } })
+
+  // Verification is a runnable stage; Plan comes after it here, but from Backlog the first runnable is Verify
+  // only when no trigger precedes it. Make Plan non-runnable to isolate the verification column.
+  db.updateColumn(plan.id, { trigger: null })
+  expect(db.nextTriggerColumn(id, backlog.position)?.id).toBe(verify)
+
+  const parked = db.createTask(id, backlog.id, 'parked')
+  db.setTaskState(parked, { auto_start: 1 })
+  const inVerify = db.createTask(id, verify, 'in verify')
+  db.setTaskState(inVerify, { auto_start: 1 })
+  expect(db.readyToAdvance()).toEqual([parked])
+
+  // A leading verification column is never the draft's parking area.
+  db.moveColumn(verify, 0)
+  const [draftTask] = db.createTasksFromDraft(db.createEpic(id, 'E', '', '#000'), [{ title: 'one', description: '', blockedBy: [] }])
+  expect(db.getTask(draftTask).column_id).toBe(backlog.id)
 })
