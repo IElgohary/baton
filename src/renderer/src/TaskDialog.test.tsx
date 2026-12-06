@@ -138,6 +138,7 @@ describe('TaskDialog Copy path button', () => {
     is_done: 0,
     finish_on_enter: 0,
     trigger: null,
+    verify: null,
   }
 
   const taskWithPath: Task = {
@@ -291,7 +292,7 @@ describe('TaskDialog Copy path button', () => {
 describe('TaskDialog side panel', () => {
   const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
   const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
-    trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null } }
+    trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null }
   const base: Task = {
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,

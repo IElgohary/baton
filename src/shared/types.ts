@@ -91,7 +91,40 @@ export interface VerificationOverride {
   created_at: string
 }
 
+/** One check's persisted evidence evaluated against the current revision and worktree state. */
+export interface VerificationCheckEvaluation {
+  check: VerificationCheck
+  /** The newest persisted run for this check, or null when it has never run. */
+  run: VerificationRun | null
+  /** The run's recorded outcome, or `not_run` when there is no evidence. */
+  outcome: VerificationOutcome
+  /** True when the evidence does not describe the current clean revision. */
+  stale: boolean
+  /** The newest recorded human override for this check, if any. */
+  override: VerificationOverride | null
+  /** True only when the override was recorded for the current revision and the worktree is clean. */
+  override_applies: boolean
+}
+
+/** A task's verification status: live revision/worktree state plus every configured check's evaluation. */
+export interface TaskVerification {
+  taskId: number
+  boardId: number
+  /** The live revision checked: the worktree HEAD, or the task branch when there is no worktree. */
+  currentSha: string
+  isDirty: boolean
+  checks: VerificationCheckEvaluation[]
+}
+
+/** Alias for the API response model, matching the wording used by callers. */
+export type TaskVerificationStatus = TaskVerification
+
 export type VerificationOverrideInput = Omit<VerificationOverride, 'id' | 'created_at'> & { created_at?: string }
+
+export interface ColumnVerification {
+  onSuccess: number | null
+  onFailure: number | null
+}
 
 export interface Column {
   id: number
@@ -102,6 +135,8 @@ export interface Column {
   /** 1 = finish cards that enter this column (merged, PR'd, published or just notified, per the board's finish mode). */
   finish_on_enter: number
   trigger: Trigger | null
+  /** Deterministic board checks run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
+  verify: ColumnVerification | null
 }
 
 export interface Task {

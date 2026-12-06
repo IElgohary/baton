@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger, type VerificationCheck } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type Trigger, type VerificationCheck } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
+import { evaluateVerification } from '../shared/verification'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -12,10 +13,12 @@ import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Runner } from './runner'
+import type { Verifier } from './verify'
 
 export interface ApiDeps {
   db: Db
   runner: Runner
+  verifier?: Pick<Verifier, 'run'>
   breakdowns: Breakdowns
   finisher: Finisher
   prs: Prs
@@ -188,6 +191,14 @@ export function createApi(d: ApiDeps) {
     return t
   }
 
+  const validColumnVerification = (v: ColumnVerification | null): ColumnVerification | null => {
+    if (v === null) return null
+    if (!isRecord(v) || !hasExactFields(v, ['onSuccess', 'onFailure'])) throw new Error('Invalid verification routes')
+    const route = (x: unknown) => x === null || (Number.isSafeInteger(x) && (x as number) > 0)
+    if (!route(v.onSuccess) || !route(v.onFailure)) throw new Error('Invalid verification routes')
+    return { onSuccess: v.onSuccess as number | null, onFailure: v.onFailure as number | null }
+  }
+
   const api = {
     // boards
     listBoards: () => d.db.listBoards(),
@@ -308,9 +319,24 @@ export function createApi(d: ApiDeps) {
 
     // columns
     addColumn: (boardId: number, name: string) => d.db.addColumn(boardId, name.trim() || 'New column'),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger'>>) {
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'verify'>>) {
       if (patch.trigger !== undefined) validTrigger(patch.trigger)
-      d.db.updateColumn(id, patch)
+      const verify = patch.verify !== undefined ? validColumnVerification(patch.verify) : undefined
+      const current = d.db.getColumn(id)
+      if (!current) throw new Error(`Column ${id} not found`)
+      const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
+      const nextVerify = verify !== undefined ? verify : current.verify
+      const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
+      if (trigger && nextVerify) throw new Error('A column cannot both run an agent and verification')
+      if (nextVerify && finishOnEnter) throw new Error('A verification column cannot finish cards on entry')
+      if (nextVerify) {
+        for (const route of [nextVerify.onSuccess, nextVerify.onFailure]) {
+          if (route !== null && d.db.getColumn(route)?.board_id !== current.board_id) {
+            throw new Error(`Verification route ${route} is not a column on this board`)
+          }
+        }
+      }
+      d.db.updateColumn(id, verify === undefined ? patch : { ...patch, verify })
       d.runner.pump() // marking a column done can unblock tasks
     },
     deleteColumn: (id: number) => d.db.deleteColumn(id),
@@ -369,6 +395,42 @@ export function createApi(d: ApiDeps) {
     stopTask: (id: number) => d.runner.stop(id),
     listRuns: (taskId: number) => d.db.listRuns(taskId),
     getRunEvents: (runId: number) => d.db.runEvents(runId),
+    /** Run the board's trusted checks now, in the task's existing worktree, without changing its stage or routing. */
+    runTaskVerification(taskId: number) {
+      const task = d.db.getTask(taskId)
+      if (!d.verifier) throw new Error('Verification is not configured')
+      return d.verifier.run(task.id)
+    },
+    /** Persisted verification evidence and overrides evaluated against the task's live revision and worktree. */
+    async getTaskVerification(taskId: number): Promise<TaskVerification> {
+      const task = d.db.getTask(taskId)
+      const { board } = d.db.getBoard(task.board_id)
+      let currentSha = ''
+      let isDirty = false
+      if (task.worktree_path && existsSync(task.worktree_path)) {
+        try {
+          currentSha = await d.git.headSha(task.worktree_path)
+          isDirty = await d.git.isDirty(task.worktree_path)
+        } catch { /* fall back to the task branch below */ }
+      }
+      if (!currentSha && task.branch) {
+        currentSha = await d.git.branchSha(board.repo_path, task.branch).catch(() => '')
+      }
+      return {
+        taskId: task.id,
+        boardId: board.id,
+        currentSha,
+        isDirty,
+        checks: evaluateVerification({
+          checks: board.verification_checks ?? [],
+          runs: d.db.listVerificationRuns(board.id),
+          overrides: d.db.listVerificationOverrides(board.id),
+          currentSha,
+          isDirty
+        })
+      }
+    },
+    getVerificationOutput: (outputRef: string) => d.db.getVerificationOutput(outputRef),
     finishTask: (id: number) => d.finisher.finish(id),
     removeWorktree: (id: number) => d.finisher.cleanup(id),
     /** The task's changes vs the base branch (or PR base ref for PR cards). */

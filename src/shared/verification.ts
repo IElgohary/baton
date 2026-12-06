@@ -1,9 +1,12 @@
 import type {
   VerificationCheck,
+  VerificationCheckEvaluation,
   VerificationOutcome,
   VerificationOverride,
   VerificationRun
 } from './types'
+
+export type { VerificationCheckEvaluation } from './types'
 
 export interface VerificationEvaluationInput {
   checks: VerificationCheck[]
@@ -13,20 +16,6 @@ export interface VerificationEvaluationInput {
   currentSha: string
   /** Whether the current worktree has uncommitted changes. */
   isDirty: boolean
-}
-
-export interface VerificationCheckEvaluation {
-  check: VerificationCheck
-  /** The newest persisted run for this check, or null when it has never run. */
-  run: VerificationRun | null
-  /** The run's recorded outcome, or `not_run` when there is no evidence. */
-  outcome: VerificationOutcome
-  /** True when the evidence does not describe the current clean revision. */
-  stale: boolean
-  /** The newest recorded human override for this check, if any. */
-  override: VerificationOverride | null
-  /** True only when the override was recorded for the current revision and the worktree is clean. */
-  override_applies: boolean
 }
 
 /** Latest run wins: id is monotonic in the DB; started_at breaks ties for hand-built input. */

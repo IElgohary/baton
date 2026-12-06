@@ -16,6 +16,7 @@ function makeColumn(overrides: Partial<Column> & Pick<Column, 'id' | 'position'>
     is_done: 0,
     finish_on_enter: 0,
     trigger: null,
+    verify: null,
     ...overrides,
   }
 }

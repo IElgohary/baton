@@ -80,7 +80,7 @@ app.whenReady().then(async () => {
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
   const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push,
+    db, harnesses, git, spawn, resolveBin, push, verifier,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot
@@ -95,7 +95,7 @@ app.whenReady().then(async () => {
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn })
   const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh })
   const api = createApi({
-    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
+    db, runner, verifier, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]

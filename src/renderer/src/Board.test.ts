@@ -6,8 +6,9 @@ import type { BoardData, Epic, Task, VerificationCheck } from '../../shared/type
 import {
   addVerificationCheck, BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, moveVerificationCheck,
   removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
-  visibleTasks, type Meta
+  visibleTasks, VerificationColumnIndicator, type Meta
 } from './Board'
+import { ColumnDialog, columnDialogPatch } from './ColumnDialog'
 import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
@@ -384,4 +385,42 @@ test('verification payload preserves argument arrays, relative cwd, env and boun
   const invalid = verificationSavePayload({ verification_required: 1, verification_checks: [rendererCheck({ timeoutSeconds: 0 })] })
   expect(invalid.config).toBeUndefined()
   expect(invalid.error).toMatch(/timeout/)
+})
+
+
+test('verification columns get a distinct header indicator, including in the collapsed strip', () => {
+  const full = renderToStaticMarkup(createElement(VerificationColumnIndicator))
+  const compact = renderToStaticMarkup(createElement(VerificationColumnIndicator, { compact: true }))
+  for (const html of [full, compact]) {
+    expect(html).toContain('data-verification-column="true"')
+    expect(html).toContain('✓')
+    expect(html).not.toContain('⚡')
+  }
+  expect(full).toContain('verify')
+})
+
+test('ColumnDialog exposes verification mode and its save patch keeps agent and verification mutually exclusive', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const done = cols.find((c) => c.is_done)!
+  const verifyColumn = { ...cols[2], name: 'Verify', trigger: null, verify: { onSuccess: done.id, onFailure: null } }
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column: verifyColumn, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('Run verification checks')
+  expect(html).toContain('data-verification-column-config')
+
+  const trigger = { harness: 'h', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const base = { name: 'Verify', isDone: false, finish: true, trigger, verify: { onSuccess: done.id, onFailure: null } }
+  // Verification wins even if both flags accidentally arrive: one execution mode, never a trigger plus verify.
+  expect(columnDialogPatch({ ...base, agentEnabled: true, verifyEnabled: true })).toEqual({
+    name: 'Verify', is_done: 0, finish_on_enter: 0, trigger: null, verify: { onSuccess: done.id, onFailure: null }
+  })
+  expect(columnDialogPatch({ ...base, agentEnabled: true, verifyEnabled: false })).toEqual({
+    name: 'Verify', is_done: 0, finish_on_enter: 0, trigger, verify: null
+  })
+  expect(columnDialogPatch({ ...base, agentEnabled: false, verifyEnabled: false })).toEqual({
+    name: 'Verify', is_done: 0, finish_on_enter: 1, trigger: null, verify: null
+  })
 })

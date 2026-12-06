@@ -77,7 +77,10 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   deleteBoard: [id],
   // columns
   addColumn: [id, str],
-  updateColumn: [id, patch({ name: str, is_done: flag, finish_on_enter: flag, trigger: nullable(obj) })],
+  updateColumn: [id, patch({
+    name: str, is_done: flag, finish_on_enter: flag, trigger: nullable(obj),
+    verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
+  })],
   deleteColumn: [id],
   moveColumn: [id, index],
   // tasks
@@ -96,6 +99,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   stopTask: [id],
   listRuns: [id],
   getRunEvents: [id],
+  runTaskVerification: [id],
+  getTaskVerification: [id],
+  getVerificationOutput: [str],
   finishTask: [id],
   removeWorktree: [id],
   getChanges: [id, opt(bool)],
