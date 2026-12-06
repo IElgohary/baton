@@ -30,6 +30,40 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
 
 const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
 
+const MAX_VERIFICATION_CHECKS = 100
+const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
+const noNullByte = (v: string) => !v.includes('\u0000')
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && !!v.trim() && noNullByte(v)
+const verificationCmd: Check = (v) =>
+  nonEmpty(v) && !/\s/.test(v.trim()) && !/[;&|<>`]/.test(v.trim())
+const verificationCwd: Check = (v) =>
+  typeof v === 'string' && v.length <= 4096 && noNullByte(v) &&
+  !/^(?:[A-Za-z]:|[\\/])/.test(v) && !v.split(/[\\/]+/).includes('..')
+const verificationEnv: Check = (v) =>
+  obj(v) && Object.entries(v as Record<string, unknown>).length <= 100 &&
+  Object.entries(v as Record<string, unknown>).every(([key, value]) =>
+    key.length <= 200 && ENV_NAME.test(key) && !GIT_MOUNT_OVERRIDES.has(key.toUpperCase()) &&
+    typeof value === 'string' && noNullByte(value))
+const verificationTimeout: Check = (v) =>
+  Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= MAX_VERIFICATION_TIMEOUT_SECONDS
+const verificationCheck: Check = (v) =>
+  shape({
+    id: str, name: str, cmd: str, args: arrayOf(str, MAX_VERIFICATION_CHECKS), cwd: str, env: obj,
+    required: bool, timeoutSeconds: verificationTimeout
+  })(v) &&
+  nonEmpty((v as Record<string, unknown>).id) &&
+  nonEmpty((v as Record<string, unknown>).name) &&
+  verificationCmd((v as Record<string, unknown>).cmd) &&
+  verificationCwd((v as Record<string, unknown>).cwd) &&
+  verificationEnv((v as Record<string, unknown>).env)
+const verificationConfig: Check = (v) => {
+  if (!shape({ verification_required: flag, verification_checks: arrayOf(verificationCheck, MAX_VERIFICATION_CHECKS) })(v)) return false
+  const checks = (v as { verification_checks: { id: string }[] }).verification_checks
+  return new Set(checks.map((check) => check.id.trim())).size === checks.length
+}
+
 export const ARGS: { [K in keyof Api]: Check[] } = {
   // boards
   listBoards: [],
@@ -39,10 +73,14 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   renameBoard: [id, str],
   updateBaseBranch: [id, str],
   setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
+  updateBoardVerification: [id, verificationConfig],
   deleteBoard: [id],
   // columns
   addColumn: [id, str],
-  updateColumn: [id, patch({ name: str, is_done: flag, finish_on_enter: flag, trigger: nullable(obj) })],
+  updateColumn: [id, patch({
+    name: str, is_done: flag, finish_on_enter: flag, trigger: nullable(obj),
+    verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
+  })],
   deleteColumn: [id],
   moveColumn: [id, index],
   // tasks
@@ -61,6 +99,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   stopTask: [id],
   listRuns: [id],
   getRunEvents: [id],
+  runTaskVerification: [id],
+  getTaskVerification: [id],
+  getVerificationOutput: [str],
   finishTask: [id],
   removeWorktree: [id],
   getChanges: [id, opt(bool)],
