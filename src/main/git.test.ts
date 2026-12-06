@@ -204,3 +204,38 @@ test('checkoutBase: a detached checkout of the freshly fetched base, replacing a
   expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
   expect(sh(wt, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
 })
+
+test('branchSha returns a local branch SHA even when another branch is checked out', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const mainSha = sh(dir, 'rev-parse', 'HEAD').toString().trim()
+  expect(await git.branchSha(dir, 'main')).toBe(mainSha)
+
+  sh(dir, 'checkout', '-qb', 'feature')
+  writeFileSync(join(dir, 'feature.txt'), 'feature\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'feature')
+  const featureSha = sh(dir, 'rev-parse', 'HEAD').toString().trim()
+  expect(await git.branchSha(dir, 'feature')).toBe(featureSha)
+  expect(await git.branchSha(dir, 'main')).toBe(mainSha) // not the checked-out branch
+})
+
+test('branchSha follows a branch after a new commit', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const before = await git.branchSha(dir, 'main')
+  writeFileSync(join(dir, 'a.txt'), 'next\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'next')
+  const after = await git.branchSha(dir, 'main')
+  expect(after).not.toBe(before)
+  expect(after).toBe(sh(dir, 'rev-parse', 'HEAD').toString().trim())
+})
+
+test('branchSha handles slash-containing branch names and returns empty for a missing branch', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  sh(dir, 'checkout', '-qb', 'team/feature/x')
+  const sha = sh(dir, 'rev-parse', 'HEAD').toString().trim()
+  expect(await git.branchSha(dir, 'team/feature/x')).toBe(sha)
+  expect(await git.branchSha(dir, 'team/missing')).toBe('')
+  expect(await git.branchSha(dir, '--output=/tmp/x')).toBe('')
+})
