@@ -49,7 +49,9 @@ test('BoardSettings renders finish mode options with exact labels and mode-neutr
       name: 'Test Board',
       repo_path: '/repo/path',
       base_branch: 'main',
-      finish_mode: 'publish'
+      finish_mode: 'publish',
+      verification_required: 0,
+      verification_checks: []
     },
     columns: [],
     tasks: [],

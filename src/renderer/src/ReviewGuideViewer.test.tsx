@@ -9,7 +9,9 @@ const board: Board = {
   name: 'Mobile App',
   repo_path: '/repo',
   base_branch: 'main',
-  finish_mode: 'pr'
+  finish_mode: 'pr',
+  verification_required: 0,
+  verification_checks: []
 }
 
 const column: Column = {

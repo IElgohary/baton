@@ -79,6 +79,9 @@ export function createGit(exec: Exec) {
     },
     isDirty: async (dir: string) => (await git(dir, 'status', '--porcelain')).stdout.trim() !== '',
     headSha: async (dir: string) => (await git(dir, 'rev-parse', 'HEAD')).stdout.trim(),
+    /** SHA of local `branch` (the fully qualified ref keeps slashes and option-like names safe); '' if missing. */
+    branchSha: async (repo: string, branch: string) =>
+      (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).stdout.trim(),
     async resetHard(dir: string, sha: string): Promise<void> {
       await git(dir, 'reset', '--hard', sha)
       await git(dir, 'clean', '-fd')
