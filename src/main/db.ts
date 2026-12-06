@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -100,6 +100,45 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+  },
+  // 13: deterministic board verification: config, evidence tied to a revision, and attributed human overrides
+  ({ exec, addColumn }) => {
+    addColumn('boards', 'verification_required', 'INTEGER NOT NULL DEFAULT 0')
+    addColumn('boards', 'verification_checks_json', "TEXT NOT NULL DEFAULT '[]'")
+    exec(`CREATE TABLE IF NOT EXISTS verification_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      check_id TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      cmd TEXT NOT NULL,
+      args_json TEXT NOT NULL DEFAULT '[]',
+      cwd TEXT NOT NULL,
+      worktree_dirty INTEGER NOT NULL DEFAULT 0,
+      outcome TEXT NOT NULL,
+      exit_code INTEGER,
+      started_at TEXT NOT NULL DEFAULT (datetime('now')),
+      ended_at TEXT,
+      output_ref TEXT
+    );
+    CREATE INDEX IF NOT EXISTS verification_runs_board ON verification_runs (board_id, check_id, id);
+    CREATE TABLE IF NOT EXISTS verification_outputs (
+      output_ref TEXT PRIMARY KEY,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS verification_outputs_board ON verification_outputs (board_id);
+    CREATE TABLE IF NOT EXISTS verification_overrides (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      check_id TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (board_id, check_id, commit_sha)
+    );
+    CREATE INDEX IF NOT EXISTS verification_overrides_board ON verification_overrides (board_id, check_id);`)
   }
 ]
 
@@ -197,6 +236,19 @@ export function createDb(file: string) {
   }
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
+  // Boards keep their checks as JSON in the row; callers get the parsed config, never the raw column.
+  const toBoard = ({ verification_checks_json, ...b }: Row): Board => ({
+    ...b,
+    verification_required: Number(b.verification_required ?? 0),
+    verification_checks: verification_checks_json ? JSON.parse(verification_checks_json as string) : []
+  }) as Board
+  const toVerificationRun = ({ args_json, ...r }: Row): VerificationRun => ({
+    ...r,
+    args: args_json ? JSON.parse(args_json as string) : [],
+    worktree_dirty: r.worktree_dirty ? 1 : 0,
+    exit_code: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
+    output_ref: (r.output_ref as string | null) ?? null
+  }) as VerificationRun
   const toTask = ({ pr_comment_drafts_json, ...r }: Row): Task => ({
     ...r,
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
@@ -242,12 +294,12 @@ export function createDb(file: string) {
     },
 
     // boards
-    listBoards: () => all<BoardSummary>(`SELECT b.*,
+    listBoards: (): BoardSummary[] => all<Row>(`SELECT b.*,
       (SELECT count(*) FROM tasks t WHERE t.board_id = b.id AND t.attention IS NOT NULL AND t.archived_at IS NULL) +
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention IS NOT NULL) AS attention,
       (SELECT count(*) FROM tasks t WHERE t.board_id = b.id AND t.attention = 'question' AND t.archived_at IS NULL) +
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention = 'question') AS questions
-      FROM boards b ORDER BY b.id`),
+      FROM boards b ORDER BY b.id`).map((r) => toBoard(r) as BoardSummary),
     /** Cards and epics wanting the user's attention, across boards: questions, then failures, then the rest. */
     inbox: () => all<InboxItem>(`SELECT * FROM (
         SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name,
@@ -262,10 +314,10 @@ export function createDb(file: string) {
         FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
       ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`),
     getBoard(id: number): BoardData {
-      const board = get<Board>('SELECT * FROM boards WHERE id = ?', id)
-      if (!board) throw new Error(`Board ${id} not found`)
+      const row = get<Row>('SELECT * FROM boards WHERE id = ?', id)
+      if (!row) throw new Error(`Board ${id} not found`)
       return {
-        board,
+        board: toBoard(row),
         columns: all<Row>('SELECT * FROM columns WHERE board_id = ? ORDER BY position', id).map(toColumn),
         tasks: all<Row>(`${TASKS} WHERE t.board_id = ? ORDER BY t.column_id, t.position`, id).map(toTask),
         epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic)
@@ -290,6 +342,21 @@ export function createDb(file: string) {
     renameBoard: (id: number, name: string) => void run('UPDATE boards SET name = ? WHERE id = ?', name, id),
     updateBoardBase: (id: number, branch: string) => void run('UPDATE boards SET base_branch = ? WHERE id = ?', branch, id),
     setFinishMode: (id: number, mode: FinishMode) => void run('UPDATE boards SET finish_mode = ? WHERE id = ?', mode, id),
+    getVerificationConfig(boardId: number): BoardVerificationConfig {
+      const row = get<{ verification_required: number; verification_checks_json: string }>(
+        'SELECT verification_required, verification_checks_json FROM boards WHERE id = ?', boardId)
+      return {
+        verification_required: Number(row?.verification_required ?? 0),
+        verification_checks: row?.verification_checks_json ? JSON.parse(row.verification_checks_json) : []
+      }
+    },
+    setVerificationConfig(boardId: number, config: BoardVerificationConfig) {
+      tx(() => {
+        if (!get('SELECT 1 FROM boards WHERE id = ?', boardId)) throw new Error(`Board ${boardId} not found`)
+        run('UPDATE boards SET verification_required = ?, verification_checks_json = ? WHERE id = ?',
+          config.verification_required ? 1 : 0, JSON.stringify(config.verification_checks), boardId)
+      })
+    },
     deleteBoard: (id: number) => tx(() => {
       run('DELETE FROM tasks WHERE board_id = ?', id) // tasks reference columns; delete them first
       run('DELETE FROM boards WHERE id = ?', id)
@@ -604,6 +671,46 @@ export function createDb(file: string) {
       run('DELETE FROM review_comments WHERE id = ?', id)
     },
 
+    // verification
+    /** Persist one check run; returns its id. `started_at` defaults to now. */
+    saveVerificationRun(r: VerificationRunInput): number {
+      return Number(run(`INSERT INTO verification_runs
+        (board_id, check_id, commit_sha, cmd, args_json, cwd, worktree_dirty, outcome, exit_code, started_at, ended_at, output_ref)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`,
+        r.board_id, r.check_id, r.commit_sha, r.cmd, JSON.stringify(r.args), r.cwd, r.worktree_dirty ? 1 : 0,
+        r.outcome, r.exit_code ?? null, r.started_at ?? null, r.ended_at ?? null, r.output_ref ?? null).lastInsertRowid)
+    },
+    /** Newest first. */
+    listVerificationRuns: (boardId: number): VerificationRun[] =>
+      all<Row>('SELECT * FROM verification_runs WHERE board_id = ? ORDER BY id DESC', boardId).map(toVerificationRun),
+    /** Upsert by output_ref, so output may be stored before or after its run. */
+    saveVerificationOutput(o: VerificationOutputInput) {
+      run(`INSERT INTO verification_outputs (output_ref, board_id, content, created_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))
+           ON CONFLICT(output_ref) DO UPDATE SET board_id = excluded.board_id, content = excluded.content`,
+        o.output_ref, o.board_id, o.content, o.created_at ?? null)
+    },
+    getVerificationOutput(outputRef: string): VerificationOutput | undefined {
+      return get<VerificationOutput>('SELECT * FROM verification_outputs WHERE output_ref = ?', outputRef)
+    },
+    listVerificationOutputs: (boardId: number): VerificationOutput[] =>
+      all<VerificationOutput>('SELECT * FROM verification_outputs WHERE board_id = ? ORDER BY created_at, output_ref', boardId),
+    /** Record (or replace) a human override for a check at a revision; returns its id. */
+    saveVerificationOverride(o: VerificationOverrideInput): number {
+      return tx(() => {
+        run(`INSERT INTO verification_overrides (board_id, check_id, actor, reason, commit_sha, created_at)
+             VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+             ON CONFLICT(board_id, check_id, commit_sha) DO UPDATE SET actor = excluded.actor, reason = excluded.reason, created_at = excluded.created_at`,
+          o.board_id, o.check_id, o.actor, o.reason, o.commit_sha, o.created_at ?? null)
+        return get<{ id: number }>('SELECT id FROM verification_overrides WHERE board_id = ? AND check_id = ? AND commit_sha = ?',
+          o.board_id, o.check_id, o.commit_sha)!.id
+      })
+    },
+    listVerificationOverrides: (boardId: number): VerificationOverride[] =>
+      all<VerificationOverride>('SELECT * FROM verification_overrides WHERE board_id = ? ORDER BY created_at, id', boardId),
+    /** Clear the override for one check; recorded runs are untouched. */
+    clearVerificationOverride: (boardId: number, checkId: string) =>
+      void run('DELETE FROM verification_overrides WHERE board_id = ? AND check_id = ?', boardId, checkId),
+
     lastSummary(taskId: number): string {
       return get<{ summary: string }>('SELECT summary FROM runs WHERE task_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1',
         taskId)?.summary ?? ''
@@ -613,6 +720,8 @@ export function createDb(file: string) {
       tx(() => {
         // Sessions paused on a question stay open: the answer resumes them.
         run("UPDATE runs SET ended_at = datetime('now'), ok = 0, summary = 'Interrupted (app closed)' WHERE ended_at IS NULL AND question IS NULL")
+        // An interrupted verification has no trustworthy result: close it as not_run, keeping its evidence.
+        run("UPDATE verification_runs SET ended_at = datetime('now'), outcome = 'not_run', exit_code = NULL WHERE ended_at IS NULL")
         run("UPDATE tasks SET status = 'failed' WHERE status = 'running'")
       })
     },
