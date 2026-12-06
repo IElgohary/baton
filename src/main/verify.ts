@@ -75,7 +75,7 @@ export async function evaluateTaskVerification(d: LiveVerificationDeps, taskId: 
     isDirty,
     checks: evaluateVerification({
       checks: board.verification_checks ?? [],
-      runs: d.db.listVerificationRuns(board.id),
+      runs: d.db.listTaskVerificationRuns(task.id),
       overrides: d.db.listVerificationOverrides(board.id),
       currentSha,
       isDirty
@@ -348,7 +348,7 @@ export function createVerifier(d: VerifyDeps) {
   }
 
   /** Record a run that could not execute at all (checkout, cwd, or Git setup problem). */
-  function blockedRun(board: Board, check: VerificationCheck, o: {
+  function blockedRun(task: Task, board: Board, check: VerificationCheck, o: {
     sha?: string
     cwd?: string
     dirty?: number
@@ -363,7 +363,7 @@ export function createVerifier(d: VerifyDeps) {
       stdout: '', stderr: '', startedAt: o.startedAt, endedAt
     }))
     const id = d.db.saveVerificationRun({
-      board_id: board.id, check_id: check.id, commit_sha: o.sha ?? '', cmd: check.cmd, args: [...(check.args ?? [])],
+      board_id: board.id, task_id: task.id, check_id: check.id, commit_sha: o.sha ?? '', cmd: check.cmd, args: [...(check.args ?? [])],
       cwd: o.cwd ?? '', worktree_dirty: o.dirty ?? 0, outcome: 'environment_blocked', exit_code: null,
       started_at: o.startedAt, ended_at: endedAt, output_ref: ref
     })
@@ -377,7 +377,7 @@ export function createVerifier(d: VerifyDeps) {
     try {
       checkout = await resolveCheckout(task, board)
     } catch (e) {
-      return blockedRun(board, check, { reason: message(e), startedAt })
+      return blockedRun(task, board, check, { reason: message(e), startedAt })
     }
 
     // Evidence is bound to the revision that was checked out *before* the command runs.
@@ -387,19 +387,19 @@ export function createVerifier(d: VerifyDeps) {
       sha = await d.git.headSha(checkout.path)
       dirtyBefore = await d.git.isDirty(checkout.path)
     } catch (e) {
-      return blockedRun(board, check, { reason: `Could not read the task checkout's Git state: ${message(e)}`, startedAt })
+      return blockedRun(task, board, check, { reason: `Could not read the task checkout's Git state: ${message(e)}`, startedAt })
     }
 
     let cwd: string
     try {
       cwd = await resolveCwd(checkout.path, check.cwd)
     } catch (e) {
-      return blockedRun(board, check, { sha, dirty: dirtyBefore ? 1 : 0, reason: message(e), startedAt })
+      return blockedRun(task, board, check, { sha, dirty: dirtyBefore ? 1 : 0, reason: message(e), startedAt })
     }
 
     // Insert before execution so an interrupted run can be closed as not_run (db.recover) while keeping its evidence.
     const runId = d.db.saveVerificationRun({
-      board_id: board.id, check_id: check.id, commit_sha: sha, cmd: check.cmd, args: [...(check.args ?? [])], cwd,
+      board_id: board.id, task_id: task.id, check_id: check.id, commit_sha: sha, cmd: check.cmd, args: [...(check.args ?? [])], cwd,
       worktree_dirty: dirtyBefore ? 1 : 0, outcome: 'not_run', started_at: startedAt, ended_at: null
     })
 

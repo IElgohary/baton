@@ -465,7 +465,7 @@ const apiVerificationCheck = (patch: Partial<VerificationCheck> = {}): Verificat
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
 })
 const apiVerificationRun = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
-  id: 1, board_id: 1, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: '/repo',
+  id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: '/repo',
   worktree_dirty: 0, outcome: 'passed', exit_code: 0, started_at: '2024-01-01 10:00:00',
   ended_at: '2024-01-01 10:00:01', output_ref: null, ...patch
 })
@@ -502,7 +502,7 @@ test('getTaskVerification evaluates persisted runs and overrides against the liv
   const id = db.createTask(boardId, col.id, 'status')
   db.setTaskState(id, { branch: 'baton/1-status', worktree_path: worktree })
   const runId = db.saveVerificationRun({
-    board_id: boardId, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
+    board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
     worktree_dirty: 0, outcome: 'passed', exit_code: 0, ended_at: '2024-01-01 10:00:01', output_ref: 'out'
   })
   db.saveVerificationOverride({ board_id: boardId, check_id: 'unit', actor: 'Islam', reason: 'reviewed', commit_sha: 'sha-1' })
@@ -561,7 +561,7 @@ test('overrideTaskVerification records a trusted actor, timestamp and revision; 
   const id = db.createTask(boardId, col.id, 'override')
   db.setTaskState(id, { branch: 'baton/1-override', worktree_path: worktree })
   const runId = db.saveVerificationRun({
-    board_id: boardId, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
+    board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
     worktree_dirty: 0, outcome: 'failed', exit_code: 1, ended_at: '2024-01-01 10:00:01'
   })
 

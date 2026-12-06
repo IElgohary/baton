@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ArtifactView, closesPanel, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
-import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
+import type { Artifact, Board, Column, Run, Task, TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationRun } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
   it('returns appropriate labels for merge mode', () => {
@@ -374,5 +374,95 @@ describe('closesPanel', () => {
     expect(closesPanel(el(['[data-card]']), panel(null))).toBe(false) // switches to that card instead
     expect(closesPanel(el(['[aria-modal="true"]']), panel(null))).toBe(false)
     expect(closesPanel(null, panel(null))).toBe(false)
+  })
+})
+
+describe('TaskDialog verification', () => {
+  const check: VerificationCheck = {
+    id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, timeoutSeconds: 60
+  }
+  const board: Board = {
+    id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge',
+    verification_required: 1, verification_checks: [check]
+  }
+  const build: Column = {
+    id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
+    trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null
+  }
+  const task: Task = {
+    id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Verified task', description: '',
+    branch: 'baton/10-verified', worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [],
+    blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null,
+    published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+  }
+  const run = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
+    id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test', '--run'], cwd: '/wt/10/src',
+    worktree_dirty: 0, outcome: 'passed', exit_code: 0, started_at: '2026-01-01T00:00:00.000Z',
+    ended_at: '2026-01-01T00:00:01.000Z', output_ref: 'verify-1', ...patch
+  })
+  const snapshot = (patch: Partial<TaskVerification> = {}): TaskVerification => ({
+    taskId: 10, boardId: 1, currentSha: 'sha-a', isDirty: false,
+    checks: [{ check, run: run(), outcome: 'passed', stale: false, override: null, override_applies: false }],
+    override: null, override_applies: false, ...patch
+  })
+  const override: TaskVerificationOverride = {
+    id: 3, task_id: 10, actor: 'Islam', reason: 'Reviewed manually', commit_sha: 'sha-a',
+    created_at: '2026-01-01T00:05:00.000Z', invalidated_at: null
+  }
+  const act = <T,>(p: Promise<T>) => p
+
+  it('shows verification in both the Overview and the Changes/Finish areas', () => {
+    const html = renderToStaticMarkup(
+      <TaskDialog task={task} tasks={[task]} columns={[build]} board={board} epics={[]} runs={[]} act={act} onClose={() => {}} />
+    )
+    expect(html.match(/data-verification-panel="10"/g)).toHaveLength(2)
+    expect(html).toContain('Verification before finishing')
+    expect(html).toContain('Run verification')
+  })
+
+  it('blocks finishing for failed, environment-blocked, not-run and stale required checks', () => {
+    const cases: [Partial<TaskVerification>, string][] = [
+      [{ checks: [{ check, run: run({ outcome: 'failed', exit_code: 1 }), outcome: 'failed', stale: false, override: null, override_applies: false }] }, 'Failed'],
+      [{ checks: [{ check, run: run({ outcome: 'environment_blocked', exit_code: null }), outcome: 'environment_blocked', stale: false, override: null, override_applies: false }] }, 'Environment-blocked'],
+      [{ checks: [{ check, run: null, outcome: 'not_run', stale: false, override: null, override_applies: false }] }, 'Not run'],
+      [{ currentSha: 'sha-b', checks: [{ check, run: run({ commit_sha: 'sha-a' }), outcome: 'passed', stale: true, override: null, override_applies: false }] }, 'Stale']
+    ]
+    for (const [patch, reason] of cases) {
+      const html = renderToStaticMarkup(
+        <FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot(patch)} />
+      )
+      expect(html).toContain('Required verification has not passed')
+      expect(html).toContain(reason)
+      expect(html).toMatch(/<button class="btn-primary" disabled=""/)
+    }
+  })
+
+  it('allows a manual finish with current passing checks or a current override, but not with a stale override', () => {
+    const passing = renderToStaticMarkup(<FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot()} />)
+    expect(passing).toContain('⇡ Merge into main')
+    expect(passing).not.toMatch(/<button class="btn-primary" disabled=""/)
+    expect(passing).not.toContain('Required verification has not passed')
+
+    const failed = { check, run: run({ outcome: 'failed', exit_code: 1 }), outcome: 'failed' as const, stale: false, override: override, override_applies: true }
+    const overridden = renderToStaticMarkup(
+      <FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot({ checks: [failed], override, override_applies: true })} />
+    )
+    expect(overridden).not.toMatch(/<button class="btn-primary" disabled=""/)
+    expect(overridden).not.toContain('Required verification has not passed')
+
+    const stale = renderToStaticMarkup(
+      <FinishPanel task={task} board={board} busy={false} act={act}
+        verification={snapshot({ currentSha: 'sha-b', checks: [{ ...failed, stale: true }], override, override_applies: false })} />
+    )
+    expect(stale).toContain('override is stale')
+    expect(stale).toMatch(/<button class="btn-primary" disabled=""/)
+  })
+
+  it('leaves finish controls unchanged on a board without an active verification gate', () => {
+    const html = renderToStaticMarkup(
+      <FinishPanel task={task} board={{ ...board, verification_required: 0 }} busy={false} act={act} verification={null} />
+    )
+    expect(html).not.toMatch(/<button class="btn-primary" disabled=""/)
+    expect(html).not.toContain('Required verification')
   })
 })

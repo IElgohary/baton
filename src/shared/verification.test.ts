@@ -7,7 +7,7 @@ const check = (id: string, patch: Partial<VerificationCheck> = {}): Verification
 })
 
 const run = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
-  id: 1, board_id: 1, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: '/repo',
+  id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: '/repo',
   worktree_dirty: 0, outcome: 'passed', exit_code: 0, started_at: '2024-01-01 10:00:00',
   ended_at: '2024-01-01 10:00:01', output_ref: null, ...patch
 })

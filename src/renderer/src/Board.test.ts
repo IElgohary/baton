@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
-import type { BoardData, Epic, Task, VerificationCheck } from '../../shared/types'
+import type { BoardData, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
 import {
   addVerificationCheck, BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, moveVerificationCheck,
   removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
@@ -423,4 +423,100 @@ test('ColumnDialog exposes verification mode and its save patch keeps agent and 
   expect(columnDialogPatch({ ...base, agentEnabled: false, verifyEnabled: false })).toEqual({
     name: 'Verify', is_done: 0, finish_on_enter: 1, trigger: null, verify: null
   })
+})
+
+const cardTask: Task = {
+  id: 7, board_id: 1, epic_id: null, column_id: 1, position: 0, title: 'Verification card', description: '',
+  branch: 'baton/7-verification', worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [],
+  blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null,
+  published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
+  harness: null, model: null, failure_bounces: 0, pr_comment_drafts: null
+}
+
+const cardCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 60, ...patch
+})
+
+const cardSnapshot = (patch: Partial<TaskVerification> = {}): TaskVerification => ({
+  taskId: 7, boardId: 1, currentSha: 'sha-a', isDirty: false,
+  checks: [{
+    check: cardCheck(), run: {
+      id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test'], cwd: '/wt/7',
+      worktree_dirty: 0, outcome: 'passed', exit_code: 0, started_at: 't', ended_at: 't', output_ref: 'verify-1'
+    },
+    outcome: 'passed', stale: false, override: null, override_applies: false
+  }],
+  override: null, override_applies: false, ...patch
+})
+
+test('CardView shows the required-check outcome, stale and override badges independently', () => {
+  const meta: Meta = new Map()
+  const passed = renderToStaticMarkup(createElement(CardView, { task: cardTask, meta, verification: cardSnapshot() }))
+  expect(passed).toContain('data-card-verification="passed"')
+  expect(passed).toContain('>Passed<')
+  expect(passed).not.toContain('>Stale<')
+  expect(passed).not.toContain('>Overridden<')
+
+  for (const outcome of ['failed', 'environment_blocked', 'not_run'] as const) {
+    const html = renderToStaticMarkup(createElement(CardView, {
+      task: cardTask,
+      meta,
+      verification: cardSnapshot({
+        checks: [{
+          check: cardCheck(), outcome, stale: false, override: null, override_applies: false,
+          run: outcome === 'not_run' ? null : {
+            id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test'], cwd: '/wt/7',
+            worktree_dirty: 0, outcome, exit_code: outcome === 'failed' ? 1 : null, started_at: 't', ended_at: 't', output_ref: 'verify-1'
+          }
+        }]
+      })
+    }))
+    expect(html).toContain(`data-card-verification="${outcome}"`)
+  }
+
+  const stale = renderToStaticMarkup(createElement(CardView, {
+    task: cardTask,
+    meta,
+    verification: cardSnapshot({
+      currentSha: 'sha-b',
+      checks: [{ ...cardSnapshot().checks[0], stale: true }]
+    })
+  }))
+  expect(stale).toContain('>Passed<')
+  expect(stale).toContain('>Stale<')
+
+  const override = {
+    id: 4, task_id: 7, actor: 'Islam', reason: 'reviewed', commit_sha: 'sha-a',
+    created_at: 't', invalidated_at: null
+  }
+  const overridden = renderToStaticMarkup(createElement(CardView, {
+    task: cardTask,
+    meta,
+    verification: cardSnapshot({
+      checks: [{ ...cardSnapshot().checks[0], outcome: 'failed' }],
+      override,
+      override_applies: true
+    })
+  }))
+  expect(overridden).toContain('>Failed<')
+  expect(overridden).toContain('>Overridden<')
+  expect(overridden).toContain('bg-violet-100')
+  expect(overridden).not.toContain('>Passed<')
+})
+
+test('CardView is unchanged when the board has no verification or no snapshot is passed', () => {
+  const meta: Meta = new Map()
+  const without = renderToStaticMarkup(createElement(CardView, { task: cardTask, meta }))
+  expect(without).not.toContain('data-card-verification')
+  expect(without).not.toContain('>Passed<')
+
+  const noChecks = renderToStaticMarkup(createElement(CardView, { task: cardTask, meta, verification: cardSnapshot({ checks: [] }) }))
+  expect(noChecks).not.toContain('data-card-verification')
+
+  // Existing badges still render alongside verification.
+  const withFinish = renderToStaticMarkup(createElement(CardView, {
+    task: { ...cardTask, merged_at: 't' }, meta, verification: cardSnapshot()
+  }))
+  expect(withFinish).toContain('Merged')
+  expect(withFinish).toContain('>Passed<')
 })

@@ -155,6 +155,12 @@ const STEPS: Step[] = [
       UNIQUE (task_id, commit_sha)
     );
     CREATE INDEX IF NOT EXISTS task_verification_overrides_task ON task_verification_overrides (task_id, created_at, id);`)
+  },
+  // 16: verification evidence is task-scoped: a run belongs to the checkout it verified, never to the whole board
+  ({ addColumn, exec }) => {
+    // Nullable on purpose: runs recorded before this migration have no trustworthy task attribution.
+    addColumn('verification_runs', 'task_id', 'INTEGER')
+    exec('CREATE INDEX IF NOT EXISTS verification_runs_task ON verification_runs (task_id, check_id, id)')
   }
 ]
 
@@ -269,6 +275,7 @@ export function createDb(file: string) {
   }) as Board
   const toVerificationRun = ({ args_json, ...r }: Row): VerificationRun => ({
     ...r,
+    task_id: Number(r.task_id ?? 0),
     args: args_json ? JSON.parse(args_json as string) : [],
     worktree_dirty: r.worktree_dirty ? 1 : 0,
     exit_code: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
@@ -732,9 +739,9 @@ export function createDb(file: string) {
     /** Persist one check run; returns its id. `started_at` defaults to now. */
     saveVerificationRun(r: VerificationRunInput): number {
       return Number(run(`INSERT INTO verification_runs
-        (board_id, check_id, commit_sha, cmd, args_json, cwd, worktree_dirty, outcome, exit_code, started_at, ended_at, output_ref)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`,
-        r.board_id, r.check_id, r.commit_sha, r.cmd, JSON.stringify(r.args), r.cwd, r.worktree_dirty ? 1 : 0,
+        (board_id, task_id, check_id, commit_sha, cmd, args_json, cwd, worktree_dirty, outcome, exit_code, started_at, ended_at, output_ref)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`,
+        r.board_id, r.task_id, r.check_id, r.commit_sha, r.cmd, JSON.stringify(r.args), r.cwd, r.worktree_dirty ? 1 : 0,
         r.outcome, r.exit_code ?? null, r.started_at ?? null, r.ended_at ?? null, r.output_ref ?? null).lastInsertRowid)
     },
     getVerificationRun(id: number): VerificationRun | undefined {
@@ -751,6 +758,9 @@ export function createDb(file: string) {
     /** Newest first. */
     listVerificationRuns: (boardId: number): VerificationRun[] =>
       all<Row>('SELECT * FROM verification_runs WHERE board_id = ? ORDER BY id DESC', boardId).map(toVerificationRun),
+    /** Newest first, scoped to the task whose checkout was verified. */
+    listTaskVerificationRuns: (taskId: number): VerificationRun[] =>
+      all<Row>('SELECT * FROM verification_runs WHERE task_id = ? ORDER BY id DESC', taskId).map(toVerificationRun),
     /** Upsert by output_ref, so output may be stored before or after its run. */
     saveVerificationOutput(o: VerificationOutputInput) {
       run(`INSERT INTO verification_outputs (output_ref, board_id, content, created_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))
