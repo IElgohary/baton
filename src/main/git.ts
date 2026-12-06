@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 import type { ExecResult } from './harnesses/types'
 
 type Exec = (bin: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<ExecResult>
@@ -10,6 +11,27 @@ export interface DiffOpts {
 
 const DEFAULT_MAX_DIFF_CHARS = 100_000
 
+/** Ambient Git variables that would redirect a command into another repository or index. */
+const AMBIENT_GIT_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']
+
+/** process.env minus ambient Git variables, so `-C <dir>` is what decides the repository. */
+export function gitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env = { ...process.env, ...extra }
+  for (const k of AMBIENT_GIT_VARS) delete env[k]
+  return env
+}
+
+export interface WorktreeInfo {
+  /** Top-level directory of the checkout containing `dir`; null if it isn't a git checkout. */
+  top: string | null
+  /** Checked-out branch; null on a detached HEAD. */
+  branch: string | null
+  /** Absolute Git directory (the linked worktree's own dir, or `<common>` in the main checkout). */
+  gitDir: string | null
+  /** Absolute common Git directory, shared by the main checkout and all its linked worktrees. */
+  commonDir: string | null
+}
+
 function capDiff(out: string, maxChars = DEFAULT_MAX_DIFF_CHARS): string {
   return out.length > maxChars ? out.slice(0, maxChars) + '\n… (diff truncated)' : out || '(no changes)'
 }
@@ -18,7 +40,7 @@ export function createGit(exec: Exec) {
   // Untranslated git messages: some results are read from its output ("Already up to date", "CONFLICT"…).
   // Built per call: the login-shell PATH is adopted after this module loads, and git, its credential
   // helpers, LFS filters and hooks all need it.
-  const git = (cwd: string, ...args: string[]) => exec('git', ['-C', cwd, ...args], { env: { ...process.env, LC_ALL: 'C' } })
+  const git = (cwd: string, ...args: string[]) => exec('git', ['-C', cwd, ...args], { env: gitEnv({ LC_ALL: 'C' }) })
   /** For commands that create commits: fall back to an app identity only when the user has none configured. */
   const withIdentity = async (cwd: string, ...args: string[]) => {
     const r = await git(cwd, ...args)
@@ -51,6 +73,25 @@ export function createGit(exec: Exec) {
     async root(dir: string): Promise<string | null> {
       const r = await git(dir, 'rev-parse', '--show-toplevel')
       return r.code === 0 ? r.stdout.trim() : null
+    },
+    /** Where a checkout lives and which repository/worktree it belongs to (ownership checks). */
+    async worktreeInfo(dir: string): Promise<WorktreeInfo> {
+      const [top, branch, gitDir, commonDir] = await Promise.all([
+        git(dir, 'rev-parse', '--show-toplevel'),
+        git(dir, 'symbolic-ref', '--short', 'HEAD'),
+        git(dir, 'rev-parse', '--absolute-git-dir'),
+        git(dir, 'rev-parse', '--git-common-dir')
+      ])
+      const absolute = (out: ExecResult, base: string) => {
+        const p = out.code === 0 ? out.stdout.trim() : ''
+        return p ? (isAbsolute(p) ? p : resolve(base, p)) : null
+      }
+      return {
+        top: top.code === 0 ? top.stdout.trim() : null,
+        branch: branch.code === 0 ? branch.stdout.trim() : null,
+        gitDir: absolute(gitDir, dir),
+        commonDir: absolute(commonDir, dir)
+      }
     },
     /** The remote's default branch (origin/HEAD) when it exists locally, else the checked-out one. */
     async defaultBranch(dir: string): Promise<string> {
