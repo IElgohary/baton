@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -141,7 +141,21 @@ const STEPS: Step[] = [
     CREATE INDEX IF NOT EXISTS verification_overrides_board ON verification_overrides (board_id, check_id);`)
   },
   // 14: opt-in deterministic verification steps on columns, with their own on-success/on-failure routes
-  ({ addColumn }) => { addColumn('columns', 'verify_json', 'TEXT') }
+  ({ addColumn }) => { addColumn('columns', 'verify_json', 'TEXT') },
+  // 15: task-scoped human overrides of the board's verification gate, bound to one clean revision
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS task_verification_overrides (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      actor TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      invalidated_at TEXT,
+      UNIQUE (task_id, commit_sha)
+    );
+    CREATE INDEX IF NOT EXISTS task_verification_overrides_task ON task_verification_overrides (task_id, created_at, id);`)
+  }
 ]
 
 /**
@@ -260,6 +274,15 @@ export function createDb(file: string) {
     exit_code: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
     output_ref: (r.output_ref as string | null) ?? null
   }) as VerificationRun
+  const toTaskVerificationOverride = (r: Row): TaskVerificationOverride => ({
+    id: Number(r.id),
+    task_id: Number(r.task_id),
+    actor: String(r.actor),
+    reason: String(r.reason),
+    commit_sha: String(r.commit_sha),
+    created_at: String(r.created_at),
+    invalidated_at: (r.invalidated_at as string | null) ?? null
+  })
   const toTask = ({ pr_comment_drafts_json, ...r }: Row): Task => ({
     ...r,
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
@@ -755,6 +778,34 @@ export function createDb(file: string) {
     /** Clear the override for one check; recorded runs are untouched. */
     clearVerificationOverride: (boardId: number, checkId: string) =>
       void run('DELETE FROM verification_overrides WHERE board_id = ? AND check_id = ?', boardId, checkId),
+    /** Record (or replace) a task-level human override for one clean revision; returns the stored override. */
+    saveTaskVerificationOverride(o: TaskVerificationOverrideInput): TaskVerificationOverride {
+      return tx(() => {
+        run(`INSERT INTO task_verification_overrides (task_id, actor, reason, commit_sha, created_at, invalidated_at)
+             VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), NULL)
+             ON CONFLICT(task_id, commit_sha) DO UPDATE SET actor = excluded.actor, reason = excluded.reason,
+               created_at = excluded.created_at, invalidated_at = NULL`,
+          o.task_id, o.actor, o.reason, o.commit_sha, o.created_at ?? null)
+        return toTaskVerificationOverride(get<Row>(
+          'SELECT * FROM task_verification_overrides WHERE task_id = ? AND commit_sha = ? ORDER BY id DESC LIMIT 1',
+          o.task_id, o.commit_sha)!)
+      })
+    },
+    /** The newest task-level override, including one already invalidated. */
+    getLatestTaskVerificationOverride(taskId: number): TaskVerificationOverride | undefined {
+      const row = get<Row>('SELECT * FROM task_verification_overrides WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1', taskId)
+      return row && toTaskVerificationOverride(row)
+    },
+    /** Mark an override stale (idempotent); recorded check runs are untouched. */
+    invalidateTaskVerificationOverride(id: number, at?: string) {
+      run("UPDATE task_verification_overrides SET invalidated_at = COALESCE(invalidated_at, COALESCE(?, datetime('now'))) WHERE id = ?",
+        at ?? null, id)
+    },
+    /** Remove every task-level override for the task. */
+    clearTaskVerificationOverrides: (taskId: number) =>
+      void run('DELETE FROM task_verification_overrides WHERE task_id = ?', taskId),
+    clearTaskVerificationOverride: (taskId: number) =>
+      void run('DELETE FROM task_verification_overrides WHERE task_id = ?', taskId),
 
     lastSummary(taskId: number): string {
       return get<{ summary: string }>('SELECT summary FROM runs WHERE task_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1',

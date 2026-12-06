@@ -398,7 +398,8 @@ test('updateBoardVerification round-trips a valid trusted config and is the only
   expect(db.getBoard(boardId).board).toMatchObject(config)
 
   expect(Object.keys(api).filter((name) => /verification/i.test(name))).toEqual([
-    'updateBoardVerification', 'runTaskVerification', 'getTaskVerification', 'getVerificationOutput'
+    'updateBoardVerification', 'runTaskVerification', 'getTaskVerification', 'getVerificationOutput',
+    'overrideTaskVerification', 'clearTaskVerificationOverride'
   ])
 })
 
@@ -542,6 +543,52 @@ test('getVerificationOutput returns persisted output and undefined for a missing
   db.saveVerificationOutput({ output_ref: 'out-1', board_id: boardId, content: 'logs\n' })
   expect(api.getVerificationOutput('out-1')).toMatchObject({ output_ref: 'out-1', board_id: boardId, content: 'logs\n' })
   expect(api.getVerificationOutput('missing')).toBeUndefined()
+})
+
+test('overrideTaskVerification records a trusted actor, timestamp and revision; clearing removes it without rewriting evidence', async () => {
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-api-override-'))
+  let dirty = false
+  const { api, db, col, boardId } = setup({
+    git: {
+      assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') },
+      headSha: async () => 'sha-1',
+      isDirty: async () => dirty,
+      branchSha: async () => 'branch-sha'
+    } as never
+  })
+  const check = apiVerificationCheck()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [check] })
+  const id = db.createTask(boardId, col.id, 'override')
+  db.setTaskState(id, { branch: 'baton/1-override', worktree_path: worktree })
+  const runId = db.saveVerificationRun({
+    board_id: boardId, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
+    worktree_dirty: 0, outcome: 'failed', exit_code: 1, ended_at: '2024-01-01 10:00:01'
+  })
+
+  await expect(api.overrideTaskVerification(id, '   ')).rejects.toThrow(/reason/i)
+  await expect(api.overrideTaskVerification(id, 'x'.repeat(10_001))).rejects.toThrow(/too long/)
+  const noBranch = db.createTask(boardId, col.id, 'no branch')
+  await expect(api.overrideTaskVerification(noBranch, 'reviewed')).rejects.toThrow(/no branch/)
+
+  dirty = true
+  await expect(api.overrideTaskVerification(id, 'reviewed')).rejects.toThrow(/uncommitted changes/)
+  dirty = false
+  const before = Date.now()
+  const override = await api.overrideTaskVerification(id, '  Reviewed manually  ')
+  expect(override).toMatchObject({ task_id: id, reason: 'Reviewed manually', commit_sha: 'sha-1', invalidated_at: null })
+  expect(override.actor.trim()).not.toBe('')
+  expect(new Date(override.created_at).getTime()).toBeGreaterThanOrEqual(before)
+  expect(db.getVerificationRun(runId)?.outcome).toBe('failed') // the override is separate metadata
+
+  const status = await api.getTaskVerification(id)
+  expect(status.override).toMatchObject({ id: override.id, reason: 'Reviewed manually', commit_sha: 'sha-1' })
+  expect(status.override_applies).toBe(true)
+  expect(status.checks[0]).toMatchObject({ outcome: 'failed', stale: false }) // never turned into passed
+
+  expect(api.clearTaskVerificationOverride(id)).toEqual({ ok: true })
+  expect(db.getLatestTaskVerificationOverride(id)).toBeUndefined()
+  expect((await api.getTaskVerification(id)).override).toBeNull()
+  expect(db.getVerificationRun(runId)?.outcome).toBe('failed')
 })
 
 test('updateColumn accepts verification routes and rejects trigger/verify/finish combinations and bad shapes', () => {

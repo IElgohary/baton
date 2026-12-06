@@ -36,6 +36,8 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
 const noNullByte = (v: string) => !v.includes('\u0000')
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && !!v.trim() && noNullByte(v)
+const MAX_OVERRIDE_REASON = 10_000
+const overrideReason: Check = (v) => nonEmpty(v) && v.length <= MAX_OVERRIDE_REASON
 const verificationCmd: Check = (v) =>
   nonEmpty(v) && !/\s/.test(v.trim()) && !/[;&|<>`]/.test(v.trim())
 const verificationCwd: Check = (v) =>
@@ -102,6 +104,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   runTaskVerification: [id],
   getTaskVerification: [id],
   getVerificationOutput: [str],
+  overrideTaskVerification: [id, overrideReason],
+  clearTaskVerificationOverride: [id],
   finishTask: [id],
   removeWorktree: [id],
   getChanges: [id, opt(bool)],

@@ -114,12 +114,32 @@ export interface TaskVerification {
   currentSha: string
   isDirty: boolean
   checks: VerificationCheckEvaluation[]
+  /** The newest task-level human override, or null. Never a check outcome. */
+  override: TaskVerificationOverride | null
+  /** True only when the override is current for the live clean revision and was not invalidated. */
+  override_applies: boolean
 }
 
 /** Alias for the API response model, matching the wording used by callers. */
 export type TaskVerificationStatus = TaskVerification
 
 export type VerificationOverrideInput = Omit<VerificationOverride, 'id' | 'created_at'> & { created_at?: string }
+
+/** A human's explicit, attributed waiver of the board's verification gate for one task revision. */
+export interface TaskVerificationOverride {
+  id: number
+  task_id: number
+  actor: string
+  reason: string
+  commit_sha: string
+  created_at: string
+  /** Set once a newer commit or a dirty worktree made this override stale. */
+  invalidated_at: string | null
+}
+
+export type TaskVerificationOverrideInput = Omit<TaskVerificationOverride, 'id' | 'created_at' | 'invalidated_at'> & {
+  created_at?: string
+}
 
 export interface ColumnVerification {
   onSuccess: number | null

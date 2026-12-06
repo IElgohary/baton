@@ -1,4 +1,5 @@
 import type {
+  TaskVerificationOverride,
   VerificationCheck,
   VerificationCheckEvaluation,
   VerificationOutcome,
@@ -62,10 +63,26 @@ export function evaluateVerification(input: VerificationEvaluationInput): Verifi
       check,
       run,
       outcome: run?.outcome ?? 'not_run',
-      // With no evidence there is nothing to invalidate; otherwise any mismatch or dirtiness makes it stale.
-      stale: run !== null && (run.commit_sha !== input.currentSha || input.isDirty || !!run.worktree_dirty),
+      // With no evidence there is nothing to invalidate; otherwise a missing current revision, any mismatch or
+      // dirtiness makes it stale.
+      stale: run !== null && (!input.currentSha || run.commit_sha !== input.currentSha || input.isDirty || !!run.worktree_dirty),
       override,
       override_applies: override !== null && override.commit_sha === input.currentSha && !input.isDirty
     }
   })
+}
+
+/** A task-level override authorizes only the exact clean revision it was recorded for. */
+export function taskOverrideApplies(
+  override: TaskVerificationOverride | null,
+  currentSha: string,
+  isDirty: boolean
+): boolean {
+  return override !== null && override.invalidated_at === null && !!currentSha &&
+    override.commit_sha === currentSha && !isDirty
+}
+
+/** True when every required check has a passing run that still describes the current clean revision. */
+export function requiredChecksPass(checks: VerificationCheckEvaluation[]): boolean {
+  return checks.every((e) => !e.check.required || (e.outcome === 'passed' && !e.stale))
 }
