@@ -20,7 +20,78 @@ export interface Board {
   repo_path: string
   base_branch: string
   finish_mode: FinishMode
+  /** 1 = verification is required before the board's cards can be considered verified. */
+  verification_required: number
+  verification_checks: VerificationCheck[]
 }
+
+/** One deterministic command a board can run to verify a revision. */
+export interface VerificationCheck {
+  id: string
+  name: string
+  cmd: string
+  args: string[]
+  cwd: string
+  env: Record<string, string>
+  required: boolean
+  timeoutSeconds: number
+}
+
+/** Deliberately distinct outcomes: an override never turns a failure into a pass. */
+export type VerificationOutcome = 'passed' | 'failed' | 'environment_blocked' | 'not_run'
+
+export interface BoardVerificationConfig {
+  verification_required: number
+  verification_checks: VerificationCheck[]
+}
+
+/** Persisted evidence of one check run against one revision. */
+export interface VerificationRun {
+  id: number
+  board_id: number
+  check_id: string
+  commit_sha: string
+  cmd: string
+  args: string[]
+  cwd: string
+  /** 1 = the worktree was dirty when the check ran (its evidence is stale). */
+  worktree_dirty: number
+  outcome: VerificationOutcome
+  exit_code: number | null
+  started_at: string
+  ended_at: string | null
+  /** Key into verification_outputs; null when no output was captured. */
+  output_ref: string | null
+}
+
+export type VerificationRunInput = Omit<VerificationRun, 'id' | 'started_at' | 'ended_at' | 'exit_code' | 'output_ref'> & {
+  started_at?: string
+  ended_at?: string | null
+  exit_code?: number | null
+  output_ref?: string | null
+}
+
+export interface VerificationOutput {
+  output_ref: string
+  board_id: number
+  content: string
+  created_at: string
+}
+
+export type VerificationOutputInput = Omit<VerificationOutput, 'created_at'> & { created_at?: string }
+
+/** A human's explicit, attributed decision to waive a check at a revision. Never a `passed` outcome. */
+export interface VerificationOverride {
+  id: number
+  board_id: number
+  check_id: string
+  actor: string
+  reason: string
+  commit_sha: string
+  created_at: string
+}
+
+export type VerificationOverrideInput = Omit<VerificationOverride, 'id' | 'created_at'> & { created_at?: string }
 
 export interface Column {
   id: number
