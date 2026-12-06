@@ -2,8 +2,12 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
-import type { BoardData, Epic, Task } from '../../shared/types'
-import { BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, visibleTasks, type Meta } from './Board'
+import type { BoardData, Epic, Task, VerificationCheck } from '../../shared/types'
+import {
+  addVerificationCheck, BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, moveVerificationCheck,
+  removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
+  visibleTasks, type Meta
+} from './Board'
 import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
@@ -275,4 +279,109 @@ test('moveLocal matches db.moveTask without position collisions when some epic c
 test('cards are marked, so pressing one switches the side panel instead of closing it', () => {
   const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
   expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).toContain('data-card="true"')
+})
+
+const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData => ({
+  board: {
+    id: 1,
+    name: 'Test Board',
+    repo_path: '/repo/path',
+    base_branch: 'main',
+    finish_mode: 'merge',
+    verification_required: 0,
+    verification_checks: [],
+    ...patch
+  },
+  columns: [],
+  tasks: [],
+  epics: []
+})
+
+const rendererCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
+  required: true, timeoutSeconds: 60, ...patch
+})
+
+test('BoardSettings explains inactive verification and keeps existing-board behavior unchanged', () => {
+  const data = verificationBoard()
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('Require verification for this board')
+  expect(html).toContain('Existing boards keep their current behavior until verification is configured')
+  expect(html).toContain('agents, artifacts, and transcripts can never add or change trusted verification commands')
+  expect(html).toContain('Trusted verification commands')
+  expect(html).toContain('No trusted verification commands configured yet')
+  expect(html).toContain('+ Add check')
+  expect(html).toContain('Save verification')
+
+  const header = renderToStaticMarkup(createElement(BoardHeader, { data, act: vi.fn().mockResolvedValue([]) }))
+  expect(header).not.toContain('data-verification-gate')
+  expect(header).not.toContain('Verification required')
+})
+
+test('BoardSettings renders every trusted-check field and BoardHeader shows the active gate', () => {
+  const data = verificationBoard({ verification_required: 1, verification_checks: [rendererCheck()] })
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('data-verification-check="unit"')
+  expect(html).toContain('Check 1: Unit tests')
+  expect(html).toContain('>Name</span>')
+  expect(html).toContain('>Command</span>')
+  expect(html).toContain('Arguments (one per line)')
+  expect(html).toContain('Working directory')
+  expect(html).toContain('Environment overrides')
+  expect(html).toContain('>Required</')
+  expect(html).toContain('>Move up</button>')
+  expect(html).toContain('>Move down</button>')
+  expect(html).toContain('>Remove check</button>')
+  expect(html).toContain('+ Add env override')
+  expect(html).toContain('value="Unit tests"')
+  expect(html).toContain('value="npm"')
+  expect(html).toContain('value="src"')
+  expect(html).toContain('value="60"')
+
+  const header = renderToStaticMarkup(createElement(BoardHeader, { data, act: vi.fn().mockResolvedValue([]) }))
+  expect(header).toContain('data-verification-gate="true"')
+  expect(header).toContain('Verification required: 1 trusted check')
+  expect(header).toContain('<code>main</code>')
+  expect(header).not.toContain('<select')
+})
+
+test('verification editor helpers add, edit, reorder and remove checks without changing ids', () => {
+  let checks = addVerificationCheck([])
+  expect(checks).toHaveLength(1)
+  const id = checks[0].id
+  expect(checks[0]).toMatchObject({ id: 'check-1', name: '', cmd: '', args: [], cwd: '', env: {}, required: true, timeoutSeconds: 60 })
+
+  checks = updateVerificationCheck(checks, id, { name: 'Build', cmd: 'npm', args: ['run', 'build'], cwd: 'app', env: { CI: '1' } })
+  expect(checks[0]).toMatchObject({ id, name: 'Build', cmd: 'npm', args: ['run', 'build'], cwd: 'app', env: { CI: '1' } })
+
+  checks = addVerificationCheck(checks)
+  const second = checks[1]
+  checks = updateVerificationCheck(checks, second.id, { name: 'Types' })
+  expect(checks.map((c) => c.id)).toEqual([id, second.id])
+  checks = moveVerificationCheck(checks, second.id, -1)
+  expect(checks.map((c) => c.name)).toEqual(['Types', 'Build'])
+  checks = moveVerificationCheck(checks, second.id, 1)
+  expect(checks.map((c) => c.name)).toEqual(['Build', 'Types'])
+  checks = removeVerificationCheck(checks, id)
+  expect(checks.map((c) => c.name)).toEqual(['Types'])
+})
+
+test('verification payload preserves argument arrays, relative cwd, env and bounded timeouts; invalid drafts are not saved', () => {
+  const checks = [
+    rendererCheck({ id: 'unit', name: ' Unit tests ', args: ['test', '--run'], env: { CI: '1', NODE_ENV: 'test' } }),
+    rendererCheck({ id: 'types', name: 'Types', cmd: 'npm', args: ['run', 'typecheck'], cwd: '', env: {}, required: false, timeoutSeconds: 3600 })
+  ]
+  const payload = verificationSavePayload(verificationDraft(verificationBoard({ verification_required: 1, verification_checks: checks }).board))
+  expect(payload.error).toBeUndefined()
+  expect(payload.config).toEqual({ verification_required: 1, verification_checks: checks })
+
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ name: '' })] })).toMatch(/needs a name/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ cwd: '../outside' })] })).toMatch(/relative path/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ cwd: '/tmp' })] })).toMatch(/relative path/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ env: { GIT_DIR: '/tmp/git' } })] })).toMatch(/may not override GIT_DIR/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ timeoutSeconds: 0 })] })).toMatch(/timeout/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck(), rendererCheck()] })).toMatch(/Duplicate/)
+  const invalid = verificationSavePayload({ verification_required: 1, verification_checks: [rendererCheck({ timeoutSeconds: 0 })] })
+  expect(invalid.config).toBeUndefined()
+  expect(invalid.error).toMatch(/timeout/)
 })

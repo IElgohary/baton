@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger, type VerificationCheck } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -41,6 +41,122 @@ export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this wor
 2. Report what you ran and the results.
 3. Ask the user to check the app by hand ([QUESTION]), listing what to look at.
 4. Once they confirm, list the epic's pull requests in the order they should be merged. Do not merge them.`
+
+const MAX_VERIFICATION_CHECKS = 100
+const MAX_CHECK_ID = 200
+const MAX_CHECK_NAME = 500
+const MAX_COMMAND = 4096
+const MAX_ENV_KEY = 200
+const MAX_ENV_VALUE = 10_000
+const MAX_TIMEOUT_SECONDS = 3600
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
+const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const hasExactFields = (v: Record<string, unknown>, fields: readonly string[]) =>
+  Object.keys(v).length === fields.length && Object.keys(v).every((k) => fields.includes(k))
+const hasNullByte = (v: string) => v.includes('\u0000')
+
+/** A command is one executable value; arguments belong in `args` and are never parsed by a shell. */
+function validVerificationCommand(cmd: unknown): string {
+  if (typeof cmd !== 'string' || cmd.length > MAX_COMMAND) throw new Error('Invalid verification command')
+  const value = cmd.trim()
+  if (!value) throw new Error('Verification command cannot be empty')
+  if (hasNullByte(value)) throw new Error('Verification command cannot contain a null byte')
+  if (/\s/.test(value) || /[;&|<>`]/.test(value)) {
+    throw new Error('Verification command must be one executable; put arguments in args')
+  }
+  return value
+}
+
+/** Relative to the board checkout only: no absolute paths, parent traversal or null bytes. */
+function validVerificationCwd(cwd: unknown, repoPath: string): string {
+  if (typeof cwd !== 'string' || cwd.length > MAX_COMMAND) throw new Error('Invalid verification cwd')
+  if (hasNullByte(cwd)) throw new Error('Verification cwd cannot contain a null byte')
+  if (isAbsolute(cwd) || /^[A-Za-z]:/.test(cwd) || /^[\\/]/.test(cwd)) {
+    throw new Error('Verification cwd must be relative to the checkout')
+  }
+  if (cwd.split(/[\\/]+/).some((part) => part === '..')) {
+    throw new Error('Verification cwd cannot traverse outside the checkout')
+  }
+  const root = resolve(repoPath)
+  const target = resolve(root, cwd)
+  const rel = relative(root, target)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('Verification cwd must stay inside the checkout')
+  }
+  return cwd
+}
+
+function validVerificationEnv(env: unknown, checkId: string): Record<string, string> {
+  if (!isRecord(env)) throw new Error(`Invalid env for verification check "${checkId}"`)
+  const entries = Object.entries(env)
+  if (entries.length > 100) throw new Error(`Too many env overrides for verification check "${checkId}"`)
+  const normalized: Record<string, string> = {}
+  for (const [key, value] of entries) {
+    if (key.length > MAX_ENV_KEY || !ENV_NAME.test(key)) {
+      throw new Error(`Invalid environment variable name "${key}" for verification check "${checkId}"`)
+    }
+    if (GIT_MOUNT_OVERRIDES.has(key.toUpperCase())) {
+      throw new Error(`Verification check "${checkId}" may not override ${key.toUpperCase()}`)
+    }
+    if (typeof value !== 'string' || value.length > MAX_ENV_VALUE || hasNullByte(value)) {
+      throw new Error(`Invalid value for environment variable "${key}" in verification check "${checkId}"`)
+    }
+    normalized[key] = value
+  }
+  return normalized
+}
+
+function validVerificationCheck(check: unknown, repoPath: string, ids: Set<string>): VerificationCheck {
+  if (!isRecord(check) || !hasExactFields(check, CHECK_FIELDS)) throw new Error('Invalid verification check')
+  if (typeof check.id !== 'string' || !check.id.trim() || check.id.length > MAX_CHECK_ID || hasNullByte(check.id)) {
+    throw new Error('Verification check id cannot be empty')
+  }
+  const id = check.id.trim()
+  if (ids.has(id)) throw new Error(`Duplicate verification check id "${id}"`)
+  ids.add(id)
+  if (typeof check.name !== 'string' || !check.name.trim() || check.name.length > MAX_CHECK_NAME || hasNullByte(check.name)) {
+    throw new Error(`Verification check "${id}" needs a name`)
+  }
+  const args = check.args
+  if (!Array.isArray(args) || args.length > MAX_VERIFICATION_CHECKS
+    || args.some((arg) => typeof arg !== 'string' || arg.length > MAX_COMMAND || hasNullByte(arg))) {
+    throw new Error(`Verification check "${id}" args must be an array of strings`)
+  }
+  if (typeof check.required !== 'boolean') throw new Error(`Verification check "${id}" required must be a boolean`)
+  if (!Number.isInteger(check.timeoutSeconds) || (check.timeoutSeconds as number) < 1
+    || (check.timeoutSeconds as number) > MAX_TIMEOUT_SECONDS) {
+    throw new Error(`Verification check "${id}" timeoutSeconds must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}`)
+  }
+  return {
+    id,
+    name: check.name.trim(),
+    cmd: validVerificationCommand(check.cmd),
+    args: [...args],
+    cwd: validVerificationCwd(check.cwd, repoPath),
+    env: validVerificationEnv(check.env, id),
+    required: check.required,
+    timeoutSeconds: check.timeoutSeconds as number
+  }
+}
+
+/** The only trusted verification command source: a complete config supplied by an explicit user action. */
+export function validVerificationConfig(config: unknown, repoPath: string): BoardVerificationConfig {
+  if (!isRecord(config) || !hasExactFields(config, ['verification_required', 'verification_checks'])) {
+    throw new Error('Invalid verification config')
+  }
+  if (config.verification_required !== 0 && config.verification_required !== 1) {
+    throw new Error('verification_required must be 0 or 1')
+  }
+  if (!Array.isArray(config.verification_checks) || config.verification_checks.length > MAX_VERIFICATION_CHECKS) {
+    throw new Error(`verification_checks must be an array of at most ${MAX_VERIFICATION_CHECKS} checks`)
+  }
+  const ids = new Set<string>()
+  const checks = config.verification_checks.map((check) => validVerificationCheck(check, repoPath, ids))
+  return { verification_required: config.verification_required, verification_checks: checks }
+}
 
 /**
  * Everything the renderer can call. Each key becomes an IPC channel (see index.ts).
@@ -172,6 +288,14 @@ export function createApi(d: ApiDeps) {
     setFinishMode(id: number, mode: FinishMode) {
       if (!['merge', 'pr', 'publish', 'notify'].includes(mode)) throw new Error(`Unknown finish mode "${mode}"`)
       d.db.setFinishMode(id, mode)
+    },
+    /** Explicit user-only mutation: agent text, artifacts and transcripts may never become trusted commands. */
+    updateBoardVerification(boardId: number, config: BoardVerificationConfig): BoardVerificationConfig {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      const { board } = d.db.getBoard(boardId)
+      const valid = validVerificationConfig(config, board.repo_path)
+      d.db.setVerificationConfig(boardId, valid)
+      return d.db.getVerificationConfig(boardId)
     },
     /** Removes the board's worktree folders too (leftover work is committed; branches stay in the repo). */
     async deleteBoard(id: number) {

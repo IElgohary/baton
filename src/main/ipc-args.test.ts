@@ -73,3 +73,59 @@ test('malformed calls are rejected before reaching the method', () => {
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)
   expect(() => checkArgs('nope', [])).toThrow(/Unknown method/)
 })
+
+const trustedCheck = (patch: Record<string, unknown> = {}) => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: 'src', env: { CI: '1' },
+  required: true, timeoutSeconds: 60, ...patch
+})
+const trustedConfig = (checks: unknown[], required: unknown = 1) =>
+  ({ verification_required: required, verification_checks: checks })
+
+test('updateBoardVerification accepts a complete trusted config', () => {
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([
+    trustedCheck({ id: 'types', name: 'Types', cmd: 'npm', args: ['run', 'typecheck'], cwd: '', env: {}, required: false, timeoutSeconds: 3600 })
+  ])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([], 0)])).not.toThrow()
+})
+
+test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env and bad timeouts', () => {
+  const bad: [string, unknown[]][] = [
+    ['missing config', [1]],
+    ['extra argument', [1, trustedConfig([trustedCheck()]), 'extra']],
+    ['bad board id', [0, trustedConfig([trustedCheck()])]],
+    ['null config', [1, null]],
+    ['wrong required flag', [1, trustedConfig([], 2)]],
+    ['checks not an array', [1, { verification_required: 1, verification_checks: {} }]],
+    ['unknown top-level field', [1, { ...trustedConfig([trustedCheck()]), extra: true }]],
+    ['empty id', [1, trustedConfig([trustedCheck({ id: '  ' })])]],
+    ['empty name', [1, trustedConfig([trustedCheck({ name: ' ' })])]],
+    ['empty cmd', [1, trustedConfig([trustedCheck({ cmd: ' ' })])]],
+    ['shell command line', [1, trustedConfig([trustedCheck({ cmd: 'npm test' })])]],
+    ['args not an array', [1, trustedConfig([trustedCheck({ args: 'test' })])]],
+    ['non-string arg', [1, trustedConfig([trustedCheck({ args: ['test', 1] })])]],
+    ['absolute cwd', [1, trustedConfig([trustedCheck({ cwd: '/tmp' })])]],
+    ['windows absolute cwd', [1, trustedConfig([trustedCheck({ cwd: 'C:\\tmp' })])]],
+    ['parent cwd', [1, trustedConfig([trustedCheck({ cwd: '../out' })])]],
+    ['parent cwd segment', [1, trustedConfig([trustedCheck({ cwd: 'src/../../out' })])]],
+    ['null byte cwd', [1, trustedConfig([trustedCheck({ cwd: 'src\u0000x' })])]],
+    ['invalid env name', [1, trustedConfig([trustedCheck({ env: { 'BAD-NAME': '1' } })])]],
+    ['non-string env value', [1, trustedConfig([trustedCheck({ env: { CI: 1 } })])]],
+    ['GIT_DIR', [1, trustedConfig([trustedCheck({ env: { GIT_DIR: '/tmp/g' } })])]],
+    ['GIT_WORK_TREE', [1, trustedConfig([trustedCheck({ env: { GIT_WORK_TREE: '/tmp/w' } })])]],
+    ['GIT_COMMON_DIR', [1, trustedConfig([trustedCheck({ env: { GIT_COMMON_DIR: '/tmp/c' } })])]],
+    ['GIT_INDEX_FILE', [1, trustedConfig([trustedCheck({ env: { GIT_INDEX_FILE: '/tmp/i' } })])]],
+    ['git env lowercase', [1, trustedConfig([trustedCheck({ env: { git_dir: '/tmp/g' } })])]],
+    ['non-boolean required', [1, trustedConfig([trustedCheck({ required: 'yes' })])]],
+    ['missing timeout', [1, trustedConfig([{ ...trustedCheck(), timeoutSeconds: undefined }])]],
+    ['fractional timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 1.5 })])]],
+    ['zero timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 0 })])]],
+    ['negative timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: -1 })])]],
+    ['unbounded timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 3601 })])]],
+    ['string timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: '60' })])]],
+    ['unknown check field', [1, trustedConfig([{ ...trustedCheck(), extra: true }])]],
+    ['missing check field', [1, trustedConfig([{ ...trustedCheck(), name: undefined }])]],
+    ['duplicate ids', [1, trustedConfig([trustedCheck(), trustedCheck({ name: 'Again' })])]]
+  ]
+  for (const [label, args] of bad) expect(() => checkArgs('updateBoardVerification', args), label).toThrow(/Invalid arguments/)
+})
