@@ -538,3 +538,70 @@ test('deleting a board cascades its verification runs, outputs and overrides', (
   expect(db.getVerificationOutput('out')).toBeUndefined()
   db.close()
 })
+
+test('verification step migration adds verify_json and keeps legacy columns at null', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const build = db.getBoard(boardId).columns.find((c) => c.name === 'Build')!
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE columns DROP COLUMN verify_json; PRAGMA user_version = 13;')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getBoard(boardId).columns.every((c) => c.verify === null)).toBe(true)
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.updateColumn(build.id, { trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  expect(db.getColumn(build.id)).toMatchObject({ trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  db.close()
+})
+
+test('column verification is mutually exclusive with an agent trigger and finish_on_enter, and switches atomically', () => {
+  const { db, id, cols } = setup()
+  const [, plan, build, review, done] = cols
+  db.updateColumn(build.id, { trigger: null, verify: { onSuccess: review.id, onFailure: done.id } })
+  expect(db.getColumn(build.id)).toMatchObject({ trigger: null, verify: { onSuccess: review.id, onFailure: done.id } })
+  expect(() => db.updateColumn(build.id, { trigger: plan.trigger })).toThrow(/both run an agent/)
+  expect(() => db.updateColumn(build.id, { finish_on_enter: 1 })).toThrow(/finish cards/)
+  expect(() => db.updateColumn(build.id, { verify: { onSuccess: 999, onFailure: null } })).toThrow(/not a column/)
+  // Switching back in one patch is allowed.
+  db.updateColumn(build.id, { trigger: plan.trigger, verify: null })
+  expect(db.getColumn(build.id)).toMatchObject({ trigger: plan.trigger, verify: null })
+})
+
+test('deleting a column clears only dangling verification routes', () => {
+  const { db, id, cols } = setup()
+  const [, plan, build, review, done] = cols
+  const verify = db.addColumn(id, 'Verify')
+  db.updateColumn(verify, { verify: { onSuccess: review.id, onFailure: done.id } })
+  db.deleteColumn(review.id)
+  expect(db.getColumn(verify)!.verify).toEqual({ onSuccess: null, onFailure: done.id })
+  expect(db.getColumn(plan.id)!.trigger).not.toBeNull()
+  expect(db.getColumn(build.id)!.trigger).not.toBeNull()
+})
+
+test('verification columns are runnable stages for advancing, nextTriggerColumn and draft parking', () => {
+  const { db, id, cols } = setup()
+  const [backlog, plan, build] = cols
+  const verify = db.addColumn(id, 'Verify')
+  db.moveColumn(verify, 1) // Backlog, Verify, Plan, Build, Review, Done, Ad-hoc
+  db.updateColumn(verify, { verify: { onSuccess: build.id, onFailure: null } })
+
+  // Verification is a runnable stage; Plan comes after it here, but from Backlog the first runnable is Verify
+  // only when no trigger precedes it. Make Plan non-runnable to isolate the verification column.
+  db.updateColumn(plan.id, { trigger: null })
+  expect(db.nextTriggerColumn(id, backlog.position)?.id).toBe(verify)
+
+  const parked = db.createTask(id, backlog.id, 'parked')
+  db.setTaskState(parked, { auto_start: 1 })
+  const inVerify = db.createTask(id, verify, 'in verify')
+  db.setTaskState(inVerify, { auto_start: 1 })
+  expect(db.readyToAdvance()).toEqual([parked])
+
+  // A leading verification column is never the draft's parking area.
+  db.moveColumn(verify, 0)
+  const [draftTask] = db.createTasksFromDraft(db.createEpic(id, 'E', '', '#000'), [{ title: 'one', description: '', blockedBy: [] }])
+  expect(db.getTask(draftTask).column_id).toBe(backlog.id)
+})

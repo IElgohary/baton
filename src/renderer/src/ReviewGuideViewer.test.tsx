@@ -21,7 +21,8 @@ const column: Column = {
   position: 3,
   is_done: 0,
   finish_on_enter: 0,
-  trigger: null
+  trigger: null,
+  verify: null
 }
 
 const task: Task = {

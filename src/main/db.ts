@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -139,7 +139,9 @@ const STEPS: Step[] = [
       UNIQUE (board_id, check_id, commit_sha)
     );
     CREATE INDEX IF NOT EXISTS verification_overrides_board ON verification_overrides (board_id, check_id);`)
-  }
+  },
+  // 14: opt-in deterministic verification steps on columns, with their own on-success/on-failure routes
+  ({ addColumn }) => { addColumn('columns', 'verify_json', 'TEXT') }
 ]
 
 /**
@@ -218,11 +220,20 @@ export function createDb(file: string) {
   /** Reset on-success/on-failure routes that point at deleted columns to "stay". */
   function clearDanglingRoutes() {
     const exists = new Set((db.prepare('SELECT id FROM columns').all() as { id: number }[]).map((r) => r.id))
-    for (const c of db.prepare('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL').all() as { id: number; trigger_json: string }[]) {
-      const t = JSON.parse(c.trigger_json) as Trigger
-      const fixed = { ...t, onSuccess: t.onSuccess && exists.has(t.onSuccess) ? t.onSuccess : null, onFailure: t.onFailure && exists.has(t.onFailure) ? t.onFailure : null }
-      if (fixed.onSuccess !== t.onSuccess || fixed.onFailure !== t.onFailure)
-        db.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+    const fixRoute = (route: number | null | undefined) => (route && exists.has(route) ? route : null)
+    for (const c of db.prepare('SELECT id, trigger_json, verify_json FROM columns WHERE trigger_json IS NOT NULL OR verify_json IS NOT NULL').all() as { id: number; trigger_json: string | null; verify_json: string | null }[]) {
+      if (c.trigger_json) {
+        const t = JSON.parse(c.trigger_json) as Trigger
+        const fixed = { ...t, onSuccess: fixRoute(t.onSuccess), onFailure: fixRoute(t.onFailure) }
+        if (fixed.onSuccess !== t.onSuccess || fixed.onFailure !== t.onFailure)
+          db.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+      }
+      if (c.verify_json) {
+        const v = JSON.parse(c.verify_json) as ColumnVerification
+        const fixed = { ...v, onSuccess: fixRoute(v.onSuccess), onFailure: fixRoute(v.onFailure) }
+        if (fixed.onSuccess !== v.onSuccess || fixed.onFailure !== v.onFailure)
+          db.prepare('UPDATE columns SET verify_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+      }
     }
   }
   clearDanglingRoutes() // DBs from builds that left them behind
@@ -263,8 +274,12 @@ export function createDb(file: string) {
   }) as Epic
   const blockersOf = (taskId: number) =>
     all<{ blocked_by_id: number }>('SELECT blocked_by_id FROM task_deps WHERE task_id = ?', taskId).map((r) => r.blocked_by_id)
-  const toColumn = ({ trigger_json, ...c }: Row): Column =>
-    ({ ...c, trigger: trigger_json ? JSON.parse(trigger_json as string) : null }) as Column
+  const toColumn = ({ trigger_json, verify_json, ...c }: Row): Column =>
+    ({
+      ...c,
+      trigger: trigger_json ? JSON.parse(trigger_json as string) : null,
+      verify: verify_json ? JSON.parse(verify_json as string) : null
+    }) as Column
   const renumber = (table: 'columns' | 'tasks', ids: number[]) =>
     ids.forEach((id, i) => run(`UPDATE ${table} SET position = ? WHERE id = ?`, i, id))
   /** The column's cards in order. Archived cards aren't in the ordering (the board hides them). */
@@ -371,12 +386,30 @@ export function createDb(file: string) {
       const pos = columnIds(boardId).length
       return Number(run('INSERT INTO columns (board_id, name, position) VALUES (?, ?, ?)', boardId, name, pos).lastInsertRowid)
     },
-    updateColumn(id: number, patch: { name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null }) {
+    updateColumn(id: number, patch: { name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null; verify?: ColumnVerification | null }) {
+      const raw = get<Row>('SELECT * FROM columns WHERE id = ?', id)
+      if (!raw) throw new Error(`Column ${id} not found`)
+      const current = toColumn(raw)
+      // Validate the final state, not the individual writes: a mode switch is atomic even when the patch sets both.
+      const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
+      const verify = patch.verify !== undefined ? patch.verify : current.verify
+      const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
+      if (trigger && verify) throw new Error('A column cannot both run an agent and verification')
+      if (verify && finishOnEnter) throw new Error('A verification column cannot finish cards on entry')
+      if (verify) {
+        for (const route of [verify.onSuccess, verify.onFailure]) {
+          if (route !== null && !get('SELECT 1 FROM columns WHERE id = ? AND board_id = ?', route, current.board_id)) {
+            throw new Error(`Verification route ${route} is not a column on this board`)
+          }
+        }
+      }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)
         run('UPDATE columns SET trigger_json = ? WHERE id = ?', patch.trigger ? JSON.stringify(patch.trigger) : null, id)
+      if (patch.verify !== undefined)
+        run('UPDATE columns SET verify_json = ? WHERE id = ?', patch.verify ? JSON.stringify(patch.verify) : null, id)
     },
     deleteColumn(id: number) {
       if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
@@ -443,17 +476,17 @@ export function createDb(file: string) {
     /** True while any blocker is unresolved. */
     isBlocked: (taskId: number) => !!get(`SELECT 1 FROM tasks t WHERE t.id = ? AND EXISTS (${UNRESOLVED_BLOCKER})`, taskId),
     /**
-     * Auto-start tasks ready to go: no unresolved blocker, parked in a column without a trigger (not a done
-     * column), and not already queued/running/waiting.
+     * Auto-start tasks ready to go: no unresolved blocker, parked in a column with neither an agent nor
+     * verification (not a done column), and not already queued/running/waiting.
      */
     readyToAdvance: () => all<{ id: number }>(
       `SELECT t.id FROM tasks t JOIN columns c ON c.id = t.column_id
-       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting')
+       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.verify_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting')
          AND NOT EXISTS (${UNRESOLVED_BLOCKER})
        ORDER BY t.id`).map((r) => r.id),
-    /** First column to the right of `position` that has a trigger. */
+    /** First column to the right of `position` that has a runnable stage (an agent trigger or verification). */
     nextTriggerColumn(boardId: number, position: number): Column | undefined {
-      const r = get<Row>('SELECT * FROM columns WHERE board_id = ? AND position > ? AND trigger_json IS NOT NULL ORDER BY position LIMIT 1',
+      const r = get<Row>('SELECT * FROM columns WHERE board_id = ? AND position > ? AND (trigger_json IS NOT NULL OR verify_json IS NOT NULL) ORDER BY position LIMIT 1',
         boardId, position)
       return r && toColumn(r)
     },
@@ -489,8 +522,9 @@ export function createDb(file: string) {
       return tx(() => {
         const epic = get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', epicId)
         if (!epic) throw new Error(`Epic ${epicId} not found`)
-        // The first column without a trigger (Backlog): a leading ⚡ column (Ad-hoc) would start them all at once.
-        const first = get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
+        // The first column with neither an agent nor verification (Backlog): a leading ⚡/verification column
+        // (Ad-hoc) would start them all at once.
+        const first = get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
           epic.board_id)?.id ?? columnIds(epic.board_id)[0]
         if (first === undefined) throw new Error('The board has no columns')
         const ids = draft.map((t, i) => Number(run(

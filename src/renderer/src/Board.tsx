@@ -495,6 +495,16 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
   )
 }
 
+/** The verification step's header mark, distinct from the amber agent ⚡ mark (and shown when collapsed). */
+export function VerificationColumnIndicator({ compact = false }: { compact?: boolean }) {
+  return (
+    <span data-verification-column="true" className="text-xs text-emerald-600 dark:text-emerald-400"
+      title="Runs the board's verification checks">
+      ✓{compact ? '' : ' verify'}
+    </span>
+  )
+}
+
 function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
   column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
   collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
@@ -503,6 +513,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   const [showArchived, setShowArchived] = useState(false)
   const body = useDroppable({ id: `b${column.id}` })
   const t = column.trigger
+  const verify = column.verify
   const style = { transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition, opacity: sortable.isDragging ? 0.4 : 1 }
   const needsYou = tasks.filter((x) => x.attention === 'question').length
 
@@ -513,6 +524,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
           className={`flex flex-1 cursor-pointer flex-col items-center gap-2 rounded-lg py-3 hover:bg-neutral-200 dark:hover:bg-neutral-800 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {needsYou > 0 && <span className={`size-2 rounded-full ${TONE.attention.dot}`} title={`${needsYou} waiting for your answer`} />}
+          {verify && <VerificationColumnIndicator compact />}
           <span className="text-sm font-semibold [writing-mode:vertical-rl]">{t ? '⚡ ' : ''}{column.name}</span>
         </div>
       </section>
@@ -527,6 +539,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done column: cards here count as finished">✓</span> : null}
           {column.finish_on_enter ? <span className="text-xs text-neutral-500" title="Finishes cards that enter (per the board's finish mode)">⇡</span> : null}
+          {verify ? <VerificationColumnIndicator /> : null}
           <div className="flex-1" />
           {column.is_done && tasks.length > 0 ? (
             <button className="text-xs text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
@@ -538,6 +551,11 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         {t && (
           <div className="mt-1 truncate text-xs text-neutral-500" title={t.prompt}>
             <span className="text-amber-500">⚡</span> {t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
+          </div>
+        )}
+        {verify && (
+          <div className="mt-1 truncate text-xs text-neutral-500" title="Runs the board's trusted verification checks, never an agent">
+            <span className="text-emerald-600 dark:text-emerald-400">✓</span> verification checks
           </div>
         )}
       </div>
