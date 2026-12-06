@@ -34,6 +34,8 @@ test('valid calls pass', () => {
   expect(() => checkArgs('runTaskVerification', [1])).not.toThrow()
   expect(() => checkArgs('getTaskVerification', [1])).not.toThrow()
   expect(() => checkArgs('getVerificationOutput', ['verify-1'])).not.toThrow()
+  expect(() => checkArgs('overrideTaskVerification', [1, 'Manually reviewed the failing check'])).not.toThrow()
+  expect(() => checkArgs('clearTaskVerificationOverride', [1])).not.toThrow()
 })
 
 test('malformed calls are rejected before reaching the method', () => {
@@ -48,6 +50,12 @@ test('malformed calls are rejected before reaching the method', () => {
     ['runTaskVerification', [0]], ['runTaskVerification', ['1']], ['runTaskVerification', []],
     ['getTaskVerification', [1.5]], ['getTaskVerification', []],
     ['getVerificationOutput', [1]], ['getVerificationOutput', []], ['getVerificationOutput', ['out', 'extra']],
+    ['overrideTaskVerification', [0, 'reason']], ['overrideTaskVerification', [1.5, 'reason']],
+    ['overrideTaskVerification', ['1', 'reason']], ['overrideTaskVerification', [1]], ['overrideTaskVerification', [1, '']],
+    ['overrideTaskVerification', [1, '   ']], ['overrideTaskVerification', [1, 'x'.repeat(10_001)]],
+    ['overrideTaskVerification', [1, 'bad\u0000reason']], ['overrideTaskVerification', [1, 'reason', 'extra']],
+    ['clearTaskVerificationOverride', []], ['clearTaskVerificationOverride', [0]],
+    ['clearTaskVerificationOverride', ['1']], ['clearTaskVerificationOverride', [1, 'extra']],
     ['updateTask', [1, { epic_id: 'x' }]], ['updateTask', [1, { __proto__: 1, toString: 'x' }]],
     ['createEpic', [1, 'E', '', 'red']], ['setBlockers', [1, [2, 'x']]],
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],

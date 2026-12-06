@@ -18,7 +18,7 @@ import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
 import { isAppUrl } from './security'
-import { createVerifier } from './verify'
+import { createVerifier, evaluateTaskVerification } from './verify'
 
 // Separate data dir for testing/demo runs: BATON_USER_DATA=/tmp/x npm run dev
 if (process.env.BATON_USER_DATA) app.setPath('userData', process.env.BATON_USER_DATA)
@@ -93,9 +93,12 @@ app.whenReady().then(async () => {
   }
   const prs = createPrs({ gh, db, git })
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn })
-  const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh })
+  // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
+  const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
+  const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
   const api = createApi({
     db, runner, verifier, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
+    verification: liveVerification,
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]

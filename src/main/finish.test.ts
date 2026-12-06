@@ -3,16 +3,18 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import type { FinishMode } from '../shared/types'
-import { createDb } from './db'
+import type { FinishMode, VerificationCheck, VerificationOutcome } from '../shared/types'
+import { createApi } from './api'
+import { createDb, type Db } from './db'
 import { createFinisher } from './finish'
 import { createGit } from './git'
 import { exec } from './proc'
+import { evaluateTaskVerification } from './verify'
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd }).toString().trim()
 
 /** A repo on main (with a bare "origin"), a board, and a fake `gh` that records calls. */
-function setup(mode: FinishMode) {
+function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'baton-finish-'))
   const repo = join(root, 'repo')
   const origin = join(root, 'origin.git')
@@ -22,7 +24,7 @@ function setup(mode: FinishMode) {
   sh(repo, 'add', '.'); sh(repo, 'commit', '-qm', 'init')
   sh(repo, 'remote', 'add', 'origin', origin); sh(repo, 'push', '-q', 'origin', 'main')
 
-  const db = createDb(':memory:')
+  const db = createDb(o.dbFile ?? ':memory:')
   const boardId = db.createBoard('b', repo, 'main', 'h', mode)
   const [backlog] = db.getBoard(boardId).columns
   const git = createGit(exec)
@@ -30,18 +32,21 @@ function setup(mode: FinishMode) {
   let active = new Set<number>()
   const prs = new Map<string, object>() // `gh pr view <key>` answers
   const notes: string[] = [] // notifications: "title | body"
-  const finisher = createFinisher({
-    db, git, push: () => {}, notify: (_kind, t, b) => notes.push(`${t} | ${b}`), isActive: (id) => active.has(id), activeWaitMs: 300,
-    gh: async (args) => {
-      gh.push(args)
-      if (args[0] === 'pr' && args[1] === 'view') {
-        const pr = prs.get(args[2])
-        return pr ? { code: 0, stdout: JSON.stringify(pr), stderr: '' } : { code: 1, stdout: '', stderr: 'no pull requests found' }
-      }
-      if (args[0] === 'pr' && args[1] === 'create') return { code: 0, stdout: `https://github.com/o/r/pull/${gh.length}\n`, stderr: '' }
-      return { code: 1, stdout: '', stderr: 'unexpected' }
+  const ghFn = async (args: string[]) => {
+    gh.push(args)
+    if (args[0] === 'pr' && args[1] === 'view') {
+      const pr = prs.get(args[2])
+      return pr ? { code: 0, stdout: JSON.stringify(pr), stderr: '' } : { code: 1, stdout: '', stderr: 'no pull requests found' }
     }
+    if (args[0] === 'pr' && args[1] === 'create') return { code: 0, stdout: `https://github.com/o/r/pull/${gh.length}\n`, stderr: '' }
+    return { code: 1, stdout: '', stderr: 'unexpected' }
+  }
+  const makeFinisher = (database: Db) => createFinisher({
+    db: database, git, push: () => {}, notify: (_kind, t, b) => notes.push(`${t} | ${b}`), isActive: (id) => active.has(id), activeWaitMs: 300,
+    gh: ghFn,
+    verification: (taskId) => evaluateTaskVerification({ db: database, git }, taskId)
   })
+  const finisher = makeFinisher(db)
   /** A task that "ran": worktree on its own branch with one committed file (plus optional blockers merged in). */
   async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean; empty?: boolean } = {}) {
     const id = db.createTask(boardId, backlog.id, title)
@@ -56,7 +61,31 @@ function setup(mode: FinishMode) {
     for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(id, s)
     return id
   }
-  return { db, boardId, repo, origin, finisher, gh, prs, task, git, notes, setActive: (s: Set<number>) => { active = s } }
+  const requireVerification = (patch: Partial<VerificationCheck> = {}): VerificationCheck => {
+    const check: VerificationCheck = {
+      id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 60, ...patch
+    }
+    db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [check] })
+    return check
+  }
+  /** Persist a run for the board's configured check at the task's current revision (or an explicit sha). */
+  const seedRun = async (taskId: number, outcome: VerificationOutcome, patch: { sha?: string; dirty?: boolean } = {}) => {
+    const t = db.getTask(taskId)
+    const check = db.getVerificationConfig(boardId).verification_checks[0]
+    const sha = patch.sha ?? (t.worktree_path ? await git.headSha(t.worktree_path) : await git.branchSha(repo, t.branch!))
+    return db.saveVerificationRun({
+      board_id: boardId, check_id: check.id, commit_sha: sha, cmd: check.cmd, args: check.args,
+      cwd: t.worktree_path ?? repo, worktree_dirty: patch.dirty ? 1 : 0, outcome,
+      exit_code: outcome === 'passed' ? 0 : 1, started_at: new Date().toISOString(), ended_at: new Date().toISOString()
+    })
+  }
+  const api = createApi({
+    db, git, verification: (taskId) => evaluateTaskVerification({ db, git }, taskId),
+    runner: { pump: () => {}, onEnter: () => {} } as never, breakdowns: {} as never, finisher, prs: {} as never,
+    harnesses: [], exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, task, git, notes, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
 }
 
 test('merge mode: commits leftover work, merges into main, removes the worktree, keeps the branch', async () => {
@@ -373,4 +402,205 @@ test('PR mode: a card whose only commits are its blockers\' merged work (a verif
   expect(t.finish_error).toBeNull()
   expect(t.finished_at).not.toBeNull()
   expect(gh.filter((args) => args[1] === 'create')).toEqual([])
+})
+
+const autoBlockedCases = (['merge', 'pr', 'publish', 'notify'] as const).flatMap((mode) =>
+  (['not_run', 'failed', 'environment_blocked', 'new-commit', 'dirty-worktree'] as const).map((scenario) => [mode, scenario] as const)
+)
+
+test.each(autoBlockedCases)('%s mode: automatic finish is blocked on %s verification', async (mode, scenario) => {
+  const { db, repo, origin, finisher, gh, task, git, notes, requireVerification, seedRun } = setup(mode)
+  requireVerification()
+  const id = await task('feat')
+  const wt = db.getTask(id).worktree_path!
+
+  if (scenario === 'failed') await seedRun(id, 'failed')
+  else if (scenario === 'environment_blocked') await seedRun(id, 'environment_blocked')
+  else if (scenario !== 'not_run') {
+    await seedRun(id, 'passed')
+    if (scenario === 'new-commit') {
+      writeFileSync(join(wt, 'later.txt'), 'later\n')
+      sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'later')
+    } else {
+      writeFileSync(join(wt, 'dirty.txt'), 'dirty\n')
+    }
+  }
+
+  const before = {
+    mainHead: sh(repo, 'rev-parse', 'HEAD'),
+    mainStatus: sh(repo, 'status', '--porcelain'),
+    originRefs: sh(origin, 'for-each-ref', '--format=%(refname) %(objectname)'),
+    wtHead: sh(wt, 'rev-parse', 'HEAD'),
+    wtStatus: sh(wt, 'status', '--porcelain')
+  }
+  const commitAll = vi.spyOn(git, 'commitAll')
+  const mergeIntoBase = vi.spyOn(git, 'mergeIntoBase')
+  const push = vi.spyOn(git, 'push')
+  const removeWorktree = vi.spyOn(git, 'removeWorktree')
+
+  await expect(finisher.finish(id, { auto: true })).rejects.toThrow(/Required verification/)
+  const t = db.getTask(id)
+  expect(t.finish_error).toMatch(/Unit tests/)
+  if (scenario === 'not_run') expect(t.finish_error).toMatch(/not_run/)
+  if (scenario === 'failed') expect(t.finish_error).toMatch(/failed/)
+  if (scenario === 'environment_blocked') expect(t.finish_error).toMatch(/environment_blocked/)
+  if (scenario === 'new-commit') expect(t.finish_error).toMatch(/stale/)
+  if (scenario === 'dirty-worktree') expect(t.finish_error).toMatch(/uncommitted changes/)
+  expect(t.attention).toBe('failed')
+  expect(t.worktree_path).toBe(wt)
+  expect(existsSync(wt)).toBe(true)
+  expect(commitAll).not.toHaveBeenCalled()
+  expect(mergeIntoBase).not.toHaveBeenCalled()
+  expect(push).not.toHaveBeenCalled()
+  expect(removeWorktree).not.toHaveBeenCalled()
+  expect(gh.filter((args) => args[1] === 'create')).toEqual([])
+  expect(sh(repo, 'rev-parse', 'HEAD')).toBe(before.mainHead)
+  expect(sh(repo, 'status', '--porcelain')).toBe(before.mainStatus)
+  expect(sh(origin, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before.originRefs)
+  expect(sh(wt, 'rev-parse', 'HEAD')).toBe(before.wtHead)
+  expect(sh(wt, 'status', '--porcelain')).toBe(before.wtStatus)
+  expect(t.merged_at).toBeNull()
+  expect(t.pr_url).toBeNull()
+  expect(t.published_at).toBeNull()
+  expect(t.finished_at).toBeNull()
+  expect(notes.at(-1)).toMatch(/^Couldn't finish: feat \| /)
+  expect(notes.at(-1)).toMatch(/Unit tests/)
+})
+
+test.each(['merge', 'pr', 'publish', 'notify'] as const)('%s mode: automatic finish accepts current passing verification', async (mode) => {
+  const { db, finisher, task, requireVerification, seedRun } = setup(mode)
+  requireVerification()
+  const id = await task('feat')
+  await seedRun(id, 'passed')
+
+  await finisher.finish(id, { auto: true })
+  const t = db.getTask(id)
+  expect(t.finish_error).toBeNull()
+  if (mode === 'merge') expect(t.merged_at).not.toBeNull()
+  else if (mode === 'pr') expect(t.pr_url).not.toBeNull()
+  else if (mode === 'publish') expect(t.published_at).not.toBeNull()
+  else expect(t.finished_at).not.toBeNull()
+})
+
+test('automatic finish of a task with no branch is blocked when required verification is configured', async () => {
+  const { db, boardId, finisher, notes, requireVerification } = setup('merge')
+  requireVerification()
+  const id = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'never-ran')
+
+  await expect(finisher.finish(id, { auto: true })).rejects.toThrow(/Required verification/)
+  expect(db.getTask(id).finish_error).toMatch(/no current revision/)
+  expect(db.getTask(id).attention).toBe('failed')
+  expect(notes.at(-1)).toMatch(/^Couldn't finish: never-ran \| /)
+})
+
+test('manual finish stays blocked until a human override with a reason is recorded; clearing blocks it again', async () => {
+  const { db, finisher, task, api, requireVerification, seedRun } = setup('merge')
+  requireVerification()
+  const id = await task('feat')
+  const runId = await seedRun(id, 'failed')
+  const run = db.getVerificationRun(runId)!
+
+  await expect(finisher.finish(id)).rejects.toThrow(/Required verification/)
+  expect(db.getTask(id).merged_at).toBeNull()
+  expect(db.getTask(id).finish_error).toMatch(/Unit tests/)
+
+  await expect(api.overrideTaskVerification(id, '   ')).rejects.toThrow(/reason/i)
+  const override = await api.overrideTaskVerification(id, '  Reviewed manually  ')
+  expect(override).toMatchObject({ task_id: id, reason: 'Reviewed manually', commit_sha: run.commit_sha, invalidated_at: null })
+  expect(override.actor.trim()).not.toBe('')
+  expect(Number.isNaN(Date.parse(override.created_at))).toBe(false)
+  expect(db.getVerificationRun(runId)?.outcome).toBe('failed') // an override never rewrites evidence
+
+  await finisher.finish(id)
+  expect(db.getTask(id).merged_at).not.toBeNull()
+  expect(db.getVerificationRun(runId)?.outcome).toBe('failed')
+
+  const other = await task('other')
+  await seedRun(other, 'failed')
+  await api.overrideTaskVerification(other, 'reviewed other')
+  expect(api.clearTaskVerificationOverride(other)).toEqual({ ok: true })
+  await expect(finisher.finish(other)).rejects.toThrow(/Required verification/)
+  expect(db.getTask(other).merged_at).toBeNull()
+  expect(db.getLatestTaskVerificationOverride(other)).toBeUndefined()
+})
+
+const overrideInvalidations: [string, (wt: string) => void][] = [
+  ['a later commit', (wt) => {
+    writeFileSync(join(wt, 'later.txt'), 'later\n')
+    sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'later')
+  }],
+  ['a dirty worktree edit', (wt) => {
+    writeFileSync(join(wt, 'dirty.txt'), 'dirty\n')
+  }]
+]
+
+test.each(overrideInvalidations)('a manual verification override is invalidated by %s', async (_label, mutate) => {
+  const { db, repo, finisher, task, api, requireVerification, seedRun, git } = setup('merge')
+  requireVerification()
+  const id = await task('feat')
+  const wt = db.getTask(id).worktree_path!
+  await seedRun(id, 'failed')
+  const override = await api.overrideTaskVerification(id, 'reviewed manually')
+  mutate(wt)
+
+  const before = {
+    mainHead: sh(repo, 'rev-parse', 'HEAD'),
+    mainStatus: sh(repo, 'status', '--porcelain'),
+    wtStatus: sh(wt, 'status', '--porcelain')
+  }
+  const commitAll = vi.spyOn(git, 'commitAll')
+  const mergeIntoBase = vi.spyOn(git, 'mergeIntoBase')
+  const push = vi.spyOn(git, 'push')
+  const removeWorktree = vi.spyOn(git, 'removeWorktree')
+
+  await expect(finisher.finish(id)).rejects.toThrow(/Required verification/)
+  expect(db.getTask(id).finish_error).toMatch(/stale/)
+  expect(db.getTask(id).merged_at).toBeNull()
+  expect(db.getLatestTaskVerificationOverride(id)?.invalidated_at).not.toBeNull()
+  expect(commitAll).not.toHaveBeenCalled()
+  expect(mergeIntoBase).not.toHaveBeenCalled()
+  expect(push).not.toHaveBeenCalled()
+  expect(removeWorktree).not.toHaveBeenCalled()
+  expect(sh(repo, 'rev-parse', 'HEAD')).toBe(before.mainHead)
+  expect(sh(repo, 'status', '--porcelain')).toBe(before.mainStatus)
+  expect(sh(wt, 'status', '--porcelain')).toBe(before.wtStatus)
+  expect(existsSync(wt)).toBe(true)
+  expect(override.invalidated_at).toBeNull() // the stored row is invalidated, not the old copy
+})
+
+test('a task verification override persists across restart and authorizes only its current clean revision', async () => {
+  const dbFile = join(mkdtempSync(join(tmpdir(), 'baton-finish-db-')), 'baton.db')
+  const { db, makeFinisher, task, api, requireVerification, seedRun } = setup('merge', { dbFile })
+  requireVerification()
+  const current = await task('current')
+  const changed = await task('changed')
+  const changedWt = db.getTask(changed).worktree_path!
+  await seedRun(current, 'failed')
+  await seedRun(changed, 'failed')
+  await api.overrideTaskVerification(current, 'reviewed current')
+  await api.overrideTaskVerification(changed, 'reviewed changed')
+  const changedOverride = db.getLatestTaskVerificationOverride(changed)!
+  db.close()
+
+  const reopened = createDb(dbFile)
+  try {
+    expect(reopened.getLatestTaskVerificationOverride(current)).toMatchObject({ task_id: current, reason: 'reviewed current' })
+    expect(reopened.getLatestTaskVerificationOverride(changed)).toMatchObject({ task_id: changed, reason: 'reviewed changed' })
+
+    // A commit after the restart makes the second override stale.
+    writeFileSync(join(changedWt, 'later.txt'), 'later\n')
+    sh(changedWt, 'add', '.'); sh(changedWt, 'commit', '-qm', 'later')
+    const finisher = makeFinisher(reopened)
+
+    await finisher.finish(current)
+    expect(reopened.getTask(current).merged_at).not.toBeNull()
+
+    await expect(finisher.finish(changed)).rejects.toThrow(/Required verification/)
+    expect(reopened.getTask(changed).merged_at).toBeNull()
+    const stale = reopened.getLatestTaskVerificationOverride(changed)!
+    expect(stale.id).toBe(changedOverride.id)
+    expect(stale.invalidated_at).not.toBeNull()
+  } finally {
+    reopened.close()
+  }
 })

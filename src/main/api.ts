@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
+import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type Trigger, type VerificationCheck } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type VerificationCheck } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
-import { evaluateVerification } from '../shared/verification'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -13,12 +13,14 @@ import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Runner } from './runner'
-import type { Verifier } from './verify'
+import { evaluateTaskVerification, type Verifier } from './verify'
 
 export interface ApiDeps {
   db: Db
   runner: Runner
   verifier?: Pick<Verifier, 'run'>
+  /** The same live verification snapshot the finish gate uses. */
+  verification?: (taskId: number) => Promise<TaskVerification>
   breakdowns: Breakdowns
   finisher: Finisher
   prs: Prs
@@ -46,6 +48,7 @@ export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this wor
 4. Once they confirm, list the epic's pull requests in the order they should be merged. Do not merge them.`
 
 const MAX_VERIFICATION_CHECKS = 100
+const MAX_OVERRIDE_REASON = 10_000
 const MAX_CHECK_ID = 200
 const MAX_CHECK_NAME = 500
 const MAX_COMMAND = 4096
@@ -55,6 +58,15 @@ const MAX_TIMEOUT_SECONDS = 3600
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
 const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
+
+/** The trusted human identity for an override: the local OS account, never a renderer-supplied actor. */
+function humanActor(): string {
+  try {
+    const name = userInfo().username.trim()
+    if (name) return name
+  } catch { /* fall back to the environment below */ }
+  return process.env.USER?.trim() || process.env.USERNAME?.trim() || 'local-user'
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const hasExactFields = (v: Record<string, unknown>, fields: readonly string[]) =>
@@ -168,6 +180,8 @@ export function validVerificationConfig(config: unknown, repoPath: string): Boar
 export function createApi(d: ApiDeps) {
   let harnessCache: HarnessInfo[] | null = null
   const { resolveBin } = d
+  const verificationSnapshot = (taskId: number) =>
+    d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
 
   /** The ⚡ column an epic's verify card waits in; an error the renderer turns into "create one?" if there is none. */
   const verifyColumn = (epicId: number) => {
@@ -402,35 +416,40 @@ export function createApi(d: ApiDeps) {
       return d.verifier.run(task.id)
     },
     /** Persisted verification evidence and overrides evaluated against the task's live revision and worktree. */
-    async getTaskVerification(taskId: number): Promise<TaskVerification> {
-      const task = d.db.getTask(taskId)
-      const { board } = d.db.getBoard(task.board_id)
-      let currentSha = ''
-      let isDirty = false
-      if (task.worktree_path && existsSync(task.worktree_path)) {
-        try {
-          currentSha = await d.git.headSha(task.worktree_path)
-          isDirty = await d.git.isDirty(task.worktree_path)
-        } catch { /* fall back to the task branch below */ }
-      }
-      if (!currentSha && task.branch) {
-        currentSha = await d.git.branchSha(board.repo_path, task.branch).catch(() => '')
-      }
-      return {
-        taskId: task.id,
-        boardId: board.id,
-        currentSha,
-        isDirty,
-        checks: evaluateVerification({
-          checks: board.verification_checks ?? [],
-          runs: d.db.listVerificationRuns(board.id),
-          overrides: d.db.listVerificationOverrides(board.id),
-          currentSha,
-          isDirty
-        })
-      }
-    },
+    getTaskVerification: (taskId: number): Promise<TaskVerification> => verificationSnapshot(taskId),
     getVerificationOutput: (outputRef: string) => d.db.getVerificationOutput(outputRef),
+    /**
+     * Record a human waiver for the task's current clean revision. It never changes a check run or outcome; it is
+     * separate, attributed metadata that only a manual finish may use.
+     */
+    async overrideTaskVerification(taskId: number, reason: string): Promise<TaskVerificationOverride> {
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) throw new Error('Invalid task id')
+      if (typeof reason !== 'string') throw new Error('A reason is required to override verification')
+      const trimmed = reason.trim()
+      if (!trimmed) throw new Error('A reason is required to override verification')
+      if (trimmed.length > MAX_OVERRIDE_REASON) throw new Error('The verification override reason is too long')
+      if (trimmed.includes('\u0000')) throw new Error('The verification override reason cannot contain a null byte')
+      const task = d.db.getTask(taskId)
+      if (!task.branch) throw new Error('This task has no branch yet, so there is no revision to override.')
+      const status = await verificationSnapshot(taskId)
+      if (!status.currentSha) throw new Error('This task has no current revision to override.')
+      if (status.isDirty) {
+        throw new Error('Commit or discard the uncommitted changes in this task\'s worktree before overriding verification.')
+      }
+      return d.db.saveTaskVerificationOverride({
+        task_id: task.id,
+        actor: humanActor(),
+        reason: trimmed,
+        commit_sha: status.currentSha,
+        created_at: new Date().toISOString()
+      })
+    },
+    /** Remove every task-level override for the task. Recorded check runs stay untouched. */
+    clearTaskVerificationOverride(taskId: number) {
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) throw new Error('Invalid task id')
+      d.db.clearTaskVerificationOverrides(taskId)
+      return { ok: true }
+    },
     finishTask: (id: number) => d.finisher.finish(id),
     removeWorktree: (id: number) => d.finisher.cleanup(id),
     /** The task's changes vs the base branch (or PR base ref for PR cards). */

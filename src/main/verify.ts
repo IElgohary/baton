@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { Board, Task, VerificationCheck, VerificationOutcome, VerificationRun } from '../shared/types'
+import type { Board, Task, TaskVerification, VerificationCheck, VerificationOutcome, VerificationRun } from '../shared/types'
+import { evaluateVerification, taskOverrideApplies } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Spawn } from './session'
@@ -22,7 +23,7 @@ class Blocked extends Error {}
 
 export interface VerifyDeps {
   db: Db
-  git: Pick<Git, 'ensureWorktree' | 'headSha' | 'isDirty' | 'worktreeInfo'>
+  git: Pick<Git, 'ensureWorktree' | 'headSha' | 'isDirty' | 'worktreeInfo' | 'branchSha'>
   spawn: Spawn
   /** Where a task checkout lives when the task has no recorded worktree_path: `<root>/<boardId>/<taskId>`. */
   worktreeRoot: string
@@ -30,6 +31,58 @@ export interface VerifyDeps {
   maxOutputBytes?: number
   /** SIGTERM → SIGKILL grace period for a check's process group. */
   killGraceMs?: number
+}
+
+export interface LiveVerificationDeps {
+  db: Db
+  git: Pick<Git, 'headSha' | 'isDirty' | 'branchSha'>
+}
+
+/**
+ * The one live verification snapshot used by the API, the finish gate and the verifier: the current revision,
+ * whether its worktree is dirty, every check's evaluated evidence, and the task-level human override. A stale
+ * task override is marked invalidated when observed; it is never turned into a passing check outcome.
+ */
+export async function evaluateTaskVerification(d: LiveVerificationDeps, taskId: number): Promise<TaskVerification> {
+  const task = d.db.getTask(taskId)
+  const { board } = d.db.getBoard(task.board_id)
+  let currentSha = ''
+  let isDirty = false
+  const worktree = task.worktree_path && existsSync(task.worktree_path) ? task.worktree_path : null
+  if (worktree) {
+    try {
+      currentSha = await d.git.headSha(worktree)
+      isDirty = await d.git.isDirty(worktree)
+    } catch {
+      // A broken checkout has no trustworthy current revision; never fall back to the branch here.
+      currentSha = ''
+      isDirty = false
+    }
+  } else if (task.branch) {
+    currentSha = await d.git.branchSha(board.repo_path, task.branch).catch(() => '')
+  }
+
+  let override = d.db.getLatestTaskVerificationOverride(task.id) ?? null
+  if (override && override.invalidated_at === null && (override.commit_sha !== currentSha || isDirty)) {
+    d.db.invalidateTaskVerificationOverride(override.id)
+    override = { ...override, invalidated_at: new Date().toISOString() }
+  }
+
+  return {
+    taskId: task.id,
+    boardId: board.id,
+    currentSha,
+    isDirty,
+    checks: evaluateVerification({
+      checks: board.verification_checks ?? [],
+      runs: d.db.listVerificationRuns(board.id),
+      overrides: d.db.listVerificationOverrides(board.id),
+      currentSha,
+      isDirty
+    }),
+    override,
+    override_applies: taskOverrideApplies(override, currentSha, isDirty)
+  }
 }
 
 interface Active {

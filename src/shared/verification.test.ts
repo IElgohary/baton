@@ -34,10 +34,11 @@ test('evidence for the current clean revision is not stale', () => {
   expect(evaluate({ runs: [run({ commit_sha: 'sha-1' })] })[0].stale).toBe(false)
 })
 
-test('evidence becomes stale on a new commit, a dirty current worktree, or a dirty recorded worktree', () => {
+test('evidence becomes stale on a new commit, a dirty current worktree, a dirty recorded worktree, or no revision', () => {
   expect(evaluate({ runs: [run({ commit_sha: 'old' })] })[0].stale).toBe(true)
   expect(evaluate({ runs: [run({ commit_sha: 'sha-1' })], isDirty: true })[0].stale).toBe(true)
   expect(evaluate({ runs: [run({ commit_sha: 'sha-1', worktree_dirty: 1 })] })[0].stale).toBe(true)
+  expect(evaluate({ runs: [run({ commit_sha: '' })], currentSha: '' })[0].stale).toBe(true)
 })
 
 test('an override applies only to its own check, the exact current revision and a clean worktree', () => {
