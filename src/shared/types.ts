@@ -49,6 +49,8 @@ export interface BoardVerificationConfig {
 export interface VerificationRun {
   id: number
   board_id: number
+  /** The task whose checkout this run verified. Evidence is never shared between cards. */
+  task_id: number
   check_id: string
   commit_sha: string
   cmd: string

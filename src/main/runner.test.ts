@@ -645,7 +645,7 @@ const verificationCheck = (patch: Partial<VerificationCheck> = {}): Verification
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
 })
 const verificationRun = (outcome: VerificationRun['outcome'], patch: Partial<VerificationRun> = {}): VerificationRun => ({
-  id: 1, board_id: 1, check_id: 'unit', commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
+  id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
   worktree_dirty: 0, outcome, exit_code: outcome === 'passed' ? 0 : 1, started_at: '2024-01-01 10:00:00',
   ended_at: '2024-01-01 10:00:01', output_ref: null, ...patch
 })

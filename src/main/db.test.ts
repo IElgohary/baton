@@ -459,9 +459,10 @@ test('verification runs and outputs persist across reopening; output is looked u
   const file = fileDb()
   let db = createDb(file)
   const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'task')
   db.saveVerificationOutput({ output_ref: 'run-1-output', board_id: boardId, content: '2 tests failed\n' })
   const runId = db.saveVerificationRun({
-    board_id: boardId, check_id: 'unit', commit_sha: 'a1b2c3d', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
+    board_id: boardId, task_id: taskId, check_id: 'unit', commit_sha: 'a1b2c3d', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
     worktree_dirty: 1, outcome: 'failed', exit_code: 1, started_at: '2024-01-01 10:00:00',
     ended_at: '2024-01-01 10:00:02', output_ref: 'run-1-output'
   })
@@ -469,7 +470,7 @@ test('verification runs and outputs persist across reopening; output is looked u
 
   db = createDb(file)
   expect(db.listVerificationRuns(boardId)).toEqual([{
-    id: runId, board_id: boardId, check_id: 'unit', commit_sha: 'a1b2c3d', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
+    id: runId, board_id: boardId, task_id: taskId, check_id: 'unit', commit_sha: 'a1b2c3d', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
     worktree_dirty: 1, outcome: 'failed', exit_code: 1, started_at: '2024-01-01 10:00:00',
     ended_at: '2024-01-01 10:00:02', output_ref: 'run-1-output'
   }])
@@ -483,8 +484,9 @@ test('recover closes an interrupted verification run as not_run while keeping it
   const file = fileDb()
   let db = createDb(file)
   const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'task')
   const runId = db.saveVerificationRun({
-    board_id: boardId, check_id: 'unit', commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
+    board_id: boardId, task_id: taskId, check_id: 'unit', commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo/wt',
     worktree_dirty: 0, outcome: 'environment_blocked', exit_code: 2, ended_at: null, output_ref: 'out-9'
   })
   db.close()
@@ -503,8 +505,9 @@ test('recover closes an interrupted verification run as not_run while keeping it
 test('verification overrides save, read and clear without deleting run evidence', () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'task')
   const runId = db.saveVerificationRun({
-    board_id: boardId, check_id: 'unit', commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo',
+    board_id: boardId, task_id: taskId, check_id: 'unit', commit_sha: 'abc123', cmd: 'npm', args: ['test'], cwd: '/repo',
     worktree_dirty: 0, outcome: 'failed', exit_code: 1, ended_at: '2024-01-01 10:00:00'
   })
   const overrideId = db.saveVerificationOverride({
@@ -525,9 +528,10 @@ test('verification overrides save, read and clear without deleting run evidence'
 test('deleting a board cascades its verification runs, outputs and overrides', () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'task')
   db.saveVerificationOutput({ output_ref: 'out', board_id: boardId, content: 'log' })
   db.saveVerificationRun({
-    board_id: boardId, check_id: 'unit', commit_sha: 'abc', cmd: 'npm', args: [], cwd: '/repo',
+    board_id: boardId, task_id: taskId, check_id: 'unit', commit_sha: 'abc', cmd: 'npm', args: [], cwd: '/repo',
     worktree_dirty: 0, outcome: 'passed', exit_code: 0, ended_at: '2024-01-01 10:00:00', output_ref: 'out'
   })
   db.saveVerificationOverride({ board_id: boardId, check_id: 'unit', actor: 'a', reason: 'r', commit_sha: 'abc' })

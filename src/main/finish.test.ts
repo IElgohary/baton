@@ -74,7 +74,7 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
     const check = db.getVerificationConfig(boardId).verification_checks[0]
     const sha = patch.sha ?? (t.worktree_path ? await git.headSha(t.worktree_path) : await git.branchSha(repo, t.branch!))
     return db.saveVerificationRun({
-      board_id: boardId, check_id: check.id, commit_sha: sha, cmd: check.cmd, args: check.args,
+      board_id: boardId, task_id: taskId, check_id: check.id, commit_sha: sha, cmd: check.cmd, args: check.args,
       cwd: t.worktree_path ?? repo, worktree_dirty: patch.dirty ? 1 : 0, outcome,
       exit_code: outcome === 'passed' ? 0 : 1, started_at: new Date().toISOString(), ended_at: new Date().toISOString()
     })

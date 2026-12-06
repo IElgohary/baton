@@ -5,13 +5,13 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, VerificationCheck } from '../../shared/types'
+import type { Board, BoardData, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
-import { call, type Act } from './api'
+import { call, onPush, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
 import { Modal } from './Modal'
 import { ReviewGuideViewer } from './ReviewGuideViewer'
-import { ATTENTION, TONE } from './status'
+import { ATTENTION, TONE, VERIFICATION_OUTCOME, VERIFICATION_OVERRIDDEN, VERIFICATION_STALE, verificationSummary } from './status'
 import { Pill, StatusBadge } from './StatusBadge'
 import { TaskDialog } from './TaskDialog'
 
@@ -97,6 +97,29 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
     return next
   })
   const [reviewGuide, setReviewGuide] = useState<{ taskId: number; artifactName?: string; fromTaskDialog: boolean } | null>(null)
+  // Each card's verification snapshot, refreshed on every app change. Empty when the board has no checks.
+  const [verification, setVerification] = useState<Map<number, TaskVerification>>(new Map())
+  const configuredChecks = board.verification_checks?.length ?? 0
+  const taskIds = tasks.map((t) => t.id).join(',')
+
+  useEffect(() => {
+    if (!configuredChecks) {
+      setVerification(new Map())
+      return
+    }
+    let cancelled = false
+    const ids = taskIds ? taskIds.split(',').map(Number) : []
+    const load = () => {
+      for (const id of ids) {
+        act(call('getTaskVerification', id)).then((v) => {
+          if (cancelled || !v) return
+          setVerification((m) => new Map(m).set(id, v))
+        })
+      }
+    }
+    load()
+    return onPush((e) => { if (e.type === 'changed') load() })
+  }, [taskIds, act, configuredChecks])
 
   useEffect(() => {
     if (initialOpenTask != null) {
@@ -149,7 +172,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
         <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4">
           <SortableContext items={columns.map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
             {columns.map((c) => (
-              <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter}
+              <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
                 collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
                 onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
             ))}
@@ -157,7 +180,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />
         </div>
         <DragOverlay>
-          {draggedTask && <CardView task={draggedTask} meta={meta} />}
+          {draggedTask && <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} />}
           {draggedColumn && <div className="rounded-lg bg-white p-3 text-sm font-semibold shadow-lg dark:bg-neutral-800">{draggedColumn.name}</div>}
         </DragOverlay>
       </DndContext>
@@ -505,8 +528,9 @@ export function VerificationColumnIndicator({ compact = false }: { compact?: boo
   )
 }
 
-function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
+function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, verification, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
   column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
+  verification: Map<number, TaskVerification>
   collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
 }) {
   const sortable = useSortable({ id: `c${column.id}` })
@@ -561,7 +585,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
       </div>
       <div ref={body.setNodeRef} className={`flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-2 pt-1 pb-2 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
         <SortableContext items={tasks.map((x) => `t${x.id}`)} strategy={verticalListSortingStrategy}>
-          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} onOpen={() => onOpenTask(x.id)} />)}
+          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} onOpen={() => onOpenTask(x.id)} />)}
         </SortableContext>
         <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />
         {archived.length > 0 && (
@@ -570,7 +594,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         )}
         {showArchived && archived.map((x) => (
           <div key={x.id} className="relative opacity-60 hover:opacity-100" onClick={() => onOpenTask(x.id)}>
-            <CardView task={x} meta={meta} />
+            <CardView task={x} meta={meta} verification={verification.get(x.id)} />
             <button className="btn absolute right-1.5 bottom-1.5 px-1.5 py-0 text-xs" title="Put it back in this column"
               onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, restoreIndex)) }}>Restore</button>
           </div>
@@ -580,12 +604,14 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   )
 }
 
-function SortableCard({ task, meta, onOpen }: { task: Task; meta: Meta; onOpen: () => void }) {
+function SortableCard({ task, meta, verification, onOpen }: {
+  task: Task; meta: Meta; verification?: TaskVerification; onOpen: () => void
+}) {
   const s = useSortable({ id: `t${task.id}` })
   return (
     <div ref={s.setNodeRef} {...s.attributes} {...s.listeners} onClick={onOpen}
       style={{ transform: CSS.Translate.toString(s.transform), transition: s.transition, opacity: s.isDragging ? 0.4 : 1 }}>
-      <CardView task={task} meta={meta} />
+      <CardView task={task} meta={meta} verification={verification} />
     </div>
   )
 }
@@ -607,11 +633,12 @@ function finishState(task: Task): string | null {
 }
 
 /** A card: its title and one status line. The epic is the colored left edge. */
-export function CardView({ task, meta }: { task: Task; meta: Meta }) {
+export function CardView({ task, meta, verification }: { task: Task; meta: Meta; verification?: TaskVerification | null }) {
   const epic = meta.get(task.id)?.epic
   const finish = finishState(task)
   const a = task.attention ? ATTENTION[task.attention] : null
   const pr = task.pr_url
+  const summary = verificationSummary(verification)
   return (
     <div data-card title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
       style={epic ? { borderLeftColor: epic.color } : undefined}
@@ -622,6 +649,13 @@ export function CardView({ task, meta }: { task: Task; meta: Meta }) {
         {finish && (pr
           ? <button type="button" className="hover:underline" title={pr} onClick={(e) => { e.stopPropagation(); void call('openPr', task.id) }}><Pill tone="neutral" label={finish} /></button>
           : <Pill tone="neutral" label={finish} />)}
+        {summary && (
+          <span data-card-verification={summary.outcome} className="inline-flex flex-wrap items-center gap-1.5">
+            <Pill tone={VERIFICATION_OUTCOME[summary.outcome].tone} label={VERIFICATION_OUTCOME[summary.outcome].label} />
+            {summary.stale && <Pill tone={VERIFICATION_STALE.tone} label={VERIFICATION_STALE.label} />}
+            {summary.overridden && <Pill tone={VERIFICATION_OVERRIDDEN.tone} label={VERIFICATION_OVERRIDDEN.label} />}
+          </span>
+        )}
         {task.finish_error && <span className={TONE.danger.text} title={task.finish_error}>⚠ finish failed</span>}
         {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 {task.auto_start ? 'auto-start' : 'blocked'}</span>}
       </div>
