@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -679,6 +679,17 @@ export function createDb(file: string) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`,
         r.board_id, r.check_id, r.commit_sha, r.cmd, JSON.stringify(r.args), r.cwd, r.worktree_dirty ? 1 : 0,
         r.outcome, r.exit_code ?? null, r.started_at ?? null, r.ended_at ?? null, r.output_ref ?? null).lastInsertRowid)
+    },
+    getVerificationRun(id: number): VerificationRun | undefined {
+      const r = get<Row>('SELECT * FROM verification_runs WHERE id = ?', id)
+      return r && toVerificationRun(r)
+    },
+    /** Complete a run inserted as `not_run` before execution (also keeps an interrupted run recoverable). */
+    updateVerificationRun(id: number, patch: {
+      outcome?: VerificationOutcome; exit_code?: number | null; worktree_dirty?: number
+      ended_at?: string | null; output_ref?: string | null
+    }) {
+      for (const [k, v] of Object.entries(patch)) run(`UPDATE verification_runs SET ${k} = ? WHERE id = ?`, v, id)
     },
     /** Newest first. */
     listVerificationRuns: (boardId: number): VerificationRun[] =>

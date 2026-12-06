@@ -18,6 +18,7 @@ import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
 import { isAppUrl } from './security'
+import { createVerifier } from './verify'
 
 // Separate data dir for testing/demo runs: BATON_USER_DATA=/tmp/x npm run dev
 if (process.env.BATON_USER_DATA) app.setPath('userData', process.env.BATON_USER_DATA)
@@ -70,6 +71,8 @@ app.whenReady().then(async () => {
   }
   const { push } = createEpicWatcher({ db, push: rawPush, notify })
   const git = createGit(exec)
+  const worktreeRoot = join(app.getPath('userData'), 'worktrees')
+  const verifier = createVerifier({ db, git, spawn, worktreeRoot })
   const resolveBin = (id: string) => {
     const h = harnesses.find((x) => x.id === id)
     return h ? which(db.getSettings().binPaths[id] || h.bin) : null
@@ -80,9 +83,9 @@ app.whenReady().then(async () => {
     db, harnesses, git, spawn, resolveBin, push,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
-    worktreeRoot: join(app.getPath('userData'), 'worktrees')
+    worktreeRoot
   })
-  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, worktreeRoot: join(app.getPath('userData'), 'worktrees') })
+  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, worktreeRoot })
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.' }
@@ -117,16 +120,22 @@ app.whenReady().then(async () => {
   }
 
   runner.pump() // tasks still queued from the last run
-  // Quit: SIGTERM all agent sessions, give them a moment, then SIGKILL what's left (they run in their own
-  // process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
+  // Quit: SIGTERM all agent sessions and verification commands, give them a moment, then SIGKILL what's left (they
+  // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
-    if (quitting || (!runner.activeCount() && !breakdowns.runningCount())) return
+    if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !verifier.activeCount())) return
     quitting = true
     e.preventDefault()
     runner.killAll()
     breakdowns.killAll()
-    setTimeout(() => { runner.killAll({ force: true }); breakdowns.killAll({ force: true }); app.quit() }, 1500)
+    verifier.killAll()
+    setTimeout(() => {
+      runner.killAll({ force: true })
+      breakdowns.killAll({ force: true })
+      verifier.forceKillAll()
+      app.quit()
+    }, 1500)
   })
 
   // Packaged builds get build/icon.icns from the bundle; in dev, show it in the Dock/window too.
