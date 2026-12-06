@@ -5,7 +5,7 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { BoardData, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task } from '../../shared/types'
+import type { Board, BoardData, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, VerificationCheck } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { call, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
@@ -212,17 +212,139 @@ const FINISH_MODES: { value: FinishMode; label: string }[] = [
   { value: 'notify', label: 'notify only' }
 ]
 
-/** Board name, repo, a one-line summary of its settings, and the button that opens them. */
+export const MAX_VERIFICATION_CHECKS = 100
+export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
+
+/** A copy of the board's config that the settings modal can edit without touching the live board. */
+export function verificationDraft(board: Pick<Board, 'verification_required' | 'verification_checks'>): BoardVerificationConfig {
+  return {
+    verification_required: board.verification_required === 1 ? 1 : 0,
+    verification_checks: (board.verification_checks ?? []).map((check) => ({
+      ...check,
+      args: [...check.args],
+      env: { ...check.env }
+    }))
+  }
+}
+
+export function newVerificationCheck(checks: VerificationCheck[]): VerificationCheck {
+  const used = new Set(checks.map((check) => check.id))
+  let n = 1
+  while (used.has(`check-${n}`)) n++
+  return { id: `check-${n}`, name: '', cmd: '', args: [], cwd: '', env: {}, required: true, timeoutSeconds: 60 }
+}
+
+export function addVerificationCheck(checks: VerificationCheck[]): VerificationCheck[] {
+  if (checks.length >= MAX_VERIFICATION_CHECKS) return checks
+  return [...checks, newVerificationCheck(checks)]
+}
+
+export function updateVerificationCheck(checks: VerificationCheck[], id: string, patch: Partial<VerificationCheck>): VerificationCheck[] {
+  return checks.map((check) => (check.id === id ? { ...check, ...patch, id: check.id } : check))
+}
+
+export function moveVerificationCheck(checks: VerificationCheck[], id: string, delta: number): VerificationCheck[] {
+  const from = checks.findIndex((check) => check.id === id)
+  const to = Math.max(0, Math.min(checks.length - 1, from + delta))
+  if (from < 0 || from === to) return checks
+  const next = [...checks]
+  const [moved] = next.splice(from, 1)
+  next.splice(to, 0, moved)
+  return next
+}
+
+export function removeVerificationCheck(checks: VerificationCheck[], id: string): VerificationCheck[] {
+  return checks.filter((check) => check.id !== id)
+}
+
+/** Arguments are explicit values, one per line; they are never parsed by a shell. */
+export const verificationArgs = (text: string): string[] => text.split('\n').filter((arg) => arg.length > 0)
+
+export function verificationCheckError(check: VerificationCheck): string | null {
+  if (!check.id.trim()) return 'Every check needs an id'
+  if (!check.name.trim()) return `Check "${check.id}" needs a name`
+  if (!check.cmd.trim()) return `Check "${check.name}" needs a command`
+  if (/\s/.test(check.cmd.trim()) || /[;&|<>`]/.test(check.cmd.trim())) {
+    return `Check "${check.name}": the command must be one executable; put arguments in args`
+  }
+  if (!Array.isArray(check.args) || check.args.some((arg) => typeof arg !== 'string')) {
+    return `Check "${check.name}": args must be a list of strings`
+  }
+  if (check.cwd.includes('\u0000') || /^(?:[A-Za-z]:|[\\/])/.test(check.cwd) || check.cwd.split(/[\\/]+/).includes('..')) {
+    return `Check "${check.name}": cwd must be a relative path inside the checkout`
+  }
+  for (const [key, value] of Object.entries(check.env)) {
+    if (!ENV_NAME.test(key)) return `Check "${check.name}": invalid environment variable "${key}"`
+    if (GIT_MOUNT_OVERRIDES.has(key.toUpperCase())) return `Check "${check.name}": may not override ${key.toUpperCase()}`
+    if (typeof value !== 'string') return `Check "${check.name}": env values must be strings`
+  }
+  if (typeof check.required !== 'boolean') return `Check "${check.name}": required must be a boolean`
+  if (!Number.isInteger(check.timeoutSeconds) || check.timeoutSeconds < 1 || check.timeoutSeconds > MAX_VERIFICATION_TIMEOUT_SECONDS) {
+    return `Check "${check.name}": timeout must be 1..${MAX_VERIFICATION_TIMEOUT_SECONDS} seconds`
+  }
+  return null
+}
+
+/** Client-side guard so an incomplete draft is never sent as a trusted config. */
+export function verificationConfigError(config: BoardVerificationConfig): string | null {
+  if (config.verification_required !== 0 && config.verification_required !== 1) return 'Invalid verification setting'
+  if (!Array.isArray(config.verification_checks)) return 'Verification checks must be a list'
+  if (config.verification_checks.length > MAX_VERIFICATION_CHECKS) return `Use at most ${MAX_VERIFICATION_CHECKS} checks`
+  const ids = new Set<string>()
+  for (const check of config.verification_checks) {
+    const error = verificationCheckError(check)
+    if (error) return error
+    if (ids.has(check.id)) return `Duplicate check id "${check.id}"`
+    ids.add(check.id)
+  }
+  return null
+}
+
+/** The exact config an explicit Save sends after client-side validation; an invalid draft produces no config. */
+export function verificationSavePayload(config: BoardVerificationConfig): { config?: BoardVerificationConfig; error?: string } {
+  const error = verificationConfigError(config)
+  if (error) return { error }
+  return {
+    config: {
+      verification_required: config.verification_required,
+      verification_checks: config.verification_checks.map((check) => ({ ...check, args: [...check.args], env: { ...check.env } }))
+    }
+  }
+}
+
+export function verificationEnvEntry(env: Record<string, string>, index: number, key: string, value: string): Record<string, string> {
+  const rows = Object.entries(env)
+  if (!rows[index]) rows.push([key, value])
+  else rows[index] = [key, value]
+  return Object.fromEntries(rows)
+}
+
+export function removeVerificationEnvEntry(env: Record<string, string>, index: number): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((_, i) => i !== index))
+}
+
+/** Board name, repo, a one-line summary of its settings, a subtle verification gate, and the settings button. */
 export function BoardHeader({ data, act }: { data: BoardData; act: Act }) {
   const { board } = data
   const [settings, setSettings] = useState(false)
   const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
+  const checkCount = board.verification_checks?.length ?? 0
+  const gate = board.verification_required === 1 || checkCount > 0
+  const gateLabel = board.verification_required === 1 ? 'Verification required' : 'Verification configured'
   return (
     <header className="flex items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
       <InlineEdit value={board.name} className="shrink-0 text-lg font-semibold" onSave={(v) => act(call('renameBoard', board.id, v))} />
       <span className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={board.repo_path}>{board.repo_path}</span>
+      {gate && (
+        <span data-verification-gate="true" className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-300"
+          title={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`} aria-label={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`}>
+          ✓ <span>Verification</span>
+        </span>
+      )}
       <button className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
-        title="Board settings: base branch, finish mode, delete" onClick={() => setSettings(true)}>
+        title="Board settings: base branch, finish mode, verification, delete" onClick={() => setSettings(true)}>
         <code>{board.base_branch}</code><span>·</span><span>{mode}</span><span className="text-sm">⚙</span>
       </button>
       {settings && <BoardSettings data={data} act={act} onClose={() => setSettings(false)} />}
@@ -233,8 +355,20 @@ export function BoardHeader({ data, act }: { data: BoardData; act: Act }) {
 /** Everything about the board itself in one place; deleting it lives here, out of the way. */
 export function BoardSettings({ data: { board }, act, onClose }: { data: BoardData; act: Act; onClose: () => void }) {
   const [branches, setBranches] = useState<string[]>([])
+  const [verification, setVerification] = useState<BoardVerificationConfig>(() => verificationDraft(board))
+  const [verificationError, setVerificationError] = useState<string | null>(null)
   const loadBranches = () => act(call('listBranches', board.id)).then((b) => b && setBranches(b))
   useEffect(() => { loadBranches() }, [board.id])
+
+  const setChecks = (checks: VerificationCheck[]) => setVerification((current) => ({ ...current, verification_checks: checks }))
+  const saveVerification = async () => {
+    const result = verificationSavePayload(verification)
+    setVerificationError(result.error ?? null)
+    if (!result.config) return
+    const saved = await act(call('updateBoardVerification', board.id, result.config))
+    if (saved) setVerification(verificationDraft(saved))
+  }
+
   return (
     <Modal title={`Board settings: ${board.name}`} onClose={onClose}>
       <div className="flex flex-col gap-4">
@@ -254,6 +388,98 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
             {FINISH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
           </select>
         </label>
+
+        <section data-verification-settings className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800" aria-labelledby="verification-settings-title">
+          <div className="flex items-start gap-3">
+            <input id="verification-required" type="checkbox" className="mt-0.5" checked={verification.verification_required === 1}
+              onChange={(e) => setVerification((current) => ({ ...current, verification_required: e.target.checked ? 1 : 0 }))} />
+            <label htmlFor="verification-required" className="min-w-0">
+              <span id="verification-settings-title" className="block font-medium">Require verification for this board</span>
+              <span className="mt-1 block text-xs text-neutral-500">
+                Existing boards keep their current behavior until verification is configured. Checks are trusted, user-configured commands;
+                agents, artifacts, and transcripts can never add or change trusted verification commands.
+              </span>
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+            <div className="flex-1 text-sm font-medium">Trusted verification commands</div>
+            <button type="button" className="btn" onClick={() => setChecks(addVerificationCheck(verification.verification_checks))}>+ Add check</button>
+          </div>
+          {verification.verification_checks.length === 0 && (
+            <p className="text-xs text-neutral-500">No trusted verification commands configured yet. Verification stays inactive until you add and save one.</p>
+          )}
+
+          {verification.verification_checks.map((check, index) => (
+            <fieldset key={check.id} data-verification-check={check.id} className="flex flex-col gap-2 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+              <legend className="px-1 text-xs font-medium text-neutral-500">Check {index + 1}{check.name ? `: ${check.name}` : ''}</legend>
+              <div className="grid grid-cols-2 gap-2">
+                <label>
+                  <span className="label">Name</span>
+                  <input className="input" aria-label={`Check ${index + 1} name`} placeholder="Unit tests" value={check.name}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { name: e.target.value }))} />
+                </label>
+                <label>
+                  <span className="label">Command</span>
+                  <input className="input font-mono" aria-label={`Check ${index + 1} command`} placeholder="npm" value={check.cmd}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { cmd: e.target.value }))} />
+                </label>
+              </div>
+              <label>
+                <span className="label">Arguments (one per line)</span>
+                <textarea className="input font-mono" rows={2} aria-label={`Check ${index + 1} arguments`} placeholder="test"
+                  value={check.args.join('\n')}
+                  onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { args: verificationArgs(e.target.value) }))} />
+                <span className="mt-1 block text-xs text-neutral-500">Each line is passed as one literal argument; no shell parsing.</span>
+              </label>
+              <label>
+                <span className="label">Working directory</span>
+                <input className="input font-mono" aria-label={`Check ${index + 1} cwd`} placeholder="(checkout root)" value={check.cwd}
+                  onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { cwd: e.target.value }))} />
+                <span className="mt-1 block text-xs text-neutral-500">Relative to the checkout root; leave empty for the root.</span>
+              </label>
+              <div className="flex flex-col gap-1">
+                <span className="label">Environment overrides</span>
+                {Object.entries(check.env).map(([key, value], envIndex) => (
+                  <div key={`${check.id}-env-${envIndex}`} className="flex items-center gap-2">
+                    <input className="input font-mono" aria-label={`Check ${index + 1} env ${envIndex + 1} name`} placeholder="NAME" value={key}
+                      onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: verificationEnvEntry(check.env, envIndex, e.target.value, value) }))} />
+                    <input className="input font-mono" aria-label={`Check ${index + 1} env ${envIndex + 1} value`} placeholder="value" value={value}
+                      onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: verificationEnvEntry(check.env, envIndex, key, e.target.value) }))} />
+                    <button type="button" className="btn shrink-0" title="Remove environment override"
+                      onClick={() => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: removeVerificationEnvEntry(check.env, envIndex) }))}>✕</button>
+                  </div>
+                ))}
+                <button type="button" className="btn self-start"
+                  onClick={() => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: verificationEnvEntry(check.env, Object.keys(check.env).length, '', '') }))}>+ Add env override</button>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={check.required}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { required: e.target.checked }))} />
+                  Required
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  Timeout <input type="number" className="input w-24" min={1} max={MAX_VERIFICATION_TIMEOUT_SECONDS} aria-label={`Check ${index + 1} timeout seconds`} value={check.timeoutSeconds}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { timeoutSeconds: Number(e.target.value) }))} /> seconds
+                </label>
+                <div className="flex-1" />
+                <button type="button" className="btn" disabled={index === 0} title="Move check up"
+                  onClick={() => setChecks(moveVerificationCheck(verification.verification_checks, check.id, -1))}>Move up</button>
+                <button type="button" className="btn" disabled={index === verification.verification_checks.length - 1} title="Move check down"
+                  onClick={() => setChecks(moveVerificationCheck(verification.verification_checks, check.id, 1))}>Move down</button>
+                <button type="button" className="btn-danger" title="Remove this trusted check"
+                  onClick={() => setChecks(removeVerificationCheck(verification.verification_checks, check.id))}>Remove check</button>
+              </div>
+            </fieldset>
+          ))}
+
+          {verificationError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{verificationError}</p>}
+          <div className="flex justify-end">
+            <button type="button" className="btn" onClick={saveVerification}>Save verification</button>
+          </div>
+        </section>
+
         <div className="flex items-center gap-3 rounded-md border border-red-200 p-3 dark:border-red-900/60">
           <div className="flex-1 text-sm">
             <div className="font-medium">Delete this board</div>

@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest'
 import { createApi } from './api'
 import { createDb } from './db'
+import type { VerificationCheck } from '../shared/types'
 import { fake } from '../../test/fake-harness'
 
 /** API with real DB and stubbed side effects: enough to test input validation. */
@@ -373,4 +374,82 @@ test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing c
   expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
   expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
   expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
+})
+
+const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
+  required: true, timeoutSeconds: 60, ...patch
+})
+const verificationConfig = (checks: unknown[], required: unknown = 1) =>
+  ({ verification_required: required, verification_checks: checks })
+
+test('updateBoardVerification round-trips a valid trusted config and is the only verification mutation API', () => {
+  const { api, db, boardId } = setup()
+  const config = verificationConfig([
+    verificationCheck(),
+    verificationCheck({ id: 'types', name: 'Type check', cmd: 'npm', args: ['run', 'typecheck'], cwd: '', env: {}, required: false, timeoutSeconds: 30 })
+  ])
+  const saved = api.updateBoardVerification(boardId, config as never)
+  expect(saved).toEqual(config)
+  expect(db.getVerificationConfig(boardId)).toEqual(config)
+  expect(db.getBoard(boardId).board).toMatchObject(config)
+
+  expect(Object.keys(api).filter((name) => /verification/i.test(name))).toEqual(['updateBoardVerification'])
+})
+
+test('updateBoardVerification rejects malformed configs without changing the stored config', () => {
+  const { api, db, boardId } = setup()
+  const valid = verificationConfig([verificationCheck()])
+  api.updateBoardVerification(boardId, valid as never)
+
+  const noField = (field: keyof VerificationCheck) => {
+    const check = verificationCheck()
+    delete (check as Partial<VerificationCheck>)[field]
+    return verificationConfig([check])
+  }
+  const bad: [string, unknown][] = [
+    ['null config', null],
+    ['not an object', 'nope'],
+    ['missing required flag', { verification_checks: [] }],
+    ['boolean required flag', verificationConfig([], true)],
+    ['checks not an array', { verification_required: 1, verification_checks: {} }],
+    ['unknown top-level field', { ...valid, extra: true }],
+    ['empty id', verificationConfig([verificationCheck({ id: '  ' })])],
+    ['empty name', verificationConfig([verificationCheck({ name: '  ' })])],
+    ['empty command', verificationConfig([verificationCheck({ cmd: '  ' })])],
+    ['shell command line in cmd', verificationConfig([verificationCheck({ cmd: 'npm test' })])],
+    ['duplicate ids', verificationConfig([verificationCheck(), verificationCheck({ name: 'Again' })])],
+    ['args as a string', verificationConfig([verificationCheck({ args: 'test --run' as never })])],
+    ['non-string args', verificationConfig([verificationCheck({ args: ['test', 2] as never })])],
+    ['absolute cwd', verificationConfig([verificationCheck({ cwd: '/tmp' })])],
+    ['windows absolute cwd', verificationConfig([verificationCheck({ cwd: 'C:\\tmp' })])],
+    ['parent cwd', verificationConfig([verificationCheck({ cwd: '../outside' })])],
+    ['parent cwd segment', verificationConfig([verificationCheck({ cwd: 'src/../../outside' })])],
+    ['null byte cwd', verificationConfig([verificationCheck({ cwd: 'src\u0000x' })])],
+    ['invalid env name', verificationConfig([verificationCheck({ env: { 'BAD-NAME': '1' } })])],
+    ['non-string env value', verificationConfig([verificationCheck({ env: { CI: 1 } as never })])],
+    ['GIT_DIR', verificationConfig([verificationCheck({ env: { GIT_DIR: '/tmp/git' } })])],
+    ['GIT_WORK_TREE', verificationConfig([verificationCheck({ env: { GIT_WORK_TREE: '/tmp/wt' } })])],
+    ['GIT_COMMON_DIR', verificationConfig([verificationCheck({ env: { GIT_COMMON_DIR: '/tmp/common' } })])],
+    ['GIT_INDEX_FILE', verificationConfig([verificationCheck({ env: { GIT_INDEX_FILE: '/tmp/index' } })])],
+    ['git env lowercase', verificationConfig([verificationCheck({ env: { git_dir: '/tmp/git' } })])],
+    ['non-boolean required', verificationConfig([verificationCheck({ required: 'yes' as never })])],
+    ['missing timeout', noField('timeoutSeconds')],
+    ['fractional timeout', verificationConfig([verificationCheck({ timeoutSeconds: 1.5 })])],
+    ['zero timeout', verificationConfig([verificationCheck({ timeoutSeconds: 0 })])],
+    ['negative timeout', verificationConfig([verificationCheck({ timeoutSeconds: -1 })])],
+    ['unbounded timeout', verificationConfig([verificationCheck({ timeoutSeconds: 3601 })])],
+    ['string timeout', verificationConfig([verificationCheck({ timeoutSeconds: '60' as never })])],
+    ['unknown check field', verificationConfig([{ ...verificationCheck(), extra: true }])],
+    ['missing check field', noField('name')],
+    ['unknown board', valid]
+  ]
+  for (const [label, config] of bad) {
+    if (label === 'unknown board') {
+      expect(() => api.updateBoardVerification(9999, config as never), label).toThrow(/Board 9999 not found/)
+    } else {
+      expect(() => api.updateBoardVerification(boardId, config as never), label).toThrow()
+    }
+    expect(db.getVerificationConfig(boardId), label).toEqual(valid)
+  }
 })
