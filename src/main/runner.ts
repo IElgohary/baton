@@ -669,11 +669,11 @@ export function createRunner(d: RunnerDeps) {
         }
       })
       a = {
-        kind: 'fanout', columnId: col.id, route: true, updateStatus: true, move: true,
+        kind: 'fanout', columnId: col.id, route: true, updateStatus: true, detached: false, move: true,
         groupId, children, outcomes: new Map(), cancelled: false, killReason: null, context: null
       }
       active.set(taskId, a)
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, merge_base: null, auto_start: 0, attention: null })
+      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0, attention: null })
       changed()
 
       if (resuming) {
@@ -712,20 +712,21 @@ export function createRunner(d: RunnerDeps) {
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
-      const notes = await mergeBlockers(task.blocked_by, worktree, false, (e) => {
+      const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, false, (e) => {
         for (const child of a!.children) recordFanout(taskId, child, e)
       })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
+      const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
       const prevSummary = d.db.lastSummary(taskId)
       const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
-        ? await d.git.diff(worktree, board.base_branch)
+        ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
         : ''
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
-      a.context = {
+      a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),

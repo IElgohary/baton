@@ -98,7 +98,6 @@ app.whenReady().then(async () => {
   }
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
-  const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const runner = createRunner({
     db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },

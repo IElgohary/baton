@@ -66,7 +66,7 @@ function setup(o: { dbFile?: string } = {}) {
       onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch(() => {}) }
     })
     finisher = createFinisher({
-      db: database, git, gh: async () => ({ code: 1, stdout: '', stderr: 'no gh in tests' }),
+      db: database, git, worktreeRoot, gh: async () => ({ code: 1, stdout: '', stderr: 'no gh in tests' }),
       isActive: runner.isActive, push: () => {}, notify: notesFn as never, activeWaitMs: 200, verification
     })
     const api = createApi({

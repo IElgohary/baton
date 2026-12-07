@@ -428,6 +428,7 @@ describe('getPrContext', () => {
       finish_error: null,
       archived_at: null,
       failure_bounces: 0,
+      blocker: null,
       pr_comment_drafts: null
     })
     const { gh } = fakeGh((args) => {
