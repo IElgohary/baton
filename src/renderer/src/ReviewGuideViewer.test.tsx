@@ -9,7 +9,9 @@ const board: Board = {
   name: 'Mobile App',
   repo_path: '/repo',
   base_branch: 'main',
-  finish_mode: 'pr'
+  finish_mode: 'pr',
+  verification_required: 0,
+  verification_checks: []
 }
 
 const column: Column = {
@@ -19,7 +21,8 @@ const column: Column = {
   position: 3,
   is_done: 0,
   finish_on_enter: 0,
-  trigger: null
+  trigger: null,
+  verify: null
 }
 
 const task: Task = {
