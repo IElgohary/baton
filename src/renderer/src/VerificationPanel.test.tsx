@@ -19,7 +19,7 @@ import {
 import { TONE } from './status'
 
 const check = (id: string, patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
-  id, name: `Check ${id}`, cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, timeoutSeconds: 60, ...patch
+  id, name: `Check ${id}`, cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, preflight: false, timeoutSeconds: 60, ...patch
 })
 
 const run = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
@@ -71,6 +71,23 @@ describe('VerificationPanel outcomes', () => {
       expect(html).toContain(`data-verification-outcome="${outcome}"`)
       expect(html).toContain(`>${label}<`)
     }
+  })
+
+  test('a preflight check is badged distinctly instead of Required/Optional and keeps its evidence', () => {
+    const html = renderPanel(verification({
+      checks: [evaluation({
+        check: check('docker', { name: 'Docker', cmd: 'docker', args: ['info'], preflight: true }),
+        outcome: 'environment_blocked',
+        run: run({ check_id: 'docker', cmd: 'docker', args: ['info'], outcome: 'environment_blocked', exit_code: 7 })
+      })]
+    }))
+    expect(html).toContain('data-verification-preflight="true"')
+    expect(html).toContain('Preflight')
+    expect(html).not.toContain('>Required<')
+    expect(html).toContain('data-verification-outcome="environment_blocked"')
+    expect(html).toContain('docker info')
+    expect(html).toContain('data-verification-exit')
+    expect(html).toContain('7')
   })
 
   test('a passed but stale check shows Passed and Stale side by side with both stale causes', () => {

@@ -87,6 +87,15 @@ Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, al
 
 The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
 
+## Verification and preflight
+
+A board may configure trusted, user-supplied verification checks (executable + argument array, relative cwd, env, timeout). Checks run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. Every run is bound to the HEAD and worktree state before execution, and its command, cwd, exit code and bounded stdout/stderr are persisted as evidence.
+
+- **Regular checks** are correctness assertions. A non-zero exit is `failed`; an agent's summary, transcript, artifact or `[FAILED]` marker never creates, changes or reclassifies this evidence.
+- **Preflight checks** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a verification column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any regular checks run or any agent run/session is created. Read-only agent columns do not run preflights.
+- Both outcomes stop the card in place with attention `failed`; neither routes to `onFailure` nor consumes a failure bounce. A preflight never counts as a required regular check, so it can neither satisfy nor weaken the finish gate.
+- Boards with no preflight checks (including every board created before the field existed) keep the existing check and agent flow unchanged.
+
 ## Finishing
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.

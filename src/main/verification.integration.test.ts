@@ -364,3 +364,55 @@ test('a failed npm test bounces to Build with the failing test output in the nex
   expect(evidence.exit_code).not.toBe(0)
   expect(s.api.getVerificationOutput(evidence.output_ref!)?.content).toContain('FAIL: expected 1 to be 2')
 }, 60_000)
+
+test('a stopped-service preflight blocks a write step before the fake harness is invoked', async () => {
+  const s = setup()
+  s.setChecks([check({
+    id: 'service', name: 'Service reachable', preflight: true,
+    args: ['-e', 'console.error("connection refused: service is stopped"); process.exit(7)']
+  })])
+
+  const id = s.api.createTask(s.boardId, s.backlog.id, 'preflight-blocked')
+  s.api.moveTask(id, s.build.id, 0)
+  await until(() => s.db.getTask(id).status === 'failed')
+
+  const task = s.db.getTask(id)
+  expect(task).toMatchObject({ column_id: s.build.id, status: 'failed', failure_bounces: 0, attention: 'failed' })
+  expect(s.db.listRuns(id)).toEqual([]) // the fake harness never ran: no tokens were spent
+
+  const [run] = s.db.listVerificationRuns(s.boardId).filter((r) => r.task_id === id)
+  expect(run).toMatchObject({ check_id: 'service', outcome: 'environment_blocked', exit_code: 7 })
+  const output = s.api.getVerificationOutput(run.output_ref!)!.content
+  expect(output).toContain(process.execPath)
+  expect(output).toContain('outcome: environment_blocked (exit 7)')
+  expect(output).toContain('connection refused: service is stopped')
+  expect(output).toContain(`cwd: ${realpathSync(task.worktree_path!)}`)
+}, 30_000)
+
+test('a genuine assertion failure stays failed and an agent claim never reclassifies it', async () => {
+  const s = setup()
+  s.setChecks([
+    check({ id: 'service', name: 'Service reachable', preflight: true }),
+    check({ id: 'assert', name: 'Assertion', args: ['-e', 'console.error("expected 1, got 2"); process.exit(1)'] })
+  ])
+  const task = await s.makeTask('assertion')
+
+  const runs = await s.api.runTaskVerification(task.id)
+  const assertion = runs.find((r) => r.check_id === 'assert')!
+  expect(assertion).toMatchObject({ outcome: 'failed', exit_code: 1 })
+  expect(s.api.getVerificationOutput(assertion.output_ref!)!.content).toContain('expected 1, got 2')
+
+  // An agent later claims failure in its transcript. That claim is not verification evidence and must not rewrite
+  // the deterministic assertion result into an environment block (or anything else).
+  s.db.updateColumn(s.build.id, { trigger: { ...s.db.getColumn(s.build.id)!.trigger!, model: 'fail' } })
+  s.api.moveTask(task.id, s.build.id, 0)
+  await until(() => s.db.getTask(task.id).status === 'failed')
+  expect(s.db.listRuns(task.id).length).toBeGreaterThan(0)
+  expect(s.db.listRuns(task.id)[0].summary).toContain('boom')
+
+  const after = await s.api.getTaskVerification(task.id)
+  const evaluated = after.checks.find((e) => e.check.id === 'assert')!
+  expect(evaluated).toMatchObject({ outcome: 'failed' })
+  expect(evaluated.run?.id).toBe(assertion.id)
+  expect(evaluated.run?.outcome).toBe('failed')
+}, 30_000)

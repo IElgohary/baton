@@ -57,7 +57,7 @@ const verificationTimeout: Check = (v) =>
 const verificationCheck: Check = (v) =>
   shape({
     id: str, name: str, cmd: str, args: arrayOf(str, MAX_VERIFICATION_CHECKS), cwd: str, env: obj,
-    required: bool, timeoutSeconds: verificationTimeout
+    required: bool, preflight: opt(bool), timeoutSeconds: verificationTimeout
   })(v) &&
   nonEmpty((v as Record<string, unknown>).id) &&
   nonEmpty((v as Record<string, unknown>).name) &&

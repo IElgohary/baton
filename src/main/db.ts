@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
+import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -312,11 +312,14 @@ export function createDb(file: string) {
   }
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
-  // Boards keep their checks as JSON in the row; callers get the parsed config, never the raw column.
+  // Boards keep their checks as JSON in the row; callers get the parsed config, never the raw column. A missing
+  // `preflight` (every board created before the field existed) is a regular check, not an environment gate.
+  const normalizeChecks = (checks: VerificationCheck[]): VerificationCheck[] =>
+    checks.map((check) => ({ ...check, preflight: check.preflight === true }))
   const toBoard = ({ verification_checks_json, ...b }: Row): Board => ({
     ...b,
     verification_required: Number(b.verification_required ?? 0),
-    verification_checks: verification_checks_json ? JSON.parse(verification_checks_json as string) : []
+    verification_checks: verification_checks_json ? normalizeChecks(JSON.parse(verification_checks_json as string)) : []
   }) as Board
   const toVerificationRun = ({ args_json, ...r }: Row): VerificationRun => ({
     ...r,
@@ -440,14 +443,14 @@ export function createDb(file: string) {
         'SELECT verification_required, verification_checks_json FROM boards WHERE id = ?', boardId)
       return {
         verification_required: Number(row?.verification_required ?? 0),
-        verification_checks: row?.verification_checks_json ? JSON.parse(row.verification_checks_json) : []
+        verification_checks: row?.verification_checks_json ? normalizeChecks(JSON.parse(row.verification_checks_json)) : []
       }
     },
     setVerificationConfig(boardId: number, config: BoardVerificationConfig) {
       tx(() => {
         if (!get('SELECT 1 FROM boards WHERE id = ?', boardId)) throw new Error(`Board ${boardId} not found`)
         run('UPDATE boards SET verification_required = ?, verification_checks_json = ? WHERE id = ?',
-          config.verification_required ? 1 : 0, JSON.stringify(config.verification_checks), boardId)
+          config.verification_required ? 1 : 0, JSON.stringify(normalizeChecks(config.verification_checks)), boardId)
       })
     },
     deleteBoard: (id: number) => tx(() => {

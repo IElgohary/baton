@@ -83,9 +83,29 @@ export function taskOverrideApplies(
     override.commit_sha === currentSha && !isDirty
 }
 
-/** True when every required check has a passing run that still describes the current clean revision. */
+/** True when every required regular check has a passing run that still describes the current clean revision. */
 export function requiredChecksPass(checks: VerificationCheckEvaluation[]): boolean {
-  return checks.every((e) => !e.check.required || (e.outcome === 'passed' && !e.stale))
+  return checks.every((e) => isPreflightCheck(e.check) || !e.check.required || (e.outcome === 'passed' && !e.stale))
+}
+
+/** Missing/legacy `preflight` means a regular correctness check, never an environment gate. */
+export function isPreflightCheck(check: Pick<VerificationCheck, 'preflight'>): boolean {
+  return check.preflight === true
+}
+
+/** Environment gates, in their configured order. */
+export function preflightChecks(checks: VerificationCheck[]): VerificationCheck[] {
+  return checks.filter(isPreflightCheck)
+}
+
+/** Ordinary correctness/finish checks (everything that is not a preflight), in configured order. */
+export function regularChecks(checks: VerificationCheck[]): VerificationCheck[] {
+  return checks.filter((check) => !isPreflightCheck(check))
+}
+
+/** Only regular checks can satisfy the board's correctness/finish gate. A preflight never substitutes for one. */
+export function requiredRegularChecks(checks: VerificationCheck[]): VerificationCheck[] {
+  return regularChecks(checks).filter((check) => check.required)
 }
 
 /** Bounds for the prompt variable: keep each check's tail and the whole summary small enough to be useful. */

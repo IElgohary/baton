@@ -34,6 +34,11 @@ export interface VerificationCheck {
   cwd: string
   env: Record<string, string>
   required: boolean
+  /**
+   * True when this is an environment gate rather than a correctness assertion. Preflights run before verification
+   * columns and before write-enabled agent columns; a failed preflight is `environment_blocked`. Missing = false.
+   */
+  preflight?: boolean
   timeoutSeconds: number
 }
 

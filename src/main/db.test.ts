@@ -420,7 +420,7 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
 })
 
 const verificationCheck = (id: string, patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
-  id, name: id, cmd: 'npm', args: ['test'], cwd: '/repo', env: {}, required: true, timeoutSeconds: 60, ...patch
+  id, name: id, cmd: 'npm', args: ['test'], cwd: '/repo', env: {}, required: true, preflight: false, timeoutSeconds: 60, ...patch
 })
 
 const fileDb = () => join(mkdtempSync(join(tmpdir(), 'baton-verification-')), 'db.sqlite')
@@ -469,6 +469,29 @@ test('verification config round-trips across reopening the database', () => {
   expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 1, verification_checks: checks })
   expect(db.listBoards()[0]).toMatchObject({ verification_required: 1, verification_checks: checks })
   expect(db.getBoard(boardId).board).not.toHaveProperty('verification_checks_json')
+  db.close()
+})
+
+test('legacy board JSON checks without preflight load as regular checks and round-trip without a migration', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('legacy', '/repo', 'main', 'h')
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.prepare('UPDATE boards SET verification_checks_json = ? WHERE id = ?').run(JSON.stringify([{
+    id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 60
+  }]), boardId)
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getVerificationConfig(boardId).verification_checks[0]).toMatchObject({ id: 'unit', preflight: false })
+  expect(db.getBoard(boardId).board.verification_checks[0]).toMatchObject({ id: 'unit', preflight: false })
+  db.setVerificationConfig(boardId, db.getVerificationConfig(boardId))
+  db.close()
+
+  db = createDb(file)
+  expect(db.getVerificationConfig(boardId).verification_checks[0]).toMatchObject({ id: 'unit', preflight: false })
   db.close()
 })
 

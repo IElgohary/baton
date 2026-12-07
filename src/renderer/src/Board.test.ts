@@ -5,7 +5,7 @@ import { createDb } from '../../main/db'
 import type { BoardData, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
 import {
   addVerificationCheck, BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, moveVerificationCheck,
-  removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
+  newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
   visibleTasks, VerificationColumnIndicator, type Meta
 } from './Board'
 import { ColumnDialog, columnDialogPatch } from './ColumnDialog'
@@ -299,7 +299,7 @@ const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData =
 
 const rendererCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
-  required: true, timeoutSeconds: 60, ...patch
+  required: true, preflight: false, timeoutSeconds: 60, ...patch
 })
 
 test('BoardSettings explains inactive verification and keeps existing-board behavior unchanged', () => {
@@ -343,6 +343,22 @@ test('BoardSettings renders every trusted-check field and BoardHeader shows the 
   expect(header).toContain('Verification required: 1 trusted check')
   expect(header).toContain('<code>main</code>')
   expect(header).not.toContain('<select')
+})
+
+test('BoardSettings exposes a preflight option distinct from required and preserves it in the save payload', () => {
+  const preflight = rendererCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true, required: true })
+  const data = verificationBoard({ verification_required: 1, verification_checks: [preflight] })
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('Preflight')
+  expect(html).toContain('Environment gate')
+  expect(html).toContain('data-verification-check="docker"')
+  expect(html).not.toContain('>Required</') // preflight is an environment gate, not a correctness assertion
+
+  const payload = verificationSavePayload(verificationDraft(data.board))
+  expect(payload.config?.verification_checks[0]).toMatchObject({
+    id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true, required: true
+  })
+  expect(newVerificationCheck([])).toMatchObject({ preflight: false })
 })
 
 test('verification editor helpers add, edit, reorder and remove checks without changing ids', () => {

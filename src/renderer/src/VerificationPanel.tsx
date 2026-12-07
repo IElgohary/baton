@@ -174,7 +174,9 @@ export function VerificationPanel({ taskId, board, verification, act, reload, er
                 className="rounded border border-neutral-200 p-2 text-xs dark:border-neutral-800">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-sm font-medium">{e.check.name || e.check.id}</span>
-                  <span className="text-neutral-500">{e.check.required ? 'Required' : 'Optional'}</span>
+                  {e.check.preflight
+                    ? <span data-verification-preflight="true"><Pill tone="neutral" label="Preflight" /></span>
+                    : <span className="text-neutral-500">{e.check.required ? 'Required' : 'Optional'}</span>}
                   <span data-verification-outcome={e.outcome}><Pill tone={outcome.tone} label={outcome.label} /></span>
                   {e.stale && <span data-verification-stale="true"><Pill tone={VERIFICATION_STALE.tone} label={VERIFICATION_STALE.label} /></span>}
                   {e.override_applies && <span data-verification-overridden="true"><Pill tone={VERIFICATION_OVERRIDDEN.tone} label={VERIFICATION_OVERRIDDEN.label} /></span>}

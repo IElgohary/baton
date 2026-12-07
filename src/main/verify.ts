@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Board, Task, TaskVerification, VerificationCheck, VerificationOutcome, VerificationRun } from '../shared/types'
-import { evaluateVerification, taskOverrideApplies } from '../shared/verification'
+import { evaluateVerification, isPreflightCheck, preflightChecks, regularChecks, taskOverrideApplies } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Spawn } from './session'
@@ -427,19 +427,20 @@ export function createVerifier(d: VerifyDeps) {
     const dirty = dirtyBefore || dirtyAfter || headChanged || gitError !== null
     const diagnostics: string[] = []
     let outcome: VerificationOutcome
+    const preflight = isPreflightCheck(check)
 
     if (result.spawnError) {
-      const blocked = result.spawnError.code === 'ENOENT' || result.spawnError.code === 'EACCES'
+      const blocked = preflight || result.spawnError.code === 'ENOENT' || result.spawnError.code === 'EACCES'
       outcome = blocked ? 'environment_blocked' : 'failed'
       diagnostics.push(`${blocked ? 'Could not start' : 'Failed to start'} "${check.cmd}": ${result.spawnError.message}`)
     } else if (result.code === 126 || result.code === 127) {
       outcome = 'environment_blocked'
       diagnostics.push(`Command is not executable (exit ${result.code}).`)
     } else if (result.timedOut || result.killReason || result.signal) {
-      outcome = 'failed'
+      outcome = preflight ? 'environment_blocked' : 'failed'
       diagnostics.push(result.killReason ?? `Terminated by ${result.signal}.`)
     } else if (result.code !== 0) {
-      outcome = 'failed'
+      outcome = preflight ? 'environment_blocked' : 'failed'
       diagnostics.push(`Exit code ${result.code}.`)
     } else {
       outcome = 'passed'
@@ -455,6 +456,12 @@ export function createVerifier(d: VerifyDeps) {
       if (headChanged) diagnostics.push(`HEAD changed from ${sha || '(unknown)'} to ${afterSha || '(unknown)'} during the check.`)
       // Never claim to have verified a revision the worktree no longer (or never) matched.
       if (outcome === 'passed') outcome = 'failed'
+    }
+    // A preflight is an environment gate: anything short of a clean pass blocks the step as environmental.
+    // Only the trusted command's own deterministic result is considered; no agent claim can influence this.
+    if (preflight && outcome !== 'passed' && outcome !== 'environment_blocked') {
+      diagnostics.push('Preflight did not pass; the step is environment-blocked.')
+      outcome = 'environment_blocked'
     }
 
     const endedAt = iso()
@@ -487,19 +494,45 @@ export function createVerifier(d: VerifyDeps) {
     }
   }
 
+  async function executeChecks(task: Task, board: Board, checks: VerificationCheck[], a: Active): Promise<VerificationRun[]> {
+    const runs: VerificationRun[] = []
+    for (const check of checks) {
+      if (a.cancelled) break
+      runs.push(await executeCheck(task, board, check, a))
+    }
+    return runs
+  }
+
+  function runSelection(taskId: number, select: (checks: VerificationCheck[]) => VerificationCheck[]): Promise<VerificationRun[]> {
+    return exclusive(taskId, async (a) => {
+      const task = d.db.getTask(taskId)
+      const board = d.db.getBoard(task.board_id).board
+      return executeChecks(task, board, select(board.verification_checks ?? []), a)
+    })
+  }
+
   return {
-    /** Run every configured check for the task's board, in order. Stops early when cancelled. */
+    /**
+     * Run every configured check for the task's board: all preflights first (in configured order), then the regular
+     * checks (in configured order). Stops early when cancelled.
+     */
     run(taskId: number): Promise<VerificationRun[]> {
       return exclusive(taskId, async (a) => {
         const task = d.db.getTask(taskId)
         const board = d.db.getBoard(task.board_id).board
-        const runs: VerificationRun[] = []
-        for (const check of board.verification_checks ?? []) {
-          if (a.cancelled) break
-          runs.push(await executeCheck(task, board, check, a))
-        }
-        return runs
+        const checks = board.verification_checks ?? []
+        return executeChecks(task, board, [...preflightChecks(checks), ...regularChecks(checks)], a)
       })
+    },
+
+    /** Run only the environment gates, in configured order. */
+    runPreflight(taskId: number): Promise<VerificationRun[]> {
+      return runSelection(taskId, preflightChecks)
+    },
+
+    /** Run only the ordinary correctness checks, in configured order. */
+    runRegular(taskId: number): Promise<VerificationRun[]> {
+      return runSelection(taskId, regularChecks)
     },
 
     /** Run one configured check (by id) for the task's board. */
