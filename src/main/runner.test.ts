@@ -776,6 +776,22 @@ test('restart recovery never reroutes an interrupted fan-out', async () => {
   expect(db.listRuns(id)).toHaveLength(2)
 })
 
+test('a late child completion cannot route a fan-out interrupted by recovery', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.recover() // the old child processes may still exit after this
+  await until(() => runner.activeCount() === 0)
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'interrupted', outcome: 'failed' })
+  expect(db.getFanoutGroup(groupId)?.routed_at).toBeNull()
+})
+
 test('restart keeps a paused fan-out question resumable and does not double-route it', async () => {
   const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
   db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
@@ -794,6 +810,23 @@ test('restart keeps a paused fan-out question resumable and does not double-rout
   expect(db.runEvents(askRun.id)).toContainEqual({ kind: 'user', text: 'blue' })
   expect(db.listRuns(id)).toHaveLength(2)
   await new Promise((r) => setTimeout(r, 200))
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('Run again after restart resumes a paused fan-out question without a stale question', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  expect(askRun.question).toBe('Which color?')
+
+  const r2 = restart()
+  r2.retry(id)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.getRun(askRun.id)?.question).toBeNull()
   expect(db.listRuns(id)).toHaveLength(2)
 })
 

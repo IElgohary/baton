@@ -461,6 +461,7 @@ test('ColumnDialog blocks adding runners in a full-auto column', () => {
     column: { ...cols[2], trigger }, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
   }))
   expect(html).toContain('Full-auto columns run one agent.')
+  expect(html).toContain('Full-auto columns can only run one agent.') // an invalid persisted draft is shown immediately
   expect(html).toMatch(/disabled=""[^>]*>\+ Add runner/)
 })
 

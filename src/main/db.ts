@@ -329,7 +329,8 @@ export function createDb(file: string) {
     ({
       ...c,
       // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
-      trigger: trigger_json ? validateTriggerShape(JSON.parse(trigger_json as string)) : null,
+      // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
+      trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,
       verify: verify_json ? JSON.parse(verify_json as string) : null
     }) as Column
   const toFanoutGroup = (r: Row): FanoutGroup => ({
@@ -691,9 +692,12 @@ export function createDb(file: string) {
     finalizeFanoutGroup(id: number, o: { status: 'succeeded' | 'failed'; outcome: FanoutOutcome; combined_summary: string }): boolean {
       return tx(() => {
         const row = get<Row>('SELECT status, routed_at FROM fanout_groups WHERE id = ?', id)
-        if (!row || row.routed_at || row.status === 'cancelled') return false
+        // Only a live group may claim the route. A cancelled or restart-interrupted group is already terminal,
+        // so a late child completion (or an old runner after recovery) can never route it.
+        if (!row || row.routed_at || (row.status !== 'running' && row.status !== 'waiting')) return false
         const changed = run(`UPDATE fanout_groups SET status = ?, outcome = ?, combined_summary = ?,
-          finished_at = datetime('now'), routed_at = datetime('now') WHERE id = ? AND routed_at IS NULL`, o.status, o.outcome, o.combined_summary, id)
+          finished_at = datetime('now'), routed_at = datetime('now')
+          WHERE id = ? AND routed_at IS NULL AND status IN ('running', 'waiting')`, o.status, o.outcome, o.combined_summary, id)
         return Number(changed.changes) === 1
       })
     },

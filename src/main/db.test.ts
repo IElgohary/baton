@@ -199,6 +199,34 @@ test('fan-out groups persist child metadata and a failed combined summary reache
   expect(db.lastSummary(t)).toBe(combined)
 })
 
+test('an interrupted fan-out group cannot claim a route from a late child', () => {
+  const { db, id, cols } = setup()
+  const t = db.createTask(id, cols[1].id, 't')
+  const group = db.createFanoutGroup({ task_id: t, column_id: cols[1].id, expected_count: 2 })
+  db.recover()
+  expect(db.getFanoutGroup(group)).toMatchObject({ status: 'interrupted', outcome: 'failed' })
+  expect(db.finalizeFanoutGroup(group, { status: 'succeeded', outcome: 'done', combined_summary: 'late' })).toBe(false)
+  expect(db.getFanoutGroup(group)).toMatchObject({ status: 'interrupted', outcome: 'failed', combined_summary: null })
+})
+
+test('a persisted one-runner group loads in the canonical old shape', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'canonical.db')
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/r', 'main', 'h')
+  const col = db.getBoard(boardId).columns[1]
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?').run(JSON.stringify({
+    harness: 'stale', model: '', prompt: 'stale prompt', permission: 'read', onSuccess: null, onFailure: null,
+    runners: [{ harness: 'h', model: 'only', prompt: 'canonical prompt' }]
+  }), col.id)
+  raw.close()
+  db = createDb(file)
+  const trigger = db.getColumn(col.id)!.trigger!
+  expect(trigger).toMatchObject({ harness: 'h', model: 'only', prompt: 'canonical prompt' })
+  expect(trigger).not.toHaveProperty('runners')
+})
+
 test('an invalid full-auto fan-out persisted in the DB is rejected on load', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'fanout.db')
   let db = createDb(file)

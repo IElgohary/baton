@@ -515,7 +515,8 @@ export function createRunner(d: RunnerDeps) {
     const run = child.runId ? d.db.getRun(child.runId) : undefined
     const reuse = run?.session_id && run.harness === child.config.harness ? run : undefined
     const asked = run?.question ?? null
-    const resuming = answer !== undefined
+    // An answer resumes the paused run; "Run again" also resumes it, just without an answer to send.
+    const resuming = answer !== undefined || asked !== null
     if (resuming && run) {
       d.db.reopenRun(run.id)
       d.db.setRunQuestion(run.id, null)
@@ -548,9 +549,11 @@ export function createRunner(d: RunnerDeps) {
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
       const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
-      const firstTurn = resuming
-        ? (reuse ? (answer ?? '') : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer ?? ''}${rules}`)
-        : prompt + rules
+      const firstTurn = answer !== undefined
+        ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
+        : resuming && reuse
+          ? `Run this step again on the current state of the worktree.\n\n${prompt}`
+          : prompt + rules
 
       recordFanout(taskId, child, {
         kind: 'info',
@@ -618,6 +621,7 @@ export function createRunner(d: RunnerDeps) {
     child.question = false
     child.terminal = true
     const ok = o.type === 'done'
+    d.db.setRunQuestion(child.runId, null) // a retried question must not leave a stale prompt behind
     d.db.finishRun(child.runId, ok, o.text)
     a.outcomes.set(child.index, o)
     maybeFinishFanout(taskId, a)

@@ -60,7 +60,11 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose }: Props
   const [t, setT] = useState<Trigger>(initial)
   const [runners, setRunners] = useState<AgentRunnerConfig[]>(() => runnerConfigs(initial))
   const [v, setV] = useState<ColumnVerification>(column.verify ?? { onSuccess: null, onFailure: null })
-  const [error, setError] = useState<string | null>(null)
+  // A persisted invalid fan-out can still reach the dialog in tests or an old draft: show it immediately.
+  const [error, setError] = useState<string | null>(() =>
+    initial.permission === 'full' && runnerConfigs(initial).length > 1
+      ? 'Full-auto columns can only run one agent. Remove the extra runners first, or keep Read-only.'
+      : null)
   const set = (patch: Partial<Trigger>) => setT({ ...t, ...patch })
   const setVerify = (patch: Partial<ColumnVerification>) => setV({ ...v, ...patch })
   const setAgentMode = (on: boolean) => { setEnabled(on); if (on) setVerifyEnabled(false) }
