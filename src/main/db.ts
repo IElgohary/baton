@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
+import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskBlocker, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
+import { blockerSummary } from '../shared/blockers'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -195,7 +196,9 @@ const STEPS: Step[] = [
       run('UPDATE columns SET trigger_json = ? WHERE id = ?',
         JSON.stringify({ ...trigger, prompt: STOCK_BUILD_PROMPT }), Number(row.id))
     }
-  }
+  },
+  // 20: a paused environment block, with its failing check and bounded evidence, persisted on the card
+  ({ addColumn }) => { addColumn('tasks', 'blocker_json', 'TEXT') }
 ]
 
 /**
@@ -204,11 +207,13 @@ const STEPS: Step[] = [
  */
 const NEXT_STATUS: Record<TaskStatus, TaskStatus[]> = {
   idle: ['queued'],
-  queued: ['queued', 'running', 'idle'], // started; or moved to a column without a trigger, or stopped
-  running: ['queued', 'idle', 'waiting', 'succeeded', 'failed'], // moved while running; or a session result
+  queued: ['queued', 'running', 'idle', 'blocked'], // started; moved; stopped; or a queued Resume cancelled back to blocked
+  running: ['queued', 'idle', 'waiting', 'succeeded', 'failed', 'blocked'], // moved; a session result; or a preflight block
   waiting: ['queued', 'idle', 'failed'], // answered (or run again); moved away; stopped
   succeeded: ['queued'],
-  failed: ['queued']
+  failed: ['queued'],
+  // A block is paused, not failed: only an explicit Resume (queued) or a manual move/cancel leaves it.
+  blocked: ['queued', 'idle', 'failed']
 }
 
 /** SQL: task `x` no longer holds up its dependents — its latest session succeeded, or it sits in a done column. */
@@ -224,7 +229,7 @@ const TASKS = `SELECT t.*, (SELECT count(*) FROM artifacts a WHERE a.task_id = t
 
 const DEFAULT_SETTINGS: Settings = {
   maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {},
-  notifications: { question: true, done: true, failed: true, finished: true, epic: true }
+  notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true }
 }
 
 /** The Build prompt shipped before verification output was available; the migration recognizes exactly this text. */
@@ -340,11 +345,12 @@ export function createDb(file: string) {
   })
   const toAttachment = ({ storage_key: _sk, ...a }: StoredAttachment): Attachment => a
   const toStoredAttachment = (r: Row): StoredAttachment => r as unknown as StoredAttachment
-  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, ...r }: Row): Task => ({
+  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, ...r }: Row): Task => ({
     ...r,
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
     blocked: !!r.blocked,
     resolved: !!r.resolved,
+    blocker: blocker_json ? JSON.parse(blocker_json as string) as TaskBlocker : null,
     pr_comment_drafts: pr_comment_drafts_json ? JSON.parse(pr_comment_drafts_json as string) : null
   }) as Task
   const toEpic = ({ draft_json, ...e }: Row): Epic => ({
@@ -402,13 +408,18 @@ export function createDb(file: string) {
           CASE t.attention
             WHEN 'question' THEN (SELECT r.question FROM runs r WHERE r.task_id = t.id AND r.question IS NOT NULL ORDER BY r.id DESC LIMIT 1)
             WHEN 'failed' THEN (SELECT r.summary FROM runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1)
-          END AS detail
+          END AS detail,
+          t.blocker_json
         FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
         WHERE t.attention IS NOT NULL AND t.archived_at IS NULL
         UNION ALL
-        SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL
+        SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL, NULL
         FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
-      ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`),
+      ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'blocked' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, board_id, kind DESC, id DESC`)
+      .map(({ blocker_json, ...item }: InboxItem & { blocker_json?: string | null }): InboxItem => {
+        if (item.attention !== 'blocked' || !blocker_json) return item
+        try { return { ...item, detail: blockerSummary(JSON.parse(blocker_json) as TaskBlocker) } } catch { return item }
+      }),
     getBoard(id: number): BoardData {
       const row = get<Row>('SELECT * FROM boards WHERE id = ?', id)
       if (!row) throw new Error(`Board ${id} not found`)
@@ -562,7 +573,7 @@ export function createDb(file: string) {
      */
     readyToAdvance: () => all<{ id: number }>(
       `SELECT t.id FROM tasks t JOIN columns c ON c.id = t.column_id
-       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.verify_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting')
+       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.verify_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting', 'blocked')
          AND NOT EXISTS (${UNRESOLVED_BLOCKER})
        ORDER BY t.id`).map((r) => r.id),
     /** First column to the right of `position` that has a runnable stage (an agent trigger or verification). */
@@ -633,9 +644,12 @@ export function createDb(file: string) {
       branch?: string; worktree_path?: string | null
       merged_at?: string | null; merge_base?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
       published_at?: string | null; finished_at?: string | null
-      auto_start?: number; attention?: Attention | null; failure_bounces?: number
+      auto_start?: number; attention?: Attention | null; failure_bounces?: number; blocker?: TaskBlocker | null
     }) {
-      for (const [k, v] of Object.entries(patch)) run(`UPDATE tasks SET ${k} = ? WHERE id = ?`, v, id)
+      for (const [k, v] of Object.entries(patch)) {
+        const column = k === 'blocker' ? 'blocker_json' : k
+        run(`UPDATE tasks SET ${column} = ? WHERE id = ?`, k === 'blocker' && v !== null ? JSON.stringify(v) : v as string | number | null, id)
+      }
     },
     findTaskByPr(boardId: number, prNumber: number): Task | undefined {
       const row = get<{ id: number }>('SELECT * FROM tasks WHERE board_id = ? AND pr_number = ? LIMIT 1', boardId, prNumber)
@@ -686,7 +700,7 @@ export function createDb(file: string) {
         const col = get<{ is_done: number }>('SELECT is_done FROM columns WHERE id = ?', columnId)
         if (!col?.is_done) throw new Error('Only a done column can be archived')
         const n = Number(run(`UPDATE tasks SET archived_at = datetime('now'), attention = NULL
-          WHERE column_id = ? AND archived_at IS NULL AND status NOT IN ('queued', 'running', 'waiting')`, columnId).changes)
+          WHERE column_id = ? AND archived_at IS NULL AND status NOT IN ('queued', 'running', 'waiting', 'blocked')`, columnId).changes)
         renumber('tasks', taskIds(columnId))
         return n
       })
@@ -971,7 +985,9 @@ export function createDb(file: string) {
         run("UPDATE runs SET ended_at = datetime('now'), ok = 0, summary = 'Interrupted (app closed)' WHERE ended_at IS NULL AND question IS NULL")
         // An interrupted verification has no trustworthy result: close it as not_run, keeping its evidence.
         run("UPDATE verification_runs SET ended_at = datetime('now'), outcome = 'not_run', exit_code = NULL WHERE ended_at IS NULL")
-        run("UPDATE tasks SET status = 'failed' WHERE status = 'running'")
+        // A running card with a persisted blocker was interrupted during a Resume preflight: stay paused there.
+        run("UPDATE tasks SET status = 'blocked', attention = 'blocked' WHERE status = 'running' AND blocker_json IS NOT NULL")
+        run("UPDATE tasks SET status = 'failed' WHERE status = 'running' AND blocker_json IS NULL")
       })
     },
 

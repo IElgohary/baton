@@ -228,9 +228,9 @@ test('upgrade moves session events from the old text blob into run_events', () =
 test('settings saved before notification switches existed get them all on', () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, binPaths: {} })
-  expect(db.getSettings().notifications).toEqual({ question: true, done: true, failed: true, finished: true, epic: true })
+  expect(db.getSettings().notifications).toEqual({ question: true, done: true, failed: true, finished: true, epic: true, blocked: true })
   db.saveSettings({ notifications: { done: false } as never })
-  expect(db.getSettings().notifications).toEqual({ question: true, done: false, failed: true, finished: true, epic: true })
+  expect(db.getSettings().notifications).toEqual({ question: true, done: false, failed: true, finished: true, epic: true, blocked: true })
 })
 
 test('archiveDone hides a done column\'s cards from its ordering; they still resolve dependents; moving restores', () => {
@@ -402,6 +402,7 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
   const done = db.createTask(a, colA.id, 'done card')
   const ask = db.createTask(b, colB.id, 'asking card')
   const fail = db.createTask(a, colA.id, 'failed card')
+  const blocked = db.createTask(a, colA.id, 'blocked card')
   db.createTask(a, colA.id, 'quiet card')
   const epic = db.createEpic(b, 'epic', '', '#000000')
   db.setTaskState(done, { attention: 'done' })
@@ -409,10 +410,19 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
   db.finishRun(db.createRun({ task_id: fail, column_id: colA.id, harness: 'h', model: '' }), false, 'tests failed')
   db.setRunQuestion(db.createRun({ task_id: ask, column_id: colB.id, harness: 'h', model: '' }), 'Which color?')
   db.setTaskState(ask, { attention: 'question' })
+  db.setTaskState(blocked, {
+    attention: 'blocked',
+    blocker: {
+      check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev-1', exit_code: 7,
+      verification_run_id: null, output_ref: null, evidence: 'connection refused', suggested_action: 'Start Docker, then Resume.',
+      detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+    }
+  })
   db.setEpicState(epic, { attention: 'done' })
 
   expect(db.inbox().map((i) => [i.kind, i.title, i.attention, i.board_name, i.column_name, i.detail])).toEqual([
     ['task', 'asking card', 'question', 'beta', 'Backlog', 'Which color?'],
+    ['task', 'blocked card', 'blocked', 'alpha', 'Backlog', 'Docker: environment_blocked (exit 7) at rev-1\nconnection refused\nStart Docker, then Resume.'],
     ['task', 'failed card', 'failed', 'alpha', 'Backlog', 'tests failed'],
     ['task', 'done card', 'done', 'alpha', 'Backlog', null],
     ['epic', 'epic', 'done', 'beta', null, null]
@@ -701,4 +711,77 @@ test('attachments persist on tasks and epics, attachment_count excludes staged/m
   expect(db.getAttachment(a2.id)).toBeUndefined()
   db.deleteEpic(epicId)
   expect(db.getAttachment(a3.id)).toBeUndefined()
+})
+
+test('blocked state, blocker snapshot, evidence and bounce counter persist; recover leaves it paused', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'blocked card')
+  db.enqueue(taskId, false)
+  db.setStatus(taskId, 'running')
+  db.setStatus(taskId, 'blocked')
+  const outputRef = 'verify-blocked-output'
+  db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: '--- stderr ---\nconnection refused\n' })
+  const runId = db.saveVerificationRun({
+    board_id: boardId, task_id: taskId, check_id: 'docker', commit_sha: 'rev-1', cmd: 'docker', args: ['info'], cwd: '/repo/wt',
+    worktree_dirty: 0, outcome: 'environment_blocked', exit_code: 7,
+    started_at: '2024-01-01 10:00:00', ended_at: '2024-01-01 10:00:01', output_ref: outputRef
+  })
+  const blocker = {
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked' as const, commit_sha: 'rev-1', exit_code: 7,
+    verification_run_id: runId, output_ref: outputRef, evidence: 'connection refused',
+    suggested_action: 'Start Docker, then Resume.', detected_at: '2024-01-01T00:00:00Z', occurrence_count: 2, notified: true
+  }
+  db.setTaskState(taskId, { attention: 'blocked', failure_bounces: 2, blocker })
+  db.close()
+
+  db = createDb(file)
+  db.recover()
+  expect(db.getTask(taskId)).toMatchObject({ status: 'blocked', attention: 'blocked', failure_bounces: 2, blocker })
+  expect(db.queued()).toEqual([])
+  expect(db.listTaskVerificationRuns(taskId)[0]).toMatchObject({
+    id: runId, check_id: 'docker', outcome: 'environment_blocked', output_ref: outputRef
+  })
+  expect(db.getVerificationOutput(outputRef)?.content).toContain('connection refused')
+  db.close()
+})
+
+test('recover restores a running Resume preflight to blocked, never failed', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/repo', 'main', 'h')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'resume interrupted')
+  const blocker = {
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked' as const, commit_sha: 'rev-1', exit_code: 7,
+    verification_run_id: null, output_ref: null, evidence: 'connection refused',
+    suggested_action: 'Start Docker, then Resume.', detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+  }
+  db.enqueue(taskId, true)
+  db.setStatus(taskId, 'running')
+  db.setTaskState(taskId, { blocker, failure_bounces: 2 })
+  db.close()
+
+  db = createDb(file)
+  db.recover()
+  expect(db.getTask(taskId)).toMatchObject({ status: 'blocked', attention: 'blocked', failure_bounces: 2, blocker })
+  db.close()
+})
+
+test('enqueue preserves a blocker snapshot; clearing it is explicit', () => {
+  const { db, id, cols } = setup()
+  const task = db.createTask(id, cols[0].id, 't')
+  const blocker = {
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked' as const, commit_sha: 'rev', exit_code: 7,
+    verification_run_id: null, output_ref: null, evidence: 'refused', suggested_action: 'Resume.',
+    detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+  }
+  db.enqueue(task, false)
+  db.setStatus(task, 'running')
+  db.setStatus(task, 'blocked')
+  db.setTaskState(task, { attention: 'blocked', blocker })
+  db.enqueue(task, true)
+  expect(db.getTask(task)).toMatchObject({ status: 'queued', blocker })
+  db.setTaskState(task, { blocker: null, attention: null })
+  expect(db.getTask(task).blocker).toBeNull()
 })

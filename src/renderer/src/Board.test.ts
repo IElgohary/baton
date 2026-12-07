@@ -111,6 +111,7 @@ test('CardView renders finish status badges appropriately', () => {
     archived_at: null,
     attention: null,
     failure_bounces: 0,
+    blocker: null,
     harness: null,
     model: null,
     pr_comment_drafts: null
@@ -445,7 +446,7 @@ const cardTask: Task = {
   branch: 'baton/7-verification', worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [],
   blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null,
   published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
-  harness: null, model: null, failure_bounces: 0, pr_comment_drafts: null, attachment_count: 0
+  harness: null, model: null, failure_bounces: 0, blocker: null, pr_comment_drafts: null, attachment_count: 0
 }
 
 const cardCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
@@ -534,4 +535,39 @@ test('CardView is unchanged when the board has no verification or no snapshot is
   }))
   expect(withFinish).toContain('Merged')
   expect(withFinish).toContain('>Passed<')
+})
+
+test('a blocked card shows the failing check, evidence, suggested action and Resume', () => {
+  const blocker = {
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked' as const, commit_sha: 'abcdef1234567890',
+    exit_code: 7, verification_run_id: 3, output_ref: 'verify-3', evidence: 'connection refused: service is stopped',
+    suggested_action: 'Start Docker, then Resume.', detected_at: '2024-01-01T00:00:00Z', occurrence_count: 2, notified: true
+  }
+  const html = renderToStaticMarkup(createElement(CardView, {
+    task: { ...cardTask, status: 'blocked', attention: 'blocked', blocker },
+    meta: new Map(),
+    act: async (p) => p
+  }))
+  expect(html).toContain('Environment blocked')
+  expect(html).toContain('Docker')
+  expect(html).toContain('environment_blocked (exit 7)')
+  expect(html).toContain('abcdef123456')
+  expect(html).toContain('connection refused: service is stopped')
+  expect(html).toContain('Suggested: Start Docker, then Resume.')
+  expect(html).toContain('>Resume<')
+  expect(html).toContain('data-card-blocker="docker"')
+})
+
+test('board settings expose a display-only suggested action for preflight checks', () => {
+  const data: BoardData = {
+    board: {
+      id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge', verification_required: 1,
+      verification_checks: [{ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], cwd: '', env: {}, required: true, preflight: true, suggestedAction: 'Start Docker.', timeoutSeconds: 60 }]
+    },
+    columns: [], tasks: [], epics: []
+  }
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('Suggested user action')
+  expect(html).toContain('Start Docker.')
+  expect(html).toContain('Display-only: Baton never runs or repairs anything from this text.')
 })

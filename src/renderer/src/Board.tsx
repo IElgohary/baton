@@ -180,7 +180,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />
         </div>
         <DragOverlay>
-          {draggedTask && <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} />}
+          {draggedTask && <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} act={act} />}
           {draggedColumn && <div className="rounded-lg bg-white p-3 text-sm font-semibold shadow-lg dark:bg-neutral-800">{draggedColumn.name}</div>}
         </DragOverlay>
       </DndContext>
@@ -256,7 +256,7 @@ export function newVerificationCheck(checks: VerificationCheck[]): VerificationC
   const used = new Set(checks.map((check) => check.id))
   let n = 1
   while (used.has(`check-${n}`)) n++
-  return { id: `check-${n}`, name: '', cmd: '', args: [], cwd: '', env: {}, required: true, preflight: false, timeoutSeconds: 60 }
+  return { id: `check-${n}`, name: '', cmd: '', args: [], cwd: '', env: {}, required: true, preflight: false, suggestedAction: '', timeoutSeconds: 60 }
 }
 
 export function addVerificationCheck(checks: VerificationCheck[]): VerificationCheck[] {
@@ -306,6 +306,12 @@ export function verificationCheckError(check: VerificationCheck): string | null 
   if (typeof check.required !== 'boolean') return `Check "${check.name}": required must be a boolean`
   if (check.preflight !== undefined && typeof check.preflight !== 'boolean') {
     return `Check "${check.name}": preflight must be a boolean`
+  }
+  if (check.suggestedAction !== undefined) {
+    if (typeof check.suggestedAction !== 'string') return `Check "${check.name}": suggested action must be text`
+    if (check.suggestedAction.length > 2_000 || check.suggestedAction.includes('\u0000')) {
+      return `Check "${check.name}": suggested action is too long`
+    }
   }
   if (!Number.isInteger(check.timeoutSeconds) || check.timeoutSeconds < 1 || check.timeoutSeconds > MAX_VERIFICATION_TIMEOUT_SECONDS) {
     return `Check "${check.name}": timeout must be 1..${MAX_VERIFICATION_TIMEOUT_SECONDS} seconds`
@@ -464,6 +470,13 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
                   onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { cwd: e.target.value }))} />
                 <span className="mt-1 block text-xs text-neutral-500">Relative to the checkout root; leave empty for the root.</span>
               </label>
+              <label>
+                <span className="label">Suggested user action</span>
+                <input className="input" aria-label={`Check ${index + 1} suggested action`} placeholder="e.g. Start Docker, then Resume."
+                  value={check.suggestedAction ?? ''}
+                  onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { suggestedAction: e.target.value }))} />
+                <span className="mt-1 block text-xs text-neutral-500">Shown on a card when this check blocks it. Display-only: Baton never runs or repairs anything from this text.</span>
+              </label>
               <div className="flex flex-col gap-1">
                 <span className="label">Environment overrides</span>
                 {Object.entries(check.env).map(([key, value], envIndex) => (
@@ -599,7 +612,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
       </div>
       <div ref={body.setNodeRef} className={`flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-2 pt-1 pb-2 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
         <SortableContext items={tasks.map((x) => `t${x.id}`)} strategy={verticalListSortingStrategy}>
-          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} onOpen={() => onOpenTask(x.id)} />)}
+          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} act={act} onOpen={() => onOpenTask(x.id)} />)}
         </SortableContext>
         <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />
         {archived.length > 0 && (
@@ -608,7 +621,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         )}
         {showArchived && archived.map((x) => (
           <div key={x.id} className="relative opacity-60 hover:opacity-100" onClick={() => onOpenTask(x.id)}>
-            <CardView task={x} meta={meta} verification={verification.get(x.id)} />
+            <CardView task={x} meta={meta} verification={verification.get(x.id)} act={act} />
             <button className="btn absolute right-1.5 bottom-1.5 px-1.5 py-0 text-xs" title="Put it back in this column"
               onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, restoreIndex)) }}>Restore</button>
           </div>
@@ -618,14 +631,14 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   )
 }
 
-function SortableCard({ task, meta, verification, onOpen }: {
-  task: Task; meta: Meta; verification?: TaskVerification; onOpen: () => void
+function SortableCard({ task, meta, verification, act, onOpen }: {
+  task: Task; meta: Meta; verification?: TaskVerification; act: Act; onOpen: () => void
 }) {
   const s = useSortable({ id: `t${task.id}` })
   return (
     <div ref={s.setNodeRef} {...s.attributes} {...s.listeners} onClick={onOpen}
       style={{ transform: CSS.Translate.toString(s.transform), transition: s.transition, opacity: s.isDragging ? 0.4 : 1 }}>
-      <CardView task={task} meta={meta} verification={verification} />
+      <CardView task={task} meta={meta} verification={verification} act={act} />
     </div>
   )
 }
@@ -634,7 +647,8 @@ function SortableCard({ task, meta, verification, onOpen }: {
 const RING: Record<NonNullable<Task['attention']>, string> = {
   question: 'ring-2 ring-amber-400',
   failed: 'ring-2 ring-red-400',
-  done: 'ring-2 ring-green-400'
+  done: 'ring-2 ring-green-400',
+  blocked: 'ring-2 ring-amber-400'
 }
 
 /** Where the card's work went, if it has been finished: one pill. */
@@ -647,12 +661,15 @@ function finishState(task: Task): string | null {
 }
 
 /** A card: its title and one status line. The epic is the colored left edge. */
-export function CardView({ task, meta, verification }: { task: Task; meta: Meta; verification?: TaskVerification | null }) {
+export function CardView({ task, meta, verification, act }: {
+  task: Task; meta: Meta; verification?: TaskVerification | null; act?: Act
+}) {
   const epic = meta.get(task.id)?.epic
   const finish = finishState(task)
   const a = task.attention ? ATTENTION[task.attention] : null
   const pr = task.pr_url
   const summary = verificationSummary(verification)
+  const blocker = task.blocker
   return (
     <div data-card title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
       style={epic ? { borderLeftColor: epic.color } : undefined}
@@ -674,6 +691,20 @@ export function CardView({ task, meta, verification }: { task: Task; meta: Meta;
         {(task.attachment_count ?? 0) > 0 && <span title={`${task.attachment_count} attached file${task.attachment_count === 1 ? '' : 's'}`}>📎 {task.attachment_count}</span>}
         {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 {task.auto_start ? 'auto-start' : 'blocked'}</span>}
       </div>
+      {blocker && (
+        <div data-card-blocker={blocker.check_id} className="mt-1.5 rounded border border-amber-200 bg-amber-50 p-1.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="font-medium">{blocker.check_name || blocker.check_id} · {blocker.outcome}{blocker.exit_code === null ? '' : ` (exit ${blocker.exit_code})`}</div>
+          <div className="text-[11px] text-amber-800 dark:text-amber-300">
+            {blocker.commit_sha ? `at ${blocker.commit_sha.slice(0, 12)} · ` : ''}seen {blocker.occurrence_count}×
+          </div>
+          {blocker.evidence && <pre className="mt-1 max-h-20 overflow-hidden text-[11px] whitespace-pre-wrap">{blocker.evidence}</pre>}
+          <div className="mt-1 text-[11px]">Suggested: {blocker.suggested_action}</div>
+          {act && (
+            <button type="button" className="btn mt-1 px-2 py-0.5 text-xs" title="Rerun preflight, then continue this step"
+              onClick={(e) => { e.stopPropagation(); void act(call('resumeBlockedTask', task.id)) }}>Resume</button>
+          )}
+        </div>
+      )}
     </div>
   )
 }

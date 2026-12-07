@@ -40,6 +40,7 @@ test('valid calls pass', () => {
   expect(() => checkArgs('getVerificationOutput', ['verify-1'])).not.toThrow()
   expect(() => checkArgs('overrideTaskVerification', [1, 'Manually reviewed the failing check'])).not.toThrow()
   expect(() => checkArgs('clearTaskVerificationOverride', [1])).not.toThrow()
+  expect(() => checkArgs('resumeBlockedTask', [1])).not.toThrow()
   expect(() => checkArgs('listTaskAttachments', [1])).not.toThrow()
   expect(() => checkArgs('listEpicAttachments', [1])).not.toThrow()
   expect(() => checkArgs('pickTaskAttachments', [1])).not.toThrow()
@@ -75,6 +76,7 @@ test('malformed calls are rejected before reaching the method', () => {
     ['overrideTaskVerification', [1, 'bad\u0000reason']], ['overrideTaskVerification', [1, 'reason', 'extra']],
     ['clearTaskVerificationOverride', []], ['clearTaskVerificationOverride', [0]],
     ['clearTaskVerificationOverride', ['1']], ['clearTaskVerificationOverride', [1, 'extra']],
+    ['resumeBlockedTask', [0]], ['resumeBlockedTask', ['1']], ['resumeBlockedTask', []], ['resumeBlockedTask', [1, 'extra']],
     ['updateTask', [1, { epic_id: 'x' }]], ['updateTask', [1, { __proto__: 1, toString: 'x' }]],
     ['createEpic', [1, 'E', '', 'red']], ['setBlockers', [1, [2, 'x']]],
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],
@@ -137,10 +139,11 @@ test('updateBoardVerification accepts a complete trusted config', () => {
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([], 0)])).not.toThrow()
 })
 
-test('updateBoardVerification accepts an optional boolean preflight flag', () => {
+test('updateBoardVerification accepts an optional boolean preflight flag and bounded suggested action', () => {
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ preflight: true })])])).not.toThrow()
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ preflight: false })])])).not.toThrow()
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ suggestedAction: 'Start Docker, then Resume.' })])])).not.toThrow()
 })
 
 test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env and bad timeouts', () => {
@@ -172,6 +175,9 @@ test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env 
     ['git env lowercase', [1, trustedConfig([trustedCheck({ env: { git_dir: '/tmp/g' } })])]],
     ['non-boolean required', [1, trustedConfig([trustedCheck({ required: 'yes' })])]],
     ['non-boolean preflight', [1, trustedConfig([trustedCheck({ preflight: 'yes' })])]],
+    ['non-string suggested action', [1, trustedConfig([trustedCheck({ suggestedAction: 1 })])]],
+    ['oversized suggested action', [1, trustedConfig([trustedCheck({ suggestedAction: 'x'.repeat(2_001) })])]],
+    ['null byte suggested action', [1, trustedConfig([trustedCheck({ suggestedAction: 'bad\u0000action' })])]],
     ['missing timeout', [1, trustedConfig([{ ...trustedCheck(), timeoutSeconds: undefined }])]],
     ['fractional timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 1.5 })])]],
     ['zero timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 0 })])]],

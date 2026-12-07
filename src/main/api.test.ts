@@ -137,7 +137,7 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
 
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
   const { api, db } = setup()
-  const notifications = { question: true, done: false, failed: true, finished: false, epic: true }
+  const notifications = { question: true, done: false, failed: true, finished: false, epic: true, blocked: true }
   const ok = { maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, maxFailureBounces: 3, binPaths: { fake: '/bin/x' }, notifications }
   for (const bad of [{ ...ok, maxConcurrency: NaN }, { ...ok, maxConcurrency: 0 }, { ...ok, maxTurns: 1.5 },
     { ...ok, maxFailureBounces: -1 }, { ...ok, maxFailureBounces: 1.5 }, { ...ok, maxFailureBounces: 51 },
@@ -879,4 +879,55 @@ test('attachments API manages task, epic, and staged photos/docs and allows atta
 
   api.deleteAttachment(epicPhoto.id)
   expect(api.listEpicAttachments(epicId)).toEqual([])
+})
+
+test('updateBoardVerification preserves a bounded suggestedAction and rejects malformed values', () => {
+  const { api, db, boardId } = setup()
+  const config = verificationConfig([verificationCheck({ suggestedAction: '  Start Docker, then Resume.  ' })])
+  const saved = api.updateBoardVerification(boardId, config as never)
+  expect(saved.verification_checks[0].suggestedAction).toBe('Start Docker, then Resume.')
+  expect(db.getVerificationConfig(boardId).verification_checks[0].suggestedAction).toBe('Start Docker, then Resume.')
+
+  for (const suggestedAction of [1, null, 'x'.repeat(2_001), 'bad\u0000action']) {
+    expect(() => api.updateBoardVerification(boardId, verificationConfig([verificationCheck({ suggestedAction: suggestedAction as never })]) as never))
+      .toThrow(/suggestedAction is invalid/)
+  }
+  // The stored config is unchanged after each rejected write.
+  expect(db.getVerificationConfig(boardId).verification_checks[0].suggestedAction).toBe('Start Docker, then Resume.')
+})
+
+test('moving a blocked card to another column clears its stale blocker', () => {
+  const { api, db, boardId, col } = setup()
+  const [colA, colB] = db.getBoard(boardId).columns
+  const id = db.createTask(boardId, colA.id, 'blocked move')
+  db.enqueue(id, false)
+  db.setStatus(id, 'running')
+  db.setStatus(id, 'blocked')
+  db.setTaskState(id, {
+    attention: 'blocked',
+    blocker: {
+      check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev', exit_code: 7,
+      verification_run_id: null, output_ref: null, evidence: 'refused', suggested_action: 'Resume.',
+      detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+    }
+  })
+  api.moveTask(id, colB.id, 0)
+  expect(db.getTask(id).blocker).toBeNull()
+  void col
+})
+
+test('resumeBlockedTask delegates to the runner and finishTask refuses a blocked card', () => {
+  const resumed: number[] = []
+  const { api, db, boardId, col } = setup({
+    runner: { pump: () => {}, onEnter: () => {}, resumeBlocked: (id: number) => resumed.push(id) } as never,
+    finisher: { finish: () => { throw new Error('finish should not run') } } as never
+  })
+  const id = db.createTask(boardId, col.id, 'blocked')
+  db.enqueue(id, false)
+  db.setStatus(id, 'running')
+  db.setStatus(id, 'blocked')
+
+  api.resumeBlockedTask(id)
+  expect(resumed).toEqual([id])
+  expect(() => api.finishTask(id)).toThrow(/environment-blocked/)
 })

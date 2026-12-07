@@ -46,6 +46,7 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id'>): Ta
     finish_error: null,
     attention: null,
     failure_bounces: 0,
+    blocker: null,
     harness: null,
     model: null,
     pr_comment_drafts: null,

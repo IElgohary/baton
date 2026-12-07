@@ -1,5 +1,5 @@
 export type Permission = 'read' | 'full'
-export type TaskStatus = 'idle' | 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed'
+export type TaskStatus = 'idle' | 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'blocked'
 
 export interface Trigger {
   harness: string
@@ -39,6 +39,8 @@ export interface VerificationCheck {
    * columns and before write-enabled agent columns; a failed preflight is `environment_blocked`. Missing = false.
    */
   preflight?: boolean
+  /** Display-only guidance shown when this preflight blocks a card. Baton never executes it. */
+  suggestedAction?: string
   timeoutSeconds: number
 }
 
@@ -222,8 +224,34 @@ export interface Task {
   attention: Attention | null
   /** Consecutive automatic onFailure bounces for this task. */
   failure_bounces: number
+  /** The environment problem currently pausing this card; null unless status is blocked. */
+  blocker: TaskBlocker | null
   /** Proposed PR comments awaiting review/approval. */
   pr_comment_drafts: PrCommentDraft[] | null
+}
+
+/**
+ * A persisted environment blocker. Its equivalence key is (check_id, outcome, commit_sha): the same failing check
+ * at the same revision is the same blocker, however many times it is detected.
+ */
+export interface TaskBlocker {
+  check_id: string
+  check_name: string
+  outcome: VerificationOutcome
+  /** The revision the failing check was bound to ('' when the checkout could not be read). */
+  commit_sha: string
+  exit_code: number | null
+  /** The persisted verification run and output that are the canonical evidence. */
+  verification_run_id: number | null
+  output_ref: string | null
+  /** A bounded excerpt for the board card; the full output stays in verification_outputs. */
+  evidence: string
+  /** Display-only suggestion. Baton never repairs the environment itself. */
+  suggested_action: string
+  detected_at: string
+  occurrence_count: number
+  /** True once this distinct blocker has produced its one notification. */
+  notified: boolean
 }
 
 export type PrCommentDraftKind = 'general' | 'inline'
@@ -263,7 +291,7 @@ export interface SubmitPrReviewResult {
   postedCount: number
 }
 
-export type Attention = 'question' | 'done' | 'failed'
+export type Attention = 'question' | 'done' | 'failed' | 'blocked'
 
 /** A board in the sidebar list, with how many of its cards want the user's attention. */
 export interface BoardSummary extends Board {
@@ -398,7 +426,7 @@ export interface HarnessInfo {
 }
 
 /** Kinds of system notification, each switchable in Settings. */
-export const NOTIFY_KINDS = ['question', 'done', 'failed', 'finished', 'epic'] as const
+export const NOTIFY_KINDS = ['question', 'done', 'failed', 'finished', 'epic', 'blocked'] as const
 export type NotifyKind = (typeof NOTIFY_KINDS)[number]
 
 export interface Settings {

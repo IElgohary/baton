@@ -33,14 +33,16 @@ export const TASK_STATUS: Record<Task['status'], { label: string; tone: Tone } |
   running: { label: 'Running', tone: 'running' },
   waiting: { label: 'Needs answer', tone: 'attention' },
   succeeded: { label: 'Done', tone: 'success' },
-  failed: { label: 'Failed', tone: 'danger' }
+  failed: { label: 'Failed', tone: 'danger' },
+  blocked: { label: 'Environment blocked', tone: 'attention' }
 }
 
 /** Why a card or epic wants the user → label and tone. */
 export const ATTENTION: Record<Attention, { label: string; tone: Tone }> = {
   question: { label: 'Needs answer', tone: 'attention' },
   failed: { label: 'Failed', tone: 'danger' },
-  done: { label: 'Done', tone: 'success' }
+  done: { label: 'Done', tone: 'success' },
+  blocked: { label: 'Environment blocked', tone: 'attention' }
 }
 
 /** The one wording and color for each verification outcome. Outcomes never collapse into one another. */

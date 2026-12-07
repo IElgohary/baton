@@ -36,6 +36,7 @@ const attachmentIds = opt(arrayOf(id, 50))
 
 const MAX_VERIFICATION_CHECKS = 100
 const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
+const MAX_SUGGESTED_ACTION = 2_000
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
 const noNullByte = (v: string) => !v.includes('\u0000')
@@ -57,7 +58,8 @@ const verificationTimeout: Check = (v) =>
 const verificationCheck: Check = (v) =>
   shape({
     id: str, name: str, cmd: str, args: arrayOf(str, MAX_VERIFICATION_CHECKS), cwd: str, env: obj,
-    required: bool, preflight: opt(bool), timeoutSeconds: verificationTimeout
+    required: bool, preflight: opt(bool), suggestedAction: opt((x) => typeof x === 'string' && x.length <= MAX_SUGGESTED_ACTION && noNullByte(x)),
+    timeoutSeconds: verificationTimeout
   })(v) &&
   nonEmpty((v as Record<string, unknown>).id) &&
   nonEmpty((v as Record<string, unknown>).name) &&
@@ -98,6 +100,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   archiveDone: [id],
   seenTask: [id],
   retryTask: [id],
+  resumeBlockedTask: [id],
   answerQuestion: [id, str, attachmentIds],
   followUpTask: [id, str, attachmentIds],
   newTaskSession: [id, str, attachmentIds],
