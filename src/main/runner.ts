@@ -228,7 +228,10 @@ export function createRunner(d: RunnerDeps) {
     try {
       for (const id of d.db.readyToAdvance()) {
         const t = d.db.getTask(id)
-        const next = d.db.nextTriggerColumn(t.board_id, d.db.getColumn(t.column_id)!.position)
+        const col = d.db.getColumn(t.column_id)!
+        // A card parked in shared Backlog starts at its own workflow's entry, never at another lane's first stage.
+        const entry = col.shared_role === 'backlog' && t.workflow_id != null ? d.db.workflowEntryColumn(t.workflow_id) : undefined
+        const next = entry && (entry.trigger || entry.verify) ? entry : d.db.nextTriggerColumn(t.board_id, col.position, t.workflow_id)
         d.db.setTaskState(id, { auto_start: 0 }) // once; dragging it back later leaves it alone
         if (!next) continue
         d.db.moveTask(id, next.id, Number.MAX_SAFE_INTEGER)

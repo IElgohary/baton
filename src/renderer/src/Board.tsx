@@ -5,8 +5,9 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck } from '../../shared/types'
+import type { Board, BoardData, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
+import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
 import { Modal } from './Modal'
@@ -68,6 +69,19 @@ export function visibleTasks(
   return data.tasks.filter((t) => t.epic_id === null || enabled.has(statusMap.get(t.epic_id)!))
 }
 
+/** Columns in display order: original board order for one lane, grouped/shared order when lanes are shown. */
+export function columnDisplayOrder(columns: Column[], workflows: Workflow[], laneFilter: number | null): Column[] {
+  if (workflows.length <= 1) return [...columns].sort((a, b) => a.position - b.position || a.id - b.id)
+  if (laneFilter !== null) return laneColumnOrder(columns, laneFilter)
+  const backlog = sharedColumn(columns, 'backlog')
+  const done = sharedColumn(columns, 'done')
+  return [
+    ...(backlog ? [backlog] : []),
+    ...orderedWorkflows(workflows, columns).flatMap((w) => laneColumns(columns, w.id)),
+    ...(done ? [done] : [])
+  ]
+}
+
 interface Props {
   data: BoardData
   setData: (d: BoardData) => void
@@ -85,6 +99,10 @@ export type Meta = Map<number, { epic?: Epic }>
 
 export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
   const { board, columns, tasks } = data
+  const workflows = data.workflows ?? []
+  const multi = workflows.length > 1
+  const [laneFilter, setLaneFilter] = useState<number | null>(null)
+  const activeLane = laneFilter !== null && workflows.some((w) => w.id === laneFilter) ? laneFilter : null
   const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id) }]))
   const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
@@ -154,30 +172,55 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       index = tasksIn(tasks, columnId).filter((t) => t.id !== id).length
     }
     if (columnId === task.column_id && index === task.position) return
+    const target = columns.find((c) => c.id === columnId)
+    const source = columns.find((c) => c.id === task.column_id)
+    // Dropping a Backlog card onto a workflow stage is how it enters that lane.
+    const workflowId = target?.workflow_id != null && source?.shared_role === 'backlog' ? target.workflow_id : undefined
     setData({ ...data, tasks: moveLocal(tasks, id, columnId, index) })
-    act(call('moveTask', id, columnId, index))
+    act(call('moveTask', id, columnId, index, workflowId))
   }
 
   const draggedTask = dragging && kind(dragging) === 't' ? tasks.find((t) => t.id === num(dragging)) : null
   const draggedColumn = dragging && kind(dragging) === 'c' ? columns.find((c) => c.id === num(dragging)) : null
   const task = openTask ? tasks.find((t) => t.id === openTask) : null
   const guideTask = reviewGuide ? tasks.find((t) => t.id === reviewGuide.taskId) : null
+  const workflowName = (id: number | null) => (multi && id != null ? workflows.find((w) => w.id === id)?.name ?? null : null)
+  const renderColumn = (c: Column) => (
+    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
+      workflows={workflows} multi={multi} defaultWorkflowId={defaultWorkflow(workflows, columns)?.id ?? null}
+      entry={isEntryColumn(workflows, c)} workflowName={workflowName}
+      collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
+      onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
+  )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <BoardHeader data={data} act={act} />
+      <BoardHeader data={data} act={act} laneFilter={activeLane} onLaneFilter={setLaneFilter} />
       <div className="flex min-h-0 flex-1">
       <DndContext sensors={sensors} collisionDetection={collision}
         onDragStart={(e) => setDragging(String(e.active.id))} onDragCancel={() => setDragging(null)} onDragEnd={onDragEnd}>
         <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4">
-          <SortableContext items={columns.map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
-            {columns.map((c) => (
-              <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
-                collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
-                onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
-            ))}
+          <SortableContext items={columnDisplayOrder(columns, workflows, activeLane).map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
+            {multi && activeLane === null ? (
+              <>
+                {sharedColumn(columns, 'backlog') && renderColumn(sharedColumn(columns, 'backlog')!)}
+                {orderedWorkflows(workflows, columns).map((w) => (
+                  <div key={w.id} data-workflow-lane={w.name} className="flex shrink-0 flex-col gap-2 rounded-lg border border-dashed border-neutral-300 p-2 dark:border-neutral-700">
+                    <div className="flex items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wide text-neutral-500">
+                      <span>{w.name}</span>
+                      <div className="flex-1" />
+                      <AddInline label="+ Add column" placeholder="Column name" onAdd={(name) => act(call('addColumn', board.id, name, w.id))} />
+                    </div>
+                    <div className="flex gap-3">{laneColumns(columns, w.id).map(renderColumn)}</div>
+                  </div>
+                ))}
+                {sharedColumn(columns, 'done') && renderColumn(sharedColumn(columns, 'done')!)}
+              </>
+            ) : (
+              columnDisplayOrder(columns, workflows, activeLane).map(renderColumn)
+            )}
           </SortableContext>
-          <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />
+          {!multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
         </div>
         <DragOverlay>
           {draggedTask && <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} act={act} />}
@@ -357,18 +400,41 @@ export function removeVerificationEnvEntry(env: Record<string, string>, index: n
   return Object.fromEntries(Object.entries(env).filter((_, i) => i !== index))
 }
 
-/** Board name, repo, a one-line summary of its settings, a subtle verification gate, and the settings button. */
-export function BoardHeader({ data, act }: { data: BoardData; act: Act }) {
+/** Board name, repo, a one-line summary of its settings, workflow lanes, a subtle verification gate, and settings. */
+export function BoardHeader({ data, act, laneFilter = null, onLaneFilter }: {
+  data: BoardData; act: Act; laneFilter?: number | null; onLaneFilter?: (id: number | null) => void
+}) {
   const { board } = data
+  const workflows = data.workflows ?? []
   const [settings, setSettings] = useState(false)
   const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
   const checkCount = board.verification_checks?.length ?? 0
   const gate = board.verification_required === 1 || checkCount > 0
   const gateLabel = board.verification_required === 1 ? 'Verification required' : 'Verification configured'
+  async function addWorkflow() {
+    if (typeof window === 'undefined') return
+    const name = window.prompt('Workflow name (e.g. Quick fix)')
+    if (!name?.trim()) return
+    const entry = window.prompt('Entry column name (e.g. Quick Build)', name.trim())
+    if (!entry?.trim()) return
+    await act(call('createWorkflow', board.id, name.trim(), { name: entry.trim() }))
+  }
   return (
-    <header className="flex items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
+    <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
       <InlineEdit value={board.name} className="shrink-0 text-lg font-semibold" onSave={(v) => act(call('renameBoard', board.id, v))} />
       <span className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={board.repo_path}>{board.repo_path}</span>
+      {workflows.length > 1 && (
+        <div data-workflow-filters className="flex shrink-0 items-center gap-1 text-xs">
+          <button className={`rounded px-2 py-0.5 ${laneFilter === null ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
+            onClick={() => onLaneFilter?.(null)}>All lanes</button>
+          {orderedWorkflows(workflows, data.columns).map((w) => (
+            <button key={w.id} data-workflow-filter={w.name} className={`rounded px-2 py-0.5 ${laneFilter === w.id ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
+              onClick={() => onLaneFilter?.(w.id)}>{w.name}</button>
+          ))}
+        </div>
+      )}
+      <button className="shrink-0 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
+        title="Add a workflow with its own entry column" onClick={addWorkflow}>+ Add workflow</button>
       {gate && (
         <span data-verification-gate="true" className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-300"
           title={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`} aria-label={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`}>
@@ -555,9 +621,10 @@ export function VerificationColumnIndicator({ compact = false }: { compact?: boo
   )
 }
 
-function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, verification, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
+function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, verification, workflows, multi, defaultWorkflowId, entry, workflowName, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
   column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
-  verification: Map<number, TaskVerification>
+  verification: Map<number, TaskVerification>; workflows: Workflow[]; multi: boolean; defaultWorkflowId: number | null; entry: boolean
+  workflowName: (id: number | null) => string | null
   collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
 }) {
   const sortable = useSortable({ id: `c${column.id}` })
@@ -576,6 +643,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {needsYou > 0 && <span className={`size-2 rounded-full ${TONE.attention.dot}`} title={`${needsYou} waiting for your answer`} />}
           {verify && <VerificationColumnIndicator compact />}
+          {entry && <span className="text-[10px] text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸</span>}
           <span className="text-sm font-semibold [writing-mode:vertical-rl]">{t ? '⚡ ' : ''}{column.name}</span>
         </div>
       </section>
@@ -590,11 +658,16 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done column: cards here count as finished">✓</span> : null}
           {column.finish_on_enter ? <span className="text-xs text-neutral-500" title="Finishes cards that enter (per the board's finish mode)">⇡</span> : null}
+          {entry ? <span className="text-xs text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸ entry</span> : null}
           {verify ? <VerificationColumnIndicator /> : null}
           <div className="flex-1" />
           {column.is_done && tasks.length > 0 ? (
             <button className="text-xs text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
               title="Hide this column's cards. They keep their history and can be restored." onClick={() => act(call('archiveDone', column.id))}>Archive all</button>
+          ) : null}
+          {multi && !column.shared_role ? (
+            <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
+              title="Duplicate column" onClick={() => act(call('duplicateColumn', column.id))}>⧉</button>
           ) : null}
           <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100" title="Collapse column" onClick={onToggleCollapsed}>‹</button>
           <button className="text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100" title="Configure column" onClick={onEdit}>⚙</button>
@@ -612,16 +685,18 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
       </div>
       <div ref={body.setNodeRef} className={`flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-2 pt-1 pb-2 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
         <SortableContext items={tasks.map((x) => `t${x.id}`)} strategy={verticalListSortingStrategy}>
-          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} act={act} onOpen={() => onOpenTask(x.id)} />)}
+          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} onOpen={() => onOpenTask(x.id)} />)}
         </SortableContext>
-        <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />
+        {multi && column.shared_role === 'backlog'
+          ? <AddTaskWorkflow workflows={workflows} defaultWorkflowId={defaultWorkflowId} onAdd={(title, workflowId) => act(call('createTask', column.board_id, title, '', epicFilter, workflowId))} />
+          : <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />}
         {archived.length > 0 && (
           <button className="mt-1 rounded-md px-2 py-1 text-left text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
             onClick={() => setShowArchived(!showArchived)}>{showArchived ? '▾' : '▸'} Archived ({archived.length})</button>
         )}
         {showArchived && archived.map((x) => (
           <div key={x.id} className="relative opacity-60 hover:opacity-100" onClick={() => onOpenTask(x.id)}>
-            <CardView task={x} meta={meta} verification={verification.get(x.id)} act={act} />
+            <CardView task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} />
             <button className="btn absolute right-1.5 bottom-1.5 px-1.5 py-0 text-xs" title="Put it back in this column"
               onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, restoreIndex)) }}>Restore</button>
           </div>
@@ -631,14 +706,14 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   )
 }
 
-function SortableCard({ task, meta, verification, act, onOpen }: {
-  task: Task; meta: Meta; verification?: TaskVerification; act: Act; onOpen: () => void
+function SortableCard({ task, meta, verification, workflowName, act, onOpen }: {
+  task: Task; meta: Meta; verification?: TaskVerification; workflowName?: string | null; act: Act; onOpen: () => void
 }) {
   const s = useSortable({ id: `t${task.id}` })
   return (
     <div ref={s.setNodeRef} {...s.attributes} {...s.listeners} onClick={onOpen}
       style={{ transform: CSS.Translate.toString(s.transform), transition: s.transition, opacity: s.isDragging ? 0.4 : 1 }}>
-      <CardView task={task} meta={meta} verification={verification} act={act} />
+      <CardView task={task} meta={meta} verification={verification} workflowName={workflowName} act={act} />
     </div>
   )
 }
@@ -661,8 +736,8 @@ function finishState(task: Task): string | null {
 }
 
 /** A card: its title and one status line. The epic is the colored left edge. */
-export function CardView({ task, meta, verification, act }: {
-  task: Task; meta: Meta; verification?: TaskVerification | null; act?: Act
+export function CardView({ task, meta, verification, workflowName, act }: {
+  task: Task; meta: Meta; verification?: TaskVerification | null; workflowName?: string | null; act?: Act
 }) {
   const epic = meta.get(task.id)?.epic
   const finish = finishState(task)
@@ -676,6 +751,7 @@ export function CardView({ task, meta, verification, act }: {
       className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-2.5 py-2 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
       <div className="text-sm leading-snug">{task.title}</div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500 empty:hidden">
+        {workflowName && <span data-card-workflow={workflowName} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300">{workflowName}</span>}
         {!(finish && task.status === 'succeeded') && <StatusBadge status={task.status} />}
         {finish && (pr
           ? <button type="button" className="hover:underline" title={pr} onClick={(e) => { e.stopPropagation(); void call('openPr', task.id) }}><Pill tone="neutral" label={finish} /></button>
@@ -711,6 +787,39 @@ export function CardView({ task, meta, verification, act }: {
 
 function AddTask({ onAdd }: { onAdd: (title: string) => void }) {
   return <AddInline label="+ Add task" placeholder="Task title" onAdd={onAdd} />
+}
+
+/** In a multi-workflow board, Backlog creation can pick a lane (and start at its entry column). */
+function AddTaskWorkflow({ workflows, defaultWorkflowId, onAdd }: {
+  workflows: Workflow[]; defaultWorkflowId: number | null; onAdd: (title: string, workflowId: number | null) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [title, setTitle] = useState('')
+  const [workflowId, setWorkflowId] = useState<number | null>(null)
+  if (!editing) {
+    return <button className="rounded-md px-2 py-1 text-left text-sm text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800" onClick={() => setEditing(true)}>+ Add task</button>
+  }
+  const submit = () => {
+    const value = title.trim()
+    if (!value) return
+    onAdd(value, workflowId)
+    setTitle('')
+    setEditing(false)
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
+        <option value="">Backlog (choose later)</option>
+        {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+      </select>
+      <input autoFocus className="input" placeholder="Task title" value={title} onChange={(e) => setTitle(e.target.value)}
+        onBlur={() => setEditing(false)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') submit()
+          if (e.key === 'Escape') setEditing(false)
+        }} />
+    </div>
+  )
 }
 
 function AddColumn({ onAdd }: { onAdd: (name: string) => void }) {

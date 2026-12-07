@@ -4,11 +4,12 @@ import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
 import type { BoardData, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
 import {
-  addVerificationCheck, BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, moveVerificationCheck,
+  addVerificationCheck, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, moveLocal, moveVerificationCheck,
   newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
   visibleTasks, VerificationColumnIndicator, type Meta
 } from './Board'
 import { ColumnDialog, columnDialogPatch } from './ColumnDialog'
+import { EpicDialog } from './EpicDialog'
 import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
@@ -60,7 +61,8 @@ test('BoardSettings renders finish mode options with exact labels and mode-neutr
     },
     columns: [],
     tasks: [],
-    epics: []
+    epics: [],
+    workflows: []
   }
   const act = vi.fn().mockResolvedValue([])
   const html = renderToStaticMarkup(createElement(BoardSettings, { data, act, onClose: () => {} }))
@@ -295,7 +297,8 @@ const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData =
   },
   columns: [],
   tasks: [],
-  epics: []
+  epics: [],
+  workflows: []
 })
 
 const rendererCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
@@ -570,4 +573,74 @@ test('board settings expose a display-only suggested action for preflight checks
   expect(html).toContain('Suggested user action')
   expect(html).toContain('Start Docker.')
   expect(html).toContain('Display-only: Baton never runs or repairs anything from this text.')
+})
+
+// --- workflows (lanes) ---
+
+test('lane display order keeps shared Backlog and Done and hides other lanes when filtered', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const quick = db.createWorkflow(board, 'Quick fix', 'Quick Build')
+  const verify = db.addColumn(board, 'Quick Verify', quick.id)
+  const data = db.getBoard(board)
+  const workflows = data.workflows!
+  const backlog = cols.find((c) => c.shared_role === 'backlog')!
+  const done = cols.find((c) => c.shared_role === 'done')!
+
+  const filtered = columnDisplayOrder(data.columns, workflows, quick.id).map((c) => c.name)
+  expect(filtered).toEqual(['Backlog', 'Quick Build', 'Quick Verify', 'Done'])
+  expect(filtered).not.toContain('Plan')
+  expect(filtered).not.toContain('Review')
+  const all = columnDisplayOrder(data.columns, workflows, null).map((c) => c.name)
+  expect(all.slice(0, 1)).toEqual(['Backlog'])
+  expect(all.slice(-1)).toEqual(['Done'])
+  expect(all).toContain('Quick Build')
+  expect(all).toContain('Quick Verify')
+  expect(new Set(all).size).toBe(all.length)
+  const single = createDb(':memory:')
+  const singleBoard = single.createBoard('single', '/r', 'main', 'h')
+  const singleData = single.getBoard(singleBoard)
+  expect(columnDisplayOrder(singleData.columns, singleData.workflows!, null).map((c) => c.id)).toEqual(singleData.columns.map((c) => c.id))
+  void verify
+})
+
+test('the board header shows lane filters only once a second workflow exists', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  db.createWorkflow(board, 'Quick fix', 'Quick Build')
+  const data = db.getBoard(board)
+  const html = renderToStaticMarkup(createElement(BoardHeader, { data, act: vi.fn().mockResolvedValue([]) }))
+  expect(html).toContain('data-workflow-filters')
+  expect(html).toContain('All lanes')
+  expect(html).toContain('Default')
+  expect(html).toContain('Quick fix')
+  expect(html).toContain('+ Add workflow')
+
+  const single = createDb(':memory:')
+  const one = single.createBoard('b', '/r', 'main', 'h')
+  const singleHtml = renderToStaticMarkup(createElement(BoardHeader, { data: single.getBoard(one), act: vi.fn().mockResolvedValue([]) }))
+  expect(singleHtml).not.toContain('data-workflow-filters')
+})
+
+test('cards show a workflow badge only when the board passes a workflow name', () => {
+  const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
+  expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).not.toContain('data-card-workflow')
+  const html = renderToStaticMarkup(createElement(CardView, { task, meta: new Map(), workflowName: 'Quick fix' }))
+  expect(html).toContain('data-card-workflow="Quick fix"')
+  expect(html).toContain('Quick fix')
+})
+
+test('EpicDialog offers a workflow selector for multi-workflow boards and defaults to the default lane', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const quick = db.createWorkflow(board, 'Quick fix', 'Quick Build')
+  const epic = { id: db.createEpic(board, 'Epic', 'd', '#000000'), board_id: board, title: 'Epic', description: 'd', color: '#000000', draft: [{ title: 'one', description: '', blockedBy: [] }], attention: null } as unknown as Epic
+  const data = db.getBoard(board)
+  const html = renderToStaticMarkup(createElement(EpicDialog, {
+    epic, columns: data.columns, workflows: data.workflows, harnesses: [], act: vi.fn().mockResolvedValue([1]), onClose: () => {}
+  }))
+  expect(html).toContain('aria-label="Workflow"')
+  expect(html).toContain(`<option value="${data.workflows![0].id}" selected="">Default</option>`)
+  expect(html).toContain(`<option value="${quick.id}">Quick fix</option>`)
 })

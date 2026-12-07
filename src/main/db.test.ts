@@ -785,3 +785,90 @@ test('enqueue preserves a blocker snapshot; clearing it is explicit', () => {
   db.setTaskState(task, { blocker: null, attention: null })
   expect(db.getTask(task).blocker).toBeNull()
 })
+
+// --- workflows (lanes) ---
+
+test('a new board has shared Backlog/Done and one default workflow owning the other stages', () => {
+  const { db, id, cols } = setup()
+  const board = db.getBoard(id)
+  expect(board.workflows).toHaveLength(1)
+  const [workflow] = board.workflows!
+  expect(workflow).toMatchObject({ board_id: id, name: 'Default', entry_column_id: cols[1].id })
+  expect(cols[0]).toMatchObject({ shared_role: 'backlog', workflow_id: null })
+  expect(cols[4]).toMatchObject({ shared_role: 'done', workflow_id: null })
+  for (const c of [cols[1], cols[2], cols[3], cols[5]]) expect(c.workflow_id).toBe(workflow.id)
+  expect(db.getDefaultWorkflow(id)?.id).toBe(workflow.id)
+  expect(db.workflowEntryColumn(workflow.id)?.name).toBe('Plan')
+})
+
+test('workflow names, ownership and shared columns are validated', () => {
+  const { db, id, cols } = setup()
+  expect(() => db.createWorkflow(id, '  ', 'Start')).toThrow(/name/)
+  expect(() => db.createWorkflow(id, 'default', 'Start')).toThrow(/already exists/)
+  const other = db.createBoard('o', '/r2', 'main', 'h')
+  const quick = db.createWorkflow(id, 'Quick fix', 'Quick Build')
+  expect(quick.board_id).toBe(id)
+  expect(db.getBoard(id).columns.find((c) => c.id === quick.entry_column_id)).toMatchObject({ workflow_id: quick.id, shared_role: null })
+  expect(() => db.updateWorkflow(quick.id, { entry_column_id: cols[0].id })).toThrow(/belong/)
+  expect(() => db.updateWorkflow(quick.id, { entry_column_id: db.getBoard(other).columns[1].id })).toThrow(/not on this board/)
+  expect(() => db.deleteWorkflow(quick.id)).toThrow(/columns first/)
+  expect(() => db.deleteColumn(cols[0].id)).toThrow(/shared/)
+  expect(() => db.deleteColumn(cols[4].id)).toThrow(/shared/)
+})
+
+test('routes may stay in a lane or reach shared columns, but never jump into another lane', () => {
+  const { db, id, cols } = setup()
+  const quick = db.createWorkflow(id, 'Quick fix', 'Quick Build')
+  const verify = db.addColumn(id, 'Quick Verify', quick.id)
+  const [, plan, build] = cols
+  expect(() => db.updateColumn(plan.id, { trigger: { ...plan.trigger!, onSuccess: quick.entry_column_id } })).toThrow(/another workflow/)
+  db.updateColumn(quick.entry_column_id, { trigger: { harness: 'h', model: '', permission: 'read', prompt: 'go', onSuccess: verify, onFailure: cols[4].id } })
+  expect(db.getColumn(quick.entry_column_id)!.trigger).toMatchObject({ onSuccess: verify, onFailure: cols[4].id })
+  expect(() => db.updateColumn(quick.entry_column_id, { trigger: { ...db.getColumn(quick.entry_column_id)!.trigger!, onSuccess: build.id } })).toThrow(/another workflow/)
+})
+
+test('moving a card from shared Backlog into a lane assigns that workflow; moving to Done preserves it', () => {
+  const { db, id, cols } = setup()
+  const quick = db.createWorkflow(id, 'Quick fix', 'Quick Build')
+  const task = db.createTask(id, cols[0].id, 'quick card')
+  expect(db.getTask(task).workflow_id).toBe(db.getDefaultWorkflow(id)!.id)
+  db.moveTask(task, quick.entry_column_id, 0)
+  expect(db.getTask(task)).toMatchObject({ column_id: quick.entry_column_id, workflow_id: quick.id })
+  db.moveTask(task, cols[4].id, 0)
+  expect(db.getTask(task)).toMatchObject({ column_id: cols[4].id, workflow_id: quick.id })
+  expect(db.workflowEntryColumn(quick.id)?.id).toBe(quick.entry_column_id)
+  db.updateColumn(quick.entry_column_id, { trigger: { harness: 'h', model: '', permission: 'read', prompt: 'go', onSuccess: null, onFailure: null } })
+  expect(db.nextTriggerColumn(id, cols[0].position, quick.id)?.id).toBe(quick.entry_column_id)
+})
+
+test('migration from version 20 adds one Default workflow without changing columns, routes, tasks or positions', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('legacy', '/repo', 'main', 'h', 'pr')
+  const cols = db.getBoard(boardId).columns
+  db.createTask(boardId, cols[0].id, 'first')
+  db.createTask(boardId, cols[0].id, 'second')
+  const before = db.getBoard(boardId)
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec(`DROP TABLE workflows;
+    ALTER TABLE columns DROP COLUMN workflow_id;
+    ALTER TABLE columns DROP COLUMN shared_role;
+    ALTER TABLE tasks DROP COLUMN workflow_id;
+    PRAGMA user_version = 20;`)
+  raw.close()
+
+  db = createDb(file)
+  const after = db.getBoard(boardId)
+  expect(after.workflows).toHaveLength(1)
+  const [workflow] = after.workflows!
+  expect(workflow).toMatchObject({ name: 'Default', entry_column_id: before.columns[1].id })
+  expect(after.columns.map((c) => ({ id: c.id, name: c.name, position: c.position, trigger: c.trigger, verify: c.verify })))
+    .toEqual(before.columns.map((c) => ({ id: c.id, name: c.name, position: c.position, trigger: c.trigger, verify: c.verify })))
+  expect(after.tasks.map((t) => ({ id: t.id, column_id: t.column_id, position: t.position, status: t.status, workflow_id: t.workflow_id })))
+    .toEqual(before.tasks.map((t) => ({ id: t.id, column_id: t.column_id, position: t.position, status: t.status, workflow_id: workflow.id })))
+  expect(after.columns[0]).toMatchObject({ shared_role: 'backlog' })
+  expect(after.columns.find((c) => c.is_done)).toMatchObject({ shared_role: 'done' })
+  db.close()
+})

@@ -931,3 +931,45 @@ test('resumeBlockedTask delegates to the runner and finishTask refuses a blocked
   expect(resumed).toEqual([id])
   expect(() => api.finishTask(id)).toThrow(/environment-blocked/)
 })
+
+// --- workflows (lanes) ---
+
+test('createTask with no workflow starts in shared Backlog; with a workflow it starts in that entry column', () => {
+  const { api, db, boardId } = setup()
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const plain = api.createTask(boardId, 'plain card')
+  expect(db.getTask(plain)).toMatchObject({ column_id: backlog.id, workflow_id: db.getDefaultWorkflow(boardId)!.id })
+  const card = api.createTask(boardId, 'quick card', '', null, quick.id)
+  expect(db.getTask(card)).toMatchObject({ column_id: quick.entry_column_id, workflow_id: quick.id })
+  const other = db.createBoard('o', '/other', 'main', 'fake')
+  const foreign = api.createWorkflow(other, 'Other', { name: 'Other entry' })
+  expect(() => api.createTask(boardId, 'foreign', '', null, foreign.id)).toThrow(/not on this board/)
+})
+
+test('approveDraft without a workflow keeps Backlog placement; with one it creates every task in that entry column', () => {
+  const { api, db, boardId } = setup()
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
+  const plain = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }])
+  expect(plain.map((id) => db.getTask(id).column_id)).toEqual([backlog.id, backlog.id])
+  expect(plain.map((id) => db.getTask(id).workflow_id)).toEqual([db.getDefaultWorkflow(boardId)!.id, db.getDefaultWorkflow(boardId)!.id])
+  const quickIds = api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }, { title: 'four', description: '', blockedBy: [] }], false, quick.id)
+  expect(quickIds.map((id) => db.getTask(id).column_id)).toEqual([quick.entry_column_id, quick.entry_column_id])
+  expect(quickIds.map((id) => db.getTask(id).workflow_id)).toEqual([quick.id, quick.id])
+  const other = db.createBoard('o', '/other', 'main', 'fake')
+  const foreign = api.createWorkflow(other, 'Other', { name: 'Other entry' })
+  expect(() => api.approveDraft(epic, [{ title: 'x', description: '', blockedBy: [] }], false, foreign.id)).toThrow(/another board/)
+})
+
+test('moveTask from Backlog assigns the destination lane; moving to Done preserves it', () => {
+  const { api, db, boardId } = setup()
+  const cols = db.getBoard(boardId).columns
+  const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const task = api.createTask(boardId, 'quick card')
+  api.moveTask(task, quick.entry_column_id, 0)
+  expect(db.getTask(task)).toMatchObject({ column_id: quick.entry_column_id, workflow_id: quick.id })
+  api.moveTask(task, cols.find((c) => c.is_done)!.id, 0)
+  expect(db.getTask(task)).toMatchObject({ workflow_id: quick.id })
+})
