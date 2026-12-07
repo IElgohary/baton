@@ -101,6 +101,7 @@ Prompts are templates. Available variables:
 | `{{task.title}}`, `{{task.description}}` | The card |
 | `{{epic.title}}`, `{{epic.description}}` | Its epic, if any |
 | `{{prev.summary}}` | Result of the card's last successful session |
+| `{{verification.output}}` | Latest non-passing verification checks for the card (empty when they pass) |
 | `{{artifact.<name>}}`, `{{artifacts}}` | One saved artifact, or all of them |
 | `{{diff}}` | The card's changes vs the base branch |
 | `{{branch}}`, `{{base}}`, `{{worktree}}` | Git details |

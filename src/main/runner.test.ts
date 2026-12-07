@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import type { PushEvent, Trigger } from '../shared/types'
+import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import { createRunner, render, type RunnerDeps } from './runner'
@@ -37,7 +37,7 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number } = {}) {
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; verifier?: RunnerDeps['verifier'] } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -54,7 +54,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
   const deps: RunnerDeps = {
-    db, harnesses: [fake], spawn,
+    db, harnesses: [fake], spawn, verifier: o.verifier,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name,
@@ -638,4 +638,192 @@ test('followUp steers a running session on any card: the turn is interrupted and
   expect(db.listRuns(id)[0].summary).toBe('Go left instead')
   expect(db.runEvents(run.id).some((e) => e.kind === 'text' && e.text === `resumed:${run.session_id}`)).toBe(true)
   expect(db.getTask(id).column_id).toBe(backlog.id)
+})
+
+
+const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
+})
+const verificationRun = (outcome: VerificationRun['outcome'], patch: Partial<VerificationRun> = {}): VerificationRun => ({
+  id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
+  worktree_dirty: 0, outcome, exit_code: outcome === 'passed' ? 0 : 1, started_at: '2024-01-01 10:00:00',
+  ended_at: '2024-01-01 10:00:01', output_ref: null, ...patch
+})
+/** Add a Verify column just before Review and configure its routes. */
+const verifyColumn = (db: ReturnType<typeof createDb>, boardId: number, routes: { onSuccess: number | null; onFailure: number | null }) => {
+  const id = db.addColumn(boardId, 'Verify')
+  db.moveColumn(id, 3) // Backlog, Plan, Build, Verify, Review, Done, Ad-hoc
+  db.updateColumn(id, { verify: routes })
+  return id
+}
+
+test('Build -> Verify -> Review -> Done runs checks and keeps the built-in Review read-only', async () => {
+  const calls: number[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    verifier: { run: async (taskId) => { calls.push(taskId); return [verificationRun('passed')] }, cancel: () => false }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: null })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', verify) })
+  db.updateColumn(review.id, { trigger: trigger('ok', 'review', done.id) })
+
+  const id = db.createTask(boardId, build.id, 'flow')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === done.id && db.getTask(id).status === 'succeeded')
+
+  expect(calls).toEqual([id])
+  expect(db.listRuns(id).map((r) => [r.column_id, r.ok])).toEqual([[review.id, 1], [build.id, 1]])
+  expect(db.getColumn(review.id)!.trigger).toMatchObject({ permission: 'read' })
+  expect(db.getTask(id).column_id).toBe(done.id)
+})
+
+test('a failed required check routes to onFailure until maxFailureBounces stops the bounce', async () => {
+  const calls: number[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1,
+    verifier: { run: async (taskId) => { calls.push(taskId); return [verificationRun('failed')] }, cancel: () => false }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: build.id })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'bounce')
+  runner.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === verify && t.status === 'failed' && t.failure_bounces === 1 && calls.length === 2
+  }, 10000)
+  expect(calls).toEqual([id, id]) // one Build per failure: the second failure hit the bounce limit
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'failed', failure_bounces: 1, attention: 'failed' })
+})
+
+test('environment_blocked stops in the verification column without routing or consuming a bounce', async () => {
+  const calls: number[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 3,
+    verifier: { run: async (taskId) => { calls.push(taskId); return [verificationRun('environment_blocked', { exit_code: 127 })] }, cancel: () => false }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: build.id })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'blocked')
+  runner.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === verify && t.status === 'failed' && calls.length === 1
+  }, 10000)
+  await new Promise((r) => setTimeout(r, 200)) // no Build rerun is queued
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'failed', failure_bounces: 0 })
+  expect(db.listRuns(id)).toHaveLength(1) // only the Build session; verification never bounced back
+})
+
+test('stopping an active verification cancels it and leaves the card failed in its column without routing', async () => {
+  let started = false
+  let cancelCalls = 0
+  let resolveRun: (runs: VerificationRun[]) => void = () => {}
+  const { db, boardId, review, runner } = setup({
+    verifier: {
+      run: () => { started = true; return new Promise<VerificationRun[]>((resolve) => { resolveRun = resolve }) },
+      cancel: () => { cancelCalls++; resolveRun([verificationRun('failed')]); return true }
+    }
+  })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: null })
+  const id = db.createTask(boardId, verify, 'cancel')
+  runner.onEnter(id)
+  await until(() => started)
+  expect(runner.isActive(id)).toBe(true)
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(cancelCalls).toBe(1)
+  expect(db.getTask(id).column_id).toBe(verify) // cancelled results never route to onSuccess
+  await until(() => !runner.isActive(id))
+})
+
+/** Persist one verification run (and optionally its output) for a card. */
+const seedVerification = (
+  db: ReturnType<typeof createDb>, boardId: number, taskId: number,
+  o: { outcome: VerificationRun['outcome']; output?: string; checkId?: string }
+) => {
+  const checkId = o.checkId ?? 'unit'
+  const outputRef = o.output === undefined ? null : `out-${taskId}-${checkId}-${o.outcome}`
+  if (outputRef) db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: o.output! })
+  db.saveVerificationRun({
+    board_id: boardId, task_id: taskId, check_id: checkId, commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
+    worktree_dirty: 0, outcome: o.outcome, exit_code: o.outcome === 'passed' ? 0 : 1,
+    ended_at: '2024-01-01 10:00:01', output_ref: outputRef
+  })
+}
+
+const seedSummary = (db: ReturnType<typeof createDb>, taskId: number, columnId: number, summary: string) => {
+  const id = db.createRun({ task_id: taskId, column_id: columnId, harness: 'fake', model: 'echo' })
+  db.finishRun(id, true, summary)
+}
+
+test('a failed verification run reaches the next Build prompt, without replacing prev.summary or leaking another card', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'PREV[{{prev.summary}}]\nVERIFY[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'target')
+  const other = db.createTask(boardId, build.id, 'other')
+  seedSummary(db, id, plan.id, 'previous agent summary')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'FAIL src/a.test.ts\nAssertionError: expected 1 to be 2' })
+  seedVerification(db, boardId, other, { outcome: 'failed', output: 'OTHER CARD FAILURE' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('PREV[previous agent summary]')
+  expect(prompt).toContain('VERIFY[Check: Unit tests (unit)')
+  expect(prompt).toContain('Command: npm test')
+  expect(prompt).toContain('Exit code: 1')
+  expect(prompt).toContain('Outcome: failed')
+  expect(prompt).toContain('AssertionError: expected 1 to be 2')
+  expect(prompt).not.toContain('OTHER CARD FAILURE')
+})
+
+test('a blocked verification run reaches the next Build prompt with its diagnostic', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'VERIFY[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'blocked')
+  seedVerification(db, boardId, id, { outcome: 'environment_blocked', output: 'cwd: (unresolved)\nnote: command is not executable' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('Outcome: environment_blocked')
+  expect(prompt).toContain('command is not executable')
+})
+
+test('a passing latest run or no evidence leaves verification.output empty', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'VERIFY[{{verification.output}}]') })
+  const passed = db.createTask(boardId, build.id, 'passed')
+  const missing = db.createTask(boardId, build.id, 'missing')
+  seedVerification(db, boardId, passed, { outcome: 'failed', output: 'old failure' })
+  seedVerification(db, boardId, passed, { outcome: 'passed', output: 'now passes' })
+
+  runner.onEnter(passed)
+  runner.onEnter(missing)
+  await until(() => db.getTask(passed).status === 'succeeded' && db.getTask(missing).status === 'succeeded')
+  expect(userTurns(db, passed)[0]).toContain('VERIFY[]')
+  expect(userTurns(db, missing)[0]).toContain('VERIFY[]')
+})
+
+test('a custom template that does not use verification.output renders exactly as before', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'got:{{prev.summary}}') })
+  const id = db.createTask(boardId, build.id, 'custom')
+  seedSummary(db, id, plan.id, 'previous agent summary')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'should not appear' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt.startsWith('got:previous agent summary')).toBe(true)
+  expect(prompt).not.toContain('should not appear')
 })

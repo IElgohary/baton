@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -37,7 +37,12 @@ CREATE TABLE IF NOT EXISTS task_deps (
  * transaction. Append new steps — never edit or reorder old ones. Steps use addColumn (add-if-missing) because
  * databases from before versioning may already have some of these columns.
  */
-type Step = (h: { exec: (sql: string) => void; addColumn: (table: string, col: string, def: string) => boolean; all: (sql: string) => Row[] }) => void
+type Step = (h: {
+  exec: (sql: string) => void
+  addColumn: (table: string, col: string, def: string) => boolean
+  all: (sql: string) => Row[]
+  run: (sql: string, ...p: (string | number | null)[]) => void
+}) => void
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -100,6 +105,77 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+  },
+  // 13: deterministic board verification: config, evidence tied to a revision, and attributed human overrides
+  ({ exec, addColumn }) => {
+    addColumn('boards', 'verification_required', 'INTEGER NOT NULL DEFAULT 0')
+    addColumn('boards', 'verification_checks_json', "TEXT NOT NULL DEFAULT '[]'")
+    exec(`CREATE TABLE IF NOT EXISTS verification_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      check_id TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      cmd TEXT NOT NULL,
+      args_json TEXT NOT NULL DEFAULT '[]',
+      cwd TEXT NOT NULL,
+      worktree_dirty INTEGER NOT NULL DEFAULT 0,
+      outcome TEXT NOT NULL,
+      exit_code INTEGER,
+      started_at TEXT NOT NULL DEFAULT (datetime('now')),
+      ended_at TEXT,
+      output_ref TEXT
+    );
+    CREATE INDEX IF NOT EXISTS verification_runs_board ON verification_runs (board_id, check_id, id);
+    CREATE TABLE IF NOT EXISTS verification_outputs (
+      output_ref TEXT PRIMARY KEY,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      content TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS verification_outputs_board ON verification_outputs (board_id);
+    CREATE TABLE IF NOT EXISTS verification_overrides (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      check_id TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (board_id, check_id, commit_sha)
+    );
+    CREATE INDEX IF NOT EXISTS verification_overrides_board ON verification_overrides (board_id, check_id);`)
+  },
+  // 14: opt-in deterministic verification steps on columns, with their own on-success/on-failure routes
+  ({ addColumn }) => { addColumn('columns', 'verify_json', 'TEXT') },
+  // 15: task-scoped human overrides of the board's verification gate, bound to one clean revision
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS task_verification_overrides (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      actor TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      commit_sha TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      invalidated_at TEXT,
+      UNIQUE (task_id, commit_sha)
+    );
+    CREATE INDEX IF NOT EXISTS task_verification_overrides_task ON task_verification_overrides (task_id, created_at, id);`)
+  },
+  // 16: verification evidence is task-scoped: a run belongs to the checkout it verified, never to the whole board
+  ({ addColumn, exec }) => {
+    // Nullable on purpose: runs recorded before this migration have no trustworthy task attribution.
+    addColumn('verification_runs', 'task_id', 'INTEGER')
+    exec('CREATE INDEX IF NOT EXISTS verification_runs_task ON verification_runs (task_id, check_id, id)')
+  },
+  // 17: the stock Build prompt shows the latest non-passing verification output
+  ({ all, run }) => {
+    for (const row of all("SELECT id, trigger_json FROM columns WHERE name = 'Build' AND trigger_json IS NOT NULL")) {
+      const trigger = JSON.parse(String(row.trigger_json)) as Trigger
+      if (trigger.prompt !== LEGACY_STOCK_BUILD_PROMPT) continue
+      // Only the prompt changes: harness, model, permissions and routes are preserved.
+      run('UPDATE columns SET trigger_json = ? WHERE id = ?',
+        JSON.stringify({ ...trigger, prompt: STOCK_BUILD_PROMPT }), Number(row.id))
+    }
   }
 ]
 
@@ -131,6 +207,12 @@ const DEFAULT_SETTINGS: Settings = {
   notifications: { question: true, done: true, failed: true, finished: true, epic: true }
 }
 
+/** The Build prompt shipped before verification output was available; the migration recognizes exactly this text. */
+export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
+/** The stock Build prompt, including the latest non-passing verification evidence for this card. */
+export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
 function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true }[] {
@@ -140,8 +222,7 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
     { name: 'Backlog' },
     { name: 'Plan', trigger: t('read',
       'Task: {{task.title}}\n\n{{task.description}}\n\nInvestigate the repository and write a concise, step-by-step implementation plan for this task. Save the full plan as an artifact named plan.md. Ask me if a requirement is unclear.') },
-    { name: 'Build', trigger: t('full',
-      'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.') },
+    { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
     { name: 'Review', failBack: true, trigger: t('read',
       'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
       'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
@@ -170,20 +251,30 @@ export function createDb(file: string) {
       return true
     }
     const exec = (sql: string) => db.exec(sql)
+    const run = (sql: string, ...p: (string | number | null)[]) => { db.prepare(sql).run(...p) }
     for (let v = Number((db.prepare('PRAGMA user_version').get() as Row).user_version); v < STEPS.length; v++) {
       db.exec('BEGIN')
-      try { STEPS[v]({ exec, addColumn, all }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
+      try { STEPS[v]({ exec, addColumn, all, run }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
     }
   }
 
   /** Reset on-success/on-failure routes that point at deleted columns to "stay". */
   function clearDanglingRoutes() {
     const exists = new Set((db.prepare('SELECT id FROM columns').all() as { id: number }[]).map((r) => r.id))
-    for (const c of db.prepare('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL').all() as { id: number; trigger_json: string }[]) {
-      const t = JSON.parse(c.trigger_json) as Trigger
-      const fixed = { ...t, onSuccess: t.onSuccess && exists.has(t.onSuccess) ? t.onSuccess : null, onFailure: t.onFailure && exists.has(t.onFailure) ? t.onFailure : null }
-      if (fixed.onSuccess !== t.onSuccess || fixed.onFailure !== t.onFailure)
-        db.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+    const fixRoute = (route: number | null | undefined) => (route && exists.has(route) ? route : null)
+    for (const c of db.prepare('SELECT id, trigger_json, verify_json FROM columns WHERE trigger_json IS NOT NULL OR verify_json IS NOT NULL').all() as { id: number; trigger_json: string | null; verify_json: string | null }[]) {
+      if (c.trigger_json) {
+        const t = JSON.parse(c.trigger_json) as Trigger
+        const fixed = { ...t, onSuccess: fixRoute(t.onSuccess), onFailure: fixRoute(t.onFailure) }
+        if (fixed.onSuccess !== t.onSuccess || fixed.onFailure !== t.onFailure)
+          db.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+      }
+      if (c.verify_json) {
+        const v = JSON.parse(c.verify_json) as ColumnVerification
+        const fixed = { ...v, onSuccess: fixRoute(v.onSuccess), onFailure: fixRoute(v.onFailure) }
+        if (fixed.onSuccess !== v.onSuccess || fixed.onFailure !== v.onFailure)
+          db.prepare('UPDATE columns SET verify_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+      }
     }
   }
   clearDanglingRoutes() // DBs from builds that left them behind
@@ -197,6 +288,29 @@ export function createDb(file: string) {
   }
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
+  // Boards keep their checks as JSON in the row; callers get the parsed config, never the raw column.
+  const toBoard = ({ verification_checks_json, ...b }: Row): Board => ({
+    ...b,
+    verification_required: Number(b.verification_required ?? 0),
+    verification_checks: verification_checks_json ? JSON.parse(verification_checks_json as string) : []
+  }) as Board
+  const toVerificationRun = ({ args_json, ...r }: Row): VerificationRun => ({
+    ...r,
+    task_id: Number(r.task_id ?? 0),
+    args: args_json ? JSON.parse(args_json as string) : [],
+    worktree_dirty: r.worktree_dirty ? 1 : 0,
+    exit_code: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
+    output_ref: (r.output_ref as string | null) ?? null
+  }) as VerificationRun
+  const toTaskVerificationOverride = (r: Row): TaskVerificationOverride => ({
+    id: Number(r.id),
+    task_id: Number(r.task_id),
+    actor: String(r.actor),
+    reason: String(r.reason),
+    commit_sha: String(r.commit_sha),
+    created_at: String(r.created_at),
+    invalidated_at: (r.invalidated_at as string | null) ?? null
+  })
   const toTask = ({ pr_comment_drafts_json, ...r }: Row): Task => ({
     ...r,
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
@@ -211,8 +325,12 @@ export function createDb(file: string) {
   }) as Epic
   const blockersOf = (taskId: number) =>
     all<{ blocked_by_id: number }>('SELECT blocked_by_id FROM task_deps WHERE task_id = ?', taskId).map((r) => r.blocked_by_id)
-  const toColumn = ({ trigger_json, ...c }: Row): Column =>
-    ({ ...c, trigger: trigger_json ? JSON.parse(trigger_json as string) : null }) as Column
+  const toColumn = ({ trigger_json, verify_json, ...c }: Row): Column =>
+    ({
+      ...c,
+      trigger: trigger_json ? JSON.parse(trigger_json as string) : null,
+      verify: verify_json ? JSON.parse(verify_json as string) : null
+    }) as Column
   const renumber = (table: 'columns' | 'tasks', ids: number[]) =>
     ids.forEach((id, i) => run(`UPDATE ${table} SET position = ? WHERE id = ?`, i, id))
   /** The column's cards in order. Archived cards aren't in the ordering (the board hides them). */
@@ -242,12 +360,12 @@ export function createDb(file: string) {
     },
 
     // boards
-    listBoards: () => all<BoardSummary>(`SELECT b.*,
+    listBoards: (): BoardSummary[] => all<Row>(`SELECT b.*,
       (SELECT count(*) FROM tasks t WHERE t.board_id = b.id AND t.attention IS NOT NULL AND t.archived_at IS NULL) +
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention IS NOT NULL) AS attention,
       (SELECT count(*) FROM tasks t WHERE t.board_id = b.id AND t.attention = 'question' AND t.archived_at IS NULL) +
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention = 'question') AS questions
-      FROM boards b ORDER BY b.id`),
+      FROM boards b ORDER BY b.id`).map((r) => toBoard(r) as BoardSummary),
     /** Cards and epics wanting the user's attention, across boards: questions, then failures, then the rest. */
     inbox: () => all<InboxItem>(`SELECT * FROM (
         SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name,
@@ -262,10 +380,10 @@ export function createDb(file: string) {
         FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
       ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`),
     getBoard(id: number): BoardData {
-      const board = get<Board>('SELECT * FROM boards WHERE id = ?', id)
-      if (!board) throw new Error(`Board ${id} not found`)
+      const row = get<Row>('SELECT * FROM boards WHERE id = ?', id)
+      if (!row) throw new Error(`Board ${id} not found`)
       return {
-        board,
+        board: toBoard(row),
         columns: all<Row>('SELECT * FROM columns WHERE board_id = ? ORDER BY position', id).map(toColumn),
         tasks: all<Row>(`${TASKS} WHERE t.board_id = ? ORDER BY t.column_id, t.position`, id).map(toTask),
         epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic)
@@ -290,6 +408,21 @@ export function createDb(file: string) {
     renameBoard: (id: number, name: string) => void run('UPDATE boards SET name = ? WHERE id = ?', name, id),
     updateBoardBase: (id: number, branch: string) => void run('UPDATE boards SET base_branch = ? WHERE id = ?', branch, id),
     setFinishMode: (id: number, mode: FinishMode) => void run('UPDATE boards SET finish_mode = ? WHERE id = ?', mode, id),
+    getVerificationConfig(boardId: number): BoardVerificationConfig {
+      const row = get<{ verification_required: number; verification_checks_json: string }>(
+        'SELECT verification_required, verification_checks_json FROM boards WHERE id = ?', boardId)
+      return {
+        verification_required: Number(row?.verification_required ?? 0),
+        verification_checks: row?.verification_checks_json ? JSON.parse(row.verification_checks_json) : []
+      }
+    },
+    setVerificationConfig(boardId: number, config: BoardVerificationConfig) {
+      tx(() => {
+        if (!get('SELECT 1 FROM boards WHERE id = ?', boardId)) throw new Error(`Board ${boardId} not found`)
+        run('UPDATE boards SET verification_required = ?, verification_checks_json = ? WHERE id = ?',
+          config.verification_required ? 1 : 0, JSON.stringify(config.verification_checks), boardId)
+      })
+    },
     deleteBoard: (id: number) => tx(() => {
       run('DELETE FROM tasks WHERE board_id = ?', id) // tasks reference columns; delete them first
       run('DELETE FROM boards WHERE id = ?', id)
@@ -304,12 +437,30 @@ export function createDb(file: string) {
       const pos = columnIds(boardId).length
       return Number(run('INSERT INTO columns (board_id, name, position) VALUES (?, ?, ?)', boardId, name, pos).lastInsertRowid)
     },
-    updateColumn(id: number, patch: { name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null }) {
+    updateColumn(id: number, patch: { name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null; verify?: ColumnVerification | null }) {
+      const raw = get<Row>('SELECT * FROM columns WHERE id = ?', id)
+      if (!raw) throw new Error(`Column ${id} not found`)
+      const current = toColumn(raw)
+      // Validate the final state, not the individual writes: a mode switch is atomic even when the patch sets both.
+      const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
+      const verify = patch.verify !== undefined ? patch.verify : current.verify
+      const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
+      if (trigger && verify) throw new Error('A column cannot both run an agent and verification')
+      if (verify && finishOnEnter) throw new Error('A verification column cannot finish cards on entry')
+      if (verify) {
+        for (const route of [verify.onSuccess, verify.onFailure]) {
+          if (route !== null && !get('SELECT 1 FROM columns WHERE id = ? AND board_id = ?', route, current.board_id)) {
+            throw new Error(`Verification route ${route} is not a column on this board`)
+          }
+        }
+      }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)
         run('UPDATE columns SET trigger_json = ? WHERE id = ?', patch.trigger ? JSON.stringify(patch.trigger) : null, id)
+      if (patch.verify !== undefined)
+        run('UPDATE columns SET verify_json = ? WHERE id = ?', patch.verify ? JSON.stringify(patch.verify) : null, id)
     },
     deleteColumn(id: number) {
       if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
@@ -376,17 +527,17 @@ export function createDb(file: string) {
     /** True while any blocker is unresolved. */
     isBlocked: (taskId: number) => !!get(`SELECT 1 FROM tasks t WHERE t.id = ? AND EXISTS (${UNRESOLVED_BLOCKER})`, taskId),
     /**
-     * Auto-start tasks ready to go: no unresolved blocker, parked in a column without a trigger (not a done
-     * column), and not already queued/running/waiting.
+     * Auto-start tasks ready to go: no unresolved blocker, parked in a column with neither an agent nor
+     * verification (not a done column), and not already queued/running/waiting.
      */
     readyToAdvance: () => all<{ id: number }>(
       `SELECT t.id FROM tasks t JOIN columns c ON c.id = t.column_id
-       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting')
+       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.verify_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting')
          AND NOT EXISTS (${UNRESOLVED_BLOCKER})
        ORDER BY t.id`).map((r) => r.id),
-    /** First column to the right of `position` that has a trigger. */
+    /** First column to the right of `position` that has a runnable stage (an agent trigger or verification). */
     nextTriggerColumn(boardId: number, position: number): Column | undefined {
-      const r = get<Row>('SELECT * FROM columns WHERE board_id = ? AND position > ? AND trigger_json IS NOT NULL ORDER BY position LIMIT 1',
+      const r = get<Row>('SELECT * FROM columns WHERE board_id = ? AND position > ? AND (trigger_json IS NOT NULL OR verify_json IS NOT NULL) ORDER BY position LIMIT 1',
         boardId, position)
       return r && toColumn(r)
     },
@@ -422,8 +573,9 @@ export function createDb(file: string) {
       return tx(() => {
         const epic = get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', epicId)
         if (!epic) throw new Error(`Epic ${epicId} not found`)
-        // The first column without a trigger (Backlog): a leading ⚡ column (Ad-hoc) would start them all at once.
-        const first = get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
+        // The first column with neither an agent nor verification (Backlog): a leading ⚡/verification column
+        // (Ad-hoc) would start them all at once.
+        const first = get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
           epic.board_id)?.id ?? columnIds(epic.board_id)[0]
         if (first === undefined) throw new Error('The board has no columns')
         const ids = draft.map((t, i) => Number(run(
@@ -604,6 +756,96 @@ export function createDb(file: string) {
       run('DELETE FROM review_comments WHERE id = ?', id)
     },
 
+    // verification
+    /** Persist one check run; returns its id. `started_at` defaults to now. */
+    saveVerificationRun(r: VerificationRunInput): number {
+      return Number(run(`INSERT INTO verification_runs
+        (board_id, task_id, check_id, commit_sha, cmd, args_json, cwd, worktree_dirty, outcome, exit_code, started_at, ended_at, output_ref)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`,
+        r.board_id, r.task_id, r.check_id, r.commit_sha, r.cmd, JSON.stringify(r.args), r.cwd, r.worktree_dirty ? 1 : 0,
+        r.outcome, r.exit_code ?? null, r.started_at ?? null, r.ended_at ?? null, r.output_ref ?? null).lastInsertRowid)
+    },
+    getVerificationRun(id: number): VerificationRun | undefined {
+      const r = get<Row>('SELECT * FROM verification_runs WHERE id = ?', id)
+      return r && toVerificationRun(r)
+    },
+    /** Complete a run inserted as `not_run` before execution (also keeps an interrupted run recoverable). */
+    updateVerificationRun(id: number, patch: {
+      outcome?: VerificationOutcome; exit_code?: number | null; worktree_dirty?: number
+      ended_at?: string | null; output_ref?: string | null
+    }) {
+      for (const [k, v] of Object.entries(patch)) run(`UPDATE verification_runs SET ${k} = ? WHERE id = ?`, v, id)
+    },
+    /** Newest first. */
+    listVerificationRuns: (boardId: number): VerificationRun[] =>
+      all<Row>('SELECT * FROM verification_runs WHERE board_id = ? ORDER BY id DESC', boardId).map(toVerificationRun),
+    /** Newest first, scoped to the task whose checkout was verified. */
+    listTaskVerificationRuns: (taskId: number): VerificationRun[] =>
+      all<Row>('SELECT * FROM verification_runs WHERE task_id = ? ORDER BY id DESC', taskId).map(toVerificationRun),
+    /** Newest first, task-scoped evidence with its captured output; never includes another card's runs. */
+    listTaskVerificationEvidence: (taskId: number): VerificationEvidence[] =>
+      all<Row>(`SELECT r.*, o.content AS output_content FROM verification_runs r
+        LEFT JOIN verification_outputs o ON o.output_ref = r.output_ref AND o.board_id = r.board_id
+        WHERE r.task_id = ? ORDER BY r.id DESC`, taskId).map(({ output_content, ...row }) => ({
+        run: toVerificationRun(row),
+        output: typeof output_content === 'string' ? output_content : null
+      })),
+    /** Upsert by output_ref, so output may be stored before or after its run. */
+    saveVerificationOutput(o: VerificationOutputInput) {
+      run(`INSERT INTO verification_outputs (output_ref, board_id, content, created_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))
+           ON CONFLICT(output_ref) DO UPDATE SET board_id = excluded.board_id, content = excluded.content`,
+        o.output_ref, o.board_id, o.content, o.created_at ?? null)
+    },
+    getVerificationOutput(outputRef: string): VerificationOutput | undefined {
+      return get<VerificationOutput>('SELECT * FROM verification_outputs WHERE output_ref = ?', outputRef)
+    },
+    listVerificationOutputs: (boardId: number): VerificationOutput[] =>
+      all<VerificationOutput>('SELECT * FROM verification_outputs WHERE board_id = ? ORDER BY created_at, output_ref', boardId),
+    /** Record (or replace) a human override for a check at a revision; returns its id. */
+    saveVerificationOverride(o: VerificationOverrideInput): number {
+      return tx(() => {
+        run(`INSERT INTO verification_overrides (board_id, check_id, actor, reason, commit_sha, created_at)
+             VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+             ON CONFLICT(board_id, check_id, commit_sha) DO UPDATE SET actor = excluded.actor, reason = excluded.reason, created_at = excluded.created_at`,
+          o.board_id, o.check_id, o.actor, o.reason, o.commit_sha, o.created_at ?? null)
+        return get<{ id: number }>('SELECT id FROM verification_overrides WHERE board_id = ? AND check_id = ? AND commit_sha = ?',
+          o.board_id, o.check_id, o.commit_sha)!.id
+      })
+    },
+    listVerificationOverrides: (boardId: number): VerificationOverride[] =>
+      all<VerificationOverride>('SELECT * FROM verification_overrides WHERE board_id = ? ORDER BY created_at, id', boardId),
+    /** Clear the override for one check; recorded runs are untouched. */
+    clearVerificationOverride: (boardId: number, checkId: string) =>
+      void run('DELETE FROM verification_overrides WHERE board_id = ? AND check_id = ?', boardId, checkId),
+    /** Record (or replace) a task-level human override for one clean revision; returns the stored override. */
+    saveTaskVerificationOverride(o: TaskVerificationOverrideInput): TaskVerificationOverride {
+      return tx(() => {
+        run(`INSERT INTO task_verification_overrides (task_id, actor, reason, commit_sha, created_at, invalidated_at)
+             VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), NULL)
+             ON CONFLICT(task_id, commit_sha) DO UPDATE SET actor = excluded.actor, reason = excluded.reason,
+               created_at = excluded.created_at, invalidated_at = NULL`,
+          o.task_id, o.actor, o.reason, o.commit_sha, o.created_at ?? null)
+        return toTaskVerificationOverride(get<Row>(
+          'SELECT * FROM task_verification_overrides WHERE task_id = ? AND commit_sha = ? ORDER BY id DESC LIMIT 1',
+          o.task_id, o.commit_sha)!)
+      })
+    },
+    /** The newest task-level override, including one already invalidated. */
+    getLatestTaskVerificationOverride(taskId: number): TaskVerificationOverride | undefined {
+      const row = get<Row>('SELECT * FROM task_verification_overrides WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1', taskId)
+      return row && toTaskVerificationOverride(row)
+    },
+    /** Mark an override stale (idempotent); recorded check runs are untouched. */
+    invalidateTaskVerificationOverride(id: number, at?: string) {
+      run("UPDATE task_verification_overrides SET invalidated_at = COALESCE(invalidated_at, COALESCE(?, datetime('now'))) WHERE id = ?",
+        at ?? null, id)
+    },
+    /** Remove every task-level override for the task. */
+    clearTaskVerificationOverrides: (taskId: number) =>
+      void run('DELETE FROM task_verification_overrides WHERE task_id = ?', taskId),
+    clearTaskVerificationOverride: (taskId: number) =>
+      void run('DELETE FROM task_verification_overrides WHERE task_id = ?', taskId),
+
     lastSummary(taskId: number): string {
       return get<{ summary: string }>('SELECT summary FROM runs WHERE task_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1',
         taskId)?.summary ?? ''
@@ -613,6 +855,8 @@ export function createDb(file: string) {
       tx(() => {
         // Sessions paused on a question stay open: the answer resumes them.
         run("UPDATE runs SET ended_at = datetime('now'), ok = 0, summary = 'Interrupted (app closed)' WHERE ended_at IS NULL AND question IS NULL")
+        // An interrupted verification has no trustworthy result: close it as not_run, keeping its evidence.
+        run("UPDATE verification_runs SET ended_at = datetime('now'), outcome = 'not_run', exit_code = NULL WHERE ended_at IS NULL")
         run("UPDATE tasks SET status = 'failed' WHERE status = 'running'")
       })
     },
