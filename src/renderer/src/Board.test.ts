@@ -8,7 +8,7 @@ import {
   removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
   visibleTasks, VerificationColumnIndicator, type Meta
 } from './Board'
-import { ColumnDialog, columnDialogPatch } from './ColumnDialog'
+import { ColumnDialog, columnDialogPatch, triggerFromRunners } from './ColumnDialog'
 import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
@@ -423,6 +423,45 @@ test('ColumnDialog exposes verification mode and its save patch keeps agent and 
   expect(columnDialogPatch({ ...base, agentEnabled: false, verifyEnabled: false })).toEqual({
     name: 'Verify', is_done: 0, finish_on_enter: 1, trigger: null, verify: null
   })
+})
+
+test('ColumnDialog edits an ordered read-only runner list and canonicalizes one runner to the old shape', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const base = { harness: 'h', model: '', prompt: 'first', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const runners = [
+    { harness: 'h', model: 'logic', prompt: 'review logic' },
+    { harness: 'h', model: 'security', prompt: 'review security' }
+  ]
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column: { ...cols[1], trigger: { ...base, runners } }, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('data-runner-list')
+  expect(html.match(/data-runner-index=/g)).toHaveLength(2)
+  expect(html).toContain('Runner 1')
+  expect(html).toContain('Runner 2')
+  expect(html).toContain('+ Add runner')
+  expect(html).toContain('Remove')
+
+  expect(triggerFromRunners(base, [runners[0]])).toEqual({ ...base, harness: 'h', model: 'logic', prompt: 'review logic' })
+  expect(triggerFromRunners(base, [runners[0]])).not.toHaveProperty('runners')
+  expect(triggerFromRunners(base, runners)).toMatchObject({ harness: 'h', model: 'logic', prompt: 'review logic', runners })
+})
+
+test('ColumnDialog blocks adding runners in a full-auto column', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const trigger = {
+    harness: 'h', model: '', prompt: 'go', permission: 'full' as const, onSuccess: null, onFailure: null,
+    runners: [{ harness: 'h', model: '', prompt: 'one' }, { harness: 'h', model: '', prompt: 'two' }]
+  }
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column: { ...cols[2], trigger }, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('Full-auto columns run one agent.')
+  expect(html).toMatch(/disabled=""[^>]*>\+ Add runner/)
 })
 
 const cardTask: Task = {

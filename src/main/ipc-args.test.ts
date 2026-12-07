@@ -1,6 +1,9 @@
 import { expect, test } from 'vitest'
 import { checkArgs } from './ipc-args'
 
+const fanout = { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null,
+  runners: [{ harness: 'fake', model: 'a', prompt: 'one' }, { harness: 'fake', model: 'b', prompt: 'two' }] }
+
 test('valid calls pass', () => {
   expect(() => checkArgs('listBoards', [])).not.toThrow()
   expect(() => checkArgs('moveTask', [3, 7, 0])).not.toThrow()
@@ -9,6 +12,7 @@ test('valid calls pass', () => {
   expect(() => checkArgs('updateColumn', [1, { name: 'x', is_done: 1, trigger: null }])).not.toThrow()
   expect(() => checkArgs('updateColumn', [1, { trigger: null, verify: { onSuccess: 2, onFailure: null } }])).not.toThrow()
   expect(() => checkArgs('updateColumn', [1, { verify: null }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { trigger: fanout }])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [] }, { title: 'b', description: 'd', blockedBy: [0] }]])).not.toThrow()
   expect(() => checkArgs('setFinishMode', [1, 'pr'])).not.toThrow()
   for (const mode of ['merge', 'pr', 'publish', 'notify']) expect(() => checkArgs('setFinishMode', [1, mode])).not.toThrow()
@@ -45,6 +49,10 @@ test('malformed calls are rejected before reaching the method', () => {
     ['setFinishMode', [1, 'yolo']], ['setFinishMode', [1, '']], ['setFinishMode', [1, null]],
     ['setFinishMode', [1, 'Merge']], ['setFinishMode', [1, 'pr', 'extra']],
     ['updateColumn', [1, { name: 'x', evil: true }]], ['updateColumn', [1, { is_done: 2 }]], ['updateColumn', [1, null]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: 'x' } }]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', extra: true }] } }]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 1 }] } }]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x' }], extra: true } }]],
     ['updateColumn', [1, { verify: { onSuccess: 2 } }]], ['updateColumn', [1, { verify: { onSuccess: null, onFailure: null, extra: 1 } }]],
     ['updateColumn', [1, { verify: { onSuccess: 0, onFailure: null } }]], ['updateColumn', [1, { verify: { onSuccess: '2', onFailure: null } }]],
     ['runTaskVerification', [0]], ['runTaskVerification', ['1']], ['runTaskVerification', []],

@@ -39,6 +39,7 @@ process.stdin.on('data', (c) => {
     if (scenario === 'fail') out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
     if (scenario === 'error') out({ t: 'end', v: '', error: 'model not found' })
     if (scenario === 'slow') setTimeout(() => out({ t: 'end', v: 'ok [DONE]' }), 300)
+    if (scenario === 'slowfail') setTimeout(() => out({ t: 'end', v: 'slow boom\\n[FAILED] slow cannot' }), 300)
     if (scenario === 'helper') {
       require('child_process').spawn('sleep', ['8'], { stdio: ['ignore', 'inherit', 'ignore'] }) // holds stdout open
       out({ t: 'end', v: 'ok\\n[DONE]' })

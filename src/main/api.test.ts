@@ -33,6 +33,26 @@ test('updateColumn rejects malformed triggers and unknown permissions (renderer 
   expect(() => api.updateColumn(col.id, { trigger: t as never })).not.toThrow()
 })
 
+test('read-only columns may fan out; full-auto, malformed groups and too-wide groups are rejected', () => {
+  const { api, db, col } = setup()
+  const runners = [
+    { harness: 'fake', model: 'logic', prompt: 'review the logic' },
+    { harness: 'fake', model: 'security', prompt: 'review security' }
+  ]
+  const t = { harness: 'fake', model: 'logic', prompt: 'review the logic', permission: 'read' as const, onSuccess: null, onFailure: null, runners }
+  api.updateColumn(col.id, { trigger: t })
+  expect(db.getColumn(col.id)!.trigger).toMatchObject({ permission: 'read', runners })
+  expect(db.getColumn(col.id)!.trigger!.runners).toHaveLength(2)
+
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, permission: 'full' } as never })).toThrow(/full-auto.*one agent/i)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [...runners, { harness: 'nope', model: '', prompt: 'x' }] } as never })).toThrow(/Unknown harness/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [] } as never })).toThrow(/Invalid trigger/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [{ harness: 'fake', model: '', prompt: '   ' }] } as never })).toThrow(/prompt is empty/)
+
+  db.saveSettings({ maxConcurrency: 1, idleTimeoutMin: 1, maxTurns: 1, maxFailureBounces: 1, binPaths: {} })
+  expect(() => api.updateColumn(col.id, { trigger: t })).toThrow(/needs 2 parallel sessions/)
+})
+
 test('setFinishMode accepts all four finish modes and rejects unknown ones', () => {
   const { api, db, boardId } = setup()
   expect(db.getBoard(boardId).board.finish_mode).toBe('merge') // a board without a remote default

@@ -1,6 +1,13 @@
 export type Permission = 'read' | 'full'
 export type TaskStatus = 'idle' | 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed'
 
+/** One agent configuration in a column. A column with several runners fans out when a card enters. */
+export interface AgentRunnerConfig {
+  harness: string
+  model: string
+  prompt: string
+}
+
 export interface Trigger {
   harness: string
   model: string
@@ -8,6 +15,8 @@ export interface Trigger {
   permission: Permission
   onSuccess: number | null
   onFailure: number | null
+  /** The complete runner group. Absent means the top-level harness/model/prompt is the one runner. */
+  runners?: AgentRunnerConfig[]
 }
 
 /** How a finished task gets into the base branch: a local merge, a pull request, a pushed branch (publish), or
@@ -337,6 +346,31 @@ export interface Run {
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
+  /** Set when this run is one child of a parallel read-only fan-out. */
+  fanout_group_id: number | null
+  /** Position in the group's runner list (0-based). */
+  runner_index: number | null
+  /** Human label shown in the card's activity list. */
+  runner_label: string | null
+}
+
+export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+export type FanoutOutcome = 'done' | 'failed'
+
+/** One fan-out execution: several read-only runners on the same card and worktree, with a single route decision. */
+export interface FanoutGroup {
+  id: number
+  task_id: number
+  column_id: number
+  status: FanoutStatus
+  outcome: FanoutOutcome | null
+  expected_count: number
+  combined_summary: string | null
+  /** Highest child run id, so a group can be ordered against ordinary runs. */
+  last_run_id: number | null
+  routed_at: string | null
+  created_at: string
+  finished_at: string | null
 }
 
 export interface BoardData {

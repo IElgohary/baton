@@ -14,7 +14,8 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 ## Features
 
-- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure.
+- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. A read-only column can run several reviewers in parallel on the same card.
+- **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. Full-auto columns run exactly one agent.
 - **Live agent sessions.** One session per card per column, with the full transcript streamed live: prompts, agent text, and every tool call with its input and output. If the agent stops early, Baton tells it to continue in the same session.
 - **Questions, artifacts and notifications.** Agents can pause and ask you something; your reply continues the same session. Agents can also save documents (plans, review findings) that later columns use as prompt variables. Desktop notifications and unread rings/counts mark cards and boards when an agent asks a question, finishes, or fails.
 - **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards.
@@ -100,11 +101,13 @@ Prompts are templates. Available variables:
 |---|---|
 | `{{task.title}}`, `{{task.description}}` | The card |
 | `{{epic.title}}`, `{{epic.description}}` | Its epic, if any |
-| `{{prev.summary}}` | Result of the card's last successful session |
+| `{{prev.summary}}` | Result of the card's last successful session, or the combined labelled result of a read-only fan-out (including a failed review) |
 | `{{artifact.<name>}}`, `{{artifacts}}` | One saved artifact, or all of them |
 | `{{diff}}` | The card's changes vs the base branch |
 | `{{branch}}`, `{{base}}`, `{{worktree}}` | Git details |
 | `{{column.name}}`, `{{board.name}}` | Where it runs |
+
+In a read-only fan-out column, every runner gets its own prompt rendered against the same card, worktree and `{{diff}}`. Each runner is a separate session in the card's Activity tab. The column's success/failure routes run once, after every runner has a terminal result.
 
 Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks.
 

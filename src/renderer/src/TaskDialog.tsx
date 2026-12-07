@@ -68,7 +68,11 @@ export function TaskDialog({
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
   const busy = task.status === 'queued' || task.status === 'running' || task.status === 'waiting'
-  const question = task.status === 'waiting' ? runs.find((r) => r.question)?.question : null
+  // Several fan-out runners may ask at once: answer them oldest first, each labelled by its runner.
+  const questionRun = task.status === 'waiting'
+    ? [...runs].filter((r) => r.question).sort((a, b) => a.id - b.id)[0] ?? null
+    : null
+  const question = questionRun?.question ?? null
   const runsRef = useRef(runs)
   runsRef.current = runs
 
@@ -240,7 +244,7 @@ export function TaskDialog({
       </div>
 
       <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
-        <Composer task={task} question={question ?? null} hasSession={runs.length > 0}
+        <Composer task={task} question={question} questionLabel={questionRun?.runner_label ?? null} hasSession={runs.length > 0}
           agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
           act={act} onSent={() => setTab('activity')} />
       </footer>
@@ -319,6 +323,7 @@ function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Colum
       className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
         <b>{column?.name ?? 'Deleted column'}</b>
+        {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
         <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
         <span className="flex-1" />
         {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
@@ -506,8 +511,8 @@ const MODE_LABEL: Record<ComposerMode, string> = { answer: 'Answer', continue: '
  * The one place to talk to the card's agent, pinned under the conversation: the agent's question sits right above
  * it, and a toggle picks between continuing the session (steering it while it runs) and starting a new one.
  */
-export function Composer({ task, question, hasSession, agent, act, onSent }: {
-  task: Task; question: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
+export function Composer({ task, question, questionLabel, hasSession, agent, act, onSent }: {
+  task: Task; question: string | null; questionLabel?: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
 }) {
   const modes = composerModes(question, hasSession)
   const [picked, setPicked] = useState<ComposerMode | null>(null)
@@ -538,7 +543,9 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
     <div className="flex flex-col gap-2">
       {question && mode === 'answer' && (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/40">
-          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">The agent asks</div>
+          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+            {questionLabel ? `${questionLabel} asks` : 'The agent asks'}
+          </div>
           <Markdown text={question} className="max-h-40 overflow-y-auto text-sm" />
         </div>
       )}

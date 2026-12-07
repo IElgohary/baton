@@ -32,11 +32,12 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | Table | Holds |
 |---|---|
 | `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
-| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column) |
+| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group) |
 | `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
-| `runs` | one agent session: column, harness, model, harness session id, result, pending question |
+| `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
+| `fanout_groups` | one parallel read-only execution: expected runners, status, combined summary, and the single route claim |
 | `run_events` | the session transcript, one normalized event per row |
 | `artifacts` | documents agents saved, one per task and name |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
@@ -71,6 +72,16 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next ⚡ column.
 5. **Messages from the user.** The queue entry's message says what to send: an answer (resume, after a question), a follow-up (resume the card's latest session; a running one is interrupted first, which is how steering works), or a new session (`runner.newSession`: no resume, the message is the instruction, full-auto, and the card stays in its column). These run in any column, ⚡ or not.
 6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
+
+### Read-only fan-out
+
+A column with `permission: read` may define several runners in its trigger (`runners: [{ harness, model, prompt }]`). One runner is the ordinary single-session path; several runners form one **fan-out group**:
+
+- The worktree, blocker merges and `{{diff}}` are prepared once. Each runner's prompt is rendered against that shared context and every child session starts with `permission: read` (the harness enforces it), all under the global parallel-session limit. A group is admitted only when all of its child slots fit, so it never starts partially.
+- Child runs carry `fanout_group_id`, `runner_index` and a `runner_label`, so the card's Activity tab lists and opens each session separately.
+- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
+- Stop, move and delete cancel every child and mark the group cancelled, so a late completion cannot route. On restart, an interrupted running group becomes `interrupted`/failed and is never routed; a waiting question group stays waiting and resumes only that runner from its pending run.
+- `lastSummary()` returns a completed group's combined summary (success or failure) so `{{prev.summary}}` carries every reviewer's notes into the next column. Full-auto columns are rejected if they define more than one runner, both on save and when persisted triggers are loaded.
 
 ## Verify cards
 
