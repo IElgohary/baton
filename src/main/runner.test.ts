@@ -642,8 +642,10 @@ test('followUp steers a running session on any card: the turn is interrupted and
 
 
 const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
-  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, preflight: false, timeoutSeconds: 30, ...patch
 })
+const preflightCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck =>
+  verificationCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true, ...patch })
 const verificationRun = (outcome: VerificationRun['outcome'], patch: Partial<VerificationRun> = {}): VerificationRun => ({
   id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
   worktree_dirty: 0, outcome, exit_code: outcome === 'passed' ? 0 : 1, started_at: '2024-01-01 10:00:00',
@@ -739,4 +741,93 @@ test('stopping an active verification cancels it and leaves the card failed in i
   expect(cancelCalls).toBe(1)
   expect(db.getTask(id).column_id).toBe(verify) // cancelled results never route to onSuccess
   await until(() => !runner.isActive(id))
+})
+
+
+test('a write column runs preflight before creating an agent run or starting the harness', async () => {
+  let preflightCalls = 0
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const { db, boardId, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { preflightCalls++; await gate; return [verificationRun('passed', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'preflight-first')
+  runner.onEnter(id)
+
+  await until(() => preflightCalls === 1)
+  expect(db.listRuns(id)).toEqual([]) // no agent run exists while the environment gate is running
+  expect(runner.isActive(id)).toBe(false)
+
+  release()
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)).toHaveLength(1)
+})
+
+test('a failed write-column preflight starts no harness, creates no run, and consumes no bounce', async () => {
+  let regularCalls = 0
+  const { db, boardId, backlog, build, runner, trigger, notes } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => [verificationRun('environment_blocked', { check_id: 'docker', exit_code: 7 })],
+      runRegular: async () => { regularCalls++; return [verificationRun('passed')] }
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build', null, backlog.id), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'blocked-before-agent')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'failed', failure_bounces: 0, attention: 'failed' })
+  expect(db.listRuns(id)).toEqual([]) // the harness was never invoked, so no tokens were spent
+  expect(regularCalls).toBe(0)
+  expect(notes).toEqual(['Failed: blocked-before-agent'])
+})
+
+test('a read-only agent column does not run preflight checks', async () => {
+  let preflightCalls = 0
+  const { db, boardId, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { preflightCalls++; return [verificationRun('passed', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build') }) // permission: read
+  const id = db.createTask(boardId, build.id, 'read-only')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(preflightCalls).toBe(0)
+  expect(db.listRuns(id)).toHaveLength(1)
+})
+
+test('a verification column runs preflight before regular checks and stops after a preflight failure', async () => {
+  const order: string[] = []
+  const { db, boardId, build, review, runner } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { order.push('preflight'); return [verificationRun('environment_blocked', { check_id: 'docker', exit_code: 7 })] },
+      runRegular: async () => { order.push('regular'); return [verificationRun('passed')] }
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck(), verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: build.id })
+  const id = db.createTask(boardId, verify, 'verify-preflight')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'failed')
+  expect(order).toEqual(['preflight'])
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'failed', failure_bounces: 0, attention: 'failed' })
 })

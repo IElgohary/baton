@@ -57,7 +57,8 @@ const MAX_ENV_VALUE = 10_000
 const MAX_TIMEOUT_SECONDS = 3600
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
-const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
+const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'preflight', 'timeoutSeconds'] as const
+const REQUIRED_CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
 
 /** The trusted human identity for an override: the local OS account, never a renderer-supplied actor. */
 function humanActor(): string {
@@ -125,7 +126,12 @@ function validVerificationEnv(env: unknown, checkId: string): Record<string, str
 }
 
 function validVerificationCheck(check: unknown, repoPath: string, ids: Set<string>): VerificationCheck {
-  if (!isRecord(check) || !hasExactFields(check, CHECK_FIELDS)) throw new Error('Invalid verification check')
+  if (!isRecord(check)) throw new Error('Invalid verification check')
+  // `preflight` is optional for backward compatibility; every other field remains required.
+  if (!REQUIRED_CHECK_FIELDS.every((field) => Object.hasOwn(check, field))
+    || !Object.keys(check).every((field) => (CHECK_FIELDS as readonly string[]).includes(field))) {
+    throw new Error('Invalid verification check')
+  }
   if (typeof check.id !== 'string' || !check.id.trim() || check.id.length > MAX_CHECK_ID || hasNullByte(check.id)) {
     throw new Error('Verification check id cannot be empty')
   }
@@ -141,6 +147,9 @@ function validVerificationCheck(check: unknown, repoPath: string, ids: Set<strin
     throw new Error(`Verification check "${id}" args must be an array of strings`)
   }
   if (typeof check.required !== 'boolean') throw new Error(`Verification check "${id}" required must be a boolean`)
+  if (check.preflight !== undefined && typeof check.preflight !== 'boolean') {
+    throw new Error(`Verification check "${id}" preflight must be a boolean`)
+  }
   if (!Number.isInteger(check.timeoutSeconds) || (check.timeoutSeconds as number) < 1
     || (check.timeoutSeconds as number) > MAX_TIMEOUT_SECONDS) {
     throw new Error(`Verification check "${id}" timeoutSeconds must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}`)
@@ -153,6 +162,7 @@ function validVerificationCheck(check: unknown, repoPath: string, ids: Set<strin
     cwd: validVerificationCwd(check.cwd, repoPath),
     env: validVerificationEnv(check.env, id),
     required: check.required,
+    preflight: check.preflight === true,
     timeoutSeconds: check.timeoutSeconds as number
   }
 }

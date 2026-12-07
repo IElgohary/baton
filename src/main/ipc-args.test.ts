@@ -107,6 +107,12 @@ test('updateBoardVerification accepts a complete trusted config', () => {
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([], 0)])).not.toThrow()
 })
 
+test('updateBoardVerification accepts an optional boolean preflight flag', () => {
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ preflight: true })])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ preflight: false })])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
+})
+
 test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env and bad timeouts', () => {
   const bad: [string, unknown[]][] = [
     ['missing config', [1]],
@@ -135,6 +141,7 @@ test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env 
     ['GIT_INDEX_FILE', [1, trustedConfig([trustedCheck({ env: { GIT_INDEX_FILE: '/tmp/i' } })])]],
     ['git env lowercase', [1, trustedConfig([trustedCheck({ env: { git_dir: '/tmp/g' } })])]],
     ['non-boolean required', [1, trustedConfig([trustedCheck({ required: 'yes' })])]],
+    ['non-boolean preflight', [1, trustedConfig([trustedCheck({ preflight: 'yes' })])]],
     ['missing timeout', [1, trustedConfig([{ ...trustedCheck(), timeoutSeconds: undefined }])]],
     ['fractional timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 1.5 })])]],
     ['zero timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 0 })])]],

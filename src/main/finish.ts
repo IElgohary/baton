@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import type { Board, PushEvent, Task, TaskVerification } from '../shared/types'
-import { requiredChecksPass } from '../shared/verification'
+import { requiredChecksPass, requiredRegularChecks } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult } from './harnesses/types'
@@ -43,12 +43,12 @@ export function createFinisher(d: FinisherDeps) {
    */
   async function requireVerification(taskId: number, auto: boolean, board: Board): Promise<void> {
     if (!board.verification_required) return
-    const required = (board.verification_checks ?? []).filter((check) => check.required)
+    const required = requiredRegularChecks(board.verification_checks ?? [])
     if (!required.length) return
     const status = await verificationSnapshot(taskId)
     if (requiredChecksPass(status.checks)) return
 
-    const failures = status.checks.filter((e) => e.check.required && !(e.outcome === 'passed' && !e.stale))
+    const failures = status.checks.filter((e) => !e.check.preflight && e.check.required && !(e.outcome === 'passed' && !e.stale))
     const describe = (e: (typeof failures)[number]) => {
       const name = e.check.name || e.check.id
       if (!status.currentSha) return `${name}: no current revision (the task has no branch or commit)`

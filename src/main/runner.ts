@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Column, NotifyKind, PushEvent, SessionEvent, Task, VerificationRun } from '../shared/types'
+import type { Board, Column, NotifyKind, PushEvent, SessionEvent, Task, VerificationRun } from '../shared/types'
+import { preflightChecks, regularChecks } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
@@ -11,8 +12,8 @@ import type { Verifier } from './verify'
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
-  /** Runs the board's trusted checks for a verification column (and on demand). */
-  verifier?: Pick<Verifier, 'run' | 'cancel'>
+  /** Runs the board's trusted checks for a verification column, preflights, and on demand. */
+  verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular'>>
   git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
@@ -65,6 +66,25 @@ export function createRunner(d: RunnerDeps) {
   const active = new Map<number, Active>() // taskId → session
 
   const changed = () => d.push({ type: 'changed' })
+
+  /**
+   * Run only the board's environment gates. The fallback keeps simple test doubles (which only implement `run`)
+   * usable; the real verifier always provides the subset operation.
+   */
+  async function runPreflight(taskId: number, board: Board): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runPreflight) return d.verifier.runPreflight(taskId)
+    const ids = new Set(preflightChecks(board.verification_checks ?? []).map((check) => check.id))
+    return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
+
+  /** Run only the ordinary correctness checks. */
+  async function runRegular(taskId: number, board: Board): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runRegular) return d.verifier.runRegular(taskId)
+    const ids = new Set(regularChecks(board.verification_checks ?? []).map((check) => check.id))
+    return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
 
   function kill(taskId: number, reason: string, route: boolean, updateStatus = route) {
     const a = active.get(taskId)
@@ -169,6 +189,30 @@ export function createRunner(d: RunnerDeps) {
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
+      // A write-enabled agent step must not spend tokens in a broken environment. Prepare the same checkout and
+      // blocker merges a session would use, run only the environment gates, and create no run/session until they pass.
+      const needsPreflight = trigger.permission === 'full' && preflightChecks(board.verification_checks ?? []).length > 0
+      let prepared: { branch: string; worktree: string; notes: string[]; events: SessionEvent[] } | undefined
+      if (needsPreflight) {
+        const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+        let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+        d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+        const events: SessionEvent[] = []
+        const notes = await mergeBlockers(task.blocked_by, worktree, true, (event) => events.push(event))
+        const preflight = await runPreflight(taskId, board)
+        const current = d.db.getTask(taskId)
+        if (current.column_id !== col.id || current.status !== 'running') return changed() // moved/stopped while checking
+        if (preflight.some((run) => run.outcome !== 'passed')) {
+          d.db.setStatus(taskId, 'failed')
+          d.db.setTaskState(taskId, { attention: 'failed' })
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: a preflight check failed in this environment.`)
+          return changed()
+        }
+        prepared = { branch, worktree, notes, events }
+      }
+
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
@@ -187,12 +231,22 @@ export function createRunner(d: RunnerDeps) {
 
       // First session: pick a branch and folder nobody else uses (task ids restart with a fresh database, and a
       // leftover baton/1-… branch or folder must not hand its old work to a new task). Later sessions reuse them.
-      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
-      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
-      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
-      const notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      let branch: string
+      let worktree: string
+      let notes: string[]
+      if (prepared) {
+        branch = prepared.branch
+        worktree = prepared.worktree
+        notes = prepared.notes
+        for (const event of prepared.events) record(event) // merge notes happened before the run existed
+      } else {
+        branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+        worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+        d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+        notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      }
       if (a.killReason) throw new Error(a.killReason)
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
@@ -330,9 +384,22 @@ export function createRunner(d: RunnerDeps) {
       await mergeBlockers(fresh.blocked_by, worktree, false, () => {})
       if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Verification cancelled' })
 
-      const pending = d.verifier.run(taskId)
-      if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last check and the verifier registering
-      const runs = await pending
+      const checks = board.verification_checks ?? []
+      let runs: VerificationRun[]
+      if (preflightChecks(checks).length > 0) {
+        // Environment gates first; a failure stops before any correctness check can run or bounce the card.
+        runs = await runPreflight(taskId, board)
+        if (a.cancelled) d.verifier.cancel(taskId)
+        if (a.cancelled) return finishVerification(taskId, a, { runs, error: a.reason ?? 'Verification cancelled' })
+        if (runs.some((run) => run.outcome !== 'passed')) return finishVerification(taskId, a, { runs })
+        const regular = await runRegular(taskId, board)
+        if (a.cancelled) d.verifier.cancel(taskId)
+        runs = [...runs, ...regular]
+      } else {
+        const pending = d.verifier.run(taskId)
+        if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last check and the verifier registering
+        runs = await pending
+      }
       finishVerification(taskId, a, { runs })
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -362,8 +429,11 @@ export function createRunner(d: RunnerDeps) {
       const checks = d.db.getBoard(task.board_id).board.verification_checks ?? []
       const latest = new Map<string, VerificationRun>()
       for (const run of o.runs) latest.set(run.check_id, run)
-      const environmentBlocked = o.runs.some((run) => run.outcome === 'environment_blocked')
-      const requiredPassed = checks.filter((check) => check.required).every((check) => {
+      const preflightIds = new Set(preflightChecks(checks).map((check) => check.id))
+      // A preflight that did not pass is environmental by definition; a regular check's failure never is.
+      const environmentBlocked = o.runs.some((run) =>
+        run.outcome === 'environment_blocked' || (preflightIds.has(run.check_id) && run.outcome !== 'passed'))
+      const requiredPassed = regularChecks(checks).filter((check) => check.required).every((check) => {
         const run = latest.get(check.id)
         return !!run && run.outcome === 'passed' && !run.worktree_dirty
       })

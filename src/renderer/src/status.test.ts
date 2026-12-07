@@ -21,7 +21,7 @@ import {
 } from './status'
 
 const check = (id: string, patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
-  id, name: id, cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 60, ...patch
+  id, name: id, cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, preflight: false, timeoutSeconds: 60, ...patch
 })
 
 const run = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
@@ -117,6 +117,16 @@ describe('verificationGate', () => {
 
   test('current passing required checks allow a finish', () => {
     expect(verificationGate(board(), verification())).toMatchObject({ active: true, passing: true, allowed: true, blockedReason: null })
+  })
+
+  test('preflight checks never activate or satisfy the required correctness gate', () => {
+    const preflight = check('docker', { preflight: true })
+    expect(verificationGate(board({ verification_checks: [preflight] }), null)).toMatchObject({ active: false, allowed: true })
+    const onlyPreflight = verification({
+      checks: [evaluation({ check: preflight, outcome: 'environment_blocked', run: run({ check_id: 'docker', outcome: 'environment_blocked' }) })]
+    })
+    expect(verificationGate(board({ verification_checks: [preflight] }), onlyPreflight)).toMatchObject({ active: false, allowed: true })
+    expect(verificationSummary(onlyPreflight)).toMatchObject({ required: 0, total: 1 })
   })
 
   test('failed, environment-blocked, not-run and stale required checks each block with an explanation', () => {

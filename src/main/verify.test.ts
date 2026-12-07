@@ -381,3 +381,70 @@ test('killAll and forceKillAll stop active checks (app quit)', async () => {
   expect(s.db.getVerificationOutput(run.output_ref!)?.content).toMatch(/Interrupted \(app closed\)/)
   expect(s.verifier.activeCount()).toBe(0)
 })
+
+test('preflight and regular checks are separate subsets with deterministic classification', async () => {
+  const s = setup()
+  const { id } = await s.makeTask()
+  const log = join(s.root, 'subset-order.txt')
+  s.setChecks([
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'regular-first\\n')`, { id: 'regular-first' }),
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'preflight-pass\\n')`, { id: 'preflight-pass', preflight: true }),
+    node('process.exit(9)', { id: 'regular-fails' }),
+    node('process.exit(7)', { id: 'preflight-fails', preflight: true })
+  ])
+
+  const preflight = await s.verifier.runPreflight(id)
+  expect(preflight.map((run) => [run.check_id, run.outcome, run.exit_code])).toEqual([
+    ['preflight-pass', 'passed', 0],
+    ['preflight-fails', 'environment_blocked', 7]
+  ])
+  expect(readFileSync(log, 'utf8')).toBe('preflight-pass\n')
+
+  const regular = await s.verifier.runRegular(id)
+  expect(regular.map((run) => [run.check_id, run.outcome, run.exit_code])).toEqual([
+    ['regular-first', 'passed', 0],
+    ['regular-fails', 'failed', 9]
+  ])
+  expect(readFileSync(log, 'utf8')).toBe('preflight-pass\nregular-first\n')
+})
+
+test('a manual run executes preflights before regular checks and records evidence for each', async () => {
+  const s = setup()
+  const { id } = await s.makeTask()
+  const log = join(s.root, 'manual-order.txt')
+  s.setChecks([
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'regular\\n')`, { id: 'regular' }),
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'preflight\\n')`, { id: 'preflight', preflight: true })
+  ])
+
+  const runs = await s.verifier.run(id)
+  expect(runs.map((run) => run.check_id)).toEqual(['preflight', 'regular'])
+  expect(readFileSync(log, 'utf8')).toBe('preflight\nregular\n')
+  for (const run of runs) expect(s.db.getVerificationOutput(run.output_ref!)).toBeTruthy()
+})
+
+test('a failing preflight persists its command, exit code and output as environment evidence', async () => {
+  const s = setup()
+  const { id, wt } = await s.makeTask()
+  s.setChecks([node('console.error("service is not running"); process.exit(12)', { id: 'docker', name: 'Docker', preflight: true })])
+
+  const [run] = await s.verifier.runPreflight(id)
+  expect(run).toMatchObject({ check_id: 'docker', outcome: 'environment_blocked', exit_code: 12, worktree_dirty: 0 })
+  const output = s.db.getVerificationOutput(run.output_ref!)!.content
+  expect(output).toContain(`${process.execPath} -e`)
+  expect(output).toContain(`cwd: ${realpathSync(wt)}`)
+  expect(output).toContain('outcome: environment_blocked (exit 12)')
+  expect(output).toContain('service is not running')
+})
+
+test('a board without preflight checks runs no preflight command and keeps regular failures failed', async () => {
+  const s = setup()
+  const { id } = await s.makeTask()
+  const proof = join(s.root, 'preflight-ran.txt')
+  s.setChecks([node(`require('node:fs').writeFileSync(${JSON.stringify(proof)}, 'ran'); process.exit(2)`, { id: 'unit' })])
+
+  expect(await s.verifier.runPreflight(id)).toEqual([])
+  expect(existsSync(proof)).toBe(false)
+  const [run] = await s.verifier.runRegular(id)
+  expect(run).toMatchObject({ outcome: 'failed', exit_code: 2 })
+})

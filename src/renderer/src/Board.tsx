@@ -256,7 +256,7 @@ export function newVerificationCheck(checks: VerificationCheck[]): VerificationC
   const used = new Set(checks.map((check) => check.id))
   let n = 1
   while (used.has(`check-${n}`)) n++
-  return { id: `check-${n}`, name: '', cmd: '', args: [], cwd: '', env: {}, required: true, timeoutSeconds: 60 }
+  return { id: `check-${n}`, name: '', cmd: '', args: [], cwd: '', env: {}, required: true, preflight: false, timeoutSeconds: 60 }
 }
 
 export function addVerificationCheck(checks: VerificationCheck[]): VerificationCheck[] {
@@ -304,6 +304,9 @@ export function verificationCheckError(check: VerificationCheck): string | null 
     if (typeof value !== 'string') return `Check "${check.name}": env values must be strings`
   }
   if (typeof check.required !== 'boolean') return `Check "${check.name}": required must be a boolean`
+  if (check.preflight !== undefined && typeof check.preflight !== 'boolean') {
+    return `Check "${check.name}": preflight must be a boolean`
+  }
   if (!Number.isInteger(check.timeoutSeconds) || check.timeoutSeconds < 1 || check.timeoutSeconds > MAX_VERIFICATION_TIMEOUT_SECONDS) {
     return `Check "${check.name}": timeout must be 1..${MAX_VERIFICATION_TIMEOUT_SECONDS} seconds`
   }
@@ -478,10 +481,21 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <label className="flex items-center gap-2 text-sm">
-                  <input type="checkbox" checked={check.required}
-                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { required: e.target.checked }))} />
-                  Required
+                  <input type="checkbox" aria-label={`Check ${index + 1} preflight`} checked={check.preflight === true}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { preflight: e.target.checked }))} />
+                  Preflight
                 </label>
+                {check.preflight ? (
+                  <span className="text-xs text-neutral-500">
+                    Environment gate: runs before verification and write-enabled agent columns; a failure blocks the step.
+                  </span>
+                ) : (
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={check.required}
+                      onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { required: e.target.checked }))} />
+                    Required
+                  </label>
+                )}
                 <label className="flex items-center gap-2 text-sm">
                   Timeout <input type="number" className="input w-24" min={1} max={MAX_VERIFICATION_TIMEOUT_SECONDS} aria-label={`Check ${index + 1} timeout seconds`} value={check.timeoutSeconds}
                     onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { timeoutSeconds: Number(e.target.value) }))} /> seconds

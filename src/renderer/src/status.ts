@@ -8,7 +8,7 @@ import type {
   VerificationOutcome,
   VerificationRun
 } from '../../shared/types'
-import { requiredChecksPass } from '../../shared/verification'
+import { requiredChecksPass, requiredRegularChecks } from '../../shared/verification'
 
 /**
  * The app's one set of status colors. Every status shows up as one of these tones, so "amber" always means
@@ -134,7 +134,7 @@ export function verificationGate(
   verification: TaskVerification | null | undefined
 ): VerificationGate {
   const checks = board.verification_checks ?? []
-  const required = checks.filter((check) => check.required)
+  const required = requiredRegularChecks(checks)
   const active = board.verification_required === 1 && required.length > 0
   if (!active) return { active: false, required: 0, passing: true, overridden: false, allowed: true, blockedReason: null }
 
@@ -151,7 +151,7 @@ export function verificationGate(
   const overridden = verification.override_applies
   if (passing || overridden) return { active, required: required.length, passing, overridden, allowed: true, blockedReason: null }
 
-  const failures = verification.checks.filter((e) => e.check.required && !(e.outcome === 'passed' && !e.stale))
+  const failures = verification.checks.filter((e) => !e.check.preflight && e.check.required && !(e.outcome === 'passed' && !e.stale))
   const reason = failures.length
     ? failures.map((e) => describeFailure(e, verification)).join('; ')
     : 'required checks have not been evaluated'
@@ -183,8 +183,9 @@ const OUTCOME_PRIORITY: VerificationOutcome[] = ['failed', 'environment_blocked'
 /** A compact card summary, or null when the board has no configured checks (cards stay unchanged). */
 export function verificationSummary(verification: TaskVerification | null | undefined): VerificationSummary | null {
   if (!verification || verification.checks.length === 0) return null
-  const required = verification.checks.filter((e) => e.check.required)
-  const scoped = required.length ? required : verification.checks
+  const required = verification.checks.filter((e) => !e.check.preflight && e.check.required)
+  const regular = verification.checks.filter((e) => !e.check.preflight)
+  const scoped = required.length ? required : regular.length ? regular : verification.checks
   const outcome = OUTCOME_PRIORITY.find((o) => scoped.some((e) => e.outcome === o)) ?? 'not_run'
   return {
     outcome,

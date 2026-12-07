@@ -381,7 +381,7 @@ test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing c
 
 const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
-  required: true, timeoutSeconds: 60, ...patch
+  required: true, preflight: false, timeoutSeconds: 60, ...patch
 })
 const verificationConfig = (checks: unknown[], required: unknown = 1) =>
   ({ verification_required: required, verification_checks: checks })
@@ -401,6 +401,27 @@ test('updateBoardVerification round-trips a valid trusted config and is the only
     'updateBoardVerification', 'runTaskVerification', 'getTaskVerification', 'getVerificationOutput',
     'overrideTaskVerification', 'clearTaskVerificationOverride'
   ])
+})
+
+test('updateBoardVerification accepts preflight flags, defaults an omitted flag to false, and rejects non-booleans', () => {
+  const { api, db, boardId } = setup()
+  const withFlags = verificationConfig([
+    verificationCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true }),
+    verificationCheck({ id: 'unit', name: 'Unit tests', preflight: false })
+  ])
+  expect(api.updateBoardVerification(boardId, withFlags as never)).toEqual(withFlags)
+
+  const omitted = verificationCheck({ id: 'legacy' }) as Partial<VerificationCheck>
+  delete omitted.preflight
+  const saved = api.updateBoardVerification(boardId, verificationConfig([omitted]) as never)
+  expect(saved.verification_checks[0].preflight).toBe(false)
+  expect(db.getVerificationConfig(boardId).verification_checks[0].preflight).toBe(false)
+
+  for (const preflight of ['yes', 1, null]) {
+    expect(() => api.updateBoardVerification(boardId, verificationConfig([verificationCheck({ preflight: preflight as never })]) as never))
+      .toThrow(/preflight must be a boolean/)
+  }
+  expect(db.getVerificationConfig(boardId).verification_checks[0].id).toBe('legacy')
 })
 
 test('updateBoardVerification rejects malformed configs without changing the stored config', () => {

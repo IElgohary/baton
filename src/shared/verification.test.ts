@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import type { VerificationCheck, VerificationOutcome, VerificationOverride, VerificationRun } from './types'
-import { evaluateVerification } from './verification'
+import { evaluateVerification, isPreflightCheck, preflightChecks, regularChecks, requiredChecksPass, requiredRegularChecks } from './verification'
 
 const check = (id: string, patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id, name: id, cmd: 'npm', args: ['test'], cwd: '/repo', env: {}, required: true, timeoutSeconds: 60, ...patch
@@ -93,4 +93,24 @@ test('the latest override per check wins regardless of input order', () => {
   for (const overrides of [[older, newer], [newer, older]]) {
     expect(evaluate({ overrides })[0].override).toMatchObject({ id: 2, reason: 'new' })
   }
+})
+
+test('preflight helpers keep environment gates out of the regular correctness gate', () => {
+  const checks = [check('docker', { preflight: true }), check('unit'), check('lint', { required: false }), check('node', { preflight: true, required: false })]
+  expect(preflightChecks(checks).map((c) => c.id)).toEqual(['docker', 'node'])
+  expect(regularChecks(checks).map((c) => c.id)).toEqual(['unit', 'lint'])
+  expect(requiredRegularChecks(checks).map((c) => c.id)).toEqual(['unit'])
+  expect(isPreflightCheck(checks[0])).toBe(true)
+  expect(isPreflightCheck(checks[1])).toBe(false) // missing/legacy flag = regular check
+})
+
+test('a required preflight never satisfies or weakens the required regular gate', () => {
+  const preflight = check('docker', { preflight: true })
+  const unit = check('unit')
+  const evaluations = evaluate({
+    checks: [preflight, unit],
+    runs: [run({ check_id: 'docker', outcome: 'passed' })]
+  })
+  expect(requiredChecksPass(evaluations)).toBe(false) // unit has not run
+  expect(requiredChecksPass(evaluations.map((e) => e.check.id === 'docker' ? { ...e, outcome: 'environment_blocked' as const } : e))).toBe(false)
 })
