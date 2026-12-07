@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
-import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
+import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
+import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
 import { applyPrCommentDraftPatch } from './prs'
 import { blockerSummary } from '../shared/blockers'
@@ -239,6 +239,27 @@ const STEPS: Step[] = [
       for (const c of exclusive) exec(`UPDATE columns SET workflow_id = ${workflowId}, shared_role = NULL WHERE id = ${Number(c.id)}`)
       exec(`UPDATE tasks SET workflow_id = ${workflowId} WHERE board_id = ${boardId} AND workflow_id IS NULL`)
     }
+  },
+  // 22: parallel read-only fan-out groups and the run metadata that ties child sessions to them
+  ({ addColumn, exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS fanout_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      column_id INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'running',
+      outcome TEXT,
+      expected_count INTEGER NOT NULL,
+      combined_summary TEXT,
+      last_run_id INTEGER,
+      routed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS fanout_groups_task ON fanout_groups (task_id, id);`)
+    addColumn('runs', 'fanout_group_id', 'INTEGER')
+    addColumn('runs', 'runner_index', 'INTEGER')
+    addColumn('runs', 'runner_label', 'TEXT')
+    exec('CREATE INDEX IF NOT EXISTS runs_fanout_group ON runs (fanout_group_id)')
   }
 ]
 
@@ -408,7 +429,9 @@ export function createDb(file: string) {
       ...c,
       workflow_id: workflow_id == null ? null : Number(workflow_id),
       shared_role: (shared_role as SharedColumnRole | null) ?? null,
-      trigger: trigger_json ? JSON.parse(trigger_json as string) : null,
+      // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
+      // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
+      trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,
       verify: verify_json ? JSON.parse(verify_json as string) : null
     }) as Column
   const toWorkflow = (r: Row): Workflow => ({
@@ -420,6 +443,14 @@ export function createDb(file: string) {
   const workflowsOf = (boardId: number) => all<Row>(
     `SELECT w.* FROM workflows w LEFT JOIN columns c ON c.id = w.entry_column_id
      WHERE w.board_id = ? ORDER BY COALESCE(c.position, 2147483647), w.id`, boardId).map(toWorkflow)
+  const toFanoutGroup = (r: Row): FanoutGroup => ({
+    ...r,
+    outcome: (r.outcome as FanoutOutcome | null) ?? null,
+    combined_summary: (r.combined_summary as string | null) ?? null,
+    last_run_id: r.last_run_id == null ? null : Number(r.last_run_id),
+    routed_at: (r.routed_at as string | null) ?? null,
+    finished_at: (r.finished_at as string | null) ?? null
+  }) as FanoutGroup
   const renumber = (table: 'columns' | 'tasks', ids: number[]) =>
     ids.forEach((id, i) => run(`UPDATE ${table} SET position = ? WHERE id = ?`, i, id))
   /** The column's cards in order. Archived cards aren't in the ordering (the board hides them). */
@@ -657,6 +688,7 @@ export function createDb(file: string) {
       const current = toColumn(raw)
       // Validate the final state, not the individual writes: a mode switch is atomic even when the patch sets both.
       const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
+      if (trigger) validateTriggerShape(trigger) // never persist a full-auto fan-out, even from an internal caller
       const verify = patch.verify !== undefined ? patch.verify : current.verify
       const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
       if (trigger && verify) throw new Error('A column cannot both run an agent and verification')
@@ -673,7 +705,7 @@ export function createDb(file: string) {
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)
-        run('UPDATE columns SET trigger_json = ? WHERE id = ?', patch.trigger ? JSON.stringify(patch.trigger) : null, id)
+        run('UPDATE columns SET trigger_json = ? WHERE id = ?', patch.trigger ? JSON.stringify(canonicalTrigger(patch.trigger)) : null, id)
       if (patch.verify !== undefined)
         run('UPDATE columns SET verify_json = ? WHERE id = ?', patch.verify ? JSON.stringify(patch.verify) : null, id)
     },
@@ -925,11 +957,51 @@ export function createDb(file: string) {
       })
     },
 
+    // fan-out groups
+    createFanoutGroup(r: Pick<FanoutGroup, 'task_id' | 'column_id' | 'expected_count'>): number {
+      return Number(run('INSERT INTO fanout_groups (task_id, column_id, expected_count) VALUES (?, ?, ?)',
+        r.task_id, r.column_id, r.expected_count).lastInsertRowid)
+    },
+    getFanoutGroup(id: number): FanoutGroup | undefined {
+      const r = get<Row>('SELECT * FROM fanout_groups WHERE id = ?', id)
+      return r && toFanoutGroup(r)
+    },
+    listFanoutRuns: (groupId: number): Run[] =>
+      all<Row>('SELECT * FROM runs WHERE fanout_group_id = ? ORDER BY runner_index, id', groupId).map(toRun),
+    setFanoutGroup(id: number, patch: { status?: FanoutStatus; outcome?: FanoutOutcome | null; combined_summary?: string | null; finished_at?: string | null }) {
+      for (const [k, v] of Object.entries(patch)) run(`UPDATE fanout_groups SET ${k} = ? WHERE id = ?`, v, id)
+    },
+    /** Cancel a group and make sure no late child completion can route it. */
+    cancelFanoutGroup(id: number) {
+      run(`UPDATE fanout_groups SET status = 'cancelled', routed_at = COALESCE(routed_at, datetime('now')),
+        finished_at = COALESCE(finished_at, datetime('now')) WHERE id = ?`, id)
+    },
+    /**
+     * Persist the fan-in result and claim its single route in one transaction. Returns false when another
+     * completion (or a cancellation) already claimed it.
+     */
+    finalizeFanoutGroup(id: number, o: { status: 'succeeded' | 'failed'; outcome: FanoutOutcome; combined_summary: string }): boolean {
+      return tx(() => {
+        const row = get<Row>('SELECT status, routed_at FROM fanout_groups WHERE id = ?', id)
+        // Only a live group may claim the route. A cancelled or restart-interrupted group is already terminal,
+        // so a late child completion (or an old runner after recovery) can never route it.
+        if (!row || row.routed_at || (row.status !== 'running' && row.status !== 'waiting')) return false
+        const changed = run(`UPDATE fanout_groups SET status = ?, outcome = ?, combined_summary = ?,
+          finished_at = datetime('now'), routed_at = datetime('now')
+          WHERE id = ? AND routed_at IS NULL AND status IN ('running', 'waiting')`, o.status, o.outcome, o.combined_summary, id)
+        return Number(changed.changes) === 1
+      })
+    },
+
     // runs
-    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'>): number {
+    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label'>>): number {
       // prompt '' keeps older DBs (prompt NOT NULL, no default) working
-      return Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt) VALUES (?, ?, ?, ?, '')",
-        r.task_id, r.column_id, r.harness, r.model).lastInsertRowid)
+      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label) VALUES (?, ?, ?, ?, '', ?, ?, ?)",
+        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null).lastInsertRowid)
+      if (r.fanout_group_id != null) {
+        run('UPDATE fanout_groups SET last_run_id = ? WHERE id = ? AND (last_run_id IS NULL OR last_run_id < ?)', id, r.fanout_group_id, id)
+      }
+      return id
     },
     /** Reopen a finished session so "Run again" continues it. */
     reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
@@ -964,9 +1036,13 @@ export function createDb(file: string) {
     },
     /** Pause/unpause a session on a question for the user. */
     setRunQuestion: (id: number, question: string | null) => void run('UPDATE runs SET question = ? WHERE id = ?', question, id),
-    /** The session currently paused on a question, if any. */
+    getRun(id: number): Run | undefined {
+      const r = get<Row>('SELECT * FROM runs WHERE id = ?', id)
+      return r && toRun(r)
+    },
+    /** The oldest session currently paused on a question (fan-out answers resume them one at a time). */
     pendingRun(taskId: number): Run | undefined {
-      const r = get<Row>('SELECT * FROM runs WHERE task_id = ? AND question IS NOT NULL AND ended_at IS NULL ORDER BY id DESC LIMIT 1', taskId)
+      const r = get<Row>('SELECT * FROM runs WHERE task_id = ? AND question IS NOT NULL AND ended_at IS NULL ORDER BY id LIMIT 1', taskId)
       return r && toRun(r)
     },
     /** Close sessions that are open but not running (paused on a question). */
@@ -1194,12 +1270,21 @@ export function createDb(file: string) {
     toPublicAttachment: toAttachment,
 
     lastSummary(taskId: number): string {
-      return get<{ summary: string }>('SELECT summary FROM runs WHERE task_id = ? AND ok = 1 ORDER BY id DESC LIMIT 1',
-        taskId)?.summary ?? ''
+      // A completed fan-out contributes its combined (labelled) summary on success and failure, so a failed
+      // reviewer's notes reach the next step. Ordinary failed runs are still ignored, as before.
+      return get<{ summary: string }>(`SELECT summary FROM (
+          SELECT combined_summary AS summary, COALESCE(last_run_id, id) AS ord FROM fanout_groups
+            WHERE task_id = ? AND combined_summary IS NOT NULL AND status IN ('succeeded', 'failed')
+          UNION ALL
+          SELECT summary, id AS ord FROM runs
+            WHERE task_id = ? AND ok = 1 AND fanout_group_id IS NULL AND summary IS NOT NULL
+        ) ORDER BY ord DESC LIMIT 1`, taskId, taskId)?.summary ?? ''
     },
     /** After a restart: close runs that were cut off. Queued tasks stay queued. */
     recover() {
       tx(() => {
+        // A group interrupted mid-run has no trustworthy fan-in result. Never route it after restart.
+        run("UPDATE fanout_groups SET status = 'interrupted', outcome = 'failed', finished_at = datetime('now') WHERE status = 'running' AND routed_at IS NULL")
         // Sessions paused on a question stay open: the answer resumes them.
         run("UPDATE runs SET ended_at = datetime('now'), ok = 0, summary = 'Interrupted (app closed)' WHERE ended_at IS NULL AND question IS NULL")
         // An interrupted verification has no trustworthy result: close it as not_run, keeping its evidence.

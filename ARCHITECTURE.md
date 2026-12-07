@@ -35,11 +35,12 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 |---|---|
 | `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
 | `workflows` | one lane per board: name and entry column |
-| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column), owning workflow, or shared role (`backlog` / `done`) |
+| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
 | `tasks` | column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
-| `runs` | one agent session: column, harness, model, harness session id, result, pending question |
+| `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
+| `fanout_groups` | one parallel read-only execution: expected runners, status, combined summary, and the single route claim |
 | `run_events` | the session transcript, one normalized event per row |
 | `artifacts` | documents agents saved, one per task and name |
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
@@ -78,6 +79,16 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
 
 **Deleting a card or a board.** `api.deleteTask` / `api.deleteBoard` tear a session down before any row disappears: `runner.forget` **detaches** it (late `record` / `onSessionId` / `onArtifact` calls become no-ops), drops a follow-up queued behind it (so the exit doesn't start a fresh session), the process is killed, and the caller waits (bounded by `stopWaitMs`) for it to actually exit. Only then is the worktree removed and the task (or board) row deleted, cascading to `runs` and `run_events`. A running review guide on the card is killed too (`reviewGuides.forget`). `deleteBoard` also pauses the queue first, so a queued task on the board cannot start mid-teardown. `db.appendEvent` is the last line of defence: it drops an event whose run is already gone (returns `false` and warns) instead of letting a racing stdout line trip the `run_events → runs` foreign key.
+
+### Read-only fan-out
+
+A column with `permission: read` may define several runners in its trigger (`runners: [{ harness, model, prompt }]`). One runner is the ordinary single-session path; several runners form one **fan-out group**:
+
+- The worktree, blocker merges and `{{diff}}` are prepared once. Each runner's prompt is rendered against that shared context and every child session starts with `permission: read` (the harness enforces it), all under the global parallel-session limit. A group is admitted only when all of its child slots fit, so it never starts partially.
+- Child runs carry `fanout_group_id`, `runner_index` and a `runner_label`, so the card's Activity tab lists and opens each session separately.
+- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
+- Stop, move and delete cancel every child and mark the group cancelled, so a late completion cannot route. On restart, an interrupted running group becomes `interrupted`/failed and is never routed; a waiting question group stays waiting and resumes only that runner from its pending run.
+- `lastSummary()` returns a completed group's combined summary (success or failure) so `{{prev.summary}}` carries every reviewer's notes into the next column. Full-auto columns are rejected if they define more than one runner, both on save and when persisted triggers are loaded.
 
 ## Workflows (lanes)
 

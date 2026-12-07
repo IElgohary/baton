@@ -358,7 +358,7 @@ describe('TaskDialog side panel', () => {
   const footer = (task: Partial<Task>, runs: Run[] = []) => render(task, runs).split('<footer')[1]
   const render = (task: Partial<Task>, runs: Run[] = []) => renderToStaticMarkup(
     <TaskDialog task={{ ...base, ...task }} tasks={[base]} columns={[build]} board={board} epics={[]} runs={runs} act={(p) => p} onClose={() => {}} />)
-  const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, ...o } as Run)
+  const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, fanout_group_id: null, runner_index: null, runner_label: null, ...o } as Run)
 
   it('shows the buttons that matter: finish or run again when idle, stop when running', () => {
     const idle = header({})
@@ -408,6 +408,21 @@ describe('TaskDialog side panel', () => {
     expect(idle).not.toContain('>Save<')
     expect(idle).toMatch(/aria-selected="true"[^>]*>Overview/)
     expect(render({ status: 'running' })).toMatch(/aria-selected="true"[^>]*>Activity/)
+  })
+
+  it('shows fan-out runner sessions separately and labels the runner that asks', () => {
+    const runs = [
+      run({ id: 2, runner_index: 0, runner_label: 'Runner 1 — Claude · opus', question: 'Which color?' }),
+      run({ id: 1, runner_index: 1, runner_label: 'Runner 2 — pi · default model', ended_at: 't', ok: 1, summary: 'security ok' })
+    ]
+    const html = render({ status: 'waiting' }, runs)
+    expect(html.match(/data-runner-label/g)).toHaveLength(2)
+    expect(html).toContain('Runner 1 — Claude · opus')
+    expect(html).toContain('Runner 2 — pi · default model')
+    expect(html).toContain('security ok') // each run keeps its own result/transcript
+    const foot = footer({ status: 'waiting' }, runs)
+    expect(foot).toContain('Runner 1 — Claude · opus asks')
+    expect(foot).toContain('Which color?')
   })
 
   it('puts the question and every message in one composer under the conversation', () => {

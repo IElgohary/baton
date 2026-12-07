@@ -33,6 +33,11 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
 const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
 const attachmentUpload = shape({ name: str, mimeType: str, dataBase64: base64Str })
 const attachmentIds = opt(arrayOf(id, 50))
+const runnerConfig = shape({ harness: str, model: str, prompt: str })
+const triggerArg: Check = (v) => nullable(obj)(v) && (v === null || shape({
+  harness: str, model: str, prompt: str, permission: oneOf('read', 'full'),
+  onSuccess: nullable(index), onFailure: nullable(index), runners: opt(arrayOf(runnerConfig, 16))
+})(v))
 
 const MAX_VERIFICATION_CHECKS = 100
 const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
@@ -97,7 +102,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   addColumn: [id, str, opt(nullable(id))],
   duplicateColumn: [id],
   updateColumn: [id, patch({
-    name: str, is_done: flag, finish_on_enter: flag, trigger: nullable(obj),
+    name: str, is_done: flag, finish_on_enter: flag, trigger: triggerArg,
     verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
   })],
   deleteColumn: [id],

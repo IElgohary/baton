@@ -834,6 +834,216 @@ test('followUp steers a running session on any card: the turn is interrupted and
   expect(db.getTask(id).column_id).toBe(backlog.id)
 })
 
+/** A read-only column that runs several fake harness sessions on the same card. */
+const fanoutTrigger = (runners: { model: string; prompt: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
+  harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
+  onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
+})
+
+test('fan-out all done: two reviewers start together and route once on success', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'logic' }, { model: 'slow', prompt: 'security' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const runs = db.listRuns(id)
+  expect(runs.map((r) => r.runner_index).sort()).toEqual([0, 1])
+  expect(new Set(runs.map((r) => r.fanout_group_id)).size).toBe(1)
+  expect(new Set(runs.map((r) => r.runner_label)).size).toBe(2)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)).toHaveLength(2) // one fan-in, not one route per runner
+  expect(db.getFanoutGroup(runs[0].fanout_group_id!)).toMatchObject({ status: 'succeeded', outcome: 'done' })
+})
+
+test('fan-out mixed: one failure routes to Build once, counts one bounce, and carries every labelled note', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slowfail', prompt: 'logic' }, { model: 'slow', prompt: 'security' }], null, build.id) })
+  db.updateColumn(build.id, { trigger: trigger('hang', 'Build notes:\n{{prev.summary}}') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === build.id && db.getTask(id).failure_bounces === 1
+    && db.listRuns(id).some((r) => r.column_id === build.id))
+  const groupRuns = db.listRuns(id).filter((r) => r.fanout_group_id != null)
+  expect(groupRuns).toHaveLength(2)
+  expect(groupRuns.some((r) => r.ok === 0)).toBe(true)
+  expect(db.getFanoutGroup(groupRuns[0].fanout_group_id!)).toMatchObject({ status: 'failed', outcome: 'failed' })
+
+  const buildRun = db.listRuns(id).find((r) => r.column_id === build.id)!
+  await until(() => db.runEvents(buildRun.id).some((e) => e.kind === 'user'))
+  const sent = db.runEvents(buildRun.id).find((e) => e.kind === 'user')
+  const text = sent?.kind === 'user' ? sent.text : ''
+  expect(text).toContain('## Runner 1')
+  expect(text).toContain('slow boom')
+  expect(text).toContain('## Runner 2')
+  expect(text).toContain('ok')
+  expect(db.getTask(id).failure_bounces).toBe(1) // the fan-in counts once, not once per failed runner
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.listRuns(id).filter((r) => r.column_id === build.id)).toHaveLength(1)
+  runner.stop(id)
+})
+
+test('fan-out question pauses the group until answered, then one fan-in routes', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  expect(askRun.question).toBe('Which color?')
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.getTask(id).column_id).toBe(plan.id) // a finished sibling never routes while a question is open
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.runEvents(askRun.id)).toContainEqual({ kind: 'user', text: 'blue' })
+  expect(db.listRuns(id)).toHaveLength(2)
+  expect(db.getFanoutGroup(askRun.fanout_group_id!)).toMatchObject({ status: 'succeeded', outcome: 'done' })
+})
+
+test('fan-out stop cancels every child and never routes', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'cancelled' })
+  await until(() => db.listRuns(id).every((r) => r.ended_at !== null))
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('moving a fan-out card cancels every child without overwriting the new stage', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.moveTask(id, backlog.id, 0)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'idle')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'cancelled' })
+  await until(() => db.listRuns(id).every((r) => r.ended_at !== null))
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(backlog.id) // no late child completion moved it back
+})
+
+test('deleting a fan-out card cancels every child', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  runner.forget(id)
+  db.deleteTask(id)
+  await until(() => runner.activeCount() === 0)
+  expect(db.getFanoutGroup(groupId)).toBeUndefined()
+  expect(db.listRuns(id)).toEqual([])
+})
+
+test('restart recovery never reroutes an interrupted fan-out', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.recover()
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'interrupted', outcome: 'failed' })
+  runner.killAll({ force: true })
+  await until(() => runner.activeCount() === 0)
+  const r2 = restart()
+  r2.pump()
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('a late child completion cannot route a fan-out interrupted by recovery', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.recover() // the old child processes may still exit after this
+  await until(() => runner.activeCount() === 0)
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'interrupted', outcome: 'failed' })
+  expect(db.getFanoutGroup(groupId)?.routed_at).toBeNull()
+})
+
+test('restart keeps a paused fan-out question resumable and does not double-route it', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  db.recover()
+  expect(db.getTask(id).status).toBe('waiting')
+  expect(db.getFanoutGroup(askRun.fanout_group_id!)).toMatchObject({ status: 'waiting' })
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.runEvents(askRun.id)).toContainEqual({ kind: 'user', text: 'blue' })
+  expect(db.listRuns(id)).toHaveLength(2)
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('Run again after restart resumes a paused fan-out question without a stale question', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  expect(askRun.question).toBe('Which color?')
+
+  const r2 = restart()
+  r2.retry(id)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.getRun(askRun.id)?.question).toBeNull()
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('fan-out admission is atomic: a group waits whole while its slots are unavailable', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup({ maxConcurrency: 2 })
+  db.updateColumn(build.id, { trigger: trigger('hang') })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }]) })
+  const single = db.createTask(boardId, build.id, 'single')
+  runner.onEnter(single)
+  await until(() => db.listRuns(single)[0]?.session_id != null)
+
+  const groupTask = db.createTask(boardId, plan.id, 'group')
+  runner.onEnter(groupTask)
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.getTask(groupTask).status).toBe('queued')
+  expect(db.listRuns(groupTask)).toHaveLength(0) // no partial fan-out
+
+  runner.stop(single)
+  await until(() => db.listRuns(groupTask).length === 2)
+  expect(runner.activeCount()).toBe(2)
+  await until(() => db.getTask(groupTask).status === 'succeeded')
+  expect(runner.activeCount()).toBe(0)
+})
+
 const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, preflight: false, timeoutSeconds: 30, ...patch
 })

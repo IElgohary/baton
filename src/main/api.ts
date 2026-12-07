@@ -5,7 +5,7 @@ import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
-import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
+import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -226,16 +226,13 @@ export function createApi(d: ApiDeps) {
   }
 
   /** Renderer input is untrusted: check the whole trigger, and only an explicit 'full' may run unrestricted. */
-  const validTrigger = (t: Trigger | null) => {
+  const validTrigger = (t: Trigger | null): Trigger | null => {
     if (t === null) return t
-    const route = (v: unknown) => v === null || Number.isInteger(v)
-    if (typeof t !== 'object' || typeof t.prompt !== 'string' || typeof t.model !== 'string' || !route(t.onSuccess) || !route(t.onFailure)) {
-      throw new Error('Invalid trigger')
-    }
-    if (t.permission !== 'read' && t.permission !== 'full') throw new Error(`Invalid permission "${String(t.permission)}"`)
-    if (!d.harnesses.some((h) => h.id === t.harness)) throw new Error(`Unknown harness "${t.harness}"`)
-    if (!t.prompt.trim()) throw new Error('Trigger prompt is empty')
-    return t
+    const valid = validateTriggerShape(t, {
+      isHarness: (id) => d.harnesses.some((h) => h.id === id),
+      maxConcurrency: d.db.getSettings().maxConcurrency
+    })
+    return canonicalTrigger(valid)
   }
 
   const validColumnVerification = (v: ColumnVerification | null): ColumnVerification | null => {
@@ -387,7 +384,8 @@ export function createApi(d: ApiDeps) {
       d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
     duplicateColumn: (id: number) => d.db.duplicateColumn(id),
     updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'verify'>>) {
-      if (patch.trigger !== undefined) validTrigger(patch.trigger)
+      const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
+      if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
       const verify = patch.verify !== undefined ? validColumnVerification(patch.verify) : undefined
       const current = d.db.getColumn(id)
       if (!current) throw new Error(`Column ${id} not found`)

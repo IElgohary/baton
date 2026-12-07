@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Board, Column, NotifyKind, PushEvent, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
+import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
+import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
 import { formatVerificationOutput, preflightChecks, regularChecks } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
@@ -76,7 +77,53 @@ interface PreflightActive extends BaseActive {
   previousBlocker: TaskBlocker | null
 }
 
-type Active = AgentActive | VerificationActive | PreflightActive
+/** Everything a fan-out child needs to render its prompt; prepared once for the whole group. */
+interface FanoutContext {
+  task: Task
+  column: Column
+  boardName: string
+  baseBranch: string
+  worktree: string
+  branch: string
+  notes: string[]
+  epicTitle: string
+  epicDescription: string
+  artifacts: { name: string; content: string }[]
+  diff: string
+  prevSummary: string
+  maxTurns: number
+  idleTimeoutMin: number
+}
+
+interface FanoutChild {
+  index: number
+  config: AgentRunnerConfig
+  label: string
+  runId: number
+  /** A process is running (or about to start) and holds a concurrency slot. */
+  live: boolean
+  /** This runner has a final done/failed result for the current fan-in. */
+  terminal: boolean
+  /** Paused on a question; the group waits until it is answered. */
+  question: boolean
+  stop: ((reason: string) => void) | null
+  forceStop: (() => void) | null
+  killReason: string | null
+}
+
+interface FanoutActive extends BaseActive {
+  kind: 'fanout'
+  /** False after Stop: set the status but keep the card in its column. */
+  move: boolean
+  groupId: number
+  children: FanoutChild[]
+  outcomes: Map<number, Marker>
+  cancelled: boolean
+  killReason: string | null
+  context: FanoutContext | null
+}
+
+type Active = AgentActive | VerificationActive | PreflightActive | FanoutActive
 
 export function createRunner(d: RunnerDeps) {
   type Queued = ReturnType<Db['queued']>[number] // the queue is the tasks table (status 'queued')
@@ -138,6 +185,25 @@ export function createRunner(d: RunnerDeps) {
       a.reason ??= reason
       a.cancelled = true
       d.verifier?.cancel(taskId)
+      return
+    }
+    if (a.kind === 'fanout') {
+      a.cancelled = true
+      a.killReason ??= reason
+      d.db.cancelFanoutGroup(a.groupId)
+      d.db.closeOpenRuns(taskId, reason)
+      for (const child of a.children) {
+        if (!child.live) child.terminal = true
+        child.killReason ??= reason
+        child.stop?.(reason)
+      }
+      if (a.updateStatus) {
+        const status = d.db.getTask(taskId).status
+        if (status === 'running' || status === 'waiting') d.db.setStatus(taskId, 'failed')
+      }
+      maybeFinishCancelledFanout(taskId, a)
+      changed()
+      pump()
       return
     }
     a.killReason ??= reason
@@ -242,25 +308,53 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
+  /** Live child processes across all tasks (a fan-out consumes one slot per runner). */
+  function slotsUsed() {
+    let n = 0
+    for (const a of active.values()) {
+      if (a.kind === 'fanout') n += a.children.filter((c) => c.live).length
+      else n++
+    }
+    return n
+  }
+
+  /** Slots this queue entry needs before it can start; a resumed fan-out question needs only its one runner. */
+  function neededSlots(q: Queued) {
+    const task = d.db.getTask(q.taskId)
+    const col = d.db.getColumn(task.column_id)
+    if (!col?.trigger) return 1
+    if (q.resume && d.db.pendingRun(q.taskId)?.fanout_group_id) return 1
+    return Math.max(1, runnerConfigs(col.trigger).length)
+  }
+
   function pump() {
     if (closing || paused) return
     advanceReady()
     const max = Math.max(1, d.db.getSettings().maxConcurrency)
-    while (active.size < max) {
-      // Skip tasks whose previous session is still shutting down, and tasks whose blockers aren't done.
-      const q = d.db.queued().find((q) => !active.has(q.taskId) && !d.db.isBlocked(q.taskId))
+    // A group is admitted atomically: if all of its child slots don't fit, it stays queued as a whole.
+    for (;;) {
+      const q = d.db.queued().find((x) => !active.has(x.taskId) && !d.db.isBlocked(x.taskId)
+        && slotsUsed() + neededSlots(x) <= max)
       if (!q) break
       d.db.setStatus(q.taskId, 'running') // off the queue now, even if start() throws early
       start(q).catch((e) => console.error('session start failed', e))
     }
   }
 
-  async function start({ taskId, resume, message, attachmentIds = [] }: Queued) {
+  async function start(q: Queued) {
     // Verification columns run deterministic checks, never an agent session.
-    const initial = d.db.getTask(taskId)
+    const initial = d.db.getTask(q.taskId)
     const initialCol = d.db.getColumn(initial.column_id)
     if (initialCol?.verify) return startVerification(initial, initialCol)
+    const fresh = q.message !== undefined && !q.resume
+    const pending = q.resume ? d.db.pendingRun(q.taskId) : undefined
+    if (!fresh && initialCol?.trigger && (isFanout(initialCol.trigger) || pending?.fanout_group_id)) {
+      return startFanout(q)
+    }
+    return startSingle(q)
+  }
 
+  async function startSingle({ taskId, resume, message, attachmentIds = [] }: Queued) {
     let a: AgentActive | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a || a.detached) return
@@ -510,6 +604,386 @@ export function createRunner(d: RunnerDeps) {
       record({ kind: 'info', text: msg })
       finish(taskId, a, { type: 'failed', text: msg })
     }
+  }
+
+
+  const fanoutLabel = (index: number, harness: string, model: string) =>
+    `Runner ${index + 1} — ${harness} · ${model || 'default model'}`
+
+  const recordFanout = (taskId: number, child: FanoutChild, event: SessionEvent) => {
+    if (!child.runId) return
+    d.db.appendEvent(child.runId, event)
+    d.push({ type: 'session', runId: child.runId, taskId, event })
+  }
+
+  function abortFanoutStart(taskId: number, a: FanoutActive) {
+    for (const child of a.children) {
+      child.live = false
+      child.terminal = true
+      child.stop = null
+      child.forceStop = null
+    }
+    d.db.closeOpenRuns(taskId, a.killReason ?? 'Stopped')
+    maybeFinishCancelledFanout(taskId, a)
+  }
+
+  /**
+   * Start a read-only fan-out: prepare the card's worktree once, render each runner's prompt against the same
+   * context, launch all child sessions together, then route only from the group's fan-in.
+   */
+  async function startFanout({ taskId, resume, message }: Queued) {
+    let a: FanoutActive | undefined
+    try {
+      const task = d.db.getTask(taskId)
+      const col = d.db.getColumn(task.column_id)
+      if (!col?.trigger) {
+        d.db.setStatus(taskId, 'idle')
+        return changed()
+      }
+      const trigger = validateTriggerShape(col.trigger)
+      const configs = runnerConfigs(trigger)
+      const pending = resume ? d.db.pendingRun(taskId) : undefined
+      const pendingGroup = pending?.fanout_group_id ? d.db.getFanoutGroup(pending.fanout_group_id) : undefined
+      const resuming = !!pendingGroup && pendingGroup.status === 'waiting'
+        && pendingGroup.task_id === taskId && pendingGroup.column_id === col.id
+      if (!resuming && configs.length <= 1) return startSingle({ taskId, resume, message })
+      if (trigger.permission !== 'read' && configs.length > 1) {
+        throw new Error('A full-auto column can only run one agent')
+      }
+
+      const groupRuns = resuming ? d.db.listFanoutRuns(pendingGroup!.id) : []
+      const effective = resuming
+        ? Array.from({ length: pendingGroup!.expected_count }, (_, i) => {
+          const saved = groupRuns.find((r) => r.runner_index === i)
+          return configs[i] ?? { harness: saved?.harness ?? trigger.harness, model: saved?.model ?? trigger.model, prompt: trigger.prompt }
+        })
+        : configs
+      const groupId = resuming
+        ? pendingGroup!.id
+        : d.db.createFanoutGroup({ task_id: taskId, column_id: col.id, expected_count: effective.length })
+      const children: FanoutChild[] = effective.map((config, index) => {
+        const harness = d.harnesses.find((h) => h.id === config.harness)
+        return {
+          index, config, label: fanoutLabel(index, harness?.name ?? config.harness, config.model),
+          runId: 0, live: true, terminal: false, question: false, stop: null, forceStop: null, killReason: null
+        }
+      })
+      a = {
+        kind: 'fanout', columnId: col.id, route: true, updateStatus: true, move: true,
+        groupId, children, outcomes: new Map(), cancelled: false, killReason: null, context: null
+      }
+      active.set(taskId, a)
+      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, merge_base: null, auto_start: 0, attention: null })
+      changed()
+
+      if (resuming) {
+        d.db.setFanoutGroup(groupId, { status: 'running' })
+        for (const child of children) {
+          const run = groupRuns.find((r) => r.runner_index === child.index)
+          if (!run) continue
+          child.runId = run.id
+          if (run.question) {
+            child.question = true
+            child.live = false
+          } else if (run.ended_at !== null) {
+            child.live = false
+            child.terminal = true
+            a!.outcomes.set(child.index, { type: run.ok ? 'done' : 'failed', text: run.summary ?? '' })
+          } else {
+            child.live = false
+          }
+        }
+      } else {
+        for (const child of children) {
+          child.runId = d.db.createRun({
+            task_id: taskId, column_id: col.id, harness: child.config.harness, model: child.config.model,
+            fanout_group_id: groupId, runner_index: child.index, runner_label: child.label
+          })
+        }
+      }
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      const { board } = d.db.getBoard(task.board_id)
+      const settings = d.db.getSettings()
+      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      const notes = await mergeBlockers(task.blocked_by, worktree, false, (e) => {
+        for (const child of a!.children) recordFanout(taskId, child, e)
+      })
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
+      const artifacts = d.db.listArtifacts(taskId)
+      const prevSummary = d.db.lastSummary(taskId)
+      const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
+        ? await d.git.diff(worktree, board.base_branch)
+        : ''
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      a.context = {
+        task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
+        worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
+        artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
+        diff, prevSummary, maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
+      }
+
+      const toStart = resuming
+        ? children.filter((child) => child.runId === pending!.id)
+        : children
+      if (!toStart.length) throw new Error('The paused runner session could not be found')
+      await Promise.all(toStart.map((child) => launchFanoutChild(taskId, a!, child, resuming ? message : undefined)))
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      if (!a) {
+        console.error('fan-out start failed', e)
+        d.db.setStatus(taskId, 'failed')
+        return changed()
+      }
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+      for (const child of a.children) {
+        if (child.terminal) continue
+        child.live = false
+        child.terminal = true
+        child.killReason = msg
+        if (child.runId) {
+          recordFanout(taskId, child, { kind: 'info', text: msg })
+          if (d.db.getRun(child.runId)?.ended_at === null) d.db.finishRun(child.runId, false, msg)
+        }
+        a.outcomes.set(child.index, { type: 'failed', text: msg })
+      }
+      maybeFinishFanout(taskId, a)
+    }
+  }
+
+  async function launchFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, answer?: string) {
+    const ctx = a.context
+    if (!ctx) return
+    const run = child.runId ? d.db.getRun(child.runId) : undefined
+    const reuse = run?.session_id && run.harness === child.config.harness ? run : undefined
+    const asked = run?.question ?? null
+    // An answer resumes the paused run; "Run again" also resumes it, just without an answer to send.
+    const resuming = answer !== undefined || asked !== null
+    if (resuming && run) {
+      d.db.reopenRun(run.id)
+      d.db.setRunQuestion(run.id, null)
+    }
+    child.live = true
+    child.terminal = false
+    child.question = false
+    child.killReason = null
+    a.outcomes.delete(child.index)
+
+    try {
+      const harness = d.harnesses.find((h) => h.id === child.config.harness)
+      if (!harness) throw new Error(`Unknown harness "${child.config.harness}"`)
+      const bin = d.resolveBin(harness.id)
+      if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
+
+      const prompt = render(child.config.prompt, {
+        'task.title': ctx.task.title,
+        'task.description': ctx.task.description,
+        'epic.title': ctx.epicTitle,
+        'epic.description': ctx.epicDescription,
+        'prev.summary': ctx.prevSummary,
+        'column.name': ctx.column.name,
+        'board.name': ctx.boardName,
+        branch: ctx.branch,
+        base: ctx.baseBranch,
+        worktree: ctx.worktree,
+        diff: ctx.diff,
+        artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
+        ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
+      })
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
+      const firstTurn = answer !== undefined
+        ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
+        : resuming && reuse
+          ? `Run this step again on the current state of the worktree.\n\n${prompt}`
+          : prompt + rules
+
+      recordFanout(taskId, child, {
+        kind: 'info',
+        text: `${resuming ? 'Resumed' : 'Started'} ${harness.name} session · ${child.config.model || 'default model'} · read-only · ${ctx.worktree}`
+      })
+      const session = startSession({
+        harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
+        resume: reuse?.session_id ?? undefined,
+        firstTurn,
+        maxTurns: ctx.maxTurns,
+        idleTimeoutMin: ctx.idleTimeoutMin,
+        spawn: d.spawn,
+        onEvent: (e) => recordFanout(taskId, child, e),
+        onSessionId: (id) => d.db.setRunSession(child.runId, id),
+        onArtifact: (x) => {
+          d.db.saveArtifact({ task_id: taskId, run_id: child.runId, column_id: a.columnId, ...x })
+          if (x.name === PR_COMMENTS_ARTIFACT) {
+            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
+            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
+          }
+          changed()
+        }
+      })
+      child.stop = session.kill
+      child.forceStop = session.forceKill
+      if (a.killReason) session.kill(a.killReason)
+      finishFanoutChild(taskId, a, child, await session.result)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      recordFanout(taskId, child, { kind: 'info', text: msg })
+      finishFanoutChild(taskId, a, child, { type: 'failed', text: msg })
+    }
+  }
+
+  function finishFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, o: Marker) {
+    child.live = false
+    child.stop = null
+    child.forceStop = null
+    if (a.cancelled) {
+      if (!child.terminal) {
+        child.terminal = true
+        const run = d.db.getRun(child.runId)
+        if (run?.ended_at === null) d.db.finishRun(child.runId, false, a.killReason ?? child.killReason ?? 'Stopped')
+        d.db.setRunQuestion(child.runId, null)
+      }
+      maybeFinishCancelledFanout(taskId, a)
+      return
+    }
+    if (o.type === 'question') {
+      child.question = true
+      child.terminal = false
+      a.outcomes.delete(child.index)
+      d.db.setRunQuestion(child.runId, o.text)
+      d.db.setFanoutGroup(a.groupId, { status: 'waiting' })
+      const task = d.db.getTask(taskId)
+      if (a.updateStatus) {
+        if (task.status === 'running' || task.status === 'queued') d.db.setStatus(taskId, 'waiting')
+        d.db.setTaskState(taskId, { attention: 'question' })
+      }
+      d.notify?.('question', `Question: ${task.title}`, `${child.label}: ${o.text}`)
+      changed()
+      pump()
+      return
+    }
+    child.question = false
+    child.terminal = true
+    const ok = o.type === 'done'
+    d.db.setRunQuestion(child.runId, null) // a retried question must not leave a stale prompt behind
+    d.db.finishRun(child.runId, ok, o.text)
+    a.outcomes.set(child.index, o)
+    maybeFinishFanout(taskId, a)
+  }
+
+  function maybeFinishFanout(taskId: number, a: FanoutActive) {
+    if (a.cancelled) return maybeFinishCancelledFanout(taskId, a)
+    // A question is a pause, not a terminal result: wait for every live sibling, then pause again for the
+    // oldest unanswered runner instead of routing.
+    const waiting = a.children.some((c) => c.question)
+    if (a.children.some((c) => !c.terminal && !c.question)) return
+    if (waiting) {
+      d.db.setFanoutGroup(a.groupId, { status: 'waiting' })
+      if (a.updateStatus) {
+        const task = d.db.getTask(taskId)
+        const wasRunning = task.status === 'running' || task.status === 'queued'
+        if (wasRunning) d.db.setStatus(taskId, 'waiting')
+        d.db.setTaskState(taskId, { attention: 'question' })
+        if (wasRunning) {
+          const asking = a.children.find((c) => c.question)
+          if (asking) {
+            const question = d.db.getRun(asking.runId)?.question ?? ''
+            d.notify?.('question', `Question: ${task.title}`, `${asking.label}: ${question}`)
+          }
+        }
+      }
+      changed()
+      return
+    }
+
+    const failed = a.children.some((c) => a.outcomes.get(c.index)?.type === 'failed')
+    const summary = a.children.map((c) => {
+      const o = a.outcomes.get(c.index)
+      return `## ${c.label}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : 'Done')}`
+    }).join('\n\n')
+    const claimed = d.db.finalizeFanoutGroup(a.groupId, {
+      status: failed ? 'failed' : 'succeeded',
+      outcome: failed ? 'failed' : 'done',
+      combined_summary: summary
+    })
+    if (!claimed) {
+      if (active.get(taskId) === a) active.delete(taskId)
+      changed()
+      pump()
+      return
+    }
+    routeFanout(taskId, a, !failed, summary)
+  }
+
+  function maybeFinishCancelledFanout(taskId: number, a: FanoutActive) {
+    if (!a.children.every((c) => c.terminal)) return
+    if (active.get(taskId) === a) active.delete(taskId)
+    changed()
+    pump()
+  }
+
+  function routeFanout(taskId: number, a: FanoutActive, ok: boolean, summary: string) {
+    if (active.get(taskId) === a) active.delete(taskId)
+    try {
+      if (!a.updateStatus) return
+      const task = d.db.getTask(taskId)
+      d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
+      const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
+      const next = ok ? trigger?.onSuccess : trigger?.onFailure
+      const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
+      let to = nextCol?.board_id === task.board_id ? nextCol : undefined
+      if (!ok && to) {
+        const { maxFailureBounces } = d.db.getSettings()
+        if (task.failure_bounces < maxFailureBounces) {
+          d.db.setTaskState(taskId, { failure_bounces: task.failure_bounces + 1 })
+        } else {
+          to = undefined
+          const limitMsg = `Stopped: reached failure-bounce limit (${maxFailureBounces}).`
+          const runs = d.db.listFanoutRuns(a.groupId)
+          const lastRun = runs[runs.length - 1]
+          if (lastRun) {
+            const event = { kind: 'info' as const, text: limitMsg }
+            d.db.appendEvent(lastRun.id, event)
+            d.push({ type: 'session', runId: lastRun.id, taskId, event })
+          }
+          summary = summary ? `${summary}\n${limitMsg}` : limitMsg
+          d.db.setFanoutGroup(a.groupId, { combined_summary: summary })
+        }
+      }
+      if (ok && (!to || (!to.trigger && !to.verify) || to.is_done || to.finish_on_enter)) {
+        d.db.setTaskState(taskId, { failure_bounces: 0 })
+      }
+      if (to) {
+        d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+        enter(taskId, false)
+      }
+      if (!to?.trigger && !to?.verify && !to?.finish_on_enter) {
+        d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
+        d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`,
+          `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
+      }
+    } catch (e) {
+      console.error('fan-out finish failed', e)
+    } finally {
+      changed()
+      pump()
+    }
+  }
+
+  async function resumeFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, text: string) {
+    if (!a.context) {
+      d.db.enqueue(taskId, true, text)
+      changed()
+      return pump()
+    }
+    await launchFanoutChild(taskId, a, child, text)
   }
 
   /**
@@ -826,10 +1300,23 @@ export function createRunner(d: RunnerDeps) {
       changed()
       pump()
     },
-    /** Send the user's answer to the session paused on a question. */
+    /** Send the user's answer to the session paused on a question (oldest pending runner first). */
     answer(taskId: number, text: string, attachmentIds: number[] = []) {
-      if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')
+      const pending = d.db.pendingRun(taskId)
+      if (!pending) throw new Error('This task is not waiting for an answer')
       if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
+      const a = active.get(taskId)
+      if (a?.kind === 'fanout' && pending.fanout_group_id === a.groupId) {
+        const child = a.children.find((c) => c.runId === pending.id)
+        if (!child) throw new Error('This task is not waiting for an answer')
+        if (d.db.getTask(taskId).status === 'waiting') d.db.setStatus(taskId, 'queued')
+        if (d.db.getTask(taskId).status === 'queued') d.db.setStatus(taskId, 'running')
+        d.db.setTaskState(taskId, { attention: null })
+        d.db.setFanoutGroup(a.groupId, { status: 'running' })
+        changed()
+        void resumeFanoutChild(taskId, a, child, text)
+        return
+      }
       d.db.enqueue(taskId, true, text, attachmentIds)
       changed()
       pump()
@@ -876,6 +1363,10 @@ export function createRunner(d: RunnerDeps) {
       const task = d.db.getTask(taskId)
       const { status } = task
       const a = active.get(taskId)
+      if ((status === 'running' || status === 'waiting') && a?.kind === 'fanout') {
+        a.move = false
+        return kill(taskId, 'Stopped by user', true, true)
+      }
       if (status === 'running' && a) {
         if (a.kind === 'agent') {
           a.move = false
@@ -912,12 +1403,21 @@ export function createRunner(d: RunnerDeps) {
       closing = true
       for (const [id, a] of active) {
         if (a.kind === 'verification' || a.kind === 'preflight') kill(id, 'Interrupted (app closed)', false)
-        else if (force) a.forceStop?.()
+        else if (a.kind === 'fanout') {
+          if (force) {
+            a.cancelled = true
+            d.db.cancelFanoutGroup(a.groupId)
+            for (const child of a.children) child.forceStop?.()
+          } else kill(id, 'Interrupted (app closed)', false)
+        } else if (force) a.forceStop?.()
         else kill(id, 'Interrupted (app closed)', false)
       }
     },
-    activeCount: () => active.size,
-    isActive: (taskId: number) => active.has(taskId)
+    activeCount: () => slotsUsed(),
+    isActive: (taskId: number) => {
+      const a = active.get(taskId)
+      return !!a && (a.kind !== 'fanout' || a.children.some((c) => c.live))
+    }
   }
 }
 
