@@ -76,6 +76,24 @@ const verificationConfig: Check = (v) => {
   const checks = (v as { verification_checks: { id: string }[] }).verification_checks
   return new Set(checks.map((check) => check.id.trim())).size === checks.length
 }
+const scriptConfig: Check = (v) => {
+  if (!obj(v)) return false
+  const config = v as Record<string, unknown>
+  const allowed = ['scripts_required', 'verification_required', 'scripts', 'verification_checks']
+  if (!Object.keys(config).every((key) => allowed.includes(key))) return false
+  const required = config.scripts_required ?? config.verification_required
+  const scripts = config.scripts ?? config.verification_checks
+  if (!flag(required) || !arrayOf(verificationCheck, MAX_VERIFICATION_CHECKS)(scripts)) return false
+  const ids = (scripts as { id: string }[]).map((script) => script.id.trim())
+  return new Set(ids).size === ids.length
+}
+const columnScript: Check = (v) => {
+  if (!nullable(obj)(v)) return false
+  if (v === null) return true
+  if (!shape({ scriptIds: opt(arrayOf(str, MAX_VERIFICATION_CHECKS)), onSuccess: nullable(id), onFailure: nullable(id) })(v)) return false
+  const ids = (v as { scriptIds?: string[] }).scriptIds
+  return ids === undefined || new Set(ids.map((id) => id.trim())).size === ids.length
+}
 
 const createTaskArgs: Check = (v) => {
   // Low-level: boardId, columnId, title, description?, epicId?
@@ -93,6 +111,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   updateBaseBranch: [id, str],
   setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
   updateBoardVerification: [id, verificationConfig],
+  updateBoardScripts: [id, scriptConfig],
+  updateBoardScriptConfig: [id, scriptConfig],
+  getBoardScripts: [id],
   deleteBoard: [id],
   // workflows
   createWorkflow: [id, str, shape({ name: str })],
@@ -103,6 +124,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   duplicateColumn: [id],
   updateColumn: [id, patch({
     name: str, is_done: flag, finish_on_enter: flag, trigger: triggerArg,
+    script: columnScript,
     verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
   })],
   deleteColumn: [id],

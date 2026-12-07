@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
-import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
+import type { Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
 import { applyPrCommentDraftPatch } from './prs'
 import { blockerSummary } from '../shared/blockers'
@@ -195,7 +195,7 @@ const STEPS: Step[] = [
       if (trigger.prompt !== LEGACY_STOCK_BUILD_PROMPT) continue
       // Only the prompt changes: harness, model, permissions and routes are preserved.
       run('UPDATE columns SET trigger_json = ? WHERE id = ?',
-        JSON.stringify({ ...trigger, prompt: STOCK_BUILD_PROMPT }), Number(row.id))
+        JSON.stringify({ ...trigger, prompt: VERIFICATION_STOCK_BUILD_PROMPT }), Number(row.id))
     }
   },
   // 20: a paused environment block, with its failing check and bounded evidence, persisted on the card
@@ -260,6 +260,36 @@ const STEPS: Step[] = [
     addColumn('runs', 'runner_index', 'INTEGER')
     addColumn('runs', 'runner_label', 'TEXT')
     exec('CREATE INDEX IF NOT EXISTS runs_fanout_group ON runs (fanout_group_id)')
+  },
+  // 23: board verification checks become generic board scripts; verify columns become script columns.
+  // Canonical fields are additive: the old JSON columns stay for rollback/debugging, while every read and write
+  // uses the script fields. Existing columns are copied without scriptIds, so they keep running every script.
+  ({ addColumn, all, run }) => {
+    addColumn('boards', 'scripts_required', 'INTEGER NOT NULL DEFAULT 0')
+    addColumn('boards', 'scripts_json', "TEXT NOT NULL DEFAULT '[]'")
+    addColumn('columns', 'script_json', 'TEXT')
+    for (const board of all('SELECT id, verification_required, verification_checks_json, scripts_json FROM boards')) {
+      const boardId = Number(board.id)
+      const legacy = String(board.verification_checks_json ?? '[]')
+      const scripts = String(board.scripts_json ?? '[]')
+      const legacyChecks = (() => { try { return JSON.parse(legacy) as unknown[] } catch { return [] } })()
+      const currentScripts = (() => { try { return JSON.parse(scripts) as unknown[] } catch { return [] } })()
+      // Prefer an already-canonical script list; otherwise seed it from the legacy checks exactly once.
+      if (!currentScripts.length && legacyChecks.length) run('UPDATE boards SET scripts_json = ? WHERE id = ?', legacy, boardId)
+      run('UPDATE boards SET scripts_required = ? WHERE id = ?', Number(board.verification_required ?? 0) ? 1 : 0, boardId)
+    }
+    for (const column of all('SELECT id, verify_json, script_json FROM columns WHERE verify_json IS NOT NULL OR script_json IS NOT NULL')) {
+      if (column.script_json == null && column.verify_json != null) {
+        run('UPDATE columns SET script_json = ? WHERE id = ?', String(column.verify_json), Number(column.id))
+      }
+    }
+    // The stock Build prompt now talks about scripts; custom prompts (including the old alias) stay untouched.
+    for (const row of all("SELECT id, trigger_json FROM columns WHERE name = 'Build' AND trigger_json IS NOT NULL")) {
+      const trigger = JSON.parse(String(row.trigger_json)) as Trigger
+      if (trigger.prompt !== VERIFICATION_STOCK_BUILD_PROMPT) continue
+      run('UPDATE columns SET trigger_json = ? WHERE id = ?',
+        JSON.stringify({ ...trigger, prompt: STOCK_BUILD_PROMPT }), Number(row.id))
+    }
   }
 ]
 
@@ -297,8 +327,11 @@ const DEFAULT_SETTINGS: Settings = {
 /** The Build prompt shipped before verification output was available; the migration recognizes exactly this text. */
 export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
 
-/** The stock Build prompt, including the latest non-passing verification evidence for this card. */
-export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+/** The verification-era stock Build prompt (still recognized and upgraded by the script migration). */
+export const VERIFICATION_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
+/** The stock Build prompt, including the latest non-passing script evidence for this card. */
+export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing scripts (empty when the last scripts passed):\n{{script.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
 
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
@@ -353,18 +386,20 @@ export function createDb(file: string) {
   function clearDanglingRoutes() {
     const exists = new Set((db.prepare('SELECT id FROM columns').all() as { id: number }[]).map((r) => r.id))
     const fixRoute = (route: number | null | undefined) => (route && exists.has(route) ? route : null)
-    for (const c of db.prepare('SELECT id, trigger_json, verify_json FROM columns WHERE trigger_json IS NOT NULL OR verify_json IS NOT NULL').all() as { id: number; trigger_json: string | null; verify_json: string | null }[]) {
+    for (const c of db.prepare('SELECT id, trigger_json, verify_json, script_json FROM columns WHERE trigger_json IS NOT NULL OR verify_json IS NOT NULL OR script_json IS NOT NULL').all() as { id: number; trigger_json: string | null; verify_json: string | null; script_json: string | null }[]) {
       if (c.trigger_json) {
         const t = JSON.parse(c.trigger_json) as Trigger
         const fixed = { ...t, onSuccess: fixRoute(t.onSuccess), onFailure: fixRoute(t.onFailure) }
         if (fixed.onSuccess !== t.onSuccess || fixed.onFailure !== t.onFailure)
           db.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
       }
-      if (c.verify_json) {
-        const v = JSON.parse(c.verify_json) as ColumnVerification
+      if (c.script_json || c.verify_json) {
+        const v = JSON.parse(String(c.script_json ?? c.verify_json)) as ColumnScript
         const fixed = { ...v, onSuccess: fixRoute(v.onSuccess), onFailure: fixRoute(v.onFailure) }
-        if (fixed.onSuccess !== v.onSuccess || fixed.onFailure !== v.onFailure)
-          db.prepare('UPDATE columns SET verify_json = ? WHERE id = ?').run(JSON.stringify(fixed), c.id)
+        if (fixed.onSuccess !== v.onSuccess || fixed.onFailure !== v.onFailure) {
+          const alias = { onSuccess: fixed.onSuccess, onFailure: fixed.onFailure }
+          db.prepare('UPDATE columns SET script_json = ?, verify_json = ? WHERE id = ?').run(JSON.stringify(fixed), JSON.stringify(alias), c.id)
+        }
       }
     }
   }
@@ -379,15 +414,30 @@ export function createDb(file: string) {
   }
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
-  // Boards keep their checks as JSON in the row; callers get the parsed config, never the raw column. A missing
-  // `preflight` (every board created before the field existed) is a regular check, not an environment gate.
+  // Boards keep their scripts as JSON in the row; callers get the parsed config, never the raw column. A missing
+  // `preflight` (every board created before the field existed) is a regular script, not an environment gate.
   const normalizeChecks = (checks: VerificationCheck[]): VerificationCheck[] =>
     checks.map((check) => ({ ...check, preflight: check.preflight === true }))
-  const toBoard = ({ verification_checks_json, ...b }: Row): Board => ({
-    ...b,
-    verification_required: Number(b.verification_required ?? 0),
-    verification_checks: verification_checks_json ? normalizeChecks(JSON.parse(verification_checks_json as string)) : []
-  }) as Board
+  const parseScripts = (scriptsJson: unknown, legacyJson: unknown): BoardScript[] => {
+    const parse = (raw: unknown): BoardScript[] => {
+      if (typeof raw !== 'string' || !raw) return []
+      try { return normalizeChecks(JSON.parse(raw) as VerificationCheck[]) } catch { return [] }
+    }
+    const scripts = parse(scriptsJson)
+    // A legacy database (or a raw legacy write) may only have verification_checks_json populated.
+    return scripts.length ? scripts : parse(legacyJson)
+  }
+  const toBoard = ({ verification_checks_json, scripts_json, scripts_required, ...b }: Row): Board => {
+    const required = Number(scripts_required ?? b.verification_required ?? 0) ? 1 : 0
+    const scripts = parseScripts(scripts_json, verification_checks_json)
+    return {
+      ...b,
+      verification_required: required,
+      scripts_required: required,
+      scripts,
+      verification_checks: scripts
+    } as Board
+  }
   const toVerificationRun = ({ args_json, ...r }: Row): VerificationRun => ({
     ...r,
     task_id: Number(r.task_id ?? 0),
@@ -424,16 +474,20 @@ export function createDb(file: string) {
   }) as Epic
   const blockersOf = (taskId: number) =>
     all<{ blocked_by_id: number }>('SELECT blocked_by_id FROM task_deps WHERE task_id = ?', taskId).map((r) => r.blocked_by_id)
-  const toColumn = ({ trigger_json, verify_json, workflow_id, shared_role, ...c }: Row): Column =>
-    ({
+  const toColumn = ({ trigger_json, verify_json, script_json, workflow_id, shared_role, ...c }: Row): Column => {
+    const legacy = verify_json ? JSON.parse(verify_json as string) as ColumnVerification : null
+    const script = script_json ? JSON.parse(script_json as string) as ColumnScript : legacy ? { ...legacy } : null
+    return {
       ...c,
       workflow_id: workflow_id == null ? null : Number(workflow_id),
       shared_role: (shared_role as SharedColumnRole | null) ?? null,
       // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
       // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
       trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,
-      verify: verify_json ? JSON.parse(verify_json as string) : null
-    }) as Column
+      script,
+      verify: script ? { onSuccess: script.onSuccess, onFailure: script.onFailure } : null
+    } as Column
+  }
   const toWorkflow = (r: Row): Workflow => ({
     id: Number(r.id),
     board_id: Number(r.board_id),
@@ -573,19 +627,31 @@ export function createDb(file: string) {
     renameBoard: (id: number, name: string) => void run('UPDATE boards SET name = ? WHERE id = ?', name, id),
     updateBoardBase: (id: number, branch: string) => void run('UPDATE boards SET base_branch = ? WHERE id = ?', branch, id),
     setFinishMode: (id: number, mode: FinishMode) => void run('UPDATE boards SET finish_mode = ? WHERE id = ?', mode, id),
-    getVerificationConfig(boardId: number): BoardVerificationConfig {
-      const row = get<{ verification_required: number; verification_checks_json: string }>(
-        'SELECT verification_required, verification_checks_json FROM boards WHERE id = ?', boardId)
+    getScriptConfig(boardId: number): BoardScriptConfig {
+      const row = get<{ verification_required: number; scripts_required: number; scripts_json: string; verification_checks_json: string }>(
+        'SELECT verification_required, scripts_required, scripts_json, verification_checks_json FROM boards WHERE id = ?', boardId)
       return {
-        verification_required: Number(row?.verification_required ?? 0),
-        verification_checks: row?.verification_checks_json ? normalizeChecks(JSON.parse(row.verification_checks_json)) : []
+        scripts_required: Number(row?.scripts_required ?? row?.verification_required ?? 0) ? 1 : 0,
+        scripts: parseScripts(row?.scripts_json, row?.verification_checks_json)
       }
     },
-    setVerificationConfig(boardId: number, config: BoardVerificationConfig) {
+    setScriptConfig(boardId: number, config: BoardScriptConfig) {
       tx(() => {
         if (!get('SELECT 1 FROM boards WHERE id = ?', boardId)) throw new Error(`Board ${boardId} not found`)
-        run('UPDATE boards SET verification_required = ?, verification_checks_json = ? WHERE id = ?',
-          config.verification_required ? 1 : 0, JSON.stringify(normalizeChecks(config.verification_checks)), boardId)
+        const required = config.scripts_required ? 1 : 0
+        const scripts = normalizeChecks(config.scripts)
+        run('UPDATE boards SET scripts_required = ?, verification_required = ?, scripts_json = ?, verification_checks_json = ? WHERE id = ?',
+          required, required, JSON.stringify(scripts), JSON.stringify(scripts), boardId)
+      })
+    },
+    getVerificationConfig(boardId: number): BoardVerificationConfig {
+      const config = this.getScriptConfig(boardId)
+      return { verification_required: config.scripts_required, verification_checks: config.scripts }
+    },
+    setVerificationConfig(boardId: number, config: BoardVerificationConfig) {
+      this.setScriptConfig(boardId, {
+        scripts_required: config.verification_required,
+        scripts: config.verification_checks
       })
     },
     deleteBoard: (id: number) => tx(() => {
@@ -673,41 +739,54 @@ export function createDb(file: string) {
       return tx(() => {
         const ids = columnIds(source.board_id)
         const index = ids.indexOf(id)
-        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, workflow_id, shared_role)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
-          source.trigger ? JSON.stringify(source.trigger) : null, source.verify ? JSON.stringify(source.verify) : null,
+        const script = source.script ?? source.verify
+        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
+          source.trigger ? JSON.stringify(source.trigger) : null,
+          script ? JSON.stringify({ onSuccess: script.onSuccess, onFailure: script.onFailure }) : null,
+          script ? JSON.stringify(script) : null,
           source.workflow_id ?? null, null).lastInsertRowid)
         ids.splice(index + 1, 0, newId)
         renumber('columns', ids)
         return newId
       })
     },
-    updateColumn(id: number, patch: { name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null; verify?: ColumnVerification | null }) {
+    updateColumn(id: number, patch: {
+      name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null
+      script?: ColumnScript | null; verify?: ColumnVerification | null
+    }) {
       const raw = get<Row>('SELECT * FROM columns WHERE id = ?', id)
       if (!raw) throw new Error(`Column ${id} not found`)
       const current = toColumn(raw)
       // Validate the final state, not the individual writes: a mode switch is atomic even when the patch sets both.
       const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
       if (trigger) validateTriggerShape(trigger) // never persist a full-auto fan-out, even from an internal caller
-      const verify = patch.verify !== undefined ? patch.verify : current.verify
+      const script = patch.script !== undefined
+        ? patch.script
+        : patch.verify !== undefined
+          ? (patch.verify ? { ...patch.verify } : null)
+          : current.script
       const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
-      if (trigger && verify) throw new Error('A column cannot both run an agent and verification')
-      if (verify && finishOnEnter) throw new Error('A verification column cannot finish cards on entry')
+      if (trigger && script) throw new Error('A column cannot both run an agent and a script')
+      if (script && finishOnEnter) throw new Error('A script column cannot finish cards on entry')
       if (trigger) {
         validRoute(current, trigger.onSuccess, 'Agent')
         validRoute(current, trigger.onFailure, 'Agent')
       }
-      if (verify) {
-        validRoute(current, verify.onSuccess, 'Verification')
-        validRoute(current, verify.onFailure, 'Verification')
+      if (script) {
+        validRoute(current, script.onSuccess, 'Script')
+        validRoute(current, script.onFailure, 'Script')
       }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)
         run('UPDATE columns SET trigger_json = ? WHERE id = ?', patch.trigger ? JSON.stringify(canonicalTrigger(patch.trigger)) : null, id)
-      if (patch.verify !== undefined)
-        run('UPDATE columns SET verify_json = ? WHERE id = ?', patch.verify ? JSON.stringify(patch.verify) : null, id)
+      if (patch.script !== undefined || patch.verify !== undefined) {
+        const alias = script ? { onSuccess: script.onSuccess, onFailure: script.onFailure } : null
+        run('UPDATE columns SET script_json = ?, verify_json = ? WHERE id = ?',
+          script ? JSON.stringify(script) : null, alias ? JSON.stringify(alias) : null, id)
+      }
     },
     deleteColumn(id: number) {
       if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
@@ -796,7 +875,7 @@ export function createDb(file: string) {
      */
     readyToAdvance: () => all<{ id: number }>(
       `SELECT t.id FROM tasks t JOIN columns c ON c.id = t.column_id
-       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.verify_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting', 'blocked')
+       WHERE t.auto_start = 1 AND c.trigger_json IS NULL AND c.verify_json IS NULL AND c.script_json IS NULL AND c.is_done = 0 AND t.status NOT IN ('queued', 'running', 'waiting', 'blocked')
          AND NOT EXISTS (${UNRESOLVED_BLOCKER})
        ORDER BY t.id`).map((r) => r.id),
     /**
@@ -805,10 +884,10 @@ export function createDb(file: string) {
      */
     nextTriggerColumn(boardId: number, position: number, workflowId?: number | null): Column | undefined {
       const r = workflowId == null
-        ? get<Row>('SELECT * FROM columns WHERE board_id = ? AND position > ? AND (trigger_json IS NOT NULL OR verify_json IS NOT NULL) ORDER BY position LIMIT 1',
+        ? get<Row>('SELECT * FROM columns WHERE board_id = ? AND position > ? AND (trigger_json IS NOT NULL OR verify_json IS NOT NULL OR script_json IS NOT NULL) ORDER BY position LIMIT 1',
           boardId, position)
         : get<Row>(`SELECT * FROM columns WHERE board_id = ? AND position > ? AND (workflow_id = ? OR shared_role IS NOT NULL)
-            AND (trigger_json IS NOT NULL OR verify_json IS NOT NULL) ORDER BY position LIMIT 1`, boardId, position, workflowId)
+            AND (trigger_json IS NOT NULL OR verify_json IS NOT NULL OR script_json IS NOT NULL) ORDER BY position LIMIT 1`, boardId, position, workflowId)
       return r && toColumn(r)
     },
 
@@ -853,7 +932,7 @@ export function createDb(file: string) {
         // (Ad-hoc) would start them all at once. A chosen workflow starts in its entry stage instead.
         const first = chosen !== null
           ? workflowEntry(chosen).id
-          : get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
+          : get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND script_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
             epic.board_id)?.id ?? columnIds(epic.board_id)[0]
         if (first === undefined) throw new Error('The board has no columns')
         if (chosen === null) {

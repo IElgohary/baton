@@ -23,9 +23,9 @@ test('new board gets the default columns', () => {
   // pipeline is chained on success: Plan → Build → Review → Done; a failed Review goes back to Build
   expect(cols.slice(1, 4).map((c) => [c.trigger?.onSuccess, c.trigger?.onFailure])).toEqual([[cols[2].id, null], [cols[3].id, null], [cols[4].id, cols[2].id]])
   expect(cols[2].trigger?.permission).toBe('full')
-  // The stock Build prompt shows the latest non-passing verification output next to the last summary.
+  // The stock Build prompt shows the latest non-passing script output next to the last summary.
   expect(cols[2].trigger?.prompt).toContain('{{prev.summary}}')
-  expect(cols[2].trigger?.prompt).toContain('{{verification.output}}')
+  expect(cols[2].trigger?.prompt).toContain('{{script.output}}')
   expect(cols[0].trigger).toBeNull()
   // Ad-hoc (where verify cards wait) is a full-auto ⚡ column at the end, going nowhere on its own
   expect(cols[5].trigger).toMatchObject({ harness: 'antigravity', permission: 'full', prompt: '{{task.title}}\n\n{{task.description}}', onSuccess: null, onFailure: null })
@@ -750,7 +750,7 @@ test('the stock Build prompt migration upgrades exactly the previous prompt and 
   db = createDb(file)
   const upgraded = db.getColumn(stockBuild.id)!.trigger!
   expect(upgraded).toEqual({ ...stockTrigger, prompt: STOCK_BUILD_PROMPT })
-  expect(upgraded.prompt).toContain('{{verification.output}}')
+  expect(upgraded.prompt).toContain('{{script.output}}')
   expect(upgraded.prompt).toContain('{{prev.summary}}')
   // Harness, model, permissions and routes are preserved.
   expect(upgraded).toMatchObject({ harness: stockTrigger.harness, model: stockTrigger.model, permission: stockTrigger.permission, onSuccess: stockTrigger.onSuccess, onFailure: stockTrigger.onFailure })
@@ -938,5 +938,40 @@ test('migration from version 20 adds one Default workflow without changing colum
     .toEqual(before.tasks.map((t) => ({ id: t.id, column_id: t.column_id, position: t.position, status: t.status, workflow_id: workflow.id })))
   expect(after.columns[0]).toMatchObject({ shared_role: 'backlog' })
   expect(after.columns.find((c) => c.is_done)).toMatchObject({ shared_role: 'done' })
+  db.close()
+})
+
+test('script migration copies checks and verify columns without scriptIds, preserving routes and flags', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const boardId = db.createBoard('legacy scripts', '/repo', 'main', 'h')
+  const cols = db.getBoard(boardId).columns
+  const build = cols.find((c) => c.name === 'Build')!
+  const done = cols.find((c) => c.is_done)!
+  const checks = [
+    verificationCheck('docker', { name: 'Docker', cmd: 'docker', args: ['info'], preflight: true }),
+    verificationCheck('unit', { name: 'Unit', required: true }),
+    verificationCheck('lint', { name: 'Lint', required: false })
+  ]
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: checks })
+  db.updateColumn(build.id, { trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  db.close()
+
+  const raw = new DatabaseSync(file) // simulate the database from before scripts existed
+  raw.exec(`ALTER TABLE boards DROP COLUMN scripts_required;
+    ALTER TABLE boards DROP COLUMN scripts_json;
+    ALTER TABLE columns DROP COLUMN script_json;
+    PRAGMA user_version = 22;`)
+  raw.close()
+
+  db = createDb(file)
+  const board = db.getBoard(boardId).board
+  expect(board).toMatchObject({ verification_required: 1, scripts_required: 1 })
+  expect(board.scripts).toEqual(checks)
+  expect(board.verification_checks).toEqual(checks)
+  const migrated = db.getColumn(build.id)!
+  expect(migrated.script).toEqual({ onSuccess: done.id, onFailure: null })
+  expect(migrated.script).not.toHaveProperty('scriptIds')
+  expect(migrated.verify).toEqual({ onSuccess: done.id, onFailure: null })
   db.close()
 })

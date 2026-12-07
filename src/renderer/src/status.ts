@@ -132,12 +132,12 @@ const describeFailure = (e: VerificationCheckEvaluation, verification: TaskVerif
  * request that is certain to fail and tells the user what to do about it.
  */
 export function verificationGate(
-  board: Pick<Board, 'verification_required' | 'verification_checks'>,
+  board: Pick<Board, 'verification_required' | 'verification_checks'> & Partial<Pick<Board, 'scripts_required' | 'scripts'>>,
   verification: TaskVerification | null | undefined
 ): VerificationGate {
-  const checks = board.verification_checks ?? []
+  const checks = board.scripts ?? board.verification_checks ?? []
   const required = requiredRegularChecks(checks)
-  const active = board.verification_required === 1 && required.length > 0
+  const active = (board.scripts_required ?? board.verification_required) === 1 && required.length > 0
   if (!active) return { active: false, required: 0, passing: true, overridden: false, allowed: true, blockedReason: null }
 
   if (!verification) {

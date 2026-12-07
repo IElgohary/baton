@@ -1,4 +1,6 @@
 import type {
+  BoardScript,
+  ColumnScript,
   TaskVerificationOverride,
   VerificationCheck,
   VerificationCheckEvaluation,
@@ -93,6 +95,40 @@ export function isPreflightCheck(check: Pick<VerificationCheck, 'preflight'>): b
   return check.preflight === true
 }
 
+/** Script terminology aliases. A script is the same trusted command model as a legacy verification check. */
+export const isPreflightScript = isPreflightCheck
+export const preflightScripts = preflightChecks
+export const regularScripts = regularChecks
+export const requiredRegularScripts = requiredRegularChecks
+
+/** The canonical script step of a column, falling back to the legacy `verify` shape. */
+export function columnScript(column: { script?: ColumnScript | null; verify?: ColumnScript | null } | null | undefined): ColumnScript | null {
+  if (!column) return null
+  return column.script ?? column.verify ?? null
+}
+
+/**
+ * Resolve a script column's selection in board-configured order. A missing `scriptIds` means every non-preflight
+ * script (the legacy verify column's behaviour); an explicit list is a subset. Preflights are never column work.
+ */
+export function resolveScriptSelection(
+  scripts: BoardScript[],
+  script: Pick<ColumnScript, 'scriptIds'> | null | undefined
+): BoardScript[] {
+  const regular = regularChecks(scripts)
+  if (!script || script.scriptIds === undefined) return regular
+  const selected = new Set(script.scriptIds)
+  return regular.filter((item) => selected.has(item.id))
+}
+
+/** The scripts a script column actually runs, including the board's environment gates before it. */
+export function scriptColumnSelection(
+  scripts: BoardScript[],
+  script: Pick<ColumnScript, 'scriptIds'> | null | undefined
+): BoardScript[] {
+  return resolveScriptSelection(scripts, script)
+}
+
 /** Environment gates, in their configured order. */
 export function preflightChecks(checks: VerificationCheck[]): VerificationCheck[] {
   return checks.filter(isPreflightCheck)
@@ -128,6 +164,14 @@ function outputTail(text: string, max: number): string {
  */
 export function formatVerificationOutput(input: {
   checks: VerificationCheck[]
+  evidence: VerificationEvidence[]
+}): string {
+  return formatScriptOutput(input)
+}
+
+/** Script terminology alias: the deterministic prompt summary of the latest non-passing script evidence. */
+export function formatScriptOutput(input: {
+  checks: BoardScript[]
   evidence: VerificationEvidence[]
 }): string {
   const latest = new Map<string, VerificationEvidence>()

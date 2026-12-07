@@ -103,7 +103,8 @@ Prompts are templates. Available variables:
 | `{{task.title}}`, `{{task.description}}` | The card |
 | `{{epic.title}}`, `{{epic.description}}` | Its epic, if any |
 | `{{prev.summary}}` | Result of the card's last successful session, or the combined labelled result of a read-only fan-out (including a failed review) |
-| `{{verification.output}}` | Latest non-passing verification checks for the card (empty when they pass) |
+| `{{script.output}}` | Latest non-passing script output for the card (empty when the scripts pass) |
+| `{{verification.output}}` | Exact compatibility alias of `{{script.output}}` for older custom prompts |
 | `{{artifact.<name>}}`, `{{artifacts}}` | One saved artifact, or all of them |
 | `{{diff}}` | The card's changes vs the base branch |
 | `{{branch}}`, `{{base}}`, `{{worktree}}` | Git details |
@@ -112,6 +113,16 @@ Prompts are templates. Available variables:
 In a read-only fan-out column, every runner gets its own prompt rendered against the same card, worktree and `{{diff}}`. Each runner is a separate session in the card's Activity tab. The column's success/failure routes run once, after every runner has a terminal result.
 
 Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks.
+
+## Scripts, script columns and preflight
+
+A board owns a list of trusted **scripts** (formerly verification checks): one executable plus a literal argument array, a relative working directory, environment overrides and a timeout. Scripts run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. They may have side effects (a formatter, code generation, `gh pr create`). Every run is stored with the commit SHA, exit code and bounded stdout/stderr; if a script leaves the worktree dirty or moves HEAD, the run is recorded as dirty and its evidence is stale for the current revision.
+
+A **script column** runs board scripts instead of an agent. It can select a subset by id, or omit the selection to run every non-preflight script (exactly what a legacy verify column did). All selected scripts exit 0 → the column follows `onSuccess`; any non-zero exit → `onFailure`, with the usual failure-bounce count. A spawn failure or a failed preflight is `environment_blocked`: the card pauses in the column and never bounces. Script output reaches the next agent through `{{script.output}}` (and its alias `{{verification.output}}`).
+
+The finish gate is unchanged: when **Require scripts for this board** is on, every `required` non-preflight script must have a current, clean, non-stale passing run on the card's current commit, wherever it ran. A lane cannot bypass a required script by omitting the column. Existing boards migrate automatically: checks become scripts and verify columns become all-scripts columns with their routes intact.
+
+**Preflight scripts** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a script column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any selected script runs or any agent run/session is created. Read-only agent columns do not run preflights. A script may carry a display-only `suggestedAction`; Baton shows it and never executes or repairs anything from it.
 
 ## Safety
 

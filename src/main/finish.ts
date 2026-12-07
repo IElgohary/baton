@@ -47,8 +47,8 @@ export function createFinisher(d: FinisherDeps) {
    * passing evidence; a manual finish may instead use a current, clean, non-stale task-level human override.
    */
   async function requireVerification(taskId: number, auto: boolean, board: Board): Promise<void> {
-    if (!board.verification_required) return
-    const required = requiredRegularChecks(board.verification_checks ?? [])
+    if (!(board.scripts_required ?? board.verification_required)) return
+    const required = requiredRegularChecks(board.scripts ?? board.verification_checks ?? [])
     if (!required.length) return
     const status = await verificationSnapshot(taskId)
     if (requiredChecksPass(status.checks)) return

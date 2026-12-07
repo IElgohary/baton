@@ -993,3 +993,36 @@ test('moveTask from Backlog assigns the destination lane; moving to Done preserv
   api.moveTask(task, cols.find((c) => c.is_done)!.id, 0)
   expect(db.getTask(task)).toMatchObject({ workflow_id: quick.id })
 })
+
+test('script columns select known non-preflight scripts and cannot silently fall back to all', () => {
+  const { api, db, boardId } = setup()
+  const scripts = [
+    verificationCheck({ id: 'lint', name: 'Lint', args: ['run', 'lint'] }),
+    verificationCheck({ id: 'unit', name: 'Unit', args: ['test'] }),
+    verificationCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true })
+  ]
+  expect(api.updateBoardScripts(boardId, { scripts_required: 1, scripts })).toEqual({ scripts_required: 1, scripts })
+  expect(db.getBoard(boardId).board.scripts).toEqual(scripts)
+
+  const column = db.getBoard(boardId).columns.find((c) => c.name === 'Build')!
+  api.updateColumn(column.id, { trigger: null, script: { scriptIds: ['lint'], onSuccess: null, onFailure: null } })
+  expect(db.getColumn(column.id)!.script).toEqual({ scriptIds: ['lint'], onSuccess: null, onFailure: null })
+
+  const bad = (scriptIds: string[]) =>
+    expect(() => api.updateColumn(column.id, { script: { scriptIds, onSuccess: null, onFailure: null } }))
+  bad(['missing']).toThrow(/not configured/)
+  bad(['docker']).toThrow(/preflight/)
+  bad(['lint', 'lint']).toThrow(/Duplicate/)
+  // Removing a script an explicit selection still references is refused, never turned into "run all".
+  expect(() => api.updateBoardScripts(boardId, { scripts_required: 1, scripts: [scripts[1], scripts[2]] }))
+    .toThrow(/Column "Build" uses script "lint"/)
+})
+
+test('updateBoardScripts accepts legacy field names but stores one canonical script list', () => {
+  const { api, db, boardId } = setup()
+  const scripts = [verificationCheck({ id: 'unit' })]
+  const saved = api.updateBoardScripts(boardId, { verification_required: 1, scripts } as never)
+  expect(saved).toEqual({ scripts_required: 1, scripts })
+  expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 1, verification_checks: scripts })
+  expect(db.getBoard(boardId).board).toMatchObject({ scripts_required: 1, scripts })
+})

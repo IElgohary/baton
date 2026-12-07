@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
-import { formatVerificationOutput, preflightChecks, regularChecks } from '../shared/verification'
+import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
@@ -15,8 +15,8 @@ import type { Verifier } from './verify'
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
-  /** Runs the board's trusted checks for a verification column, preflights, and on demand. */
-  verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular'>>
+  /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
+  verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
   git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
@@ -161,19 +161,44 @@ export function createRunner(d: RunnerDeps) {
    * Run only the board's environment gates. The fallback keeps simple test doubles (which only implement `run`)
    * usable; the real verifier always provides the subset operation.
    */
+  const scriptsOf = (board: Board) => board.scripts ?? board.verification_checks ?? []
+
   async function runPreflight(taskId: number, board: Board): Promise<VerificationRun[]> {
     if (!d.verifier) return []
     if (d.verifier.runPreflight) return d.verifier.runPreflight(taskId)
-    const ids = new Set(preflightChecks(board.verification_checks ?? []).map((check) => check.id))
+    const ids = new Set(preflightScripts(scriptsOf(board)).map((script) => script.id))
     return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
   }
 
-  /** Run only the ordinary correctness checks. */
+  /** Run only the ordinary scripts. */
   async function runRegular(taskId: number, board: Board): Promise<VerificationRun[]> {
     if (!d.verifier) return []
     if (d.verifier.runRegular) return d.verifier.runRegular(taskId)
-    const ids = new Set(regularChecks(board.verification_checks ?? []).map((check) => check.id))
+    const ids = new Set(regularScripts(scriptsOf(board)).map((script) => script.id))
     return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
+
+  /**
+   * Run a script column's selected scripts. The real verifier owns preflight ordering and blocking; a simple test
+   * double that only implements `run` is filtered down to the same selection.
+   */
+  async function runScriptSelection(taskId: number, board: Board, scriptIds?: string[]): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runScripts) return d.verifier.runScripts(taskId, scriptIds)
+    const scripts = scriptsOf(board)
+    const selected = resolveScriptSelection(scripts, scriptIds === undefined ? null : { scriptIds })
+    const ids = new Set(selected.map((script) => script.id))
+    const gateIds = new Set(preflightScripts(scripts).map((script) => script.id))
+    // A double that implements the subset operations still gets the same preflight-before-work ordering.
+    if (d.verifier.runPreflight || d.verifier.runRegular) {
+      const preflight = await runPreflight(taskId, board)
+      if (preflight.some((run) => run.outcome !== 'passed')) return preflight
+      const regular = await runRegular(taskId, board)
+      return [...preflight, ...regular.filter((run) => ids.has(run.check_id))]
+    }
+    const runs = await d.verifier.run(taskId)
+    // Legacy doubles return only the runs for the configured board; keep them when no script ids are known.
+    return ids.size || scripts.length ? runs.filter((run) => ids.has(run.check_id) || gateIds.has(run.check_id)) : runs
   }
 
   function kill(taskId: number, reason: string, route: boolean, updateStatus = route) {
@@ -217,7 +242,7 @@ export function createRunner(d: RunnerDeps) {
   function recordBlocker(task: Task, col: Column, board: Board, runs: VerificationRun[]): TaskBlocker | null {
     const run = runs.find((r) => r.outcome === 'environment_blocked')
     if (!run) return null
-    const check = (board.verification_checks ?? []).find((c) => c.id === run.check_id)
+    const check = scriptsOf(board).find((c) => c.id === run.check_id)
     const output = run.output_ref ? d.db.getVerificationOutput(run.output_ref)?.content : undefined
     const evidence = evidenceExcerpt(output) ||
       `${run.check_id}: environment_blocked${run.exit_code === null ? '' : ` (exit ${run.exit_code})`}`
@@ -272,13 +297,13 @@ export function createRunner(d: RunnerDeps) {
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger || col?.verify) d.db.enqueue(taskId, resume)
+    if (col?.trigger || columnScript(col)) d.db.enqueue(taskId, resume)
     else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
       if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
       d.db.setStatus(taskId, 'idle')
     }
     changed()
-    if (col?.finish_on_enter && !col.trigger && !col.verify) d.onFinishColumn?.(taskId)
+    if (col?.finish_on_enter && !col.trigger && !columnScript(col)) d.onFinishColumn?.(taskId)
     pump() // also advances/starts dependents this card may have just unblocked
   }
 
@@ -297,7 +322,7 @@ export function createRunner(d: RunnerDeps) {
         const col = d.db.getColumn(t.column_id)!
         // A card parked in shared Backlog starts at its own workflow's entry, never at another lane's first stage.
         const entry = col.shared_role === 'backlog' && t.workflow_id != null ? d.db.workflowEntryColumn(t.workflow_id) : undefined
-        const next = entry && (entry.trigger || entry.verify) ? entry : d.db.nextTriggerColumn(t.board_id, col.position, t.workflow_id)
+        const next = entry && (entry.trigger || columnScript(entry)) ? entry : d.db.nextTriggerColumn(t.board_id, col.position, t.workflow_id)
         d.db.setTaskState(id, { auto_start: 0 }) // once; dragging it back later leaves it alone
         if (!next) continue
         d.db.moveTask(id, next.id, Number.MAX_SAFE_INTEGER)
@@ -345,7 +370,7 @@ export function createRunner(d: RunnerDeps) {
     // Verification columns run deterministic checks, never an agent session.
     const initial = d.db.getTask(q.taskId)
     const initialCol = d.db.getColumn(initial.column_id)
-    if (initialCol?.verify) return startVerification(initial, initialCol)
+    if (initialCol && columnScript(initialCol)) return startScriptColumn(initial, initialCol)
     const fresh = q.message !== undefined && !q.resume
     const pending = q.resume ? d.db.pendingRun(q.taskId) : undefined
     if (!fresh && initialCol?.trigger && (isFanout(initialCol.trigger) || pending?.fanout_group_id)) {
@@ -387,7 +412,7 @@ export function createRunner(d: RunnerDeps) {
 
       // A write-enabled agent step must not spend tokens in a broken environment. Prepare the same checkout and
       // blocker merges a session would use, run only the environment gates, and create no run/session until they pass.
-      const needsPreflight = trigger.permission === 'full' && preflightChecks(board.verification_checks ?? []).length > 0
+      const needsPreflight = trigger.permission === 'full' && preflightScripts(scriptsOf(board)).length > 0
       const previousBlocker = task.blocker
       let preflight: PreflightActive | undefined
       let prepared: { branch: string; worktree: string; notes: string[]; conflicted: boolean; events: SessionEvent[] } | undefined
@@ -519,9 +544,14 @@ export function createRunner(d: RunnerDeps) {
         'epic.description': epic?.description ?? '',
         'epic.attachments': epicAttSection,
         'prev.summary': d.db.lastSummary(taskId),
-        // Latest non-passing checks for this card only; empty once they pass or when there is no evidence.
-        'verification.output': formatVerificationOutput({
-          checks: board.verification_checks ?? [],
+        // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
+        'script.output': formatScriptOutput({
+          checks: scriptsOf(board),
+          evidence: d.db.listTaskVerificationEvidence(taskId)
+        }),
+        // Exact compatibility alias for custom prompts written before scripts were generalized.
+        'verification.output': formatScriptOutput({
+          checks: scriptsOf(board),
           evidence: d.db.listTaskVerificationEvidence(taskId)
         }),
         'column.name': col.name,
@@ -791,6 +821,14 @@ export function createRunner(d: RunnerDeps) {
         'epic.title': ctx.epicTitle,
         'epic.description': ctx.epicDescription,
         'prev.summary': ctx.prevSummary,
+        'script.output': formatScriptOutput({
+          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
+          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
+        }),
+        'verification.output': formatScriptOutput({
+          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
+          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
+        }),
         'column.name': ctx.column.name,
         'board.name': ctx.boardName,
         branch: ctx.branch,
@@ -958,14 +996,14 @@ export function createRunner(d: RunnerDeps) {
           d.db.setFanoutGroup(a.groupId, { combined_summary: summary })
         }
       }
-      if (ok && (!to || (!to.trigger && !to.verify) || to.is_done || to.finish_on_enter)) {
+      if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
         d.db.setTaskState(taskId, { failure_bounces: 0 })
       }
       if (to) {
         d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
         enter(taskId, false)
       }
-      if (!to?.trigger && !to?.verify && !to?.finish_on_enter) {
+      if (!to?.trigger && !columnScript(to) && !to?.finish_on_enter) {
         d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
         d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`,
           `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
@@ -1044,10 +1082,10 @@ export function createRunner(d: RunnerDeps) {
   }
 
   /**
-   * Run a verification column: prepare the task's own checkout, merge blocker work without an agent resolving
-   * conflicts, then run every configured board check. The result is deterministic and routes only when not cancelled.
+   * Run a script column: prepare the task's own checkout, merge blocker work without an agent resolving conflicts,
+   * then run the column's selected board scripts (preflights first). Deterministic; routes only when not cancelled.
    */
-  async function startVerification(task: Task, col: Column) {
+  async function startScriptColumn(task: Task, col: Column) {
     const taskId = task.id
     if (!d.verifier) {
       d.db.setStatus(taskId, 'failed')
@@ -1062,37 +1100,25 @@ export function createRunner(d: RunnerDeps) {
 
     try {
       const { board } = d.db.getBoard(task.board_id)
-      // Same collision-safe branch/folder naming as an agent session: this task's first run may be verification.
+      // Same collision-safe branch/folder naming as an agent session: this task's first run may be a script column.
       const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
       let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
       for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
       await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
-      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Verification cancelled' })
+      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })
 
       const fresh = d.db.getTask(taskId)
       // A deterministic step cannot ask an agent to resolve conflicts, so a conflicting blocker merge is aborted.
       await mergeBlockers(fresh.blocked_by, worktree, false, () => {})
-      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Verification cancelled' })
+      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })
 
-      const checks = board.verification_checks ?? []
-      let runs: VerificationRun[]
-      if (preflightChecks(checks).length > 0) {
-        // Environment gates first; a failure stops before any correctness check can run or bounce the card.
-        runs = await runPreflight(taskId, board)
-        if (a.cancelled) d.verifier.cancel(taskId)
-        if (a.cancelled) return finishVerification(taskId, a, { runs, error: a.reason ?? 'Verification cancelled' })
-        if (runs.some((run) => run.outcome !== 'passed')) return finishVerification(taskId, a, { runs })
-        if (fresh.blocker) d.db.setTaskState(taskId, { blocker: null }) // the fresh preflight passed
-        const regular = await runRegular(taskId, board)
-        if (a.cancelled) d.verifier.cancel(taskId)
-        runs = [...runs, ...regular]
-      } else {
-        if (fresh.blocker) d.db.setTaskState(taskId, { blocker: null })
-        const pending = d.verifier.run(taskId)
-        if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last check and the verifier registering
-        runs = await pending
-      }
+      const script = columnScript(col)
+      if (!script) return finishVerification(taskId, a, { runs: [], error: 'This column has no script step' })
+      if (fresh.blocker) d.db.setTaskState(taskId, { blocker: null }) // a fresh run starts without the old block
+      const pending = runScriptSelection(taskId, board, script.scriptIds)
+      if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last script and the verifier registering
+      const runs = await pending
       finishVerification(taskId, a, { runs })
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -1100,7 +1126,7 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
-  /** Classify persisted verification evidence and route exactly once. Environment problems never bounce. */
+  /** Classify a script column's persisted evidence and route exactly once. Environment problems never bounce. */
   function finishVerification(taskId: number, a: VerificationActive, o: { runs: VerificationRun[]; error?: string }) {
     const wasActive = active.get(taskId) === a
     if (wasActive) {
@@ -1141,40 +1167,47 @@ export function createRunner(d: RunnerDeps) {
       }
 
       const board = d.db.getBoard(task.board_id).board
-      const checks = board.verification_checks ?? []
+      const scripts = scriptsOf(board)
+      const script = columnScript(col) ?? { onSuccess: null, onFailure: null }
+      const selected = resolveScriptSelection(scripts, script)
+      const selectedIds = new Set(selected.map((item) => item.id))
       const latest = new Map<string, VerificationRun>()
       for (const run of o.runs) latest.set(run.check_id, run)
-      // Only an explicit environment_blocked outcome is an environment block. A regular failed check stays a failure.
+      // Only an explicit environment_blocked outcome is an environment block. A regular failed script stays a failure.
       const environmentBlocked = o.runs.some((run) => run.outcome === 'environment_blocked')
-      const requiredPassed = regularChecks(checks).filter((check) => check.required).every((check) => {
-        const run = latest.get(check.id)
-        return !!run && run.outcome === 'passed' && !run.worktree_dirty
-      })
-      const verify = col.verify
+      // A legacy verify column (no scriptIds) runs every non-preflight script, exactly as before. An explicit
+      // subset is judged only on its own scripts; unrelated board-wide required scripts are the finish gate's job.
+      const passed = selectedIds.size > 0
+        ? selected.every((item) => latest.get(item.id)?.outcome === 'passed')
+        : script.scriptIds !== undefined
+          ? true // an explicit empty selection is vacuously complete
+          : o.runs.length > 0
+            ? o.runs.every((run) => run.outcome === 'passed')
+            : true
 
       if (environmentBlocked) {
-        // The checks could not run here at all: this is not a code failure and must not consume a bounce.
+        // The scripts could not run here at all: this is not a code failure and must not consume a bounce.
         recordBlocker(task, col, board, o.runs)
-      } else if (requiredPassed) {
+      } else if (passed) {
         if (task.blocker) d.db.setTaskState(taskId, { blocker: null })
         d.db.setStatus(taskId, 'succeeded')
-        const next = verify?.onSuccess ? d.db.getColumn(verify.onSuccess) : undefined
+        const next = script.onSuccess ? d.db.getColumn(script.onSuccess) : undefined
         const to = next?.board_id === task.board_id ? next : undefined
-        if (!to || (!to.trigger && !to.verify) || to.is_done || to.finish_on_enter) {
+        if (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter) {
           d.db.setTaskState(taskId, { failure_bounces: 0 })
         }
         if (to) {
           d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
           enter(taskId, false)
         }
-        if (!to || (!to.trigger && !to.verify && !to.finish_on_enter)) {
+        if (!to || (!to.trigger && !columnScript(to) && !to.finish_on_enter)) {
           d.db.setTaskState(taskId, { attention: 'done' })
-          d.notify?.('done', `Done: ${task.title}`, `${col.name}: all required verification checks passed.`)
+          d.notify?.('done', `Done: ${task.title}`, `${col.name}: all selected scripts passed.`)
         }
       } else {
         if (task.blocker) d.db.setTaskState(taskId, { blocker: null })
         d.db.setStatus(taskId, 'failed')
-        const next = verify?.onFailure ? d.db.getColumn(verify.onFailure) : undefined
+        const next = script.onFailure ? d.db.getColumn(script.onFailure) : undefined
         let to = next?.board_id === task.board_id ? next : undefined
         if (to) {
           const { maxFailureBounces } = d.db.getSettings()
@@ -1189,13 +1222,13 @@ export function createRunner(d: RunnerDeps) {
           d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
           enter(taskId, false)
         }
-        if (!to || (!to.trigger && !to.verify && !to.finish_on_enter)) {
+        if (!to || (!to.trigger && !columnScript(to) && !to.finish_on_enter)) {
           d.db.setTaskState(taskId, { attention: 'failed' })
-          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: verification checks failed.`)
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: scripts failed.`)
         }
       }
     } catch (e) {
-      console.error('verification finish failed', e) // e.g. task deleted mid-run
+      console.error('script column finish failed', e) // e.g. task deleted mid-run
     } finally {
       changed()
       pump()
@@ -1243,7 +1276,7 @@ export function createRunner(d: RunnerDeps) {
               summary = summary ? `${summary}\n${limitMsg}` : limitMsg
             }
           }
-          if (ok && (!to || (!to.trigger && !to.verify) || to.is_done || to.finish_on_enter)) {
+          if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
           d.db.finishRun(a.runId, ok, summary)
@@ -1253,7 +1286,7 @@ export function createRunner(d: RunnerDeps) {
           }
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
-          if (!a.killReason && !to?.trigger && !to?.verify && !to?.finish_on_enter) {
+          if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.finish_on_enter) {
             d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }

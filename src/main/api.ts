@@ -4,8 +4,9 @@ import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
+import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -193,6 +194,68 @@ export function validVerificationConfig(config: unknown, repoPath: string): Boar
   return { verification_required: config.verification_required, verification_checks: checks }
 }
 
+/** Canonical board-script config. Legacy field names are accepted so existing callers can migrate without a flag day. */
+export function validScriptConfig(config: unknown, repoPath: string): BoardScriptConfig {
+  if (!isRecord(config)) throw new Error('Invalid script config')
+  const allowed = ['scripts_required', 'verification_required', 'scripts', 'verification_checks']
+  if (!Object.keys(config).every((key) => allowed.includes(key))) throw new Error('Invalid script config')
+  const required = config.scripts_required ?? config.verification_required
+  const list = config.scripts ?? config.verification_checks
+  if (required !== 0 && required !== 1) throw new Error('scripts_required must be 0 or 1')
+  if (!Array.isArray(list) || list.length > MAX_VERIFICATION_CHECKS) {
+    throw new Error(`scripts must be an array of at most ${MAX_VERIFICATION_CHECKS} scripts`)
+  }
+  const ids = new Set<string>()
+  const scripts = list.map((script) => validVerificationCheck(script, repoPath, ids)) as BoardScript[]
+  return { scripts_required: required, scripts }
+}
+
+/** A script column's explicit subset must reference known, non-preflight board scripts. */
+function validColumnScript(script: unknown, boardScripts: BoardScript[]): ColumnScript | null {
+  if (script === null) return null
+  if (!isRecord(script)) throw new Error('Invalid script routes')
+  const allowed = ['scriptIds', 'onSuccess', 'onFailure']
+  if (!Object.keys(script).every((key) => allowed.includes(key))) throw new Error('Invalid script routes')
+  const route = (x: unknown) => x === null || (Number.isSafeInteger(x) && (x as number) > 0)
+  if (!route(script.onSuccess) || !route(script.onFailure)) throw new Error('Invalid script routes')
+  let scriptIds: string[] | undefined
+  if (script.scriptIds !== undefined) {
+    if (!Array.isArray(script.scriptIds) || script.scriptIds.length > MAX_VERIFICATION_CHECKS) {
+      throw new Error('scriptIds must be an array of script ids')
+    }
+    const ids = new Set<string>()
+    for (const id of script.scriptIds) {
+      if (typeof id !== 'string' || !id.trim() || hasNullByte(id)) throw new Error('Invalid script id')
+      if (ids.has(id)) throw new Error(`Duplicate script id "${id}"`)
+      ids.add(id)
+      const match = boardScripts.find((item) => item.id === id)
+      if (!match) throw new Error(`Script "${id}" is not configured for this board`)
+      if (isPreflightCheck(match)) throw new Error(`Script "${id}" is a preflight and cannot be selected as column work`)
+    }
+    scriptIds = [...ids]
+  }
+  return {
+    ...(scriptIds !== undefined ? { scriptIds } : {}),
+    onSuccess: script.onSuccess as number | null,
+    onFailure: script.onFailure as number | null
+  }
+}
+
+/** Reject a board update that would silently turn a column's explicit subset into "run every script". */
+function assertScriptReferences(boardId: number, db: Db, next: BoardScriptConfig) {
+  const { columns } = db.getBoard(boardId)
+  const byId = new Map(next.scripts.map((script) => [script.id, script]))
+  for (const column of columns) {
+    const script = (column.script ?? column.verify) as ColumnScript | null
+    if (!script?.scriptIds) continue
+    for (const id of script.scriptIds) {
+      const match = byId.get(id)
+      if (!match) throw new Error(`Column "${column.name}" uses script "${id}"; update or remove that column selection first`)
+      if (isPreflightCheck(match)) throw new Error(`Column "${column.name}" uses script "${id}", which cannot become a preflight while selected`)
+    }
+  }
+}
+
 /**
  * Everything the renderer can call. Each key becomes an IPC channel (see index.ts).
  * Methods starting with "list" or "get" are reads; every other call tells the renderer to refetch.
@@ -345,8 +408,25 @@ export function createApi(d: ApiDeps) {
       if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
       const { board } = d.db.getBoard(boardId)
       const valid = validVerificationConfig(config, board.repo_path)
+      assertScriptReferences(boardId, d.db, { scripts_required: valid.verification_required, scripts: valid.verification_checks })
       d.db.setVerificationConfig(boardId, valid)
       return d.db.getVerificationConfig(boardId)
+    },
+    /** Canonical script mutation. Same trusted-user-only path as updateBoardVerification. */
+    updateBoardScripts(boardId: number, config: BoardScriptConfig): BoardScriptConfig {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      const { board } = d.db.getBoard(boardId)
+      const valid = validScriptConfig(config, board.repo_path)
+      assertScriptReferences(boardId, d.db, valid)
+      d.db.setScriptConfig(boardId, valid)
+      return d.db.getScriptConfig(boardId)
+    },
+    updateBoardScriptConfig(boardId: number, config: BoardScriptConfig): BoardScriptConfig {
+      return api.updateBoardScripts(boardId, config)
+    },
+    getBoardScripts(boardId: number): BoardScriptConfig {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      return d.db.getScriptConfig(boardId)
     },
     /** Removes the board's worktree folders too (leftover work is committed; branches stay in the repo). */
     async deleteBoard(id: number) {
@@ -383,25 +463,34 @@ export function createApi(d: ApiDeps) {
     addColumn: (boardId: number, name: string, workflowId?: number | null) =>
       d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
     duplicateColumn: (id: number) => d.db.duplicateColumn(id),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'verify'>>) {
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify'>>) {
       const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
       if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
-      const verify = patch.verify !== undefined ? validColumnVerification(patch.verify) : undefined
       const current = d.db.getColumn(id)
       if (!current) throw new Error(`Column ${id} not found`)
+      const boardScripts = d.db.getBoard(current.board_id).board.scripts ?? []
+      let script: ColumnScript | null | undefined
+      if (patch.script !== undefined) script = validColumnScript(patch.script, boardScripts)
+      else if (patch.verify !== undefined) {
+        const verify = validColumnVerification(patch.verify)
+        script = verify ? { onSuccess: verify.onSuccess, onFailure: verify.onFailure } : null
+      }
+      const nextScript = script !== undefined ? script : (current.script ?? current.verify)
       const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
-      const nextVerify = verify !== undefined ? verify : current.verify
       const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
-      if (trigger && nextVerify) throw new Error('A column cannot both run an agent and verification')
-      if (nextVerify && finishOnEnter) throw new Error('A verification column cannot finish cards on entry')
-      if (nextVerify) {
-        for (const route of [nextVerify.onSuccess, nextVerify.onFailure]) {
+      if (trigger && nextScript) throw new Error('A column cannot both run an agent and a script (verification)')
+      if (nextScript && finishOnEnter) throw new Error('A script (verification) column cannot finish cards on entry')
+      if (nextScript) {
+        for (const route of [nextScript.onSuccess, nextScript.onFailure]) {
           if (route !== null && d.db.getColumn(route)?.board_id !== current.board_id) {
-            throw new Error(`Verification route ${route} is not a column on this board`)
+            throw new Error(`Script (verification) route ${route} is not a column on this board`)
           }
         }
       }
-      d.db.updateColumn(id, verify === undefined ? patch : { ...patch, verify })
+      const nextPatch = script === undefined
+        ? patch
+        : { ...patch, script, verify: script ? { onSuccess: script.onSuccess, onFailure: script.onFailure } : null }
+      d.db.updateColumn(id, nextPatch)
       d.runner.pump() // marking a column done can unblock tasks
     },
     deleteColumn: (id: number) => d.db.deleteColumn(id),

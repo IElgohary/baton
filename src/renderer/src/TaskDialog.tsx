@@ -294,7 +294,7 @@ export function TaskDialog({
   }
 
   // Verification evidence is reloaded after every app change (a run, a commit, a moved card, an override).
-  const configuredChecks = board.verification_checks?.length ?? 0
+  const configuredChecks = (board.scripts ?? board.verification_checks)?.length ?? 0
   useEffect(() => {
     if (!configuredChecks) return
     const load = () => { act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v)) }

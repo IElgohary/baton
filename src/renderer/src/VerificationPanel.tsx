@@ -90,7 +90,7 @@ export function VerificationOutputViewer({ outputRef, act }: { outputRef: string
 
 interface Props {
   taskId: number
-  board: Pick<Board, 'verification_required' | 'verification_checks'>
+  board: Pick<Board, 'verification_required' | 'verification_checks'> & Partial<Pick<Board, 'scripts_required' | 'scripts'>>
   verification: TaskVerification | null
   act: Act
   /** Reload the snapshot after running checks or recording an override. */
@@ -105,7 +105,7 @@ interface Props {
  * an independent stale explanation, and the task-level human override. Outcomes are never collapsed or rewritten.
  */
 export function VerificationPanel({ taskId, board, verification, act, reload, error, heading = 'Verification' }: Props) {
-  const checks = board.verification_checks ?? []
+  const checks = board.scripts ?? board.verification_checks ?? []
   const [running, setRunning] = useState(false)
   const [saving, setSaving] = useState(false)
   const [reason, setReason] = useState('')

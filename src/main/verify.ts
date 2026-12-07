@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { Board, Task, TaskVerification, VerificationCheck, VerificationOutcome, VerificationRun } from '../shared/types'
-import { evaluateVerification, isPreflightCheck, preflightChecks, regularChecks, taskOverrideApplies } from '../shared/verification'
+import type { Board, BoardScript, Task, TaskVerification, VerificationCheck, VerificationOutcome, VerificationRun } from '../shared/types'
+import { evaluateVerification, isPreflightCheck, preflightChecks, regularChecks, resolveScriptSelection, taskOverrideApplies } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Spawn } from './session'
@@ -74,7 +74,7 @@ export async function evaluateTaskVerification(d: LiveVerificationDeps, taskId: 
     currentSha,
     isDirty,
     checks: evaluateVerification({
-      checks: board.verification_checks ?? [],
+      checks: board.scripts ?? board.verification_checks ?? [],
       runs: d.db.listTaskVerificationRuns(task.id),
       overrides: d.db.listVerificationOverrides(board.id),
       currentSha,
@@ -430,9 +430,9 @@ export function createVerifier(d: VerifyDeps) {
     const preflight = isPreflightCheck(check)
 
     if (result.spawnError) {
-      const blocked = preflight || result.spawnError.code === 'ENOENT' || result.spawnError.code === 'EACCES'
-      outcome = blocked ? 'environment_blocked' : 'failed'
-      diagnostics.push(`${blocked ? 'Could not start' : 'Failed to start'} "${check.cmd}": ${result.spawnError.message}`)
+      // Starting the executable is an environment problem, never a code failure: it must not bounce the card.
+      outcome = 'environment_blocked'
+      diagnostics.push(`Could not start "${check.cmd}": ${result.spawnError.message}`)
     } else if (result.code === 126 || result.code === 127) {
       outcome = 'environment_blocked'
       diagnostics.push(`Command is not executable (exit ${result.code}).`)
@@ -448,14 +448,14 @@ export function createVerifier(d: VerifyDeps) {
 
     if (gitError) {
       diagnostics.push(`Could not read the task checkout after running: ${gitError}`)
-      if (outcome === 'passed') outcome = 'failed'
+      if (outcome === 'passed') outcome = 'environment_blocked'
     }
     if (dirty) {
-      if (dirtyBefore) diagnostics.push('The worktree was dirty before the check ran.')
-      if (dirtyAfter) diagnostics.push('The worktree became dirty during the check.')
-      if (headChanged) diagnostics.push(`HEAD changed from ${sha || '(unknown)'} to ${afterSha || '(unknown)'} during the check.`)
-      // Never claim to have verified a revision the worktree no longer (or never) matched.
-      if (outcome === 'passed') outcome = 'failed'
+      if (dirtyBefore) diagnostics.push('The worktree was dirty before the script ran.')
+      if (dirtyAfter) diagnostics.push('The worktree became dirty during the script (side effect).')
+      if (headChanged) diagnostics.push(`HEAD changed from ${sha || '(unknown)'} to ${afterSha || '(unknown)'} during the script.`)
+      // The command's exit code decides the command result; the recorded dirty state makes its evidence stale.
+      diagnostics.push('This run\'s evidence is stale for the current clean revision.')
     }
     // A preflight is an environment gate: anything short of a clean pass blocks the step as environmental.
     // Only the trusted command's own deterministic result is considered; no agent claim can influence this.
@@ -503,12 +503,23 @@ export function createVerifier(d: VerifyDeps) {
     return runs
   }
 
-  function runSelection(taskId: number, select: (checks: VerificationCheck[]) => VerificationCheck[]): Promise<VerificationRun[]> {
+  const scriptsOf = (board: Board): BoardScript[] => board.scripts ?? board.verification_checks ?? []
+
+  function runSelection(taskId: number, select: (checks: BoardScript[]) => BoardScript[]): Promise<VerificationRun[]> {
     return exclusive(taskId, async (a) => {
       const task = d.db.getTask(taskId)
       const board = d.db.getBoard(task.board_id).board
-      return executeChecks(task, board, select(board.verification_checks ?? []), a)
+      return executeChecks(task, board, select(scriptsOf(board)), a)
     })
+  }
+
+  /** Preflights first; selected script work only when every environment gate passed. */
+  async function executeScriptSelection(task: Task, board: Board, selected: BoardScript[], a: Active): Promise<VerificationRun[]> {
+    const gates = preflightChecks(scriptsOf(board))
+    const runs = await executeChecks(task, board, gates, a)
+    if (a.cancelled || runs.some((run) => run.outcome !== 'passed')) return runs
+    runs.push(...await executeChecks(task, board, selected.filter((script) => !isPreflightCheck(script)), a))
+    return runs
   }
 
   return {
@@ -520,7 +531,17 @@ export function createVerifier(d: VerifyDeps) {
       return exclusive(taskId, async (a) => {
         const task = d.db.getTask(taskId)
         const board = d.db.getBoard(task.board_id).board
-        const checks = board.verification_checks ?? []
+        const checks = scriptsOf(board)
+        return executeChecks(task, board, [...preflightChecks(checks), ...regularChecks(checks)], a)
+      })
+    },
+
+    /** Manual all-scripts operation (script terminology alias of run). */
+    runAllScripts(taskId: number): Promise<VerificationRun[]> {
+      return exclusive(taskId, async (a) => {
+        const task = d.db.getTask(taskId)
+        const board = d.db.getBoard(task.board_id).board
+        const checks = scriptsOf(board)
         return executeChecks(task, board, [...preflightChecks(checks), ...regularChecks(checks)], a)
       })
     },
@@ -530,9 +551,33 @@ export function createVerifier(d: VerifyDeps) {
       return runSelection(taskId, preflightChecks)
     },
 
-    /** Run only the ordinary correctness checks, in configured order. */
+    /** Run only the ordinary scripts, in configured order. */
     runRegular(taskId: number): Promise<VerificationRun[]> {
       return runSelection(taskId, regularChecks)
+    },
+
+    /**
+     * Run a script column's selection: preflights first, then the selected scripts (all non-preflight scripts when
+     * `scriptIds` is omitted) in board-configured order. A blocked preflight stops before any selected work.
+     */
+    runScripts(taskId: number, scriptIds?: string[]): Promise<VerificationRun[]> {
+      return exclusive(taskId, async (a) => {
+        const task = d.db.getTask(taskId)
+        const board = d.db.getBoard(task.board_id).board
+        const selected = resolveScriptSelection(scriptsOf(board), scriptIds === undefined ? null : { scriptIds })
+        return executeScriptSelection(task, board, selected, a)
+      })
+    },
+
+    /** Run one configured script (by id) for the task's board. */
+    runScript(taskId: number, scriptId: string): Promise<VerificationRun> {
+      return exclusive(taskId, async (a) => {
+        const task = d.db.getTask(taskId)
+        const board = d.db.getBoard(task.board_id).board
+        const script = scriptsOf(board).find((c) => c.id === scriptId)
+        if (!script) throw new Error(`Script "${scriptId}" is not configured for this board`)
+        return executeCheck(task, board, script, a)
+      })
     },
 
     /** Run one configured check (by id) for the task's board. */
@@ -540,8 +585,8 @@ export function createVerifier(d: VerifyDeps) {
       return exclusive(taskId, async (a) => {
         const task = d.db.getTask(taskId)
         const board = d.db.getBoard(task.board_id).board
-        const check = (board.verification_checks ?? []).find((c) => c.id === checkId)
-        if (!check) throw new Error(`Verification check "${checkId}" is not configured for this board`)
+        const check = scriptsOf(board).find((c) => c.id === checkId)
+        if (!check) throw new Error(`Script "${checkId}" is not configured for this board`)
         return executeCheck(task, board, check, a)
       })
     },

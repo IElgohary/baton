@@ -29,13 +29,21 @@ export interface Board {
   repo_path: string
   base_branch: string
   finish_mode: FinishMode
-  /** 1 = verification is required before the board's cards can be considered verified. */
+  /** 1 = every required board script must pass before the board's cards can be considered verified. */
   verification_required: number
+  /** Script terminology alias of `verification_required`; the two always carry the same value. */
+  scripts_required?: number
+  /** The board's trusted scripts. */
+  scripts?: BoardScript[]
+  /** Backwards-compatible alias of `scripts`; both point at the same list. */
   verification_checks: VerificationCheck[]
 }
 
-/** One deterministic command a board can run to verify a revision. */
-export interface VerificationCheck {
+/**
+ * One deterministic command a board can run: verification, formatting, code generation, a PR, or an environment
+ * gate. Scripts may have side effects; their evidence is stale whenever the worktree or revision changes.
+ */
+export interface BoardScript {
   id: string
   name: string
   cmd: string
@@ -44,7 +52,7 @@ export interface VerificationCheck {
   env: Record<string, string>
   required: boolean
   /**
-   * True when this is an environment gate rather than a correctness assertion. Preflights run before verification
+   * True when this is an environment gate rather than a correctness assertion. Preflights run before script
    * columns and before write-enabled agent columns; a failed preflight is `environment_blocked`. Missing = false.
    */
   preflight?: boolean
@@ -53,9 +61,18 @@ export interface VerificationCheck {
   timeoutSeconds: number
 }
 
+/** Legacy name for a board script. Kept so persisted evidence and older callers stay source-compatible. */
+export type VerificationCheck = BoardScript
+
 /** Deliberately distinct outcomes: an override never turns a failure into a pass. */
 export type VerificationOutcome = 'passed' | 'failed' | 'environment_blocked' | 'not_run'
 
+export interface BoardScriptConfig {
+  scripts_required: number
+  scripts: BoardScript[]
+}
+
+/** Legacy shape of the board's script configuration. */
 export interface BoardVerificationConfig {
   verification_required: number
   verification_checks: VerificationCheck[]
@@ -165,6 +182,14 @@ export type TaskVerificationOverrideInput = Omit<TaskVerificationOverride, 'id' 
   created_at?: string
 }
 
+export interface ColumnScript {
+  /** Selected board script ids. Missing means every non-preflight board script. */
+  scriptIds?: string[]
+  onSuccess: number | null
+  onFailure: number | null
+}
+
+/** Legacy name for a script column's routes. */
 export interface ColumnVerification {
   onSuccess: number | null
   onFailure: number | null
@@ -190,7 +215,9 @@ export interface Column {
   /** 1 = finish cards that enter this column (merged, PR'd, published or just notified, per the board's finish mode). */
   finish_on_enter: number
   trigger: Trigger | null
-  /** Deterministic board checks run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
+  /** Deterministic board scripts run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
+  script?: ColumnScript | null
+  /** Backwards-compatible alias of `script`. */
   verify: ColumnVerification | null
   /** The workflow that exclusively owns this stage; null for a shared column. */
   workflow_id?: number | null

@@ -7,7 +7,7 @@ import type { VerificationCheck } from '../shared/types'
 import { createDb } from './db'
 import { createGit } from './git'
 import { exec } from './proc'
-import { createVerifier } from './verify'
+import { createVerifier, evaluateTaskVerification } from './verify'
 
 const sh = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd }).toString().trim()
@@ -250,26 +250,27 @@ test('ambient GIT_DIR is stripped from the check environment and cannot redirect
   }
 })
 
-test('a modified tracked file before execution is failed and worktree_dirty, never passed', async () => {
+test('a modified tracked file before execution passes on exit 0 but is recorded dirty and stale', async () => {
   const s = setup()
   const { id, wt } = await s.makeTask()
   writeFileSync(join(wt, 'work.txt'), 'changed but not committed\n')
   s.setChecks([node('process.exit(0)')])
   const run = await s.verifier.runCheck(id, 'unit')
-  expect(run).toMatchObject({ outcome: 'failed', exit_code: 0, worktree_dirty: 1 })
+  expect(run).toMatchObject({ outcome: 'passed', exit_code: 0, worktree_dirty: 1 })
   expect(s.db.getVerificationOutput(run.output_ref!)?.content).toMatch(/dirty before/)
+  expect(s.db.getVerificationOutput(run.output_ref!)?.content).toMatch(/evidence is stale/)
 })
 
-test('an untracked file before execution is failed and worktree_dirty, never passed', async () => {
+test('an untracked file before execution passes on exit 0 but is recorded dirty', async () => {
   const s = setup()
   const { id, wt } = await s.makeTask()
   writeFileSync(join(wt, 'new-file.txt'), 'untracked\n')
   s.setChecks([node('process.exit(0)')])
   const run = await s.verifier.runCheck(id, 'unit')
-  expect(run).toMatchObject({ outcome: 'failed', exit_code: 0, worktree_dirty: 1 })
+  expect(run).toMatchObject({ outcome: 'passed', exit_code: 0, worktree_dirty: 1 })
 })
 
-test('a worktree that becomes dirty during execution is failed, even on exit 0', async () => {
+test('a worktree that becomes dirty during execution still passes on exit 0, recorded as a stale side effect', async () => {
   const s = setup()
   const { id } = await s.makeTask({ files: { 'tracked.txt': 'clean\n' } })
   s.setChecks([
@@ -278,12 +279,12 @@ test('a worktree that becomes dirty during execution is failed, even on exit 0',
   ])
   for (const id2 of ['modified', 'untracked']) {
     const run = await s.verifier.runCheck(id, id2)
-    expect(run, id2).toMatchObject({ outcome: 'failed', exit_code: 0, worktree_dirty: 1 })
+    expect(run, id2).toMatchObject({ outcome: 'passed', exit_code: 0, worktree_dirty: 1 })
     expect(s.db.getVerificationOutput(run.output_ref!)?.content).toMatch(/became dirty/)
   }
 })
 
-test('a commit created during execution is failed, keeps the original commit_sha, and marks the worktree dirty', async () => {
+test('a commit created during execution keeps the original commit_sha and marks the evidence stale', async () => {
   const s = setup()
   const { id, wt } = await s.makeTask()
   const before = sh(wt, 'rev-parse', 'HEAD')
@@ -291,7 +292,7 @@ test('a commit created during execution is failed, keeps the original commit_sha
     "require('node:child_process').execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '--allow-empty', '-m', 'agent commit'], { cwd: process.cwd() })"
   )])
   const run = await s.verifier.runCheck(id, 'unit')
-  expect(run.outcome).toBe('failed')
+  expect(run.outcome).toBe('passed')
   expect(run.worktree_dirty).toBe(1)
   expect(run.commit_sha).toBe(before)
   expect(sh(wt, 'rev-parse', 'HEAD')).not.toBe(before)
@@ -447,4 +448,55 @@ test('a board without preflight checks runs no preflight command and keeps regul
   expect(existsSync(proof)).toBe(false)
   const [run] = await s.verifier.runRegular(id)
   expect(run).toMatchObject({ outcome: 'failed', exit_code: 2 })
+})
+
+test('runScripts defaults to every non-preflight script in board order', async () => {
+  const s = setup()
+  const { id } = await s.makeTask()
+  const log = join(s.root, 'scripts-all.txt')
+  s.setChecks([
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'unit\\n')`, { id: 'unit' }),
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'gate\\n')`, { id: 'gate', preflight: true }),
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'lint\\n')`, { id: 'lint' })
+  ])
+  const runs = await s.verifier.runScripts(id)
+  expect(runs.map((run) => run.check_id)).toEqual(['gate', 'unit', 'lint'])
+  expect(readFileSync(log, 'utf8')).toBe('gate\nunit\nlint\n')
+})
+
+test('runScripts runs only the selected subset in board order', async () => {
+  const s = setup()
+  const { id } = await s.makeTask()
+  const log = join(s.root, 'scripts-subset.txt')
+  s.setChecks([
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'lint\\n')`, { id: 'lint' }),
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'unit\\n')`, { id: 'unit' }),
+    node(`require('node:fs').appendFileSync(${JSON.stringify(log)}, 'e2e\\n')`, { id: 'e2e' })
+  ])
+  const runs = await s.verifier.runScripts(id, ['e2e', 'lint'])
+  expect(runs.map((run) => run.check_id)).toEqual(['lint', 'e2e'])
+  expect(readFileSync(log, 'utf8')).toBe('lint\ne2e\n')
+})
+
+test('a blocked preflight stops before any selected script runs', async () => {
+  const s = setup()
+  const { id } = await s.makeTask()
+  const proof = join(s.root, 'selected-ran.txt')
+  s.setChecks([
+    node('process.exit(7)', { id: 'gate', preflight: true }),
+    node(`require('node:fs').writeFileSync(${JSON.stringify(proof)}, 'ran')`, { id: 'unit' })
+  ])
+  const runs = await s.verifier.runScripts(id, ['unit'])
+  expect(runs.map((run) => [run.check_id, run.outcome])).toEqual([['gate', 'environment_blocked']])
+  expect(existsSync(proof)).toBe(false)
+})
+
+test('a zero-exit script with a dirty side effect passes and records stale evidence', async () => {
+  const s = setup()
+  const { id } = await s.makeTask({ files: { 'generated.txt': 'old\n' } })
+  s.setChecks([node("require('node:fs').writeFileSync('generated.txt', 'new\\n')", { id: 'codegen' })])
+  const [run] = await s.verifier.runScripts(id, ['codegen'])
+  expect(run).toMatchObject({ check_id: 'codegen', outcome: 'passed', exit_code: 0, worktree_dirty: 1 })
+  const status = await evaluateTaskVerification({ db: s.db, git: s.git }, id)
+  expect(status.checks.find((e) => e.check.id === 'codegen')).toMatchObject({ outcome: 'passed', stale: true })
 })

@@ -1703,3 +1703,93 @@ test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Pl
   await until(() => db.getTask(id).column_id === quick.entry_column_id && db.getTask(id).status === 'succeeded')
   expect(db.getTask(id).column_id).not.toBe(plan.id)
 })
+
+test('a script column runs only its selected scripts and routes success', async () => {
+  const calls: (string[] | undefined)[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runScripts: async (_taskId, scriptIds) => {
+        calls.push(scriptIds)
+        return [verificationRun('passed', { check_id: 'lint' })]
+      }
+    }
+  })
+  db.setVerificationConfig(boardId, {
+    verification_required: 1,
+    verification_checks: [verificationCheck({ id: 'lint' }), verificationCheck({ id: 'unit' })]
+  })
+  const verify = db.addColumn(boardId, 'Scripts')
+  db.moveColumn(verify, 3)
+  db.updateColumn(verify, { script: { scriptIds: ['lint'], onSuccess: review.id, onFailure: null } })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'subset')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === review.id && db.getTask(id).status === 'succeeded')
+  expect(calls).toEqual([['lint']])
+})
+
+test('a script column with no scriptIds runs all non-preflight scripts', async () => {
+  const calls: (string[] | undefined)[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runScripts: async (_taskId, scriptIds) => {
+        calls.push(scriptIds)
+        return [verificationRun('passed', { check_id: 'lint' }), verificationRun('passed', { check_id: 'unit' })]
+      }
+    }
+  })
+  db.setVerificationConfig(boardId, {
+    verification_required: 1,
+    verification_checks: [verificationCheck({ id: 'lint' }), verificationCheck({ id: 'unit' })]
+  })
+  const verify = db.addColumn(boardId, 'Scripts')
+  db.moveColumn(verify, 3)
+  db.updateColumn(verify, { script: { onSuccess: review.id, onFailure: null } })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'all')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === review.id && db.getTask(id).status === 'succeeded')
+  expect(calls).toEqual([undefined])
+})
+
+test('a blocked script column pauses without bouncing, and a script failure follows onFailure', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 2,
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runScripts: async () => [verificationRun('environment_blocked', { check_id: 'unit', exit_code: 127 })]
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = db.addColumn(boardId, 'Scripts')
+  db.moveColumn(verify, 3)
+  db.updateColumn(verify, { script: { onSuccess: review.id, onFailure: build.id } })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'blocked')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+})
+
+test('script.output and its verification.output alias reach the next Build prompt', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'SCRIPT[{{script.output}}]\nALIAS[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'output')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'FAIL src/a.test.ts' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('SCRIPT[Check: Unit tests (unit)')
+  expect(prompt).toContain('FAIL src/a.test.ts')
+  expect(prompt).toContain('ALIAS[Check: Unit tests (unit)')
+})

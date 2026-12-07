@@ -352,7 +352,7 @@ test('a failed npm test bounces to Build with the failing test output in the nex
   const [secondBuild] = s.db.listRuns(task.id).filter((r) => r.column_id === s.build.id)
   const prompt = s.db.runEvents(secondBuild.id).filter((e) => e.kind === 'user')
     .map((e) => (e as { text: string }).text).join('\n')
-  expect(prompt).toContain('Latest non-passing verification checks')
+  expect(prompt).toContain('Latest non-passing scripts')
   expect(prompt).toContain('Check: Unit tests (unit)')
   expect(prompt).toContain('Command: npm test')
   expect(prompt).toContain('Outcome: failed')

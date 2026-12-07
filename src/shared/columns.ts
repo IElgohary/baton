@@ -3,6 +3,10 @@ import type { AgentRunnerConfig, Column, Trigger } from './types'
 /** The ⚡ column verify cards wait in: one named Verify… or Ad-hoc. */
 export const isVerifyColumn = (c: Pick<Column, 'name' | 'trigger'>) => Boolean(c.trigger) && /verif|ad-?hoc/i.test(c.name)
 
+/** True when a column runs board scripts instead of an agent. */
+export const isScriptColumn = (c: Pick<Column, 'script' | 'verify'> & Partial<Pick<Column, 'trigger'>>) =>
+  Boolean(c.script ?? c.verify)
+
 /** The default Ad-hoc column's prompt: the card itself is the instruction. */
 export const ADHOC_PROMPT = '{{task.title}}\n\n{{task.description}}'
 

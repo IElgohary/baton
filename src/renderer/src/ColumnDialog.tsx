@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import type { AgentRunnerConfig, Column, ColumnVerification, HarnessInfo, Trigger } from '../../shared/types'
+import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerification, HarnessInfo, Trigger } from '../../shared/types'
 import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 
-const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'column.name', 'board.name']
+const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'column.name', 'board.name']
 
 interface Props {
   column: Column
@@ -12,6 +12,9 @@ interface Props {
   harnesses: HarnessInfo[]
   act: Act
   onClose: () => void
+  /** The board's trusted scripts, used by the Script step's checkbox list. */
+  scripts?: BoardScript[]
+  boardScripts?: BoardScript[]
 }
 
 /** One atomic updateColumn patch: exactly one execution mode survives, so the DB never sees both. */
@@ -23,7 +26,17 @@ export function columnDialogPatch(o: {
   trigger: Trigger
   verifyEnabled: boolean
   verify: ColumnVerification
+  /** Optional canonical script mode; when present, returns `script` instead of the legacy `verify` alias. */
+  scriptEnabled?: boolean
+  script?: ColumnScript
 }) {
+  if (o.scriptEnabled !== undefined || o.script !== undefined) {
+    const scriptEnabled = o.scriptEnabled ?? o.verifyEnabled
+    return columnDialogScriptPatch({
+      name: o.name, isDone: o.isDone, finish: o.finish, agentEnabled: o.agentEnabled, trigger: o.trigger,
+      scriptEnabled, script: o.script ?? { ...o.verify }
+    })
+  }
   const noExecutionMode = !o.agentEnabled && !o.verifyEnabled
   return {
     name: o.name,
@@ -31,6 +44,26 @@ export function columnDialogPatch(o: {
     finish_on_enter: o.finish && noExecutionMode ? 1 : 0,
     trigger: o.agentEnabled && !o.verifyEnabled ? o.trigger : null,
     verify: o.verifyEnabled ? o.verify : null
+  }
+}
+
+/** The canonical script-mode patch. Kept separate so the legacy `columnDialogPatch` stays source-compatible. */
+export function columnDialogScriptPatch(o: {
+  name: string
+  isDone: boolean
+  finish: boolean
+  agentEnabled: boolean
+  trigger: Trigger
+  scriptEnabled: boolean
+  script: ColumnScript
+}) {
+  const noExecutionMode = !o.agentEnabled && !o.scriptEnabled
+  return {
+    name: o.name,
+    is_done: o.isDone ? 1 : 0,
+    finish_on_enter: o.finish && noExecutionMode ? 1 : 0,
+    trigger: o.agentEnabled && !o.scriptEnabled ? o.trigger : null,
+    script: o.scriptEnabled ? o.script : null
   }
 }
 
@@ -46,7 +79,7 @@ export function triggerFromRunners(base: Trigger, runners: AgentRunnerConfig[]):
   })
 }
 
-export function ColumnDialog({ column, columns, harnesses, act, onClose }: Props) {
+export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts: scriptsProp, boardScripts }: Props) {
   const fallback: Trigger = {
     harness: harnesses[0]?.id ?? '', model: '', prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\n',
     permission: 'read', onSuccess: null, onFailure: null
@@ -59,14 +92,19 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose }: Props
   const [verifyEnabled, setVerifyEnabled] = useState(!!column.verify)
   const [t, setT] = useState<Trigger>(initial)
   const [runners, setRunners] = useState<AgentRunnerConfig[]>(() => runnerConfigs(initial))
-  const [v, setV] = useState<ColumnVerification>(column.verify ?? { onSuccess: null, onFailure: null })
+  const initialScript: ColumnScript = column.script ?? (column.verify ? { ...column.verify } : { onSuccess: null, onFailure: null })
+  const [v, setV] = useState<ColumnScript>(initialScript)
+  const boardScriptsList = scriptsProp ?? boardScripts ?? []
+  const selectableScripts = boardScriptsList.filter((script) => script.preflight !== true)
+  const selectedIds = v.scriptIds ?? selectableScripts.map((script) => script.id)
+  const allSelected = v.scriptIds === undefined || selectedIds.length === selectableScripts.length
   // A persisted invalid fan-out can still reach the dialog in tests or an old draft: show it immediately.
   const [error, setError] = useState<string | null>(() =>
     initial.permission === 'full' && runnerConfigs(initial).length > 1
       ? 'Full-auto columns can only run one agent. Remove the extra runners first, or keep Read-only.'
       : null)
   const set = (patch: Partial<Trigger>) => setT({ ...t, ...patch })
-  const setVerify = (patch: Partial<ColumnVerification>) => setV({ ...v, ...patch })
+  const setVerify = (patch: Partial<ColumnScript>) => setV({ ...v, ...patch })
   const setAgentMode = (on: boolean) => { setEnabled(on); if (on) setVerifyEnabled(false) }
   const setVerificationMode = (on: boolean) => { setVerifyEnabled(on); if (on) setEnabled(false) }
   const others = columns.filter((c) => c.id !== column.id)
@@ -110,8 +148,8 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose }: Props
     }
     setError(null)
     const trigger = triggerFromRunners(t, runners)
-    const patch = columnDialogPatch({
-      name, isDone, finish, agentEnabled: enabled, trigger, verifyEnabled, verify: v
+    const patch = columnDialogScriptPatch({
+      name, isDone, finish, agentEnabled: enabled, trigger, scriptEnabled: verifyEnabled, script: v
     })
     const ok = await act(call('updateColumn', column.id, patch).then(() => true))
     if (ok) onClose()
@@ -148,6 +186,19 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose }: Props
           <input type="checkbox" checked={isDone} onChange={(e) => setIsDone(e.target.checked)} />
           Done column <span className="text-xs text-neutral-500">(tasks here count as finished)</span>
         </label>
+        <div data-step-type className="flex flex-wrap items-center gap-4 rounded-md border border-neutral-200 p-3 text-sm dark:border-neutral-800">
+          <span className="font-medium">Step type</span>
+          <label className="flex items-center gap-1.5">
+            <input type="radio" name={`step-type-${column.id}`} checked={enabled} onChange={() => setAgentMode(true)} /> Agent
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="radio" name={`step-type-${column.id}`} checked={verifyEnabled} onChange={() => setVerificationMode(true)} /> Script
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="radio" name={`step-type-${column.id}`} checked={!enabled && !verifyEnabled} onChange={() => { setEnabled(false); setVerifyEnabled(false) }} /> None
+          </label>
+        </div>
+
         <label className={`flex items-center gap-2 text-sm ${enabled || verifyEnabled ? 'opacity-50' : ''}`}>
           <input type="checkbox" disabled={enabled || verifyEnabled} checked={finish && !enabled && !verifyEnabled} onChange={(e) => setFinish(e.target.checked)} />
           ⇡ Finish cards that enter this column
@@ -234,14 +285,43 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose }: Props
 
         <label className="flex items-center gap-2 text-sm font-medium">
           <input type="checkbox" checked={verifyEnabled} onChange={(e) => setVerificationMode(e.target.checked)} />
-          Run verification checks
+          Run board scripts <span className="text-xs font-normal text-neutral-500">(Run verification checks)</span>
         </label>
 
         {verifyEnabled && (
-          <div data-verification-column-config className="flex flex-col gap-3 rounded-md border border-emerald-200 p-3 dark:border-emerald-900/70">
+          <div data-script-column-config="true" data-verification-column-config className="flex flex-col gap-3 rounded-md border border-emerald-200 p-3 dark:border-emerald-900/70">
             <p className="text-xs text-neutral-500">
-              Runs this board's trusted verification commands in the card's worktree. No agent runs in this column.
+              Runs this board's trusted scripts in the card's worktree. No agent runs in this column. Scripts may have side
+              effects; a script that leaves the worktree dirty still follows the exit-code route, and its evidence is stale.
             </p>
+            <div data-script-selection className="flex flex-col gap-2">
+              <div className="text-sm font-medium">Scripts to run</div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={allSelected} aria-label="All scripts"
+                  onChange={(e) => setVerify({ scriptIds: e.target.checked ? undefined : [] })} />
+                All scripts <span className="text-xs text-neutral-500">(every non-preflight board script)</span>
+              </label>
+              {selectableScripts.length === 0 && <p className="text-xs text-neutral-500">This board has no non-preflight scripts yet.</p>}
+              {selectableScripts.map((script) => {
+                const checked = selectedIds.includes(script.id)
+                return (
+                  <label key={script.id} data-script-option={script.id} className="ml-4 flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={checked} aria-label={`Run script ${script.name || script.id}`}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                          ? [...selectedIds.filter((id) => id !== script.id), script.id]
+                          : selectedIds.filter((id) => id !== script.id)
+                        // Selecting every script is the same as the legacy all-scripts default.
+                        setVerify({ scriptIds: next.length === selectableScripts.length ? undefined : next })
+                      }} />
+                    {script.name || script.id} <span className="font-mono text-xs text-neutral-500">{script.cmd}</span>
+                  </label>
+                )
+              })}
+              <p className="text-xs text-neutral-500">
+                {v.scriptIds === undefined ? 'Running all non-preflight scripts.' : `Running ${selectedIds.length} selected script${selectedIds.length === 1 ? '' : 's'}.`}
+              </p>
+            </div>
             <div className="flex gap-3">
               {target('On success', v.onSuccess, (value) => setVerify({ onSuccess: value }))}
               {target('On failure', v.onFailure, (value) => setVerify({ onFailure: value }))}
