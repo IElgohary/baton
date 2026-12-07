@@ -4,6 +4,7 @@ Baton is an Electron app: a React renderer for the board, and a Node main proces
 
 ```
 src/shared/types.ts                 types shared by both sides
+src/shared/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
@@ -32,8 +33,9 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | Table | Holds |
 |---|---|
 | `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
-| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column) |
-| `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
+| `workflows` | one lane per board: name and entry column |
+| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column), owning workflow, or shared role (`backlog` / `done`) |
+| `tasks` | column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question |
@@ -68,9 +70,23 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - A question pauses the card instead (status `waiting`).
 4. **Dependencies resolve.** A blocker is resolved once its latest session succeeded or it sits in a done column.
    - Queued dependents start.
-   - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next ⚡ column.
+   - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next runnable stage in their own workflow. A card parked in shared Backlog starts at its workflow's entry column, never at another lane's first stage.
 5. **Messages from the user.** The queue entry's message says what to send: an answer (resume, after a question), a follow-up (resume the card's latest session; a running one is interrupted first, which is how steering works), or a new session (`runner.newSession`: no resume, the message is the instruction, full-auto, and the card stays in its column). These run in any column, ⚡ or not.
 6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
+
+## Workflows (lanes)
+
+A board can hold several workflows. A workflow is only a **name + entry column**; there is no graph editor and no per-workflow route table. Routing stays column-level: `trigger.onSuccess` / `trigger.onFailure` and `verify.onSuccess` / `verify.onFailure`.
+
+- **Backlog** and **Done** are shared columns (`shared_role`), used by every lane.
+- Every other column belongs to exactly one workflow (`workflow_id`) and is an exclusive stage.
+- A workflow's entry column must be one of its exclusive stages.
+- A route from an exclusive stage may target another stage in the same lane or a shared column. A route that jumps directly into another lane's exclusive column is rejected, so a misconfigured Quick-fix stage cannot leak into Feature's Review.
+- A card stores its `workflow_id`. Creating without a workflow puts it in shared Backlog with the default workflow; creating with one puts it in that workflow's entry column. Dragging from Backlog onto an exclusive stage assigns the destination's workflow atomically. Moving to shared Done (or shared Backlog) preserves the workflow.
+- The renderer groups columns by lane when a board has more than one workflow, offers an all-lanes view plus a filter per lane, and shows a workflow badge on cards. A single-workflow board keeps the original column order and presentation.
+- Auto-start is workflow-aware: a blocked card in Backlog advances to its own workflow's entry column, not whichever trigger happens to be first by board position.
+
+Migration step 17 creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
 
 ## Verify cards
 

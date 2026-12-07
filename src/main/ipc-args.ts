@@ -66,6 +66,12 @@ const verificationConfig: Check = (v) => {
   return new Set(checks.map((check) => check.id.trim())).size === checks.length
 }
 
+const createTaskArgs: Check = (v) => {
+  // Low-level: boardId, columnId, title, description?, epicId?
+  if (id(v)) return true
+  return typeof v === 'string' && v.length <= MAX_TEXT
+}
+
 export const ARGS: { [K in keyof Api]: Check[] } = {
   // boards
   listBoards: [],
@@ -77,8 +83,13 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
   updateBoardVerification: [id, verificationConfig],
   deleteBoard: [id],
+  // workflows
+  createWorkflow: [id, str, shape({ name: str })],
+  updateWorkflow: [id, patch({ name: str, entry_column_id: id })],
+  deleteWorkflow: [id],
   // columns
-  addColumn: [id, str],
+  addColumn: [id, str, opt(nullable(id))],
+  duplicateColumn: [id],
   updateColumn: [id, patch({
     name: str, is_done: flag, finish_on_enter: flag, trigger: nullable(obj),
     verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
@@ -86,11 +97,11 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   deleteColumn: [id],
   moveColumn: [id, index],
   // tasks
-  createTask: [id, id, str, opt(str), opt(nullable(id))],
+  createTask: [id, createTaskArgs, opt(str), opt((v) => str(v) || nullable(id)(v)), opt(nullable(id))],
   updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str) })],
   setBlockers: [id, arrayOf(id)],
   deleteTask: [id],
-  moveTask: [id, id, index],
+  moveTask: [id, id, index, opt(nullable(id))],
   archiveDone: [id],
   seenTask: [id],
   retryTask: [id],
@@ -124,7 +135,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   answerBreakdown: [id, str],
   stopBreakdown: [id],
   discardDraft: [id],
-  approveDraft: [id, arrayOf(draftTask), opt(bool)],
+  approveDraft: [id, arrayOf(draftTask), opt(bool), opt(nullable(id))],
   addVerifyTask: [id],
   addAdhocColumn: [id],
   // settings & harnesses

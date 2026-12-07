@@ -3,7 +3,7 @@ import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type VerificationCheck } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -331,8 +331,22 @@ export function createApi(d: ApiDeps) {
       d.db.deleteBoard(id)
     },
 
+    // workflows
+    createWorkflow(boardId: number, name: string, entryColumn: { name: string }): Workflow {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      d.db.getBoard(boardId) // board must exist
+      return d.db.createWorkflow(boardId, name, entryColumn?.name ?? name)
+    },
+    updateWorkflow(id: number, patch: { name?: string; entry_column_id?: number }) {
+      if (patch.name !== undefined && !patch.name.trim()) throw new Error('A workflow needs a name')
+      d.db.updateWorkflow(id, patch)
+    },
+    deleteWorkflow: (id: number) => d.db.deleteWorkflow(id),
+
     // columns
-    addColumn: (boardId: number, name: string) => d.db.addColumn(boardId, name.trim() || 'New column'),
+    addColumn: (boardId: number, name: string, workflowId?: number | null) =>
+      d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
+    duplicateColumn: (id: number) => d.db.duplicateColumn(id),
     updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'verify'>>) {
       if (patch.trigger !== undefined) validTrigger(patch.trigger)
       const verify = patch.verify !== undefined ? validColumnVerification(patch.verify) : undefined
@@ -357,9 +371,38 @@ export function createApi(d: ApiDeps) {
     moveColumn: (id: number, toIndex: number) => d.db.moveColumn(id, toIndex),
 
     // tasks
-    createTask(boardId: number, columnId: number, title: string, description = '', epicId: number | null = null) {
+    /**
+     * Two shapes are supported:
+     *  - createTask(boardId, columnId, title, description?, epicId?) — the low-level per-column call;
+     *  - createTask(boardId, title, description?, epicId?, workflowId?) — creates in the workflow's entry
+     *    column, or in shared Backlog when no workflow is chosen.
+     */
+    createTask(
+      boardId: number,
+      columnIdOrTitle: number | string,
+      titleOrDescription = '',
+      descriptionOrEpicId: string | number | null = '',
+      epicIdOrWorkflowId: number | null = null
+    ) {
+      const byColumn = typeof columnIdOrTitle === 'number'
+      const title = byColumn ? titleOrDescription : columnIdOrTitle
+      const description = byColumn ? (typeof descriptionOrEpicId === 'string' ? descriptionOrEpicId : '') : titleOrDescription
+      const epicId = byColumn ? epicIdOrWorkflowId : (typeof descriptionOrEpicId === 'number' ? descriptionOrEpicId : null)
+      const workflowId = byColumn ? null : epicIdOrWorkflowId
       const epic = epicId ? d.db.getEpic(epicId) : undefined // ignore a stale/foreign epic rather than half-create the task
-      const id = d.db.createTask(boardId, columnId, title.trim() || 'Untitled', description)
+      let columnId: number
+      if (byColumn) columnId = columnIdOrTitle
+      else if (workflowId !== null) {
+        const workflow = d.db.getWorkflow(workflowId)
+        if (!workflow || workflow.board_id !== boardId) throw new Error('Workflow is not on this board')
+        columnId = workflow.entry_column_id
+      } else {
+        const { columns } = d.db.getBoard(boardId)
+        const backlog = columns.find((c) => c.shared_role === 'backlog')
+        if (!backlog) throw new Error('The board has no shared Backlog column')
+        columnId = backlog.id
+      }
+      const id = d.db.createTask(boardId, columnId, title.trim() || 'Untitled', description, byColumn ? undefined : workflowId ?? undefined)
       if (epic?.board_id === boardId) d.db.updateTask(id, { epic_id: epic.id })
       d.runner.onEnter(id)
       return id
@@ -379,8 +422,8 @@ export function createApi(d: ApiDeps) {
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
     },
-    moveTask(id: number, columnId: number, index: number) {
-      const from = d.db.moveTask(id, columnId, index)
+    moveTask(id: number, columnId: number, index: number, workflowId?: number | null) {
+      const from = d.db.moveTask(id, columnId, index, workflowId)
       if (from !== columnId) {
         d.db.setTaskState(id, { auto_start: 0, failure_bounces: 0 }) // you moved it yourself: no auto-start (a blocked card in a ⚡ column still waits there)
         d.runner.onEnter(id)
@@ -535,13 +578,19 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    /** Create the (possibly edited) draft's tasks in the first column, plus a verify card if asked. */
-    approveDraft(epicId: number, draft: DraftTask[], verify = false) {
+    /** Create the (possibly edited) draft's tasks in the first column or a chosen workflow's entry, plus a verify card if asked. */
+    approveDraft(epicId: number, draft: DraftTask[], verify = false, workflowId?: number | null) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
+      if (workflowId !== undefined && workflowId !== null) {
+        const epic = d.db.getEpic(epicId)
+        if (!epic) throw new Error(`Epic ${epicId} not found`)
+        const workflow = d.db.getWorkflow(workflowId)
+        if (!workflow || workflow.board_id !== epic.board_id) throw new Error('Workflow is on another board')
+      }
       if (verify) verifyColumn(epicId) // refuse before creating anything
       d.db.setEpicState(epicId, { attention: null })
-      const ids = d.db.createTasksFromDraft(epicId, clean)
+      const ids = d.db.createTasksFromDraft(epicId, clean, workflowId)
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids
     },

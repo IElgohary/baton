@@ -740,3 +740,41 @@ test('stopping an active verification cancels it and leaves the card failed in i
   expect(db.getTask(id).column_id).toBe(verify) // cancelled results never route to onSuccess
   await until(() => !runner.isActive(id))
 })
+
+test('a Quick-fix card follows only its own lane: Quick Build -> Quick Verify -> shared Done', async () => {
+  const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  // Feature stays the default lane.
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'feature plan', build.id) })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'feature build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'feature review', done.id) })
+  const quick = db.createWorkflow(boardId, 'Quick fix', 'Quick Build')
+  const quickVerify = db.addColumn(boardId, 'Quick Verify', quick.id)
+  db.updateColumn(quick.entry_column_id, { trigger: trigger('echo', 'quick build', quickVerify) })
+  db.updateColumn(quickVerify, { trigger: trigger('echo', 'quick verify', done.id) })
+
+  const id = db.createTask(boardId, quick.entry_column_id, 'quick')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === done.id && db.getTask(id).status === 'succeeded')
+  const visited = db.listRuns(id).map((r) => r.column_id).reverse()
+  expect(visited).toEqual([quick.entry_column_id, quickVerify])
+  expect(visited).not.toContain(plan.id)
+  expect(visited).not.toContain(review.id)
+  expect(db.getTask(id).workflow_id).toBe(quick.id)
+})
+
+test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Plan', async () => {
+  const { db, boardId, backlog, plan, runner, trigger } = setup()
+  const quick = db.createWorkflow(boardId, 'Quick fix', 'Quick Build')
+  db.updateColumn(quick.entry_column_id, { trigger: trigger('echo', 'quick') })
+  const blocker = db.createTask(boardId, backlog.id, 'blocker')
+  const id = db.createTask(boardId, backlog.id, 'quick blocked')
+  db.assignTaskWorkflow(id, quick.id)
+  db.setBlockers(id, [blocker])
+  runner.pump()
+  expect(db.getTask(id).column_id).toBe(backlog.id)
+  db.moveTask(blocker, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+  runner.onEnter(blocker)
+  await until(() => db.getTask(id).column_id === quick.entry_column_id && db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).column_id).not.toBe(plan.id)
+})

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
+import type { Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { Modal } from './Modal'
@@ -10,12 +11,14 @@ interface Props {
   epic: Epic
   /** The board's columns: verify cards need a Verify / Ad-hoc ⚡ column. */
   columns: Column[]
+  /** The board's workflows: a breakdown can be created in a chosen lane. */
+  workflows?: Workflow[]
   harnesses: HarnessInfo[]
   act: Act
   onClose: () => void
 }
 
-export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
+export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
   const [color, setColor] = useState(epic.color)
@@ -24,6 +27,10 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
+  const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
+  useEffect(() => {
+    if (workflowId === null && workflows.length > 1) setWorkflowId(defaultWorkflow(workflows, columns)?.id ?? null)
+  }, [workflowId, workflows, columns])
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
   const prevDescription = useRef(epic.description)
 
@@ -78,7 +85,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }
   async function approve() {
     if (verify && !(await ensureVerifyColumn())) return
-    const ids = await act(call('approveDraft', epic.id, draft!, verify))
+    const ids = await act(call('approveDraft', epic.id, draft!, verify, workflowId))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -161,6 +168,14 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
               <span className="flex-1 text-sm font-semibold">Proposed tasks ({draft.length})</span>
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
+              {workflows.length > 1 && (
+                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter">
+                  Workflow
+                  <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
+                    {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                  </select>
+                </label>
+              )}
               <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
                 <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
               </label>

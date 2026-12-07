@@ -148,6 +148,17 @@ export interface ColumnVerification {
   onFailure: number | null
 }
 
+/** A named pipeline on a board: an entry column plus the exclusive stages it owns. */
+export interface Workflow {
+  id: number
+  board_id: number
+  name: string
+  entry_column_id: number
+}
+
+/** A column shared by every workflow, or an exclusive stage of exactly one workflow. */
+export type SharedColumnRole = 'backlog' | 'done'
+
 export interface Column {
   id: number
   board_id: number
@@ -159,6 +170,10 @@ export interface Column {
   trigger: Trigger | null
   /** Deterministic board checks run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
   verify: ColumnVerification | null
+  /** The workflow that exclusively owns this stage; null for a shared column. */
+  workflow_id?: number | null
+  /** Set on the board's shared Backlog/Done columns; null on workflow-owned stages. */
+  shared_role?: SharedColumnRole | null
 }
 
 export interface Task {
@@ -166,6 +181,8 @@ export interface Task {
   board_id: number
   epic_id: number | null
   column_id: number
+  /** The workflow this card belongs to (metadata; routing still follows the column chain). */
+  workflow_id?: number | null
   position: number
   title: string
   description: string
@@ -344,6 +361,7 @@ export interface BoardData {
   columns: Column[]
   tasks: Task[]
   epics: Epic[]
+  workflows?: Workflow[]
 }
 
 export interface HarnessInfo {
