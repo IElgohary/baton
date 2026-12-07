@@ -16,6 +16,7 @@ function makeColumn(overrides: Partial<Column> & Pick<Column, 'id' | 'position'>
     is_done: 0,
     finish_on_enter: 0,
     trigger: null,
+    verify: null,
     ...overrides,
   }
 }
@@ -45,6 +46,7 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id'>): Ta
     finish_error: null,
     attention: null,
     failure_bounces: 0,
+    blocker: null,
     harness: null,
     model: null,
     pr_comment_drafts: null,
@@ -58,6 +60,7 @@ function makeEpic(overrides: Partial<Epic> & Pick<Epic, 'id'>): Epic {
     title: `Epic ${overrides.id}`,
     description: '',
     color: '#000000',
+    worktree_path: null,
     draft: null,
     attention: null,
     ...overrides,

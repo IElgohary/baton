@@ -14,12 +14,14 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 ## Features
 
-- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure.
+- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. A read-only column can run several reviewers in parallel on the same card.
+- **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. Full-auto columns run exactly one agent.
+- **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown, or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
 - **Live agent sessions.** One session per card per column, with the full transcript streamed live: prompts, agent text, and every tool call with its input and output. If the agent stops early, Baton tells it to continue in the same session.
 - **Questions, artifacts and notifications.** Agents can pause and ask you something; your reply continues the same session. Agents can also save documents (plans, review findings) that later columns use as prompt variables. Desktop notifications and unread rings/counts mark cards and boards when an agent asks a question, finishes, or fails.
 - **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards.
 - **Dependencies.** A blocked card waits, then moves to the next ⚡ column and starts once all its blockers have succeeded. Its worktree merges in the blockers' branches first.
-- **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies.
+- **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. In notify mode a card can be finished in place, or finished while removing its worktree; once all of an epic's tasks are done it gets a single combined worktree with every branch merged. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies.
 - **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable).
 - **Talk to any card's agent.** A composer under each card's conversation answers the agent's question, steers a running session (the current turn stops and it continues with your message), follows up on a finished one, or starts a new session with your instruction, in any column.
 - **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
@@ -46,7 +48,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/column-trigger.png" alt="Column settings: harness, model, read-only or full-auto, prompt template, success and failure routing">
 
-**Finishing.** Review the diff, then finish via pull request (stacked for epics), local merge, publish branch, or notify only, automatically when a card reaches Done.
+**Finishing.** Review the diff, then finish via pull request (stacked for epics), local merge, publish branch, or notify only, automatically when a card reaches Done. In notify mode you can also finish a card while deleting its worktree, and a finished epic gets one combined worktree with all its branches merged.
 
 <img src="docs/media/finish-diff.png" alt="A merged card with its diff and the review agent's verdict">
 
@@ -85,9 +87,9 @@ npm install
 npm run dev
 ```
 
-1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks and epic verify cards.
+1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks and epic verify cards. **Backlog** and **Done** are shared by every workflow; Plan, Build, Review and Ad-hoc belong to the default workflow. Use **+ Add workflow** in the header to create another lane with its own entry column, then add or duplicate columns inside it.
 2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
-3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session.
+3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session. With several workflows, choose a workflow when adding the card to start it at that lane's entry, or drag it from Backlog onto any lane stage.
 4. Click **⚙** on a column to change its harness, model, permissions, prompt, or where cards go on success or failure.
 
 To run the production build instead of dev mode: `npm run build && npm start`. To build the DMGs yourself: `npm run dist:mac`, or the AppImage: `npm run dist:linux` (output in `dist/`).
@@ -100,11 +102,14 @@ Prompts are templates. Available variables:
 |---|---|
 | `{{task.title}}`, `{{task.description}}` | The card |
 | `{{epic.title}}`, `{{epic.description}}` | Its epic, if any |
-| `{{prev.summary}}` | Result of the card's last successful session |
+| `{{prev.summary}}` | Result of the card's last successful session, or the combined labelled result of a read-only fan-out (including a failed review) |
+| `{{verification.output}}` | Latest non-passing verification checks for the card (empty when they pass) |
 | `{{artifact.<name>}}`, `{{artifacts}}` | One saved artifact, or all of them |
 | `{{diff}}` | The card's changes vs the base branch |
 | `{{branch}}`, `{{base}}`, `{{worktree}}` | Git details |
 | `{{column.name}}`, `{{board.name}}` | Where it runs |
+
+In a read-only fan-out column, every runner gets its own prompt rendered against the same card, worktree and `{{diff}}`. Each runner is a separate session in the card's Activity tab. The column's success/failure routes run once, after every runner has a terminal result.
 
 Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks.
 

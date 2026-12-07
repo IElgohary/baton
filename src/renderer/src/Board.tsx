@@ -5,13 +5,14 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { BoardData, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task } from '../../shared/types'
+import type { Board, BoardData, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
-import { call, type Act } from './api'
+import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
+import { call, onPush, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
 import { Modal } from './Modal'
 import { ReviewGuideViewer } from './ReviewGuideViewer'
-import { ATTENTION, TONE } from './status'
+import { ATTENTION, TONE, VERIFICATION_OUTCOME, VERIFICATION_OVERRIDDEN, VERIFICATION_STALE, verificationSummary } from './status'
 import { Pill, StatusBadge } from './StatusBadge'
 import { TaskDialog } from './TaskDialog'
 
@@ -68,6 +69,19 @@ export function visibleTasks(
   return data.tasks.filter((t) => t.epic_id === null || enabled.has(statusMap.get(t.epic_id)!))
 }
 
+/** Columns in display order: original board order for one lane, grouped/shared order when lanes are shown. */
+export function columnDisplayOrder(columns: Column[], workflows: Workflow[], laneFilter: number | null): Column[] {
+  if (workflows.length <= 1) return [...columns].sort((a, b) => a.position - b.position || a.id - b.id)
+  if (laneFilter !== null) return laneColumnOrder(columns, laneFilter)
+  const backlog = sharedColumn(columns, 'backlog')
+  const done = sharedColumn(columns, 'done')
+  return [
+    ...(backlog ? [backlog] : []),
+    ...orderedWorkflows(workflows, columns).flatMap((w) => laneColumns(columns, w.id)),
+    ...(done ? [done] : [])
+  ]
+}
+
 interface Props {
   data: BoardData
   setData: (d: BoardData) => void
@@ -85,6 +99,10 @@ export type Meta = Map<number, { epic?: Epic }>
 
 export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
   const { board, columns, tasks } = data
+  const workflows = data.workflows ?? []
+  const multi = workflows.length > 1
+  const [laneFilter, setLaneFilter] = useState<number | null>(null)
+  const activeLane = laneFilter !== null && workflows.some((w) => w.id === laneFilter) ? laneFilter : null
   const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id) }]))
   const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
@@ -97,6 +115,29 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
     return next
   })
   const [reviewGuide, setReviewGuide] = useState<{ taskId: number; artifactName?: string; fromTaskDialog: boolean } | null>(null)
+  // Each card's verification snapshot, refreshed on every app change. Empty when the board has no checks.
+  const [verification, setVerification] = useState<Map<number, TaskVerification>>(new Map())
+  const configuredChecks = board.verification_checks?.length ?? 0
+  const taskIds = tasks.map((t) => t.id).join(',')
+
+  useEffect(() => {
+    if (!configuredChecks) {
+      setVerification(new Map())
+      return
+    }
+    let cancelled = false
+    const ids = taskIds ? taskIds.split(',').map(Number) : []
+    const load = () => {
+      for (const id of ids) {
+        act(call('getTaskVerification', id)).then((v) => {
+          if (cancelled || !v) return
+          setVerification((m) => new Map(m).set(id, v))
+        })
+      }
+    }
+    load()
+    return onPush((e) => { if (e.type === 'changed') load() })
+  }, [taskIds, act, configuredChecks])
 
   useEffect(() => {
     if (initialOpenTask != null) {
@@ -131,33 +172,58 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       index = tasksIn(tasks, columnId).filter((t) => t.id !== id).length
     }
     if (columnId === task.column_id && index === task.position) return
+    const target = columns.find((c) => c.id === columnId)
+    const source = columns.find((c) => c.id === task.column_id)
+    // Dropping a Backlog card onto a workflow stage is how it enters that lane.
+    const workflowId = target?.workflow_id != null && source?.shared_role === 'backlog' ? target.workflow_id : undefined
     setData({ ...data, tasks: moveLocal(tasks, id, columnId, index) })
-    act(call('moveTask', id, columnId, index))
+    act(call('moveTask', id, columnId, index, workflowId))
   }
 
   const draggedTask = dragging && kind(dragging) === 't' ? tasks.find((t) => t.id === num(dragging)) : null
   const draggedColumn = dragging && kind(dragging) === 'c' ? columns.find((c) => c.id === num(dragging)) : null
   const task = openTask ? tasks.find((t) => t.id === openTask) : null
   const guideTask = reviewGuide ? tasks.find((t) => t.id === reviewGuide.taskId) : null
+  const workflowName = (id: number | null) => (multi && id != null ? workflows.find((w) => w.id === id)?.name ?? null : null)
+  const renderColumn = (c: Column) => (
+    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
+      workflows={workflows} multi={multi} defaultWorkflowId={defaultWorkflow(workflows, columns)?.id ?? null}
+      entry={isEntryColumn(workflows, c)} workflowName={workflowName}
+      collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
+      onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
+  )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <BoardHeader data={data} act={act} />
+      <BoardHeader data={data} act={act} laneFilter={activeLane} onLaneFilter={setLaneFilter} />
       <div className="flex min-h-0 flex-1">
       <DndContext sensors={sensors} collisionDetection={collision}
         onDragStart={(e) => setDragging(String(e.active.id))} onDragCancel={() => setDragging(null)} onDragEnd={onDragEnd}>
         <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4">
-          <SortableContext items={columns.map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
-            {columns.map((c) => (
-              <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter}
-                collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
-                onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
-            ))}
+          <SortableContext items={columnDisplayOrder(columns, workflows, activeLane).map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
+            {multi && activeLane === null ? (
+              <>
+                {sharedColumn(columns, 'backlog') && renderColumn(sharedColumn(columns, 'backlog')!)}
+                {orderedWorkflows(workflows, columns).map((w) => (
+                  <div key={w.id} data-workflow-lane={w.name} className="flex shrink-0 flex-col gap-2 rounded-lg border border-dashed border-neutral-300 p-2 dark:border-neutral-700">
+                    <div className="flex items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wide text-neutral-500">
+                      <span>{w.name}</span>
+                      <div className="flex-1" />
+                      <AddInline label="+ Add column" placeholder="Column name" onAdd={(name) => act(call('addColumn', board.id, name, w.id))} />
+                    </div>
+                    <div className="flex gap-3">{laneColumns(columns, w.id).map(renderColumn)}</div>
+                  </div>
+                ))}
+                {sharedColumn(columns, 'done') && renderColumn(sharedColumn(columns, 'done')!)}
+              </>
+            ) : (
+              columnDisplayOrder(columns, workflows, activeLane).map(renderColumn)
+            )}
           </SortableContext>
-          <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />
+          {!multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
         </div>
         <DragOverlay>
-          {draggedTask && <CardView task={draggedTask} meta={meta} />}
+          {draggedTask && <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} act={act} />}
           {draggedColumn && <div className="rounded-lg bg-white p-3 text-sm font-semibold shadow-lg dark:bg-neutral-800">{draggedColumn.name}</div>}
         </DragOverlay>
       </DndContext>
@@ -212,17 +278,171 @@ const FINISH_MODES: { value: FinishMode; label: string }[] = [
   { value: 'notify', label: 'notify only' }
 ]
 
-/** Board name, repo, a one-line summary of its settings, and the button that opens them. */
-export function BoardHeader({ data, act }: { data: BoardData; act: Act }) {
+export const MAX_VERIFICATION_CHECKS = 100
+export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
+
+/** A copy of the board's config that the settings modal can edit without touching the live board. */
+export function verificationDraft(board: Pick<Board, 'verification_required' | 'verification_checks'>): BoardVerificationConfig {
+  return {
+    verification_required: board.verification_required === 1 ? 1 : 0,
+    verification_checks: (board.verification_checks ?? []).map((check) => ({
+      ...check,
+      args: [...check.args],
+      env: { ...check.env }
+    }))
+  }
+}
+
+export function newVerificationCheck(checks: VerificationCheck[]): VerificationCheck {
+  const used = new Set(checks.map((check) => check.id))
+  let n = 1
+  while (used.has(`check-${n}`)) n++
+  return { id: `check-${n}`, name: '', cmd: '', args: [], cwd: '', env: {}, required: true, preflight: false, suggestedAction: '', timeoutSeconds: 60 }
+}
+
+export function addVerificationCheck(checks: VerificationCheck[]): VerificationCheck[] {
+  if (checks.length >= MAX_VERIFICATION_CHECKS) return checks
+  return [...checks, newVerificationCheck(checks)]
+}
+
+export function updateVerificationCheck(checks: VerificationCheck[], id: string, patch: Partial<VerificationCheck>): VerificationCheck[] {
+  return checks.map((check) => (check.id === id ? { ...check, ...patch, id: check.id } : check))
+}
+
+export function moveVerificationCheck(checks: VerificationCheck[], id: string, delta: number): VerificationCheck[] {
+  const from = checks.findIndex((check) => check.id === id)
+  const to = Math.max(0, Math.min(checks.length - 1, from + delta))
+  if (from < 0 || from === to) return checks
+  const next = [...checks]
+  const [moved] = next.splice(from, 1)
+  next.splice(to, 0, moved)
+  return next
+}
+
+export function removeVerificationCheck(checks: VerificationCheck[], id: string): VerificationCheck[] {
+  return checks.filter((check) => check.id !== id)
+}
+
+/** Arguments are explicit values, one per line; they are never parsed by a shell. */
+export const verificationArgs = (text: string): string[] => text.split('\n').filter((arg) => arg.length > 0)
+
+export function verificationCheckError(check: VerificationCheck): string | null {
+  if (!check.id.trim()) return 'Every check needs an id'
+  if (!check.name.trim()) return `Check "${check.id}" needs a name`
+  if (!check.cmd.trim()) return `Check "${check.name}" needs a command`
+  if (/\s/.test(check.cmd.trim()) || /[;&|<>`]/.test(check.cmd.trim())) {
+    return `Check "${check.name}": the command must be one executable; put arguments in args`
+  }
+  if (!Array.isArray(check.args) || check.args.some((arg) => typeof arg !== 'string')) {
+    return `Check "${check.name}": args must be a list of strings`
+  }
+  if (check.cwd.includes('\u0000') || /^(?:[A-Za-z]:|[\\/])/.test(check.cwd) || check.cwd.split(/[\\/]+/).includes('..')) {
+    return `Check "${check.name}": cwd must be a relative path inside the checkout`
+  }
+  for (const [key, value] of Object.entries(check.env)) {
+    if (!ENV_NAME.test(key)) return `Check "${check.name}": invalid environment variable "${key}"`
+    if (GIT_MOUNT_OVERRIDES.has(key.toUpperCase())) return `Check "${check.name}": may not override ${key.toUpperCase()}`
+    if (typeof value !== 'string') return `Check "${check.name}": env values must be strings`
+  }
+  if (typeof check.required !== 'boolean') return `Check "${check.name}": required must be a boolean`
+  if (check.preflight !== undefined && typeof check.preflight !== 'boolean') {
+    return `Check "${check.name}": preflight must be a boolean`
+  }
+  if (check.suggestedAction !== undefined) {
+    if (typeof check.suggestedAction !== 'string') return `Check "${check.name}": suggested action must be text`
+    if (check.suggestedAction.length > 2_000 || check.suggestedAction.includes('\u0000')) {
+      return `Check "${check.name}": suggested action is too long`
+    }
+  }
+  if (!Number.isInteger(check.timeoutSeconds) || check.timeoutSeconds < 1 || check.timeoutSeconds > MAX_VERIFICATION_TIMEOUT_SECONDS) {
+    return `Check "${check.name}": timeout must be 1..${MAX_VERIFICATION_TIMEOUT_SECONDS} seconds`
+  }
+  return null
+}
+
+/** Client-side guard so an incomplete draft is never sent as a trusted config. */
+export function verificationConfigError(config: BoardVerificationConfig): string | null {
+  if (config.verification_required !== 0 && config.verification_required !== 1) return 'Invalid verification setting'
+  if (!Array.isArray(config.verification_checks)) return 'Verification checks must be a list'
+  if (config.verification_checks.length > MAX_VERIFICATION_CHECKS) return `Use at most ${MAX_VERIFICATION_CHECKS} checks`
+  const ids = new Set<string>()
+  for (const check of config.verification_checks) {
+    const error = verificationCheckError(check)
+    if (error) return error
+    if (ids.has(check.id)) return `Duplicate check id "${check.id}"`
+    ids.add(check.id)
+  }
+  return null
+}
+
+/** The exact config an explicit Save sends after client-side validation; an invalid draft produces no config. */
+export function verificationSavePayload(config: BoardVerificationConfig): { config?: BoardVerificationConfig; error?: string } {
+  const error = verificationConfigError(config)
+  if (error) return { error }
+  return {
+    config: {
+      verification_required: config.verification_required,
+      verification_checks: config.verification_checks.map((check) => ({ ...check, args: [...check.args], env: { ...check.env } }))
+    }
+  }
+}
+
+export function verificationEnvEntry(env: Record<string, string>, index: number, key: string, value: string): Record<string, string> {
+  const rows = Object.entries(env)
+  if (!rows[index]) rows.push([key, value])
+  else rows[index] = [key, value]
+  return Object.fromEntries(rows)
+}
+
+export function removeVerificationEnvEntry(env: Record<string, string>, index: number): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((_, i) => i !== index))
+}
+
+/** Board name, repo, a one-line summary of its settings, workflow lanes, a subtle verification gate, and settings. */
+export function BoardHeader({ data, act, laneFilter = null, onLaneFilter }: {
+  data: BoardData; act: Act; laneFilter?: number | null; onLaneFilter?: (id: number | null) => void
+}) {
   const { board } = data
+  const workflows = data.workflows ?? []
   const [settings, setSettings] = useState(false)
   const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
+  const checkCount = board.verification_checks?.length ?? 0
+  const gate = board.verification_required === 1 || checkCount > 0
+  const gateLabel = board.verification_required === 1 ? 'Verification required' : 'Verification configured'
+  async function addWorkflow() {
+    if (typeof window === 'undefined') return
+    const name = window.prompt('Workflow name (e.g. Quick fix)')
+    if (!name?.trim()) return
+    const entry = window.prompt('Entry column name (e.g. Quick Build)', name.trim())
+    if (!entry?.trim()) return
+    await act(call('createWorkflow', board.id, name.trim(), { name: entry.trim() }))
+  }
   return (
-    <header className="flex items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
+    <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
       <InlineEdit value={board.name} className="shrink-0 text-lg font-semibold" onSave={(v) => act(call('renameBoard', board.id, v))} />
       <span className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={board.repo_path}>{board.repo_path}</span>
+      {workflows.length > 1 && (
+        <div data-workflow-filters className="flex shrink-0 items-center gap-1 text-xs">
+          <button className={`rounded px-2 py-0.5 ${laneFilter === null ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
+            onClick={() => onLaneFilter?.(null)}>All lanes</button>
+          {orderedWorkflows(workflows, data.columns).map((w) => (
+            <button key={w.id} data-workflow-filter={w.name} className={`rounded px-2 py-0.5 ${laneFilter === w.id ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
+              onClick={() => onLaneFilter?.(w.id)}>{w.name}</button>
+          ))}
+        </div>
+      )}
+      <button className="shrink-0 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
+        title="Add a workflow with its own entry column" onClick={addWorkflow}>+ Add workflow</button>
+      {gate && (
+        <span data-verification-gate="true" className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-300"
+          title={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`} aria-label={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`}>
+          ✓ <span>Verification</span>
+        </span>
+      )}
       <button className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
-        title="Board settings: base branch, finish mode, delete" onClick={() => setSettings(true)}>
+        title="Board settings: base branch, finish mode, verification, delete" onClick={() => setSettings(true)}>
         <code>{board.base_branch}</code><span>·</span><span>{mode}</span><span className="text-sm">⚙</span>
       </button>
       {settings && <BoardSettings data={data} act={act} onClose={() => setSettings(false)} />}
@@ -233,8 +453,20 @@ export function BoardHeader({ data, act }: { data: BoardData; act: Act }) {
 /** Everything about the board itself in one place; deleting it lives here, out of the way. */
 export function BoardSettings({ data: { board }, act, onClose }: { data: BoardData; act: Act; onClose: () => void }) {
   const [branches, setBranches] = useState<string[]>([])
+  const [verification, setVerification] = useState<BoardVerificationConfig>(() => verificationDraft(board))
+  const [verificationError, setVerificationError] = useState<string | null>(null)
   const loadBranches = () => act(call('listBranches', board.id)).then((b) => b && setBranches(b))
   useEffect(() => { loadBranches() }, [board.id])
+
+  const setChecks = (checks: VerificationCheck[]) => setVerification((current) => ({ ...current, verification_checks: checks }))
+  const saveVerification = async () => {
+    const result = verificationSavePayload(verification)
+    setVerificationError(result.error ?? null)
+    if (!result.config) return
+    const saved = await act(call('updateBoardVerification', board.id, result.config))
+    if (saved) setVerification(verificationDraft(saved))
+  }
+
   return (
     <Modal title={`Board settings: ${board.name}`} onClose={onClose}>
       <div className="flex flex-col gap-4">
@@ -254,6 +486,116 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
             {FINISH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
           </select>
         </label>
+
+        <section data-verification-settings className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800" aria-labelledby="verification-settings-title">
+          <div className="flex items-start gap-3">
+            <input id="verification-required" type="checkbox" className="mt-0.5" checked={verification.verification_required === 1}
+              onChange={(e) => setVerification((current) => ({ ...current, verification_required: e.target.checked ? 1 : 0 }))} />
+            <label htmlFor="verification-required" className="min-w-0">
+              <span id="verification-settings-title" className="block font-medium">Require verification for this board</span>
+              <span className="mt-1 block text-xs text-neutral-500">
+                Existing boards keep their current behavior until verification is configured. Checks are trusted, user-configured commands;
+                agents, artifacts, and transcripts can never add or change trusted verification commands.
+              </span>
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+            <div className="flex-1 text-sm font-medium">Trusted verification commands</div>
+            <button type="button" className="btn" onClick={() => setChecks(addVerificationCheck(verification.verification_checks))}>+ Add check</button>
+          </div>
+          {verification.verification_checks.length === 0 && (
+            <p className="text-xs text-neutral-500">No trusted verification commands configured yet. Verification stays inactive until you add and save one.</p>
+          )}
+
+          {verification.verification_checks.map((check, index) => (
+            <fieldset key={check.id} data-verification-check={check.id} className="flex flex-col gap-2 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+              <legend className="px-1 text-xs font-medium text-neutral-500">Check {index + 1}{check.name ? `: ${check.name}` : ''}</legend>
+              <div className="grid grid-cols-2 gap-2">
+                <label>
+                  <span className="label">Name</span>
+                  <input className="input" aria-label={`Check ${index + 1} name`} placeholder="Unit tests" value={check.name}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { name: e.target.value }))} />
+                </label>
+                <label>
+                  <span className="label">Command</span>
+                  <input className="input font-mono" aria-label={`Check ${index + 1} command`} placeholder="npm" value={check.cmd}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { cmd: e.target.value }))} />
+                </label>
+              </div>
+              <label>
+                <span className="label">Arguments (one per line)</span>
+                <textarea className="input font-mono" rows={2} aria-label={`Check ${index + 1} arguments`} placeholder="test"
+                  value={check.args.join('\n')}
+                  onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { args: verificationArgs(e.target.value) }))} />
+                <span className="mt-1 block text-xs text-neutral-500">Each line is passed as one literal argument; no shell parsing.</span>
+              </label>
+              <label>
+                <span className="label">Working directory</span>
+                <input className="input font-mono" aria-label={`Check ${index + 1} cwd`} placeholder="(checkout root)" value={check.cwd}
+                  onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { cwd: e.target.value }))} />
+                <span className="mt-1 block text-xs text-neutral-500">Relative to the checkout root; leave empty for the root.</span>
+              </label>
+              <label>
+                <span className="label">Suggested user action</span>
+                <input className="input" aria-label={`Check ${index + 1} suggested action`} placeholder="e.g. Start Docker, then Resume."
+                  value={check.suggestedAction ?? ''}
+                  onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { suggestedAction: e.target.value }))} />
+                <span className="mt-1 block text-xs text-neutral-500">Shown on a card when this check blocks it. Display-only: Baton never runs or repairs anything from this text.</span>
+              </label>
+              <div className="flex flex-col gap-1">
+                <span className="label">Environment overrides</span>
+                {Object.entries(check.env).map(([key, value], envIndex) => (
+                  <div key={`${check.id}-env-${envIndex}`} className="flex items-center gap-2">
+                    <input className="input font-mono" aria-label={`Check ${index + 1} env ${envIndex + 1} name`} placeholder="NAME" value={key}
+                      onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: verificationEnvEntry(check.env, envIndex, e.target.value, value) }))} />
+                    <input className="input font-mono" aria-label={`Check ${index + 1} env ${envIndex + 1} value`} placeholder="value" value={value}
+                      onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: verificationEnvEntry(check.env, envIndex, key, e.target.value) }))} />
+                    <button type="button" className="btn shrink-0" title="Remove environment override"
+                      onClick={() => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: removeVerificationEnvEntry(check.env, envIndex) }))}>✕</button>
+                  </div>
+                ))}
+                <button type="button" className="btn self-start"
+                  onClick={() => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { env: verificationEnvEntry(check.env, Object.keys(check.env).length, '', '') }))}>+ Add env override</button>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" aria-label={`Check ${index + 1} preflight`} checked={check.preflight === true}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { preflight: e.target.checked }))} />
+                  Preflight
+                </label>
+                {check.preflight ? (
+                  <span className="text-xs text-neutral-500">
+                    Environment gate: runs before verification and write-enabled agent columns; a failure blocks the step.
+                  </span>
+                ) : (
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={check.required}
+                      onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { required: e.target.checked }))} />
+                    Required
+                  </label>
+                )}
+                <label className="flex items-center gap-2 text-sm">
+                  Timeout <input type="number" className="input w-24" min={1} max={MAX_VERIFICATION_TIMEOUT_SECONDS} aria-label={`Check ${index + 1} timeout seconds`} value={check.timeoutSeconds}
+                    onChange={(e) => setChecks(updateVerificationCheck(verification.verification_checks, check.id, { timeoutSeconds: Number(e.target.value) }))} /> seconds
+                </label>
+                <div className="flex-1" />
+                <button type="button" className="btn" disabled={index === 0} title="Move check up"
+                  onClick={() => setChecks(moveVerificationCheck(verification.verification_checks, check.id, -1))}>Move up</button>
+                <button type="button" className="btn" disabled={index === verification.verification_checks.length - 1} title="Move check down"
+                  onClick={() => setChecks(moveVerificationCheck(verification.verification_checks, check.id, 1))}>Move down</button>
+                <button type="button" className="btn-danger" title="Remove this trusted check"
+                  onClick={() => setChecks(removeVerificationCheck(verification.verification_checks, check.id))}>Remove check</button>
+              </div>
+            </fieldset>
+          ))}
+
+          {verificationError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{verificationError}</p>}
+          <div className="flex justify-end">
+            <button type="button" className="btn" onClick={saveVerification}>Save verification</button>
+          </div>
+        </section>
+
         <div className="flex items-center gap-3 rounded-md border border-red-200 p-3 dark:border-red-900/60">
           <div className="flex-1 text-sm">
             <div className="font-medium">Delete this board</div>
@@ -269,14 +611,27 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
   )
 }
 
-function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
+/** The verification step's header mark, distinct from the amber agent ⚡ mark (and shown when collapsed). */
+export function VerificationColumnIndicator({ compact = false }: { compact?: boolean }) {
+  return (
+    <span data-verification-column="true" className="text-xs text-emerald-600 dark:text-emerald-400"
+      title="Runs the board's verification checks">
+      ✓{compact ? '' : ' verify'}
+    </span>
+  )
+}
+
+function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, verification, workflows, multi, defaultWorkflowId, entry, workflowName, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
   column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
+  verification: Map<number, TaskVerification>; workflows: Workflow[]; multi: boolean; defaultWorkflowId: number | null; entry: boolean
+  workflowName: (id: number | null) => string | null
   collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
 }) {
   const sortable = useSortable({ id: `c${column.id}` })
   const [showArchived, setShowArchived] = useState(false)
   const body = useDroppable({ id: `b${column.id}` })
   const t = column.trigger
+  const verify = column.verify
   const style = { transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition, opacity: sortable.isDragging ? 0.4 : 1 }
   const needsYou = tasks.filter((x) => x.attention === 'question').length
 
@@ -287,6 +642,8 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
           className={`flex flex-1 cursor-pointer flex-col items-center gap-2 rounded-lg py-3 hover:bg-neutral-200 dark:hover:bg-neutral-800 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {needsYou > 0 && <span className={`size-2 rounded-full ${TONE.attention.dot}`} title={`${needsYou} waiting for your answer`} />}
+          {verify && <VerificationColumnIndicator compact />}
+          {entry && <span className="text-[10px] text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸</span>}
           <span className="text-sm font-semibold [writing-mode:vertical-rl]">{t ? '⚡ ' : ''}{column.name}</span>
         </div>
       </section>
@@ -301,10 +658,16 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done column: cards here count as finished">✓</span> : null}
           {column.finish_on_enter ? <span className="text-xs text-neutral-500" title="Finishes cards that enter (per the board's finish mode)">⇡</span> : null}
+          {entry ? <span className="text-xs text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸ entry</span> : null}
+          {verify ? <VerificationColumnIndicator /> : null}
           <div className="flex-1" />
           {column.is_done && tasks.length > 0 ? (
             <button className="text-xs text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
               title="Hide this column's cards. They keep their history and can be restored." onClick={() => act(call('archiveDone', column.id))}>Archive all</button>
+          ) : null}
+          {multi && !column.shared_role ? (
+            <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
+              title="Duplicate column" onClick={() => act(call('duplicateColumn', column.id))}>⧉</button>
           ) : null}
           <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100" title="Collapse column" onClick={onToggleCollapsed}>‹</button>
           <button className="text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100" title="Configure column" onClick={onEdit}>⚙</button>
@@ -314,19 +677,26 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
             <span className="text-amber-500">⚡</span> {t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
           </div>
         )}
+        {verify && (
+          <div className="mt-1 truncate text-xs text-neutral-500" title="Runs the board's trusted verification checks, never an agent">
+            <span className="text-emerald-600 dark:text-emerald-400">✓</span> verification checks
+          </div>
+        )}
       </div>
       <div ref={body.setNodeRef} className={`flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-2 pt-1 pb-2 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
         <SortableContext items={tasks.map((x) => `t${x.id}`)} strategy={verticalListSortingStrategy}>
-          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} onOpen={() => onOpenTask(x.id)} />)}
+          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} onOpen={() => onOpenTask(x.id)} />)}
         </SortableContext>
-        <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />
+        {multi && column.shared_role === 'backlog'
+          ? <AddTaskWorkflow workflows={workflows} defaultWorkflowId={defaultWorkflowId} onAdd={(title, workflowId) => act(call('createTask', column.board_id, title, '', epicFilter, workflowId))} />
+          : <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />}
         {archived.length > 0 && (
           <button className="mt-1 rounded-md px-2 py-1 text-left text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
             onClick={() => setShowArchived(!showArchived)}>{showArchived ? '▾' : '▸'} Archived ({archived.length})</button>
         )}
         {showArchived && archived.map((x) => (
           <div key={x.id} className="relative opacity-60 hover:opacity-100" onClick={() => onOpenTask(x.id)}>
-            <CardView task={x} meta={meta} />
+            <CardView task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} />
             <button className="btn absolute right-1.5 bottom-1.5 px-1.5 py-0 text-xs" title="Put it back in this column"
               onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, restoreIndex)) }}>Restore</button>
           </div>
@@ -336,12 +706,14 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   )
 }
 
-function SortableCard({ task, meta, onOpen }: { task: Task; meta: Meta; onOpen: () => void }) {
+function SortableCard({ task, meta, verification, workflowName, act, onOpen }: {
+  task: Task; meta: Meta; verification?: TaskVerification; workflowName?: string | null; act: Act; onOpen: () => void
+}) {
   const s = useSortable({ id: `t${task.id}` })
   return (
     <div ref={s.setNodeRef} {...s.attributes} {...s.listeners} onClick={onOpen}
       style={{ transform: CSS.Translate.toString(s.transform), transition: s.transition, opacity: s.isDragging ? 0.4 : 1 }}>
-      <CardView task={task} meta={meta} />
+      <CardView task={task} meta={meta} verification={verification} workflowName={workflowName} act={act} />
     </div>
   )
 }
@@ -350,7 +722,8 @@ function SortableCard({ task, meta, onOpen }: { task: Task; meta: Meta; onOpen: 
 const RING: Record<NonNullable<Task['attention']>, string> = {
   question: 'ring-2 ring-amber-400',
   failed: 'ring-2 ring-red-400',
-  done: 'ring-2 ring-green-400'
+  done: 'ring-2 ring-green-400',
+  blocked: 'ring-2 ring-amber-400'
 }
 
 /** Where the card's work went, if it has been finished: one pill. */
@@ -363,30 +736,90 @@ function finishState(task: Task): string | null {
 }
 
 /** A card: its title and one status line. The epic is the colored left edge. */
-export function CardView({ task, meta }: { task: Task; meta: Meta }) {
+export function CardView({ task, meta, verification, workflowName, act }: {
+  task: Task; meta: Meta; verification?: TaskVerification | null; workflowName?: string | null; act?: Act
+}) {
   const epic = meta.get(task.id)?.epic
   const finish = finishState(task)
   const a = task.attention ? ATTENTION[task.attention] : null
   const pr = task.pr_url
+  const summary = verificationSummary(verification)
+  const blocker = task.blocker
   return (
     <div data-card title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
       style={epic ? { borderLeftColor: epic.color } : undefined}
       className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-2.5 py-2 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
       <div className="text-sm leading-snug">{task.title}</div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500 empty:hidden">
+        {workflowName && <span data-card-workflow={workflowName} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300">{workflowName}</span>}
         {!(finish && task.status === 'succeeded') && <StatusBadge status={task.status} />}
         {finish && (pr
           ? <button type="button" className="hover:underline" title={pr} onClick={(e) => { e.stopPropagation(); void call('openPr', task.id) }}><Pill tone="neutral" label={finish} /></button>
           : <Pill tone="neutral" label={finish} />)}
+        {summary && (
+          <span data-card-verification={summary.outcome} className="inline-flex flex-wrap items-center gap-1.5">
+            <Pill tone={VERIFICATION_OUTCOME[summary.outcome].tone} label={VERIFICATION_OUTCOME[summary.outcome].label} />
+            {summary.stale && <Pill tone={VERIFICATION_STALE.tone} label={VERIFICATION_STALE.label} />}
+            {summary.overridden && <Pill tone={VERIFICATION_OVERRIDDEN.tone} label={VERIFICATION_OVERRIDDEN.label} />}
+          </span>
+        )}
         {task.finish_error && <span className={TONE.danger.text} title={task.finish_error}>⚠ finish failed</span>}
+        {(task.attachment_count ?? 0) > 0 && <span title={`${task.attachment_count} attached file${task.attachment_count === 1 ? '' : 's'}`}>📎 {task.attachment_count}</span>}
         {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 {task.auto_start ? 'auto-start' : 'blocked'}</span>}
       </div>
+      {blocker && (
+        <div data-card-blocker={blocker.check_id} className="mt-1.5 rounded border border-amber-200 bg-amber-50 p-1.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="font-medium">{blocker.check_name || blocker.check_id} · {blocker.outcome}{blocker.exit_code === null ? '' : ` (exit ${blocker.exit_code})`}</div>
+          <div className="text-[11px] text-amber-800 dark:text-amber-300">
+            {blocker.commit_sha ? `at ${blocker.commit_sha.slice(0, 12)} · ` : ''}seen {blocker.occurrence_count}×
+          </div>
+          {blocker.evidence && <pre className="mt-1 max-h-20 overflow-hidden text-[11px] whitespace-pre-wrap">{blocker.evidence}</pre>}
+          <div className="mt-1 text-[11px]">Suggested: {blocker.suggested_action}</div>
+          {act && (
+            <button type="button" className="btn mt-1 px-2 py-0.5 text-xs" title="Rerun preflight, then continue this step"
+              onClick={(e) => { e.stopPropagation(); void act(call('resumeBlockedTask', task.id)) }}>Resume</button>
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
 function AddTask({ onAdd }: { onAdd: (title: string) => void }) {
   return <AddInline label="+ Add task" placeholder="Task title" onAdd={onAdd} />
+}
+
+/** In a multi-workflow board, Backlog creation can pick a lane (and start at its entry column). */
+function AddTaskWorkflow({ workflows, defaultWorkflowId, onAdd }: {
+  workflows: Workflow[]; defaultWorkflowId: number | null; onAdd: (title: string, workflowId: number | null) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [title, setTitle] = useState('')
+  const [workflowId, setWorkflowId] = useState<number | null>(null)
+  if (!editing) {
+    return <button className="rounded-md px-2 py-1 text-left text-sm text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800" onClick={() => setEditing(true)}>+ Add task</button>
+  }
+  const submit = () => {
+    const value = title.trim()
+    if (!value) return
+    onAdd(value, workflowId)
+    setTitle('')
+    setEditing(false)
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
+        <option value="">Backlog (choose later)</option>
+        {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+      </select>
+      <input autoFocus className="input" placeholder="Task title" value={title} onChange={(e) => setTitle(e.target.value)}
+        onBlur={() => setEditing(false)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') submit()
+          if (e.key === 'Escape') setEditing(false)
+        }} />
+    </div>
+  )
 }
 
 function AddColumn({ onAdd }: { onAdd: (name: string) => void }) {

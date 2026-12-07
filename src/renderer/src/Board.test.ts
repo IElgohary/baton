@@ -2,8 +2,14 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
-import type { BoardData, Epic, Task } from '../../shared/types'
-import { BoardHeader, BoardSettings, CardView, loadCollapsed, moveLocal, visibleTasks, type Meta } from './Board'
+import type { BoardData, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
+import {
+  addVerificationCheck, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, moveLocal, moveVerificationCheck,
+  newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
+  visibleTasks, VerificationColumnIndicator, type Meta
+} from './Board'
+import { ColumnDialog, columnDialogPatch, triggerFromRunners } from './ColumnDialog'
+import { EpicDialog } from './EpicDialog'
 import { TaskDialog } from './TaskDialog'
 
 test('moveLocal reorders exactly like the main process (no flicker when the refetch lands)', () => {
@@ -49,11 +55,14 @@ test('BoardSettings renders finish mode options with exact labels and mode-neutr
       name: 'Test Board',
       repo_path: '/repo/path',
       base_branch: 'main',
-      finish_mode: 'publish'
+      finish_mode: 'publish',
+      verification_required: 0,
+      verification_checks: []
     },
     columns: [],
     tasks: [],
-    epics: []
+    epics: [],
+    workflows: []
   }
   const act = vi.fn().mockResolvedValue([])
   const html = renderToStaticMarkup(createElement(BoardSettings, { data, act, onClose: () => {} }))
@@ -104,6 +113,7 @@ test('CardView renders finish status badges appropriately', () => {
     archived_at: null,
     attention: null,
     failure_bounces: 0,
+    blocker: null,
     harness: null,
     model: null,
     pr_comment_drafts: null
@@ -273,4 +283,404 @@ test('moveLocal matches db.moveTask without position collisions when some epic c
 test('cards are marked, so pressing one switches the side panel instead of closing it', () => {
   const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
   expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).toContain('data-card="true"')
+})
+const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData => ({
+  board: {
+    id: 1,
+    name: 'Test Board',
+    repo_path: '/repo/path',
+    base_branch: 'main',
+    finish_mode: 'merge',
+    verification_required: 0,
+    verification_checks: [],
+    ...patch
+  },
+  columns: [],
+  tasks: [],
+  epics: [],
+  workflows: []
+})
+
+const rendererCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
+  required: true, preflight: false, timeoutSeconds: 60, ...patch
+})
+
+test('BoardSettings explains inactive verification and keeps existing-board behavior unchanged', () => {
+  const data = verificationBoard()
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('Require verification for this board')
+  expect(html).toContain('Existing boards keep their current behavior until verification is configured')
+  expect(html).toContain('agents, artifacts, and transcripts can never add or change trusted verification commands')
+  expect(html).toContain('Trusted verification commands')
+  expect(html).toContain('No trusted verification commands configured yet')
+  expect(html).toContain('+ Add check')
+  expect(html).toContain('Save verification')
+
+  const header = renderToStaticMarkup(createElement(BoardHeader, { data, act: vi.fn().mockResolvedValue([]) }))
+  expect(header).not.toContain('data-verification-gate')
+  expect(header).not.toContain('Verification required')
+})
+
+test('BoardSettings renders every trusted-check field and BoardHeader shows the active gate', () => {
+  const data = verificationBoard({ verification_required: 1, verification_checks: [rendererCheck()] })
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('data-verification-check="unit"')
+  expect(html).toContain('Check 1: Unit tests')
+  expect(html).toContain('>Name</span>')
+  expect(html).toContain('>Command</span>')
+  expect(html).toContain('Arguments (one per line)')
+  expect(html).toContain('Working directory')
+  expect(html).toContain('Environment overrides')
+  expect(html).toContain('>Required</')
+  expect(html).toContain('>Move up</button>')
+  expect(html).toContain('>Move down</button>')
+  expect(html).toContain('>Remove check</button>')
+  expect(html).toContain('+ Add env override')
+  expect(html).toContain('value="Unit tests"')
+  expect(html).toContain('value="npm"')
+  expect(html).toContain('value="src"')
+  expect(html).toContain('value="60"')
+
+  const header = renderToStaticMarkup(createElement(BoardHeader, { data, act: vi.fn().mockResolvedValue([]) }))
+  expect(header).toContain('data-verification-gate="true"')
+  expect(header).toContain('Verification required: 1 trusted check')
+  expect(header).toContain('<code>main</code>')
+  expect(header).not.toContain('<select')
+})
+
+test('BoardSettings exposes a preflight option distinct from required and preserves it in the save payload', () => {
+  const preflight = rendererCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true, required: true })
+  const data = verificationBoard({ verification_required: 1, verification_checks: [preflight] })
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('Preflight')
+  expect(html).toContain('Environment gate')
+  expect(html).toContain('data-verification-check="docker"')
+  expect(html).not.toContain('>Required</') // preflight is an environment gate, not a correctness assertion
+
+  const payload = verificationSavePayload(verificationDraft(data.board))
+  expect(payload.config?.verification_checks[0]).toMatchObject({
+    id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true, required: true
+  })
+  expect(newVerificationCheck([])).toMatchObject({ preflight: false })
+})
+
+test('verification editor helpers add, edit, reorder and remove checks without changing ids', () => {
+  let checks = addVerificationCheck([])
+  expect(checks).toHaveLength(1)
+  const id = checks[0].id
+  expect(checks[0]).toMatchObject({ id: 'check-1', name: '', cmd: '', args: [], cwd: '', env: {}, required: true, timeoutSeconds: 60 })
+
+  checks = updateVerificationCheck(checks, id, { name: 'Build', cmd: 'npm', args: ['run', 'build'], cwd: 'app', env: { CI: '1' } })
+  expect(checks[0]).toMatchObject({ id, name: 'Build', cmd: 'npm', args: ['run', 'build'], cwd: 'app', env: { CI: '1' } })
+
+  checks = addVerificationCheck(checks)
+  const second = checks[1]
+  checks = updateVerificationCheck(checks, second.id, { name: 'Types' })
+  expect(checks.map((c) => c.id)).toEqual([id, second.id])
+  checks = moveVerificationCheck(checks, second.id, -1)
+  expect(checks.map((c) => c.name)).toEqual(['Types', 'Build'])
+  checks = moveVerificationCheck(checks, second.id, 1)
+  expect(checks.map((c) => c.name)).toEqual(['Build', 'Types'])
+  checks = removeVerificationCheck(checks, id)
+  expect(checks.map((c) => c.name)).toEqual(['Types'])
+})
+
+test('verification payload preserves argument arrays, relative cwd, env and bounded timeouts; invalid drafts are not saved', () => {
+  const checks = [
+    rendererCheck({ id: 'unit', name: ' Unit tests ', args: ['test', '--run'], env: { CI: '1', NODE_ENV: 'test' } }),
+    rendererCheck({ id: 'types', name: 'Types', cmd: 'npm', args: ['run', 'typecheck'], cwd: '', env: {}, required: false, timeoutSeconds: 3600 })
+  ]
+  const payload = verificationSavePayload(verificationDraft(verificationBoard({ verification_required: 1, verification_checks: checks }).board))
+  expect(payload.error).toBeUndefined()
+  expect(payload.config).toEqual({ verification_required: 1, verification_checks: checks })
+
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ name: '' })] })).toMatch(/needs a name/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ cwd: '../outside' })] })).toMatch(/relative path/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ cwd: '/tmp' })] })).toMatch(/relative path/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ env: { GIT_DIR: '/tmp/git' } })] })).toMatch(/may not override GIT_DIR/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck({ timeoutSeconds: 0 })] })).toMatch(/timeout/)
+  expect(verificationConfigError({ verification_required: 1, verification_checks: [rendererCheck(), rendererCheck()] })).toMatch(/Duplicate/)
+  const invalid = verificationSavePayload({ verification_required: 1, verification_checks: [rendererCheck({ timeoutSeconds: 0 })] })
+  expect(invalid.config).toBeUndefined()
+  expect(invalid.error).toMatch(/timeout/)
+})
+
+
+test('verification columns get a distinct header indicator, including in the collapsed strip', () => {
+  const full = renderToStaticMarkup(createElement(VerificationColumnIndicator))
+  const compact = renderToStaticMarkup(createElement(VerificationColumnIndicator, { compact: true }))
+  for (const html of [full, compact]) {
+    expect(html).toContain('data-verification-column="true"')
+    expect(html).toContain('✓')
+    expect(html).not.toContain('⚡')
+  }
+  expect(full).toContain('verify')
+})
+
+test('ColumnDialog exposes verification mode and its save patch keeps agent and verification mutually exclusive', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const done = cols.find((c) => c.is_done)!
+  const verifyColumn = { ...cols[2], name: 'Verify', trigger: null, verify: { onSuccess: done.id, onFailure: null } }
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column: verifyColumn, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('Run verification checks')
+  expect(html).toContain('data-verification-column-config')
+
+  const trigger = { harness: 'h', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const base = { name: 'Verify', isDone: false, finish: true, trigger, verify: { onSuccess: done.id, onFailure: null } }
+  // Verification wins even if both flags accidentally arrive: one execution mode, never a trigger plus verify.
+  expect(columnDialogPatch({ ...base, agentEnabled: true, verifyEnabled: true })).toEqual({
+    name: 'Verify', is_done: 0, finish_on_enter: 0, trigger: null, verify: { onSuccess: done.id, onFailure: null }
+  })
+  expect(columnDialogPatch({ ...base, agentEnabled: true, verifyEnabled: false })).toEqual({
+    name: 'Verify', is_done: 0, finish_on_enter: 0, trigger, verify: null
+  })
+  expect(columnDialogPatch({ ...base, agentEnabled: false, verifyEnabled: false })).toEqual({
+    name: 'Verify', is_done: 0, finish_on_enter: 1, trigger: null, verify: null
+  })
+})
+
+test('ColumnDialog edits an ordered read-only runner list and canonicalizes one runner to the old shape', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const base = { harness: 'h', model: '', prompt: 'first', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const runners = [
+    { harness: 'h', model: 'logic', prompt: 'review logic' },
+    { harness: 'h', model: 'security', prompt: 'review security' }
+  ]
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column: { ...cols[1], trigger: { ...base, runners } }, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('data-runner-list')
+  expect(html.match(/data-runner-index=/g)).toHaveLength(2)
+  expect(html).toContain('Runner 1')
+  expect(html).toContain('Runner 2')
+  expect(html).toContain('+ Add runner')
+  expect(html).toContain('Remove')
+
+  expect(triggerFromRunners(base, [runners[0]])).toEqual({ ...base, harness: 'h', model: 'logic', prompt: 'review logic' })
+  expect(triggerFromRunners(base, [runners[0]])).not.toHaveProperty('runners')
+  expect(triggerFromRunners(base, runners)).toMatchObject({ harness: 'h', model: 'logic', prompt: 'review logic', runners })
+})
+
+test('ColumnDialog blocks adding runners in a full-auto column', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const trigger = {
+    harness: 'h', model: '', prompt: 'go', permission: 'full' as const, onSuccess: null, onFailure: null,
+    runners: [{ harness: 'h', model: '', prompt: 'one' }, { harness: 'h', model: '', prompt: 'two' }]
+  }
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column: { ...cols[2], trigger }, columns: cols, harnesses: [], act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('Full-auto columns run one agent.')
+  expect(html).toContain('Full-auto columns can only run one agent.') // an invalid persisted draft is shown immediately
+  expect(html).toMatch(/disabled=""[^>]*>\+ Add runner/)
+})
+
+const cardTask: Task = {
+  id: 7, board_id: 1, epic_id: null, column_id: 1, position: 0, title: 'Verification card', description: '',
+  branch: 'baton/7-verification', worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [],
+  blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null,
+  published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
+  harness: null, model: null, failure_bounces: 0, blocker: null, pr_comment_drafts: null, attachment_count: 0
+}
+
+const cardCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 60, ...patch
+})
+
+const cardSnapshot = (patch: Partial<TaskVerification> = {}): TaskVerification => ({
+  taskId: 7, boardId: 1, currentSha: 'sha-a', isDirty: false,
+  checks: [{
+    check: cardCheck(), run: {
+      id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test'], cwd: '/wt/7',
+      worktree_dirty: 0, outcome: 'passed', exit_code: 0, started_at: 't', ended_at: 't', output_ref: 'verify-1'
+    },
+    outcome: 'passed', stale: false, override: null, override_applies: false
+  }],
+  override: null, override_applies: false, ...patch
+})
+
+test('CardView shows the required-check outcome, stale and override badges independently', () => {
+  const meta: Meta = new Map()
+  const passed = renderToStaticMarkup(createElement(CardView, { task: cardTask, meta, verification: cardSnapshot() }))
+  expect(passed).toContain('data-card-verification="passed"')
+  expect(passed).toContain('>Passed<')
+  expect(passed).not.toContain('>Stale<')
+  expect(passed).not.toContain('>Overridden<')
+
+  for (const outcome of ['failed', 'environment_blocked', 'not_run'] as const) {
+    const html = renderToStaticMarkup(createElement(CardView, {
+      task: cardTask,
+      meta,
+      verification: cardSnapshot({
+        checks: [{
+          check: cardCheck(), outcome, stale: false, override: null, override_applies: false,
+          run: outcome === 'not_run' ? null : {
+            id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test'], cwd: '/wt/7',
+            worktree_dirty: 0, outcome, exit_code: outcome === 'failed' ? 1 : null, started_at: 't', ended_at: 't', output_ref: 'verify-1'
+          }
+        }]
+      })
+    }))
+    expect(html).toContain(`data-card-verification="${outcome}"`)
+  }
+
+  const stale = renderToStaticMarkup(createElement(CardView, {
+    task: cardTask,
+    meta,
+    verification: cardSnapshot({
+      currentSha: 'sha-b',
+      checks: [{ ...cardSnapshot().checks[0], stale: true }]
+    })
+  }))
+  expect(stale).toContain('>Passed<')
+  expect(stale).toContain('>Stale<')
+
+  const override = {
+    id: 4, task_id: 7, actor: 'Islam', reason: 'reviewed', commit_sha: 'sha-a',
+    created_at: 't', invalidated_at: null
+  }
+  const overridden = renderToStaticMarkup(createElement(CardView, {
+    task: cardTask,
+    meta,
+    verification: cardSnapshot({
+      checks: [{ ...cardSnapshot().checks[0], outcome: 'failed' }],
+      override,
+      override_applies: true
+    })
+  }))
+  expect(overridden).toContain('>Failed<')
+  expect(overridden).toContain('>Overridden<')
+  expect(overridden).toContain('bg-violet-100')
+  expect(overridden).not.toContain('>Passed<')
+})
+
+test('CardView is unchanged when the board has no verification or no snapshot is passed', () => {
+  const meta: Meta = new Map()
+  const without = renderToStaticMarkup(createElement(CardView, { task: cardTask, meta }))
+  expect(without).not.toContain('data-card-verification')
+  expect(without).not.toContain('>Passed<')
+
+  const noChecks = renderToStaticMarkup(createElement(CardView, { task: cardTask, meta, verification: cardSnapshot({ checks: [] }) }))
+  expect(noChecks).not.toContain('data-card-verification')
+
+  // Existing badges still render alongside verification.
+  const withFinish = renderToStaticMarkup(createElement(CardView, {
+    task: { ...cardTask, merged_at: 't' }, meta, verification: cardSnapshot()
+  }))
+  expect(withFinish).toContain('Merged')
+  expect(withFinish).toContain('>Passed<')
+})
+
+test('a blocked card shows the failing check, evidence, suggested action and Resume', () => {
+  const blocker = {
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked' as const, commit_sha: 'abcdef1234567890',
+    exit_code: 7, verification_run_id: 3, output_ref: 'verify-3', evidence: 'connection refused: service is stopped',
+    suggested_action: 'Start Docker, then Resume.', detected_at: '2024-01-01T00:00:00Z', occurrence_count: 2, notified: true
+  }
+  const html = renderToStaticMarkup(createElement(CardView, {
+    task: { ...cardTask, status: 'blocked', attention: 'blocked', blocker },
+    meta: new Map(),
+    act: async (p) => p
+  }))
+  expect(html).toContain('Environment blocked')
+  expect(html).toContain('Docker')
+  expect(html).toContain('environment_blocked (exit 7)')
+  expect(html).toContain('abcdef123456')
+  expect(html).toContain('connection refused: service is stopped')
+  expect(html).toContain('Suggested: Start Docker, then Resume.')
+  expect(html).toContain('>Resume<')
+  expect(html).toContain('data-card-blocker="docker"')
+})
+
+test('board settings expose a display-only suggested action for preflight checks', () => {
+  const data: BoardData = {
+    board: {
+      id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge', verification_required: 1,
+      verification_checks: [{ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], cwd: '', env: {}, required: true, preflight: true, suggestedAction: 'Start Docker.', timeoutSeconds: 60 }]
+    },
+    columns: [], tasks: [], epics: []
+  }
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('Suggested user action')
+  expect(html).toContain('Start Docker.')
+  expect(html).toContain('Display-only: Baton never runs or repairs anything from this text.')
+})
+
+// --- workflows (lanes) ---
+
+test('lane display order keeps shared Backlog and Done and hides other lanes when filtered', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const cols = db.getBoard(board).columns
+  const quick = db.createWorkflow(board, 'Quick fix', 'Quick Build')
+  const verify = db.addColumn(board, 'Quick Verify', quick.id)
+  const data = db.getBoard(board)
+  const workflows = data.workflows!
+  const backlog = cols.find((c) => c.shared_role === 'backlog')!
+  const done = cols.find((c) => c.shared_role === 'done')!
+
+  const filtered = columnDisplayOrder(data.columns, workflows, quick.id).map((c) => c.name)
+  expect(filtered).toEqual(['Backlog', 'Quick Build', 'Quick Verify', 'Done'])
+  expect(filtered).not.toContain('Plan')
+  expect(filtered).not.toContain('Review')
+  const all = columnDisplayOrder(data.columns, workflows, null).map((c) => c.name)
+  expect(all.slice(0, 1)).toEqual(['Backlog'])
+  expect(all.slice(-1)).toEqual(['Done'])
+  expect(all).toContain('Quick Build')
+  expect(all).toContain('Quick Verify')
+  expect(new Set(all).size).toBe(all.length)
+  const single = createDb(':memory:')
+  const singleBoard = single.createBoard('single', '/r', 'main', 'h')
+  const singleData = single.getBoard(singleBoard)
+  expect(columnDisplayOrder(singleData.columns, singleData.workflows!, null).map((c) => c.id)).toEqual(singleData.columns.map((c) => c.id))
+  void verify
+})
+
+test('the board header shows lane filters only once a second workflow exists', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  db.createWorkflow(board, 'Quick fix', 'Quick Build')
+  const data = db.getBoard(board)
+  const html = renderToStaticMarkup(createElement(BoardHeader, { data, act: vi.fn().mockResolvedValue([]) }))
+  expect(html).toContain('data-workflow-filters')
+  expect(html).toContain('All lanes')
+  expect(html).toContain('Default')
+  expect(html).toContain('Quick fix')
+  expect(html).toContain('+ Add workflow')
+
+  const single = createDb(':memory:')
+  const one = single.createBoard('b', '/r', 'main', 'h')
+  const singleHtml = renderToStaticMarkup(createElement(BoardHeader, { data: single.getBoard(one), act: vi.fn().mockResolvedValue([]) }))
+  expect(singleHtml).not.toContain('data-workflow-filters')
+})
+
+test('cards show a workflow badge only when the board passes a workflow name', () => {
+  const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
+  expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).not.toContain('data-card-workflow')
+  const html = renderToStaticMarkup(createElement(CardView, { task, meta: new Map(), workflowName: 'Quick fix' }))
+  expect(html).toContain('data-card-workflow="Quick fix"')
+  expect(html).toContain('Quick fix')
+})
+
+test('EpicDialog offers a workflow selector for multi-workflow boards and defaults to the default lane', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const quick = db.createWorkflow(board, 'Quick fix', 'Quick Build')
+  const epic = { id: db.createEpic(board, 'Epic', 'd', '#000000'), board_id: board, title: 'Epic', description: 'd', color: '#000000', draft: [{ title: 'one', description: '', blockedBy: [] }], attention: null } as unknown as Epic
+  const data = db.getBoard(board)
+  const html = renderToStaticMarkup(createElement(EpicDialog, {
+    epic, columns: data.columns, workflows: data.workflows, harnesses: [], act: vi.fn().mockResolvedValue([1]), onClose: () => {}
+  }))
+  expect(html).toContain('aria-label="Workflow"')
+  expect(html).toContain(`<option value="${data.workflows![0].id}" selected="">Default</option>`)
+  expect(html).toContain(`<option value="${quick.id}">Quick fix</option>`)
 })

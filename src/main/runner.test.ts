@@ -1,11 +1,15 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
-import type { PushEvent, Trigger } from '../shared/types'
+import { PassThrough } from 'node:stream'
+import { expect, test, vi } from 'vitest'
+import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
+import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
 
@@ -37,7 +41,24 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number } = {}) {
+/** A ChildProcess the test drives by hand: emit fake-harness JSON lines on `stdout`. */
+function manualChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: PassThrough
+    stderr: PassThrough
+    stdin: PassThrough
+    pid: number
+    kill: (signal?: NodeJS.Signals) => boolean
+  }
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.stdin = new PassThrough()
+  child.pid = 4242
+  child.kill = () => true
+  return child
+}
+
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; verifier?: RunnerDeps['verifier']; git?: Partial<RunnerDeps['git']>; spawn?: RunnerDeps['spawn'] } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -53,16 +74,21 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const root = mkdtempSync(join(tmpdir(), 'baton-runner-'))
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
+  const diffs: { dir: string; base: string; from?: string }[] = []
+  const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const deps: RunnerDeps = {
-    db, harnesses: [fake], spawn,
+    db, harnesses: [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name,
-      diff: async () => 'DIFF',
+      diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return 'DIFF' },
       isDirty: async () => false,
       commitAll: async () => {},
       merge: async (dir, branch) => { merges.push([dir, branch]); return { ok: true, changed: true, conflicts: [], error: '' } },
-      abortMerge: async () => {}
+      abortMerge: async () => {},
+      headSha: async (dir) => heads.get(dir) ?? `sha:${dir}`,
+      isAncestor: async (_repo, a, b) => a === b,
+      ...o.git
     },
     resolveBin: () => process.execPath,
     worktreeRoot: root,
@@ -72,7 +98,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const runner = createRunner(deps)
   const trigger = (model: string, prompt = 'go', onSuccess: number | null = null, onFailure: number | null = null): Trigger =>
     ({ harness: 'fake', model, permission: 'read', prompt, onSuccess, onFailure })
-  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, root, restart: () => createRunner(deps) }
+  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, restart: () => createRunner(deps) }
 }
 
 const until = async (cond: () => boolean, ms = 5000) => {
@@ -145,6 +171,83 @@ test('"Run again" continues the same session', async () => {
   expect(runs).toHaveLength(1)
   expect(runs[0].id).toBe(run.id)
   expect(db.runEvents(runs[0].id)).toContainEqual({ kind: 'text', text: `resumed:${run.session_id}` })
+})
+
+test('events emitted after the run is deleted are dropped; no throw, no partial transcript', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #7: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://example.test/o/r/pull/7', branch: 'feat/pr-7', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
+  const [run] = db.listRuns(id)
+  expect(run).toBeDefined()
+
+  // Normal recording is persisted in order: the info "Started …" line, then the user turn.
+  const before = db.runEvents(run!.id)
+  expect(before[0]).toMatchObject({ kind: 'info' })
+  expect(before.some((e) => e.kind === 'user')).toBe(true)
+  expect(before.length).toBeGreaterThan(0)
+
+  // Detach the session (as deleteTask does) before removing the run while it is still streaming.
+  runner.forget(id)
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([]) // no partial transcript left behind
+})
+
+test('forget detaches recording before the cascade: late events are dropped before and after delete', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #8: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 8, pr_url: 'https://example.test/o/r/pull/8', branch: 'feat/pr-8', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
+  const [run] = db.listRuns(id)
+  const before = db.runEvents(run!.id).length
+  expect(before).toBeGreaterThan(0)
+
+  // Detach: the run still exists, so only the detached flag can explain the dropped event.
+  runner.forget(id)
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toHaveLength(before)
+
+  // Delete the task and stream again: record() must be a no-op, not an FK error.
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([])
+})
+
+test('waitForIdle is bounded while running and released when the session finishes', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-idle-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #9: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 9, pr_url: 'https://example.test/o/r/pull/9', branch: 'feat/pr-9', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  const t0 = Date.now()
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(false) // never exits: bounded, doesn't hang
+  expect(Date.now() - t0).toBeLessThan(2000)
+  expect(runner.isActive(id)).toBe(true)
+
+  // Finishing the session releases the waiter immediately.
+  child.stdout.emit('data', JSON.stringify({ t: 'end', v: 'ok\n[DONE]' }) + '\n')
+  child.emit('close', 0)
+  await until(() => !runner.isActive(id))
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(true)
 })
 
 test('concurrency limit queues extra tasks', async () => {
@@ -340,6 +443,100 @@ test('when a blocker succeeds, a parked dependent moves to the next ⚡ column, 
   expect(db.getTask(dep).column_id).toBe(backlog.id)
 })
 
+test('the diff baseline is recorded after blockers are merged, before the agent starts, and reused by {{diff}}', async () => {
+  const order: string[] = []
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      merge: async (_dir, branch) => { order.push(`merge:${branch}`); return { ok: true, changed: false, conflicts: [], error: '' } },
+      headSha: async () => { order.push('head'); return 'MERGED-HEAD' },
+      diff: async (dir, base, opts) => { order.push('diff'); diffs.push({ dir, base, from: opts?.from }); return 'CARD-ONLY-DIFF' }
+    }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'baton/1-blocker' })
+  for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(blocker, s) // resolved earlier
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const dep = db.createTask(boardId, backlog.id, 'dep')
+  db.setBlockers(dep, [blocker])
+  runner.onEnter(dep)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  // Merge happens first; the baseline is HEAD right after it; only then is the diff shown to the agent.
+  expect(order).toEqual(['merge:baton/1-blocker', 'head', 'diff'])
+  expect(db.getTask(dep).merge_base).toBe('MERGED-HEAD')
+  expect(diffs).toEqual([{ dir: db.getTask(dep).worktree_path, base: 'main', from: 'MERGED-HEAD' }])
+  const sent = db.runEvents(db.listRuns(dep)[0].id).find((e) => e.kind === 'user')
+  expect(sent?.kind === 'user' && sent.text).toContain('changes:CARD-ONLY-DIFF')
+})
+
+test('later sessions keep the original baseline, so the card’s own changes accumulate', async () => {
+  let head = 'H1'
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      headSha: async () => head,
+      isAncestor: async (_repo, a, b) => a === b || (a === 'H1' && b === 'H2')
+    }
+  })
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).merge_base).toBe('H1')
+
+  head = 'H2' // the card committed its own work in the first session
+  diffs.length = 0
+  runner.followUp(id, 'more')
+  await until(() => db.listRuns(id)[0].ended_at !== null && db.getTask(id).status === 'succeeded' && diffs.length > 0)
+  expect(db.getTask(id).merge_base).toBe('H1') // untouched: the baseline is immutable
+  expect(diffs.every((c) => c.from === 'H1')).toBe(true)
+})
+
+test('a conflicted blocker merge does not become the baseline (blocker content stays out of the card diff)', async () => {
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      merge: async () => ({ ok: false, changed: false, conflicts: ['a.txt'], error: '' }),
+      headSha: async () => 'CONFLICTING-HEAD'
+    }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'baton/1-blocker' })
+  for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(blocker, s)
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const dep = db.createTask(boardId, backlog.id, 'dep')
+  db.setBlockers(dep, [blocker])
+  runner.onEnter(dep)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  expect(db.getTask(dep).merge_base).toBeNull() // the conflict (blocker content) must not be blamed on the card
+  expect(diffs.every((c) => c.from === undefined)).toBe(true) // legacy range, never an unrelated baseline
+})
+
+test('a baseline that is gone or no longer in the card history is re-established from the worktree', async () => {
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      headSha: async () => 'FRESH-HEAD',
+      isAncestor: async () => false // e.g. the branch was recreated: the old baseline is meaningless
+    }
+  })
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.setTaskState(id, { merge_base: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).merge_base).toBe('FRESH-HEAD')
+  expect(diffs).toEqual([{ dir: db.getTask(id).worktree_path, base: 'main', from: 'FRESH-HEAD' }])
+})
+
 test('a card entering a finish column calls the finish hook (not for ⚡ columns)', async () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
@@ -349,7 +546,7 @@ test('a card entering a finish column calls the finish hook (not for ⚡ columns
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {} },
+    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -548,7 +745,8 @@ test('followUp on a PR card resumes the same session and retains PR draft/approv
   const id = db.createTask(boardId, backlog.id, 'PR #42: Fix bug', 'PR context for #42')
   db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', branch: 'feat/pr-42', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'PR context for #42' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -573,12 +771,8 @@ test('PR session output with gh/post attempt and pre-approved pr-comments.json c
 
   // Model 'echo' echoes the prompt; we also verify parsePrCommentDrafts with forceDraftStatus
   // via an artifact event or direct runner behavior:
-  runner.startAdhoc(id, {
-    harness: 'fake',
-    model: 'ok',
-    permission: 'full',
-    prompt: 'Attempted gh pr comment 43 --body "bypass"'
-  })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -638,4 +832,874 @@ test('followUp steers a running session on any card: the turn is interrupted and
   expect(db.listRuns(id)[0].summary).toBe('Go left instead')
   expect(db.runEvents(run.id).some((e) => e.kind === 'text' && e.text === `resumed:${run.session_id}`)).toBe(true)
   expect(db.getTask(id).column_id).toBe(backlog.id)
+})
+
+/** A read-only column that runs several fake harness sessions on the same card. */
+const fanoutTrigger = (runners: { model: string; prompt: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
+  harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
+  onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
+})
+
+test('fan-out all done: two reviewers start together and route once on success', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'logic' }, { model: 'slow', prompt: 'security' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const runs = db.listRuns(id)
+  expect(runs.map((r) => r.runner_index).sort()).toEqual([0, 1])
+  expect(new Set(runs.map((r) => r.fanout_group_id)).size).toBe(1)
+  expect(new Set(runs.map((r) => r.runner_label)).size).toBe(2)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)).toHaveLength(2) // one fan-in, not one route per runner
+  expect(db.getFanoutGroup(runs[0].fanout_group_id!)).toMatchObject({ status: 'succeeded', outcome: 'done' })
+})
+
+test('fan-out mixed: one failure routes to Build once, counts one bounce, and carries every labelled note', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slowfail', prompt: 'logic' }, { model: 'slow', prompt: 'security' }], null, build.id) })
+  db.updateColumn(build.id, { trigger: trigger('hang', 'Build notes:\n{{prev.summary}}') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === build.id && db.getTask(id).failure_bounces === 1
+    && db.listRuns(id).some((r) => r.column_id === build.id))
+  const groupRuns = db.listRuns(id).filter((r) => r.fanout_group_id != null)
+  expect(groupRuns).toHaveLength(2)
+  expect(groupRuns.some((r) => r.ok === 0)).toBe(true)
+  expect(db.getFanoutGroup(groupRuns[0].fanout_group_id!)).toMatchObject({ status: 'failed', outcome: 'failed' })
+
+  const buildRun = db.listRuns(id).find((r) => r.column_id === build.id)!
+  await until(() => db.runEvents(buildRun.id).some((e) => e.kind === 'user'))
+  const sent = db.runEvents(buildRun.id).find((e) => e.kind === 'user')
+  const text = sent?.kind === 'user' ? sent.text : ''
+  expect(text).toContain('## Runner 1')
+  expect(text).toContain('slow boom')
+  expect(text).toContain('## Runner 2')
+  expect(text).toContain('ok')
+  expect(db.getTask(id).failure_bounces).toBe(1) // the fan-in counts once, not once per failed runner
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.listRuns(id).filter((r) => r.column_id === build.id)).toHaveLength(1)
+  runner.stop(id)
+})
+
+test('fan-out question pauses the group until answered, then one fan-in routes', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  expect(askRun.question).toBe('Which color?')
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.getTask(id).column_id).toBe(plan.id) // a finished sibling never routes while a question is open
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.runEvents(askRun.id)).toContainEqual({ kind: 'user', text: 'blue' })
+  expect(db.listRuns(id)).toHaveLength(2)
+  expect(db.getFanoutGroup(askRun.fanout_group_id!)).toMatchObject({ status: 'succeeded', outcome: 'done' })
+})
+
+test('fan-out stop cancels every child and never routes', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'cancelled' })
+  await until(() => db.listRuns(id).every((r) => r.ended_at !== null))
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('moving a fan-out card cancels every child without overwriting the new stage', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.moveTask(id, backlog.id, 0)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'idle')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'cancelled' })
+  await until(() => db.listRuns(id).every((r) => r.ended_at !== null))
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(backlog.id) // no late child completion moved it back
+})
+
+test('deleting a fan-out card cancels every child', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  runner.forget(id)
+  db.deleteTask(id)
+  await until(() => runner.activeCount() === 0)
+  expect(db.getFanoutGroup(groupId)).toBeUndefined()
+  expect(db.listRuns(id)).toEqual([])
+})
+
+test('restart recovery never reroutes an interrupted fan-out', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.recover()
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'interrupted', outcome: 'failed' })
+  runner.killAll({ force: true })
+  await until(() => runner.activeCount() === 0)
+  const r2 = restart()
+  r2.pump()
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('a late child completion cannot route a fan-out interrupted by recovery', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.recover() // the old child processes may still exit after this
+  await until(() => runner.activeCount() === 0)
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.getTask(id).column_id).toBe(plan.id)
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.getFanoutGroup(groupId)).toMatchObject({ status: 'interrupted', outcome: 'failed' })
+  expect(db.getFanoutGroup(groupId)?.routed_at).toBeNull()
+})
+
+test('restart keeps a paused fan-out question resumable and does not double-route it', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  db.recover()
+  expect(db.getTask(id).status).toBe('waiting')
+  expect(db.getFanoutGroup(askRun.fanout_group_id!)).toMatchObject({ status: 'waiting' })
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.runEvents(askRun.id)).toContainEqual({ kind: 'user', text: 'blue' })
+  expect(db.listRuns(id)).toHaveLength(2)
+  await new Promise((r) => setTimeout(r, 200))
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('Run again after restart resumes a paused fan-out question without a stale question', async () => {
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ask', prompt: 'ask' }, { model: 'slow', prompt: 'slow' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 1 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 0)!
+  expect(askRun.question).toBe('Which color?')
+
+  const r2 = restart()
+  r2.retry(id)
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(db.getRun(askRun.id)?.question).toBeNull()
+  expect(db.listRuns(id)).toHaveLength(2)
+})
+
+test('fan-out admission is atomic: a group waits whole while its slots are unavailable', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup({ maxConcurrency: 2 })
+  db.updateColumn(build.id, { trigger: trigger('hang') })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }]) })
+  const single = db.createTask(boardId, build.id, 'single')
+  runner.onEnter(single)
+  await until(() => db.listRuns(single)[0]?.session_id != null)
+
+  const groupTask = db.createTask(boardId, plan.id, 'group')
+  runner.onEnter(groupTask)
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.getTask(groupTask).status).toBe('queued')
+  expect(db.listRuns(groupTask)).toHaveLength(0) // no partial fan-out
+
+  runner.stop(single)
+  await until(() => db.listRuns(groupTask).length === 2)
+  expect(runner.activeCount()).toBe(2)
+  await until(() => db.getTask(groupTask).status === 'succeeded')
+  expect(runner.activeCount()).toBe(0)
+})
+
+const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, preflight: false, timeoutSeconds: 30, ...patch
+})
+const preflightCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck =>
+  verificationCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true, ...patch })
+const verificationRun = (outcome: VerificationRun['outcome'], patch: Partial<VerificationRun> = {}): VerificationRun => ({
+  id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
+  worktree_dirty: 0, outcome, exit_code: outcome === 'passed' ? 0 : 1, started_at: '2024-01-01 10:00:00',
+  ended_at: '2024-01-01 10:00:01', output_ref: null, ...patch
+})
+/** Add a Verify column just before Review and configure its routes. */
+const verifyColumn = (db: ReturnType<typeof createDb>, boardId: number, routes: { onSuccess: number | null; onFailure: number | null }) => {
+  const id = db.addColumn(boardId, 'Verify')
+  db.moveColumn(id, 3) // Backlog, Plan, Build, Verify, Review, Done, Ad-hoc
+  db.updateColumn(id, { verify: routes })
+  return id
+}
+
+test('Build -> Verify -> Review -> Done runs checks and keeps the built-in Review read-only', async () => {
+  const calls: number[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    verifier: { run: async (taskId) => { calls.push(taskId); return [verificationRun('passed')] }, cancel: () => false }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: null })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', verify) })
+  db.updateColumn(review.id, { trigger: trigger('ok', 'review', done.id) })
+
+  const id = db.createTask(boardId, build.id, 'flow')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === done.id && db.getTask(id).status === 'succeeded')
+
+  expect(calls).toEqual([id])
+  expect(db.listRuns(id).map((r) => [r.column_id, r.ok])).toEqual([[review.id, 1], [build.id, 1]])
+  expect(db.getColumn(review.id)!.trigger).toMatchObject({ permission: 'read' })
+  expect(db.getTask(id).column_id).toBe(done.id)
+})
+
+test('a failed required check routes to onFailure until maxFailureBounces stops the bounce', async () => {
+  const calls: number[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1,
+    verifier: { run: async (taskId) => { calls.push(taskId); return [verificationRun('failed')] }, cancel: () => false }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: build.id })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'bounce')
+  runner.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === verify && t.status === 'failed' && t.failure_bounces === 1 && calls.length === 2
+  }, 10000)
+  expect(calls).toEqual([id, id]) // one Build per failure: the second failure hit the bounce limit
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'failed', failure_bounces: 1, attention: 'failed' })
+})
+
+test('environment_blocked stops in the verification column without routing or consuming a bounce', async () => {
+  const calls: number[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 3,
+    verifier: { run: async (taskId) => { calls.push(taskId); return [verificationRun('environment_blocked', { exit_code: 127 })] }, cancel: () => false }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: build.id })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'blocked')
+  runner.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === verify && t.status === 'blocked' && calls.length === 1
+  }, 10000)
+  await new Promise((r) => setTimeout(r, 200)) // no Build rerun is queued
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(db.getTask(id).blocker).toMatchObject({ check_id: 'unit', outcome: 'environment_blocked' })
+  expect(db.listRuns(id)).toHaveLength(1) // only the Build session; verification never bounced back
+})
+
+test('stopping an active verification cancels it and leaves the card failed in its column without routing', async () => {
+  let started = false
+  let cancelCalls = 0
+  let resolveRun: (runs: VerificationRun[]) => void = () => {}
+  const { db, boardId, review, runner } = setup({
+    verifier: {
+      run: () => { started = true; return new Promise<VerificationRun[]>((resolve) => { resolveRun = resolve }) },
+      cancel: () => { cancelCalls++; resolveRun([verificationRun('failed')]); return true }
+    }
+  })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: null })
+  const id = db.createTask(boardId, verify, 'cancel')
+  runner.onEnter(id)
+  await until(() => started)
+  expect(runner.isActive(id)).toBe(true)
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(cancelCalls).toBe(1)
+  expect(db.getTask(id).column_id).toBe(verify) // cancelled results never route to onSuccess
+  await until(() => !runner.isActive(id))
+})
+
+/** Persist one verification run (and optionally its output) for a card. */
+const seedVerification = (
+  db: ReturnType<typeof createDb>, boardId: number, taskId: number,
+  o: { outcome: VerificationRun['outcome']; output?: string; checkId?: string }
+) => {
+  const checkId = o.checkId ?? 'unit'
+  const outputRef = o.output === undefined ? null : `out-${taskId}-${checkId}-${o.outcome}`
+  if (outputRef) db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: o.output! })
+  db.saveVerificationRun({
+    board_id: boardId, task_id: taskId, check_id: checkId, commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
+    worktree_dirty: 0, outcome: o.outcome, exit_code: o.outcome === 'passed' ? 0 : 1,
+    ended_at: '2024-01-01 10:00:01', output_ref: outputRef
+  })
+}
+
+const seedSummary = (db: ReturnType<typeof createDb>, taskId: number, columnId: number, summary: string) => {
+  const id = db.createRun({ task_id: taskId, column_id: columnId, harness: 'fake', model: 'echo' })
+  db.finishRun(id, true, summary)
+}
+
+test('a failed verification run reaches the next Build prompt, without replacing prev.summary or leaking another card', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'PREV[{{prev.summary}}]\nVERIFY[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'target')
+  const other = db.createTask(boardId, build.id, 'other')
+  seedSummary(db, id, plan.id, 'previous agent summary')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'FAIL src/a.test.ts\nAssertionError: expected 1 to be 2' })
+  seedVerification(db, boardId, other, { outcome: 'failed', output: 'OTHER CARD FAILURE' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('PREV[previous agent summary]')
+  expect(prompt).toContain('VERIFY[Check: Unit tests (unit)')
+  expect(prompt).toContain('Command: npm test')
+  expect(prompt).toContain('Exit code: 1')
+  expect(prompt).toContain('Outcome: failed')
+  expect(prompt).toContain('AssertionError: expected 1 to be 2')
+  expect(prompt).not.toContain('OTHER CARD FAILURE')
+})
+
+test('a blocked verification run reaches the next Build prompt with its diagnostic', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'VERIFY[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'blocked')
+  seedVerification(db, boardId, id, { outcome: 'environment_blocked', output: 'cwd: (unresolved)\nnote: command is not executable' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('Outcome: environment_blocked')
+  expect(prompt).toContain('command is not executable')
+})
+
+test('a passing latest run or no evidence leaves verification.output empty', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'VERIFY[{{verification.output}}]') })
+  const passed = db.createTask(boardId, build.id, 'passed')
+  const missing = db.createTask(boardId, build.id, 'missing')
+  seedVerification(db, boardId, passed, { outcome: 'failed', output: 'old failure' })
+  seedVerification(db, boardId, passed, { outcome: 'passed', output: 'now passes' })
+
+  runner.onEnter(passed)
+  runner.onEnter(missing)
+  await until(() => db.getTask(passed).status === 'succeeded' && db.getTask(missing).status === 'succeeded')
+  expect(userTurns(db, passed)[0]).toContain('VERIFY[]')
+  expect(userTurns(db, missing)[0]).toContain('VERIFY[]')
+})
+
+test('a custom template that does not use verification.output renders exactly as before', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'got:{{prev.summary}}') })
+  const id = db.createTask(boardId, build.id, 'custom')
+  seedSummary(db, id, plan.id, 'previous agent summary')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'should not appear' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt.startsWith('got:previous agent summary')).toBe(true)
+  expect(prompt).not.toContain('should not appear')
+})
+
+test('runner passes task, epic, steering, and answer attachments to the harness and records them in transcript events', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
+  const boardId = db.createBoard('b', '/repo', 'main', 'spy')
+  const [backlog, plan] = db.getBoard(boardId).columns
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}}', onSuccess: null, onFailure: null } })
+
+  const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
+  const seenAddDirs: (string[] | undefined)[] = []
+  const spy = {
+    ...fake,
+    id: 'spy',
+    sessionArgs: (o: Parameters<typeof fake.sessionArgs>[0]) => {
+      seenAddDirs.push(o.addDirs)
+      return fake.sessionArgs(o)
+    },
+    encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
+      encoded.push({ text, attachments: atts })
+      return fake.encodeTurn(text, atts)
+    }
+  }
+  const root = mkdtempSync(join(tmpdir(), 'baton-runner-att-'))
+  const attachments = createAttachments({ db, rootDir: join(root, 'attachments') })
+  const runner = createRunner({
+    db, harnesses: [spy], attachments, spawn,
+    git: {
+      ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
+      freeBranch: async (_r, name) => name, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
+      merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
+      headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true
+    },
+    resolveBin: () => process.execPath,
+    worktreeRoot: join(root, 'wt'),
+    push: () => {}
+  })
+
+  const epicId = db.createEpic(boardId, 'E', 'Epic desc', '#000000')
+  const taskId = db.createTask(boardId, backlog.id, 'UI Fix')
+  db.updateTask(taskId, { epic_id: epicId })
+
+  const epicDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'epic', {
+    name: 'prd.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# PRD').toString('base64')
+  })
+  const taskImg = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'mockup.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+
+  db.moveTask(taskId, plan.id, 0)
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'waiting')
+
+  expect(seenAddDirs[0]).toEqual([attachments.dirForTask(taskId), attachments.dirForEpic(epicId)])
+  expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id, taskImg.id])
+  expect(encoded[0].text).toContain('mockup.png')
+  expect(encoded[0].text).toContain('prd.md')
+
+  // Answer the question with only a staged screenshot (empty text)
+  const answerImg = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'staged', {
+    name: 'choice.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  runner.answer(taskId, '', [answerImg.id])
+  await until(() => db.getTask(taskId).status === 'succeeded')
+  expect(encoded[1].attachments?.map((a) => a.id)).toEqual([answerImg.id])
+  const userEvents = db.runEvents(db.listRuns(taskId)[0].id).filter((e) => e.kind === 'user')
+  expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['prd.md', 'mockup.png'])
+  expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['choice.png'])
+
+  // Follow-up (steering) with a new document
+  const steerDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'staged', {
+    name: 'notes.txt', mimeType: 'text/plain', dataBase64: Buffer.from('extra').toString('base64')
+  })
+  runner.followUp(taskId, 'Check this too', [steerDoc.id])
+  await until(() => encoded.length === 3 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[2].attachments?.map((a) => a.id)).toEqual([steerDoc.id])
+  expect(encoded[2].text).toContain('Check this too')
+  expect(encoded[2].text).toContain('notes.txt')
+
+  // Resumed "Run again" does NOT re-send persistent task/epic attachments (only message attachments, which is [])
+  runner.retry(taskId)
+  await until(() => encoded.length === 4 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[3].attachments).toEqual([])
+
+  // A new task attachment added after the session started IS listed and sent once on the next resumed follow-up, not repeated after
+  const lateTaskDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'late-spec.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# Late').toString('base64')
+  })
+  runner.followUp(taskId, 'Also check the new spec')
+  await until(() => encoded.length === 5 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[4].attachments?.map((a) => a.id)).toEqual([lateTaskDoc.id])
+  expect(encoded[4].text).toContain('Newly attached files')
+  expect(encoded[4].text).toContain('late-spec.md')
+
+  runner.followUp(taskId, 'One more tweak')
+  await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[5].attachments).toEqual([])
+  expect(encoded[5].text).not.toContain('late-spec.md')
+})
+
+test('a PR session (startAdhoc) waits for a free slot instead of exceeding maxConcurrency', async () => {
+  const { db, boardId, backlog, runner } = setup({ maxConcurrency: 1 })
+  const busy = db.createTask(boardId, backlog.id, 'busy', 'x')
+  db.setTaskState(busy, { pr_number: 1, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-busy-')) })
+  db.updateTask(busy, { harness: 'fake', model: 'slow' })
+  runner.startAdhoc(busy)
+  const id = db.createTask(boardId, backlog.id, 'PR #2', 'seed')
+  db.setTaskState(id, { pr_number: 2, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-wait-')) })
+  db.updateTask(id, { harness: 'fake', model: 'ok' })
+  runner.startAdhoc(id)
+
+  expect(runner.activeCount()).toBe(1)
+  expect(db.getTask(id).status).toBe('queued')
+  await until(() => db.getTask(id).status === 'succeeded') // starts once the slot frees up
+  expect(db.getTask(busy).status).toBe('succeeded')
+})
+
+test('a write column runs preflight before creating an agent run or starting the harness', async () => {
+  let preflightCalls = 0
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const { db, boardId, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { preflightCalls++; await gate; return [verificationRun('passed', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'preflight-first')
+  runner.onEnter(id)
+
+  await until(() => preflightCalls === 1)
+  expect(db.listRuns(id)).toEqual([]) // no agent run exists while the environment gate is running
+  expect(runner.isActive(id)).toBe(true) // preflight itself holds a slot and can be cancelled
+
+  release()
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)).toHaveLength(1)
+})
+
+test('a failed write-column preflight starts no harness, creates no run, and consumes no bounce', async () => {
+  let regularCalls = 0
+  const { db, boardId, backlog, build, runner, trigger, notes } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => [verificationRun('environment_blocked', { check_id: 'docker', exit_code: 7 })],
+      runRegular: async () => { regularCalls++; return [verificationRun('passed')] }
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build', null, backlog.id), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'blocked-before-agent')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(db.getTask(id).blocker).toMatchObject({ check_id: 'docker', outcome: 'environment_blocked', exit_code: 7 })
+  expect(db.listRuns(id)).toEqual([]) // the harness was never invoked, so no tokens were spent
+  expect(regularCalls).toBe(0)
+  expect(notes).toEqual(['Environment blocked: blocked-before-agent'])
+})
+
+test('a read-only agent column does not run preflight checks', async () => {
+  let preflightCalls = 0
+  const { db, boardId, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { preflightCalls++; return [verificationRun('passed', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build') }) // permission: read
+  const id = db.createTask(boardId, build.id, 'read-only')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(preflightCalls).toBe(0)
+  expect(db.listRuns(id)).toHaveLength(1)
+})
+
+test('a verification column runs preflight before regular checks and stops after a preflight failure', async () => {
+  const order: string[] = []
+  const { db, boardId, build, review, runner } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { order.push('preflight'); return [verificationRun('environment_blocked', { check_id: 'docker', exit_code: 7 })] },
+      runRegular: async () => { order.push('regular'); return [verificationRun('passed')] }
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck(), verificationCheck()] })
+  const verify = verifyColumn(db, boardId, { onSuccess: review.id, onFailure: build.id })
+  const id = db.createTask(boardId, verify, 'verify-preflight')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(order).toEqual(['preflight'])
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(db.getTask(id).blocker).toMatchObject({ check_id: 'docker', outcome: 'environment_blocked' })
+})
+
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+test('a blocked card pauses in place, repeated equivalent blockers notify once, and Resume reruns preflight', async () => {
+  let fail = true
+  let revision = 'rev-1'
+  let preflightCalls = 0
+  const { db, boardId, backlog, build, runner, trigger, notes } = setup({
+    maxFailureBounces: 2,
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => {
+        preflightCalls++
+        return [fail
+          ? verificationRun('environment_blocked', { check_id: 'docker', commit_sha: revision, exit_code: 7 })
+          : verificationRun('passed', { check_id: 'docker', commit_sha: revision, exit_code: 0 })]
+      },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, {
+    verification_required: 1,
+    verification_checks: [preflightCheck({ suggestedAction: 'Start Docker, then Resume.' })]
+  })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build', null, backlog.id), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'paused')
+  db.setTaskState(id, { failure_bounces: 2 })
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'blocked', attention: 'blocked', failure_bounces: 2 })
+  expect(db.listRuns(id)).toEqual([]) // no agent session was created
+  expect(notes).toEqual(['Environment blocked: paused'])
+  const first = db.getTask(id).blocker!
+  expect(first).toMatchObject({
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev-1',
+    exit_code: 7, occurrence_count: 1, notified: true, suggested_action: 'Start Docker, then Resume.'
+  })
+  // Generic paths cannot continue a blocked card or reset its bounce counter.
+  expect(() => runner.retry(id)).toThrow(/environment-blocked/)
+  expect(() => runner.followUp(id, 'go')).toThrow(/environment-blocked/)
+  expect(() => runner.newSession(id, 'go')).toThrow(/environment-blocked/)
+  expect(db.getTask(id).failure_bounces).toBe(2)
+
+  // Same check + outcome + revision: only the evidence/count changes; no notification and no automatic attempt.
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).blocker?.occurrence_count === 2 && db.getTask(id).status === 'blocked')
+  expect(preflightCalls).toBe(2)
+  expect(notes).toHaveLength(1)
+  expect(db.getTask(id).failure_bounces).toBe(2)
+  expect(db.listRuns(id)).toEqual([])
+
+  // A changed revision is a distinct blocker: it may notify again.
+  revision = 'rev-2'
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).blocker?.commit_sha === 'rev-2' && db.getTask(id).status === 'blocked')
+  expect(db.getTask(id).blocker).toMatchObject({ occurrence_count: 1, notified: true })
+  expect(notes).toHaveLength(2)
+
+  // Resume runs preflight first; only a pass clears the blocker and starts the harness.
+  fail = false
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(preflightCalls).toBe(4)
+  expect(db.getTask(id).blocker).toBeNull()
+  expect(db.listRuns(id)).toHaveLength(1)
+})
+
+test('Resume respects unresolved dependencies and does not start work', async () => {
+  let preflightCalls = 0
+  const { db, boardId, backlog, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [], cancel: () => false,
+      runPreflight: async () => { preflightCalls++; return [verificationRun('environment_blocked', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'dependent-block')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  const callsAfterBlock = preflightCalls
+
+  const dep = db.createTask(boardId, backlog.id, 'unfinished dependency')
+  db.setBlockers(id, [dep])
+  runner.resumeBlocked(id)
+  await delay(100)
+  expect(db.getTask(id).status).toBe('queued')
+  expect(preflightCalls).toBe(callsAfterBlock)
+  expect(db.listRuns(id)).toEqual([])
+
+  runner.stop(id) // stopping the queued Resume preserves the paused block
+  expect(db.getTask(id)).toMatchObject({ status: 'blocked', attention: 'blocked' })
+})
+
+test('a resumed preflight holds a concurrency slot, so queued work waits', async () => {
+  let calls = 0
+  let release: () => void = () => {}
+  const { db, boardId, build, runner, trigger } = setup({
+    maxConcurrency: 1,
+    verifier: {
+      run: async () => [], cancel: () => false,
+      runPreflight: async () => {
+        calls++
+        if (calls === 1) return [verificationRun('environment_blocked', { check_id: 'docker' })]
+        if (calls === 2) { await new Promise<void>((r) => { release = r }); return [verificationRun('passed', { check_id: 'docker' })] }
+        return [verificationRun('passed', { check_id: 'docker' })]
+      },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'first')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+
+  runner.resumeBlocked(id)
+  await until(() => calls === 2 && runner.isActive(id))
+  const second = db.createTask(boardId, build.id, 'second')
+  runner.onEnter(second)
+  await delay(50)
+  expect(db.getTask(second).status).toBe('queued') // the resumed preflight holds the only slot
+
+  release()
+  await until(() => db.getTask(id).status === 'succeeded')
+  await until(() => db.getTask(second).status === 'succeeded')
+})
+
+test('stopping an active Resume preflight cancels it and preserves the block without notifying again', async () => {
+  let calls = 0
+  let cancelCalls = 0
+  let release: () => void = () => {}
+  const { db, boardId, build, runner, trigger, notes } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => { cancelCalls++; release(); return true },
+      runPreflight: async () => {
+        calls++
+        if (calls === 1) return [verificationRun('environment_blocked', { check_id: 'docker' })]
+        await new Promise<void>((r) => { release = r })
+        return [verificationRun('passed', { check_id: 'docker' })]
+      },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'cancel-resume')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  const blocked = db.getTask(id).blocker
+  expect(notes).toHaveLength(1)
+
+  runner.resumeBlocked(id)
+  await until(() => calls === 2 && runner.isActive(id))
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'blocked' && !runner.isActive(id))
+  expect(cancelCalls).toBe(1)
+  expect(db.getTask(id).blocker).toEqual(blocked)
+  expect(db.getTask(id).failure_bounces).toBe(0)
+  expect(db.listRuns(id)).toEqual([])
+  expect(notes).toHaveLength(1) // no second notification
+})
+
+test('stopping a queued Resume returns the card to blocked', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxConcurrency: 1 })
+  db.updateColumn(review.id, { trigger: trigger('hang') }) // read-only, no preflight: holds the only slot
+  const hold = db.createTask(boardId, review.id, 'hold')
+  runner.onEnter(hold)
+  await until(() => db.getTask(hold).status === 'running')
+
+  const id = db.createTask(boardId, build.id, 'queued-resume')
+  db.enqueue(id, false)
+  db.setStatus(id, 'running')
+  db.setStatus(id, 'blocked')
+  db.setTaskState(id, {
+    attention: 'blocked',
+    blocker: {
+      check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev', exit_code: 7,
+      verification_run_id: null, output_ref: null, evidence: 'connection refused', suggested_action: 'Start Docker, then Resume.',
+      detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+    }
+  })
+  runner.resumeBlocked(id)
+  expect(db.getTask(id).status).toBe('queued')
+  runner.stop(id)
+  expect(db.getTask(id)).toMatchObject({ status: 'blocked', attention: 'blocked' })
+  expect(db.getTask(id).blocker?.check_id).toBe('docker')
+  runner.stop(hold)
+})
+
+test('a restart leaves a blocked card paused: recover does not auto-run or notify again', async () => {
+  const { db, boardId, build, runner, trigger, notes, restart } = setup({
+    verifier: {
+      run: async () => [], cancel: () => false,
+      runPreflight: async () => [verificationRun('environment_blocked', { check_id: 'docker' })],
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'restart-blocked')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(notes).toHaveLength(1)
+
+  runner.killAll()
+  db.recover()
+  const restarted = restart()
+  restarted.pump()
+  await delay(100)
+  expect(db.getTask(id)).toMatchObject({ status: 'blocked', attention: 'blocked' })
+  expect(db.getTask(id).blocker?.occurrence_count).toBe(1)
+  expect(db.listRuns(id)).toEqual([])
+  expect(notes).toHaveLength(1)
+
+  // A Resume after the restart still recognizes the persisted blocker key: no second notification.
+  restarted.resumeBlocked(id)
+  await until(() => db.getTask(id).blocker?.occurrence_count === 2 && db.getTask(id).status === 'blocked')
+  expect(notes).toHaveLength(1)
+  expect(db.listRuns(id)).toEqual([])
+})
+
+test('a Quick-fix card follows only its own lane: Quick Build -> Quick Verify -> shared Done', async () => {
+  const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  // Feature stays the default lane.
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'feature plan', build.id) })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'feature build', review.id) })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'feature review', done.id) })
+  const quick = db.createWorkflow(boardId, 'Quick fix', 'Quick Build')
+  const quickVerify = db.addColumn(boardId, 'Quick Verify', quick.id)
+  db.updateColumn(quick.entry_column_id, { trigger: trigger('echo', 'quick build', quickVerify) })
+  db.updateColumn(quickVerify, { trigger: trigger('echo', 'quick verify', done.id) })
+
+  const id = db.createTask(boardId, quick.entry_column_id, 'quick')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === done.id && db.getTask(id).status === 'succeeded')
+  const visited = db.listRuns(id).map((r) => r.column_id).reverse()
+  expect(visited).toEqual([quick.entry_column_id, quickVerify])
+  expect(visited).not.toContain(plan.id)
+  expect(visited).not.toContain(review.id)
+  expect(db.getTask(id).workflow_id).toBe(quick.id)
+})
+
+test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Plan', async () => {
+  const { db, boardId, backlog, plan, runner, trigger } = setup()
+  const quick = db.createWorkflow(boardId, 'Quick fix', 'Quick Build')
+  db.updateColumn(quick.entry_column_id, { trigger: trigger('echo', 'quick') })
+  const blocker = db.createTask(boardId, backlog.id, 'blocker')
+  const id = db.createTask(boardId, backlog.id, 'quick blocked')
+  db.assignTaskWorkflow(id, quick.id)
+  db.setBlockers(id, [blocker])
+  runner.pump()
+  expect(db.getTask(id).column_id).toBe(backlog.id)
+  db.moveTask(blocker, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+  runner.onEnter(blocker)
+  await until(() => db.getTask(id).column_id === quick.entry_column_id && db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).column_id).not.toBe(plan.id)
 })

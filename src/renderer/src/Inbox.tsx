@@ -7,11 +7,17 @@ import { Pill } from './StatusBadge'
 
 const GROUPS: { attention: Attention; title: string }[] = [
   { attention: 'question', title: 'Waiting for your answer' },
+  { attention: 'blocked', title: 'Environment blocked' },
   { attention: 'failed', title: 'Failed' },
   { attention: 'done', title: 'Finished' }
 ]
 
 const key = (i: InboxItem) => `${i.kind}-${i.id}`
+
+/** The blocked row's explicit Resume action (exported so its IPC call can be tested without a DOM). */
+export function resumeBlockedInboxItem(item: InboxItem, act: Act) {
+  return act(call('resumeBlockedTask', item.id))
+}
 /** A short preview of Markdown: no heading marks or emphasis, blank lines collapsed. */
 const plain = (md: string) => md.replace(/^#+\s*/gm, '').replace(/[*_`]/g, '').replace(/\n{2,}/g, '\n').trim()
 
@@ -60,6 +66,10 @@ export function Inbox({ items, act, onOpen }: { items: InboxItem[]; act: Act; on
                           {i.kind === 'task' && i.attention === 'failed' && (
                             <button className="btn" onClick={() => act(call('retryTask', i.id))}>Run again</button>
                           )}
+                          {i.kind === 'task' && i.attention === 'blocked' && (
+                            <button className="btn-primary" title="Rerun preflight first, then continue this step"
+                              onClick={() => void resumeBlockedInboxItem(i, act)}>Resume</button>
+                          )}
                           <button className="btn" onClick={() => onOpen(i)}>Open</button>
                           {i.attention !== 'question' && (
                             <button className="btn-ghost" title="Remove from the inbox" onClick={() => dismiss(i)}>Dismiss</button>
@@ -68,9 +78,11 @@ export function Inbox({ items, act, onOpen }: { items: InboxItem[]; act: Act; on
                       </div>
                       {canAnswer && answering === key(i) && (
                         <AnswerBox question={i.detail!}
+                          target={{ kind: i.kind, id: i.id }} act={act}
                           onDiscard={() => setAnswering(null)} discardLabel="Cancel"
-                          onSend={async (text) => {
-                            const sent = await act(call(i.kind === 'task' ? 'answerQuestion' : 'answerBreakdown', i.id, text).then(() => true))
+                          onSend={async (text, attachmentIds) => {
+                            const method = i.kind === 'task' ? 'answerQuestion' : 'answerBreakdown'
+                            const sent = await act(call(method, i.id, text, attachmentIds).then(() => true))
                             if (sent) setAnswering(null)
                             return sent
                           }} />

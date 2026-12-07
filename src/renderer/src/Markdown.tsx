@@ -1,6 +1,20 @@
 import ReactMarkdown, { type Components } from 'react-markdown'
+import rehypeRaw from 'rehype-raw'
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import remarkGfm from 'remark-gfm'
 import { call } from './api'
+
+/**
+ * GitHub-style HTML sanitization schema: allows safe formatting/structure tags
+ * (headings, links, sub/sup, details/summary, tables, etc.) while stripping
+ * HTML comments, scripts, styles, event handlers, and unwrapping <picture>/<source>.
+ */
+const sanitizeSchema = {
+  ...defaultSchema,
+  tagNames: (defaultSchema.tagNames ?? []).filter((tag) => tag !== 'picture' && tag !== 'source')
+}
+
+const rehypePlugins = [rehypeRaw, [rehypeSanitize, sanitizeSchema] as [typeof rehypeSanitize, typeof sanitizeSchema]]
 
 /** Only absolute http(s) URLs may become links; everything else renders as plain text. */
 export function safeHref(url?: string): string | null {
@@ -60,14 +74,22 @@ const components: Components = {
       </a>
     )
   },
-  img: ({ node: _node, alt }) => (alt ? <span>{alt}</span> : null)
+  details: ({ node: _node, ...props }) => <details className="my-1.5 rounded border border-neutral-200 px-2.5 py-1.5 dark:border-neutral-800" {...props} />,
+  summary: ({ node: _node, ...props }) => <summary className="cursor-pointer font-medium text-neutral-800 dark:text-neutral-200" {...props} />,
+  sub: ({ node: _node, ...props }) => <sub className="text-xs text-neutral-500 dark:text-neutral-400" {...props} />,
+  sup: ({ node: _node, ...props }) => <sup className="text-[0.75em] text-neutral-500 dark:text-neutral-400" {...props} />,
+  img: ({ node: _node, alt }) => (
+    alt
+      ? <span className="mx-0.5 inline-block rounded bg-neutral-100 px-1.5 py-0.5 align-middle text-[11px] font-medium text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">{alt}</span>
+      : null
+  )
 }
 
-/** Shared safe Markdown renderer: CommonMark + GFM with compact Tailwind styling. */
+/** Shared safe Markdown renderer: CommonMark + GFM + sanitized GitHub HTML with compact Tailwind styling. */
 export function Markdown({ text, className }: { text: string; className?: string }) {
   return (
     <div className={`min-w-0 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ${className ?? ''}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
         {text}
       </ReactMarkdown>
     </div>

@@ -33,12 +33,15 @@ process.stdin.on('data', (c) => {
     if (scenario === 'brainstorm') out({ t: 'end', v: resume
       ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
       : 'I need a detail first.\\n[QUESTION] Which login providers?' })
+    if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })
+    if (scenario === 'guidelate') out({ t: 'end', v: msg.includes('review-guide.json artifact') ? '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' : 'I looked at the diff.\\n[DONE]' })
     if (scenario === 'chatty') out({ t: 'end', v: 'All set!\\n[DONE]' })
     if (scenario === 'continue') out({ t: 'end', v: turn < 2 ? 'Launched a subagent, waiting.' : 'Finished.\\n[DONE]' })
     if (scenario === 'never') out({ t: 'end', v: 'still going' })
     if (scenario === 'fail') out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
     if (scenario === 'error') out({ t: 'end', v: '', error: 'model not found' })
     if (scenario === 'slow') setTimeout(() => out({ t: 'end', v: 'ok [DONE]' }), 300)
+    if (scenario === 'slowfail') setTimeout(() => out({ t: 'end', v: 'slow boom\\n[FAILED] slow cannot' }), 300)
     if (scenario === 'helper') {
       require('child_process').spawn('sleep', ['8'], { stdio: ['ignore', 'inherit', 'ignore'] }) // holds stdout open
       out({ t: 'end', v: 'ok\\n[DONE]' })

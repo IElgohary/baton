@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -203,4 +203,169 @@ test('checkoutBase: a detached checkout of the freshly fetched base, replacing a
   await git.checkoutBase(dir, 'main', wt) // second planning run: up to date again
   expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
   expect(sh(wt, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
+})
+
+test('branchSha returns a local branch SHA even when another branch is checked out', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const mainSha = sh(dir, 'rev-parse', 'HEAD').toString().trim()
+  expect(await git.branchSha(dir, 'main')).toBe(mainSha)
+
+  sh(dir, 'checkout', '-qb', 'feature')
+  writeFileSync(join(dir, 'feature.txt'), 'feature\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'feature')
+  const featureSha = sh(dir, 'rev-parse', 'HEAD').toString().trim()
+  expect(await git.branchSha(dir, 'feature')).toBe(featureSha)
+  expect(await git.branchSha(dir, 'main')).toBe(mainSha) // not the checked-out branch
+})
+
+test('branchSha follows a branch after a new commit', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const before = await git.branchSha(dir, 'main')
+  writeFileSync(join(dir, 'a.txt'), 'next\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'next')
+  const after = await git.branchSha(dir, 'main')
+  expect(after).not.toBe(before)
+  expect(after).toBe(sh(dir, 'rev-parse', 'HEAD').toString().trim())
+})
+
+test('branchSha handles slash-containing branch names and returns empty for a missing branch', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  sh(dir, 'checkout', '-qb', 'team/feature/x')
+  const sha = sh(dir, 'rev-parse', 'HEAD').toString().trim()
+  expect(await git.branchSha(dir, 'team/feature/x')).toBe(sha)
+  expect(await git.branchSha(dir, 'team/missing')).toBe('')
+  expect(await git.branchSha(dir, '--output=/tmp/x')).toBe('')
+})
+
+/**
+ * M0 (main) ← blocker B: adds skills/blocker.md; card T: merges B, then adds card.txt.
+ * Returns the card worktree and its post-blocker baseline (what the runner records before the agent starts).
+ */
+async function blockerGraph() {
+  const git = createGit(exec)
+  const dir = repo()
+  const tag = dir.split('/').pop()
+  const blocker = join(dir, '..', `${tag}-b`), card = join(dir, '..', `${tag}-t`)
+  await git.ensureWorktree(dir, 'main', 'baton/1-b', blocker)
+  mkdirSync(join(blocker, 'skills'), { recursive: true })
+  writeFileSync(join(blocker, 'skills/blocker.md'), 'blocker\n')
+  await git.commitAll(blocker, 'blocker work')
+  await git.ensureWorktree(dir, 'main', 'baton/2-t', card)
+  expect(await git.merge(card, 'baton/1-b')).toMatchObject({ ok: true })
+  const baseline = await git.headSha(card) // base + prepared blocker context
+  writeFileSync(join(card, 'card.txt'), 'card\n')
+  await git.commitAll(card, 'card work')
+  return { git, dir, blocker, card, baseline }
+}
+
+test('diff from the post-blocker baseline: only the card own changes, never blocker or newer base work', async () => {
+  const { git, dir, card, baseline } = await blockerGraph()
+  // The base branch moves on: the blocker lands there, plus unrelated work the card never touched.
+  sh(dir, 'merge', '-q', '--no-ff', '-m', 'merge blocker', 'baton/1-b')
+  mkdirSync(join(dir, 'docs'), { recursive: true })
+  writeFileSync(join(dir, 'docs/unrelated.md'), 'unrelated\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'unrelated docs')
+
+  const diff = await git.diff(card, 'main', { from: baseline })
+  expect(diff).toContain('card.txt')
+  expect(diff).not.toContain('skills/blocker.md') // inherited cleanly merged blocker work is not the card's
+  expect(diff).not.toContain('docs/unrelated.md') // a moving base branch can't add or delete files here
+
+  // Same baseline, same answer, no matter how far base moves afterwards.
+  writeFileSync(join(dir, 'more.md'), 'more\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'more')
+  expect(await git.diff(card, 'main', { from: baseline })).toBe(diff)
+})
+
+test('diff ignores untracked scratch files but keeps tracked, uncommitted card changes', async () => {
+  const { git, card, baseline } = await blockerGraph()
+  mkdirSync(join(card, 'skills'), { recursive: true })
+  writeFileSync(join(card, 'skills/scratch.md'), 'scratch\n')
+  writeFileSync(join(card, 'scratch.md'), 'scratch\n')
+  expect(await git.diff(card, 'main', { from: baseline })).not.toMatch(/scratch/)
+
+  writeFileSync(join(card, 'card.txt'), 'card edited\n') // tracked, not committed
+  const diff = await git.diff(card, 'main', { from: baseline })
+  expect(diff).toContain('+card edited')
+  expect(diff).not.toMatch(/scratch/)
+})
+
+test('diff fails closed on a missing or non-ancestor baseline instead of showing unrelated work', async () => {
+  const { git, dir, card } = await blockerGraph()
+  await expect(git.diff(card, 'main', { from: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' })).rejects.toThrow(/recorded baseline .* no longer in this repository/)
+  writeFileSync(join(dir, 'later.md'), 'later\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'later')
+  const later = sh(dir, 'rev-parse', 'HEAD').trim()
+  await expect(git.diff(card, 'main', { from: later })).rejects.toThrow(/not part of HEAD's history/)
+  await expect(git.diff(card, 'main', { from: '--output=/tmp/x' })).rejects.toThrow(/not a commit SHA/)
+})
+
+test('diffRange from the baseline shows the card own changes only; a non-ancestor baseline fails closed', async () => {
+  const { git, dir, baseline } = await blockerGraph()
+  const diff = await git.diffRange(dir, baseline, 'baton/2-t')
+  expect(diff).toContain('card.txt')
+  expect(diff).not.toContain('skills/blocker.md')
+  expect(diff).not.toContain('a.txt')
+  writeFileSync(join(dir, 'later.md'), 'later\n')
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'later')
+  const unrelated = sh(dir, 'rev-parse', 'HEAD').trim()
+  await expect(git.diffRange(dir, unrelated, 'baton/2-t')).rejects.toThrow(/recorded baseline/)
+})
+
+test('fetchPrRef + checkoutRef work while the PR branch is checked out in a card worktree (a plain fetch is refused)', async () => {
+  const git = createGit(exec)
+  const { root, dir, pushNew } = withRemote()
+  pushNew('pr.txt')
+  sh(join(root, 'remote.git'), 'update-ref', 'refs/pull/7/head', 'main') // what GitHub serves for PR #7
+  sh(dir, 'fetch', '-q', 'origin', 'pull/7/head:feat-7')
+  sh(dir, 'worktree', 'add', '-q', join(root, 'card'), 'feat-7') // the card's session has the branch checked out
+  expect(() => sh(dir, 'fetch', '-q', 'origin', 'pull/7/head:feat-7')).toThrow() // the old way: refused
+
+  const guide = join(root, 'guide')
+  await git.checkoutRef(dir, await git.fetchPrRef(dir, 7), guide)
+  expect(readFileSync(join(guide, 'pr.txt'), 'utf8')).toBe('x\n')
+  expect(sh(guide, 'status', '--short', '--branch')).toMatch(/HEAD \(no branch\)/)
+  await git.removeWorktree(dir, guide)
+})
+
+test('removeWorktree: falls back to removing leftover directories and prunes worktree metadata', async () => {
+  const dir = repo()
+  const wt = join(dir, '..', `${dir.split('/').pop()}-leftover`)
+  const git = createGit(exec)
+  await git.ensureWorktree(dir, 'main', 'baton/1-leftover', wt)
+
+  // Simulate `git worktree remove` failing mid-way with "Directory not empty" (e.g. a concurrent tool recreating files).
+  const flakyGit = createGit(async (bin, args, opts) => {
+    if (args.includes('worktree') && args.includes('remove')) {
+      return { code: 128, stdout: '', stderr: `error: failed to delete '${wt}': Directory not empty\n` }
+    }
+    return exec(bin, args, opts)
+  })
+  mkdirSync(join(wt, '.vite', 'deps'), { recursive: true })
+  writeFileSync(join(wt, '.vite', 'deps', '_metadata.json'), '{}')
+
+  await flakyGit.removeWorktree(dir, wt)
+  expect(existsSync(wt)).toBe(false)
+  expect(sh(dir, 'worktree', 'list')).not.toContain(wt)
+  expect(sh(dir, 'branch', '--list', 'baton/1-leftover')).toContain('baton/1-leftover')
+})
+
+test('removeWorktree: removes an orphaned directory that is no longer a registered worktree, and refuses to delete the main repo', async () => {
+  const dir = repo()
+  const git = createGit(exec)
+  const orphan = join(dir, '..', `${dir.split('/').pop()}-orphan`)
+  mkdirSync(join(orphan, '.docker', 'dev', 'xdebug.ini'), { recursive: true })
+
+  await git.removeWorktree(dir, orphan)
+  expect(existsSync(orphan)).toBe(false)
+
+  // Already-gone directory is a clean no-op.
+  await expect(git.removeWorktree(dir, orphan)).resolves.toBeUndefined()
+
+  // Never fall back to deleting the main repo itself.
+  await expect(git.removeWorktree(dir, dir)).rejects.toThrow(/git worktree remove failed/)
+  expect(existsSync(dir)).toBe(true)
 })
