@@ -1,12 +1,16 @@
 import { existsSync } from 'node:fs'
-import type { Board, PushEvent, Task } from '../shared/types'
+import type { Board, PushEvent, Task, TaskVerification } from '../shared/types'
+import { requiredChecksPass, requiredRegularChecks } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult } from './harnesses/types'
+import { evaluateTaskVerification } from './verify'
 
 export interface FinisherDeps {
   db: Db
-  git: Pick<Git, 'isDirty' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree'>
+  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree'>
+  /** The same live verification snapshot the API uses; defaults to evaluating from db + git. */
+  verification?: (taskId: number) => Promise<TaskVerification>
   /** Runs the GitHub CLI (`gh`) in `cwd`. */
   gh: (args: string[], cwd: string) => Promise<ExecResult>
   /** True while an agent session is running for the task. */
@@ -30,6 +34,41 @@ export function createFinisher(d: FinisherDeps) {
   const inflight = new Map<number, Promise<void>>() // taskId → running finish (a second call joins it)
   const repoLocks = new Map<string, Promise<unknown>>() // one finish at a time per repo (shared main checkout)
   const changed = () => d.push({ type: 'changed' })
+  const verificationSnapshot = (taskId: number) =>
+    d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
+
+  /**
+   * The board's verification gate, checked before every finish side effect. Automatic finishes accept only current
+   * passing evidence; a manual finish may instead use a current, clean, non-stale task-level human override.
+   */
+  async function requireVerification(taskId: number, auto: boolean, board: Board): Promise<void> {
+    if (!board.verification_required) return
+    const required = requiredRegularChecks(board.verification_checks ?? [])
+    if (!required.length) return
+    const status = await verificationSnapshot(taskId)
+    if (requiredChecksPass(status.checks)) return
+
+    const failures = status.checks.filter((e) => !e.check.preflight && e.check.required && !(e.outcome === 'passed' && !e.stale))
+    const describe = (e: (typeof failures)[number]) => {
+      const name = e.check.name || e.check.id
+      if (!status.currentSha) return `${name}: no current revision (the task has no branch or commit)`
+      if (e.stale) {
+        if (status.isDirty) return `${name}: stale (the task worktree has uncommitted changes)`
+        return `${name}: stale (evidence is for ${e.run?.commit_sha || 'another revision'}, not ${status.currentSha})`
+      }
+      return `${name}: ${e.outcome}`
+    }
+    const reason = failures.map(describe).join('; ')
+    const prefix = `Required verification has not passed for this revision: ${reason}`
+
+    // A human override never authorizes an automatic finish.
+    if (auto) throw new Error(`${prefix}. Finish the task manually after recording a verification override if this is expected.`)
+    if (status.override_applies) return
+    if (status.override) {
+      throw new Error(`${prefix}. The verification override is stale (recorded for ${status.override.commit_sha}); record a new override with a reason to finish manually.`)
+    }
+    throw new Error(`${prefix}. Record a verification override with a reason to finish manually.`)
+  }
 
   function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
     const next = (repoLocks.get(repo) ?? Promise.resolve()).catch(() => {}).then(fn)
@@ -97,12 +136,14 @@ export function createFinisher(d: FinisherDeps) {
     for (let waited = 0; auto && d.isActive(taskId) && waited < (d.activeWaitMs ?? 15_000); waited += 200) await sleep(200)
     // Re-finishing is fine: new commits get merged again / pushed to the open PR.
     const t = d.db.getTask(taskId)
+    if (d.isActive(taskId)) throw new Error('An agent session is still running for this task. Stop it or let it finish first.')
+    const { board } = d.db.getBoard(t.board_id)
+    // Gate before the never-ran shortcut too: a required board must not silently skip a task with no branch.
+    await requireVerification(taskId, auto, board)
     if (!t.branch) {
       if (auto) return null // never ran: nothing to finish, not an error
       throw new Error('This task has no branch yet: it never ran an agent session, so there is nothing to finish.')
     }
-    if (d.isActive(taskId)) throw new Error('An agent session is still running for this task. Stop it or let it finish first.')
-    const { board } = d.db.getBoard(t.board_id)
 
     if (board.finish_mode === 'notify') {
       d.db.setTaskState(taskId, { finished_at: new Date().toISOString() })

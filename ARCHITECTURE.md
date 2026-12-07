@@ -76,6 +76,15 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
 
+## Verification and preflight
+
+A board may configure trusted, user-supplied verification checks (executable + argument array, relative cwd, env, timeout). Checks run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. Every run is bound to the HEAD and worktree state before execution, and its command, cwd, exit code and bounded stdout/stderr are persisted as evidence.
+
+- **Regular checks** are correctness assertions. A non-zero exit is `failed`; an agent's summary, transcript, artifact or `[FAILED]` marker never creates, changes or reclassifies this evidence.
+- **Preflight checks** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a verification column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any regular checks run or any agent run/session is created. Read-only agent columns do not run preflights.
+- Both outcomes stop the card in place with attention `failed`; neither routes to `onFailure` nor consumes a failure bounce. A preflight never counts as a required regular check, so it can neither satisfy nor weaken the finish gate.
+- Boards with no preflight checks (including every board created before the field existed) keep the existing check and agent flow unchanged.
+
 ## Finishing
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.

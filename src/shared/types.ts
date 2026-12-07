@@ -20,6 +20,137 @@ export interface Board {
   repo_path: string
   base_branch: string
   finish_mode: FinishMode
+  /** 1 = verification is required before the board's cards can be considered verified. */
+  verification_required: number
+  verification_checks: VerificationCheck[]
+}
+
+/** One deterministic command a board can run to verify a revision. */
+export interface VerificationCheck {
+  id: string
+  name: string
+  cmd: string
+  args: string[]
+  cwd: string
+  env: Record<string, string>
+  required: boolean
+  /**
+   * True when this is an environment gate rather than a correctness assertion. Preflights run before verification
+   * columns and before write-enabled agent columns; a failed preflight is `environment_blocked`. Missing = false.
+   */
+  preflight?: boolean
+  timeoutSeconds: number
+}
+
+/** Deliberately distinct outcomes: an override never turns a failure into a pass. */
+export type VerificationOutcome = 'passed' | 'failed' | 'environment_blocked' | 'not_run'
+
+export interface BoardVerificationConfig {
+  verification_required: number
+  verification_checks: VerificationCheck[]
+}
+
+/** Persisted evidence of one check run against one revision. */
+export interface VerificationRun {
+  id: number
+  board_id: number
+  /** The task whose checkout this run verified. Evidence is never shared between cards. */
+  task_id: number
+  check_id: string
+  commit_sha: string
+  cmd: string
+  args: string[]
+  cwd: string
+  /** 1 = the worktree was dirty when the check ran (its evidence is stale). */
+  worktree_dirty: number
+  outcome: VerificationOutcome
+  exit_code: number | null
+  started_at: string
+  ended_at: string | null
+  /** Key into verification_outputs; null when no output was captured. */
+  output_ref: string | null
+}
+
+export type VerificationRunInput = Omit<VerificationRun, 'id' | 'started_at' | 'ended_at' | 'exit_code' | 'output_ref'> & {
+  started_at?: string
+  ended_at?: string | null
+  exit_code?: number | null
+  output_ref?: string | null
+}
+
+export interface VerificationOutput {
+  output_ref: string
+  board_id: number
+  content: string
+  created_at: string
+}
+
+export type VerificationOutputInput = Omit<VerificationOutput, 'created_at'> & { created_at?: string }
+
+/** A human's explicit, attributed decision to waive a check at a revision. Never a `passed` outcome. */
+export interface VerificationOverride {
+  id: number
+  board_id: number
+  check_id: string
+  actor: string
+  reason: string
+  commit_sha: string
+  created_at: string
+}
+
+/** One check's persisted evidence evaluated against the current revision and worktree state. */
+export interface VerificationCheckEvaluation {
+  check: VerificationCheck
+  /** The newest persisted run for this check, or null when it has never run. */
+  run: VerificationRun | null
+  /** The run's recorded outcome, or `not_run` when there is no evidence. */
+  outcome: VerificationOutcome
+  /** True when the evidence does not describe the current clean revision. */
+  stale: boolean
+  /** The newest recorded human override for this check, if any. */
+  override: VerificationOverride | null
+  /** True only when the override was recorded for the current revision and the worktree is clean. */
+  override_applies: boolean
+}
+
+/** A task's verification status: live revision/worktree state plus every configured check's evaluation. */
+export interface TaskVerification {
+  taskId: number
+  boardId: number
+  /** The live revision checked: the worktree HEAD, or the task branch when there is no worktree. */
+  currentSha: string
+  isDirty: boolean
+  checks: VerificationCheckEvaluation[]
+  /** The newest task-level human override, or null. Never a check outcome. */
+  override: TaskVerificationOverride | null
+  /** True only when the override is current for the live clean revision and was not invalidated. */
+  override_applies: boolean
+}
+
+/** Alias for the API response model, matching the wording used by callers. */
+export type TaskVerificationStatus = TaskVerification
+
+export type VerificationOverrideInput = Omit<VerificationOverride, 'id' | 'created_at'> & { created_at?: string }
+
+/** A human's explicit, attributed waiver of the board's verification gate for one task revision. */
+export interface TaskVerificationOverride {
+  id: number
+  task_id: number
+  actor: string
+  reason: string
+  commit_sha: string
+  created_at: string
+  /** Set once a newer commit or a dirty worktree made this override stale. */
+  invalidated_at: string | null
+}
+
+export type TaskVerificationOverrideInput = Omit<TaskVerificationOverride, 'id' | 'created_at' | 'invalidated_at'> & {
+  created_at?: string
+}
+
+export interface ColumnVerification {
+  onSuccess: number | null
+  onFailure: number | null
 }
 
 export interface Column {
@@ -31,6 +162,8 @@ export interface Column {
   /** 1 = finish cards that enter this column (merged, PR'd, published or just notified, per the board's finish mode). */
   finish_on_enter: number
   trigger: Trigger | null
+  /** Deterministic board checks run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
+  verify: ColumnVerification | null
 }
 
 export interface Task {

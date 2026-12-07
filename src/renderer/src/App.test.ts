@@ -136,8 +136,8 @@ describe('toggleEpicStatus', () => {
 
 describe('filterEpicsByStatus', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
   const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
     columns,
@@ -188,8 +188,8 @@ describe('EpicStatusFilter', () => {
 
 describe('groupEpicsByStatus', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
   const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
     columns,
@@ -274,8 +274,8 @@ describe('epicSubsections collapse-state persistence', () => {
 
 describe('EpicSubsections', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
   const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
     columns,
@@ -339,8 +339,8 @@ describe('EpicSubsections', () => {
 
 describe('epic attention & unread UI', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
 
   it('derives getEpicAttention priority across epic and task questions, failures, and updates', () => {

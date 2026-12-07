@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
+import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task, TaskVerification } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
 import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
+import { VerificationPanel } from './VerificationPanel'
+import { verificationGate } from './status'
 
 interface Props {
   task: Task
@@ -61,6 +63,7 @@ export function TaskDialog({
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
   const [diff, setDiff] = useState<string | null>(null)
+  const [verification, setVerification] = useState<TaskVerification | null>(null)
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
@@ -86,6 +89,16 @@ export function TaskDialog({
 
   const loadDiff = () => act(call('getChanges', task.id)).then((d) => setDiff(d ?? ''))
   useEffect(() => { if (tab === 'changes') loadDiff() }, [tab, task.id])
+
+  // Verification evidence is reloaded after every app change (a run, a commit, a moved card, an override).
+  const configuredChecks = board.verification_checks?.length ?? 0
+  useEffect(() => {
+    if (!configuredChecks) return
+    const load = () => { act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v)) }
+    load()
+    return onPush((e) => { if (e.type === 'changed') load() })
+  }, [task.id, act, configuredChecks])
+  const reloadVerification = () => act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v))
 
   const saveTitle = () => {
     const t = title.trim()
@@ -151,7 +164,7 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} />
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} verification={verification} />
 
         <nav className="-mb-px flex gap-4 text-sm" role="tablist">
           {tabs.map((t) => (
@@ -182,6 +195,7 @@ export function TaskDialog({
             <Blockers task={task} tasks={tasks} act={act} />
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+          <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} />
 
           {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
             <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} />
@@ -218,7 +232,8 @@ export function TaskDialog({
 
         {task.branch && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
-            <FinishPanel task={task} board={board} busy={busy} act={act} />
+            <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} heading="Verification before finishing" />
+            <FinishPanel task={task} board={board} busy={busy} act={act} verification={verification} />
             {diff === null ? <p className="text-xs text-neutral-500">Loading…</p> : <DiffView diff={diff} />}
           </div>
         )}
@@ -234,26 +249,33 @@ export function TaskDialog({
 }
 
 /** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
-function PrimaryAction({ task, board, column, busy, act }: {
-  task: Task; board: Board; column?: Column; busy: boolean; act: Act
+function PrimaryAction({ task, board, column, busy, act, verification }: {
+  task: Task; board: Board; column?: Column; busy: boolean; act: Act; verification?: TaskVerification | null
 }) {
   const [working, setWorking] = useState(false)
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
-  const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  const gate = verificationGate(board, verification)
+  const finishCandidate = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  const canFinish = finishCandidate && gate.allowed
   const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canRun && !task.finish_error) return null
+  if (!busy && !finishCandidate && !canRun && !task.finish_error) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
-        {canFinish && (
-          <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
+        {finishCandidate && (
+          <button className="btn-primary" disabled={working || !gate.allowed}
+            title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
+            onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
           </button>
         )}
       </div>
+      {finishCandidate && !gate.allowed && gate.blockedReason && (
+        <div className="rounded bg-amber-50 p-2 text-xs whitespace-pre-wrap text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{gate.blockedReason}</div>
+      )}
       {task.finish_error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
   )
@@ -562,8 +584,11 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
 }
 
 /** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
-export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
+export function FinishPanel({ task, board, busy, act, verification }: {
+  task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
+}) {
   const [working, setWorking] = useState(false)
+  const gate = verificationGate(board, verification)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
   if (!task.branch) return null // never ran: nothing to finish
   return (
@@ -583,11 +608,15 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
           }}>Remove worktree</button>
         )}
         {canFinishAgain(board, task) && (
-          <button className="btn-primary" disabled={busy || working} onClick={finish}>
+          <button className="btn-primary" disabled={busy || working || !gate.allowed}
+            title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
           </button>
         )}
       </div>
+      {!gate.allowed && gate.blockedReason && (
+        <div className="mt-2 rounded bg-amber-50 p-2 text-xs whitespace-pre-wrap text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{gate.blockedReason}</div>
+      )}
       {task.finish_error && <div className="mt-2 rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
   )

@@ -1,15 +1,19 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { NotifyKind, PushEvent, SessionEvent } from '../shared/types'
+import type { Board, Column, NotifyKind, PushEvent, SessionEvent, Task, VerificationRun } from '../shared/types'
+import { preflightChecks, regularChecks } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
+import type { Verifier } from './verify'
 
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
+  /** Runs the board's trusted checks for a verification column, preflights, and on demand. */
+  verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular'>>
   git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
@@ -29,21 +33,33 @@ export function render(template: string, vars: Record<string, string>): string {
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task'
 
-interface Active {
+interface BaseActive {
+  columnId: number
+  /** False when the user moved/deleted the card mid-session: don't touch or route it afterwards. */
+  route: boolean
+  /** False when killed for card move/delete/follow-up interruption: don't overwrite task status. */
+  updateStatus: boolean
+}
+
+interface AgentActive extends BaseActive {
+  kind: 'agent'
   /** Kills the session process; null until it has started. */
   stop: ((reason: string) => void) | null
   forceStop: (() => void) | null
   runId: number
-  columnId: number
   /** Set when we kill the session; becomes the failure summary unless the agent already finished. */
   killReason: string | null
-  /** False when the user moved/deleted the card mid-session: don't touch it afterwards. */
-  route: boolean
-  /** False when killed for card move/delete/follow-up interruption: don't overwrite task status. */
-  updateStatus: boolean
   /** False after Stop: set the status but keep the card in its column. */
   move: boolean
 }
+
+interface VerificationActive extends BaseActive {
+  kind: 'verification'
+  cancelled: boolean
+  reason: string | null
+}
+
+type Active = AgentActive | VerificationActive
 
 export function createRunner(d: RunnerDeps) {
   type Queued = ReturnType<Db['queued']>[number] // the queue is the tasks table (status 'queued')
@@ -51,12 +67,37 @@ export function createRunner(d: RunnerDeps) {
 
   const changed = () => d.push({ type: 'changed' })
 
-  function kill(taskId: number, reason: string, route: boolean) {
+  /**
+   * Run only the board's environment gates. The fallback keeps simple test doubles (which only implement `run`)
+   * usable; the real verifier always provides the subset operation.
+   */
+  async function runPreflight(taskId: number, board: Board): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runPreflight) return d.verifier.runPreflight(taskId)
+    const ids = new Set(preflightChecks(board.verification_checks ?? []).map((check) => check.id))
+    return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
+
+  /** Run only the ordinary correctness checks. */
+  async function runRegular(taskId: number, board: Board): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runRegular) return d.verifier.runRegular(taskId)
+    const ids = new Set(regularChecks(board.verification_checks ?? []).map((check) => check.id))
+    return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
+
+  function kill(taskId: number, reason: string, route: boolean, updateStatus = route) {
     const a = active.get(taskId)
     if (!a) return
-    a.killReason ??= reason
     a.route = route
-    a.updateStatus = route
+    a.updateStatus = updateStatus
+    if (a.kind === 'verification') {
+      a.reason ??= reason
+      a.cancelled = true
+      d.verifier?.cancel(taskId)
+      return
+    }
+    a.killReason ??= reason
     a.stop?.(reason)
   }
 
@@ -68,10 +109,10 @@ export function createRunner(d: RunnerDeps) {
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger) d.db.enqueue(taskId, resume)
+    if (col?.trigger || col?.verify) d.db.enqueue(taskId, resume)
     else if (['queued', 'running', 'waiting'].includes(task.status)) d.db.setStatus(taskId, 'idle')
     changed()
-    if (col?.finish_on_enter && !col.trigger) d.onFinishColumn?.(taskId)
+    if (col?.finish_on_enter && !col.trigger && !col.verify) d.onFinishColumn?.(taskId)
     pump() // also advances/starts dependents this card may have just unblocked
   }
 
@@ -112,7 +153,12 @@ export function createRunner(d: RunnerDeps) {
   }
 
   async function start({ taskId, resume, message }: Queued) {
-    let a: Active | undefined // set once the session's run exists
+    // Verification columns run deterministic checks, never an agent session.
+    const initial = d.db.getTask(taskId)
+    const initialCol = d.db.getColumn(initial.column_id)
+    if (initialCol?.verify) return startVerification(initial, initialCol)
+
+    let a: AgentActive | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a) return
       d.db.appendEvent(a.runId, event)
@@ -143,11 +189,35 @@ export function createRunner(d: RunnerDeps) {
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
+      // A write-enabled agent step must not spend tokens in a broken environment. Prepare the same checkout and
+      // blocker merges a session would use, run only the environment gates, and create no run/session until they pass.
+      const needsPreflight = trigger.permission === 'full' && preflightChecks(board.verification_checks ?? []).length > 0
+      let prepared: { branch: string; worktree: string; notes: string[]; events: SessionEvent[] } | undefined
+      if (needsPreflight) {
+        const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+        let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+        d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+        const events: SessionEvent[] = []
+        const notes = await mergeBlockers(task.blocked_by, worktree, true, (event) => events.push(event))
+        const preflight = await runPreflight(taskId, board)
+        const current = d.db.getTask(taskId)
+        if (current.column_id !== col.id || current.status !== 'running') return changed() // moved/stopped while checking
+        if (preflight.some((run) => run.outcome !== 'passed')) {
+          d.db.setStatus(taskId, 'failed')
+          d.db.setTaskState(taskId, { attention: 'failed' })
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: a preflight check failed in this environment.`)
+          return changed()
+        }
+        prepared = { branch, worktree, notes, events }
+      }
+
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
       // A new session the user started stays in its column; everything else routes like the column says.
-      a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh }
+      a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
       // New work isn't merged yet; auto-start has done its job once a session runs.
@@ -161,12 +231,22 @@ export function createRunner(d: RunnerDeps) {
 
       // First session: pick a branch and folder nobody else uses (task ids restart with a fresh database, and a
       // leftover baton/1-… branch or folder must not hand its old work to a new task). Later sessions reuse them.
-      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
-      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
-      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
-      const notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      let branch: string
+      let worktree: string
+      let notes: string[]
+      if (prepared) {
+        branch = prepared.branch
+        worktree = prepared.worktree
+        notes = prepared.notes
+        for (const event of prepared.events) record(event) // merge notes happened before the run existed
+      } else {
+        branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+        worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+        d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+        notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      }
       if (a.killReason) throw new Error(a.killReason)
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
@@ -263,7 +343,153 @@ export function createRunner(d: RunnerDeps) {
     return notes
   }
 
-  function finish(taskId: number, a: Active, o: Marker) {
+  /** Record an app note on the task's latest session, when it has one. */
+  function appendTaskInfo(taskId: number, text: string) {
+    const [run] = d.db.listRuns(taskId)
+    if (!run) return
+    const event = { kind: 'info' as const, text }
+    d.db.appendEvent(run.id, event)
+    d.push({ type: 'session', runId: run.id, taskId, event })
+  }
+
+  /**
+   * Run a verification column: prepare the task's own checkout, merge blocker work without an agent resolving
+   * conflicts, then run every configured board check. The result is deterministic and routes only when not cancelled.
+   */
+  async function startVerification(task: Task, col: Column) {
+    const taskId = task.id
+    if (!d.verifier) {
+      d.db.setStatus(taskId, 'failed')
+      d.db.setTaskState(taskId, { attention: 'failed' })
+      return changed()
+    }
+    const a: VerificationActive = {
+      kind: 'verification', columnId: col.id, route: true, updateStatus: true, cancelled: false, reason: null
+    }
+    active.set(taskId, a) // before any checkout work, so stop/quit can cancel it
+    changed()
+
+    try {
+      const { board } = d.db.getBoard(task.board_id)
+      // Same collision-safe branch/folder naming as an agent session: this task's first run may be verification.
+      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Verification cancelled' })
+
+      const fresh = d.db.getTask(taskId)
+      // A deterministic step cannot ask an agent to resolve conflicts, so a conflicting blocker merge is aborted.
+      await mergeBlockers(fresh.blocked_by, worktree, false, () => {})
+      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Verification cancelled' })
+
+      const checks = board.verification_checks ?? []
+      let runs: VerificationRun[]
+      if (preflightChecks(checks).length > 0) {
+        // Environment gates first; a failure stops before any correctness check can run or bounce the card.
+        runs = await runPreflight(taskId, board)
+        if (a.cancelled) d.verifier.cancel(taskId)
+        if (a.cancelled) return finishVerification(taskId, a, { runs, error: a.reason ?? 'Verification cancelled' })
+        if (runs.some((run) => run.outcome !== 'passed')) return finishVerification(taskId, a, { runs })
+        const regular = await runRegular(taskId, board)
+        if (a.cancelled) d.verifier.cancel(taskId)
+        runs = [...runs, ...regular]
+      } else {
+        const pending = d.verifier.run(taskId)
+        if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last check and the verifier registering
+        runs = await pending
+      }
+      finishVerification(taskId, a, { runs })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      finishVerification(taskId, a, { runs: [], error: a.cancelled ? (a.reason ?? msg) : msg })
+    }
+  }
+
+  /** Classify persisted verification evidence and route exactly once. Environment problems never bounce. */
+  function finishVerification(taskId: number, a: VerificationActive, o: { runs: VerificationRun[]; error?: string }) {
+    if (active.get(taskId) === a) active.delete(taskId)
+    try {
+      const task = d.db.getTask(taskId)
+      if (a.cancelled) {
+        // Stop marks it failed in place; a card move/quit must not overwrite its new stage.
+        if (a.updateStatus && task.status === 'running') d.db.setStatus(taskId, 'failed')
+        return
+      }
+      const col = d.db.getColumn(a.columnId)
+      if (!col || task.column_id !== a.columnId) return // moved away without a cancellation: never route the old stage
+      if (o.error) {
+        d.db.setStatus(taskId, 'failed')
+        d.db.setTaskState(taskId, { attention: 'failed' })
+        d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: ${o.error}`)
+        return
+      }
+
+      const checks = d.db.getBoard(task.board_id).board.verification_checks ?? []
+      const latest = new Map<string, VerificationRun>()
+      for (const run of o.runs) latest.set(run.check_id, run)
+      const preflightIds = new Set(preflightChecks(checks).map((check) => check.id))
+      // A preflight that did not pass is environmental by definition; a regular check's failure never is.
+      const environmentBlocked = o.runs.some((run) =>
+        run.outcome === 'environment_blocked' || (preflightIds.has(run.check_id) && run.outcome !== 'passed'))
+      const requiredPassed = regularChecks(checks).filter((check) => check.required).every((check) => {
+        const run = latest.get(check.id)
+        return !!run && run.outcome === 'passed' && !run.worktree_dirty
+      })
+      const verify = col.verify
+
+      if (environmentBlocked) {
+        // The checks could not run here at all: this is not a code failure and must not consume a bounce.
+        d.db.setStatus(taskId, 'failed')
+        d.db.setTaskState(taskId, { attention: 'failed' })
+        d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: verification could not run in this environment.`)
+      } else if (requiredPassed) {
+        d.db.setStatus(taskId, 'succeeded')
+        const next = verify?.onSuccess ? d.db.getColumn(verify.onSuccess) : undefined
+        const to = next?.board_id === task.board_id ? next : undefined
+        if (!to || (!to.trigger && !to.verify) || to.is_done || to.finish_on_enter) {
+          d.db.setTaskState(taskId, { failure_bounces: 0 })
+        }
+        if (to) {
+          d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+          enter(taskId, false)
+        }
+        if (!to || (!to.trigger && !to.verify && !to.finish_on_enter)) {
+          d.db.setTaskState(taskId, { attention: 'done' })
+          d.notify?.('done', `Done: ${task.title}`, `${col.name}: all required verification checks passed.`)
+        }
+      } else {
+        d.db.setStatus(taskId, 'failed')
+        const next = verify?.onFailure ? d.db.getColumn(verify.onFailure) : undefined
+        let to = next?.board_id === task.board_id ? next : undefined
+        if (to) {
+          const { maxFailureBounces } = d.db.getSettings()
+          if (task.failure_bounces < maxFailureBounces) {
+            d.db.setTaskState(taskId, { failure_bounces: task.failure_bounces + 1 })
+          } else {
+            to = undefined
+            appendTaskInfo(taskId, `Stopped: reached failure-bounce limit (${maxFailureBounces}).`)
+          }
+        }
+        if (to) {
+          d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+          enter(taskId, false)
+        }
+        if (!to || (!to.trigger && !to.verify && !to.finish_on_enter)) {
+          d.db.setTaskState(taskId, { attention: 'failed' })
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: verification checks failed.`)
+        }
+      }
+    } catch (e) {
+      console.error('verification finish failed', e) // e.g. task deleted mid-run
+    } finally {
+      changed()
+      pump()
+    }
+  }
+
+  function finish(taskId: number, a: AgentActive, o: Marker) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
       if (o.type === 'question' && a.updateStatus && !a.killReason) {
@@ -295,7 +521,7 @@ export function createRunner(d: RunnerDeps) {
               summary = summary ? `${summary}\n${limitMsg}` : limitMsg
             }
           }
-          if (ok && (!to || !to.trigger || to.is_done || to.finish_on_enter)) {
+          if (ok && (!to || (!to.trigger && !to.verify) || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
           d.db.finishRun(a.runId, ok, summary)
@@ -305,7 +531,7 @@ export function createRunner(d: RunnerDeps) {
           }
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
-          if (!a.killReason && !to?.trigger && !to?.finish_on_enter) {
+          if (!a.killReason && !to?.trigger && !to?.verify && !to?.finish_on_enter) {
             d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
@@ -334,7 +560,7 @@ export function createRunner(d: RunnerDeps) {
       if (!task.worktree_path) throw new Error('Task has no worktree')
 
       const runId = d.db.createRun({ task_id: taskId, column_id: task.column_id, harness: opts.harness, model: opts.model })
-      const a: Active = { stop: null, forceStop: null, runId, columnId: task.column_id, killReason: null, route: false, updateStatus: true, move: false }
+      const a: AgentActive = { kind: 'agent', stop: null, forceStop: null, runId, columnId: task.column_id, killReason: null, route: false, updateStatus: true, move: false }
       active.set(taskId, a)
       if (task.status !== 'queued') d.db.setStatus(taskId, 'queued')
       d.db.setStatus(taskId, 'running')
@@ -410,8 +636,11 @@ export function createRunner(d: RunnerDeps) {
       const { status } = d.db.getTask(taskId)
       const a = active.get(taskId)
       if (status === 'running' && a) {
-        a.move = false
-        return kill(taskId, 'Stopped by user', true) // the session's end marks it failed
+        if (a.kind === 'agent') {
+          a.move = false
+          return kill(taskId, 'Stopped by user', true) // the session's end marks it failed
+        }
+        return kill(taskId, 'Stopped by user', false, true) // cancel the checks, mark failed in place
       }
       // Queued (maybe behind its previous session, which was already told to exit and won't route it) or waiting.
       d.db.closeOpenRuns(taskId, 'Stopped by user')
@@ -426,7 +655,11 @@ export function createRunner(d: RunnerDeps) {
     /** App quitting: SIGTERM every session; `force` = SIGKILL whatever is still alive. */
     killAll({ force = false } = {}) {
       closing = true
-      for (const [id, a] of active) force ? a.forceStop?.() : kill(id, 'Interrupted (app closed)', false)
+      for (const [id, a] of active) {
+        if (a.kind === 'verification') kill(id, 'Interrupted (app closed)', false)
+        else if (force) a.forceStop?.()
+        else kill(id, 'Interrupted (app closed)', false)
+      }
     },
     activeCount: () => active.size,
     isActive: (taskId: number) => active.has(taskId)
