@@ -1,10 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
+import type {
+  Artifact,
+  Attachment,
+  Board,
+  Column,
+  Epic,
+  HarnessInfo,
+  PrDetails,
+  PrInlineComment,
+  Run,
+  SessionEvent,
+  Task
+} from '../../shared/types'
 import { call, onPush, type Act } from './api'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
-import { DiffView } from './DiffView'
+import { DiffViewer, type DiffLayout, type DiffNavigationTarget, type DiffViewerEntry } from './DiffViewer'
+import type { PrDiffLocation } from './prDiffLocation'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
 
@@ -17,9 +32,16 @@ interface Props {
   epics: Epic[]
   /** For the card's own harness/model picker. */
   harnesses?: HarnessInfo[]
-  /** Optional initial artifacts/runs for synchronous rendering in tests. */
+  /** Optional initial attachments/artifacts/runs for synchronous rendering in tests. */
+  attachments?: Attachment[]
   artifacts?: Artifact[]
   runs?: Run[]
+  /** Optional initial diff state for synchronous rendering in tests. */
+  initialDiff?: string
+  initialDiffError?: string
+  initialDiffLayout?: DiffLayout
+  /** Optional initial PR details for synchronous rendering in tests. */
+  initialPrDetails?: PrDetailsState
   busy?: boolean
   act: Act
   onOpenReviewGuide?: (artifactName: string) => void
@@ -37,6 +59,65 @@ export function closesPanel(target: Element | null, panel: Pick<Node, 'contains'
 /** Statuses where the latest session is what you want to see first. */
 const ACTIVITY_FIRST: Task['status'][] = ['queued', 'running', 'waiting', 'failed']
 
+export type DiffState =
+  | { status: 'loading' }
+  | { status: 'loaded'; rawDiff: string }
+  | { status: 'error'; message: string }
+
+export type PrDetailsState =
+  | { status: 'loading' }
+  | { status: 'loaded'; details: PrDetails }
+  | { status: 'error'; message: string }
+
+/** PR context belongs to the Changes tab and only exists for cards linked to a PR. */
+export function shouldLoadPrDetails(tab: Tab, prNumber: number | null | undefined): boolean {
+  return tab === 'changes' && prNumber != null
+}
+
+/** Shared with ReviewGuideViewer so both diff surfaces remember the same layout preference. */
+export const CHANGES_DIFF_LAYOUT_KEY = 'reviewGuide:diffLayout'
+
+export function parseDiffLayout(value: string | null | undefined): DiffLayout {
+  return value === 'split' || value === 'unified' ? value : 'unified'
+}
+
+export function readDiffLayout(): DiffLayout {
+  if (typeof window === 'undefined') return 'unified'
+  try {
+    return parseDiffLayout(window.localStorage.getItem(CHANGES_DIFF_LAYOUT_KEY))
+  } catch {
+    return 'unified'
+  }
+}
+
+export function writeDiffLayout(layout: DiffLayout): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(CHANGES_DIFF_LAYOUT_KEY, layout)
+  } catch {
+    // ignore storage quota or sandbox errors
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+const EMPTY_HIGHLIGHTED_LINES: ReadonlySet<DiffLine> = new Set<DiffLine>()
+
+/** Map parsed diff files to the entries DiffViewer renders. */
+export function buildChangesEntries(rawDiff: string): DiffViewerEntry[] {
+  return parseUnifiedDiff(rawDiff).map((fileDiff: ParsedFileDiff) => ({
+    file: fileDiff.path,
+    fileDiff,
+    visibleHunks: fileDiff.hunks,
+    hiddenHunkCount: 0,
+    highlightedLines: EMPTY_HIGHLIGHTED_LINES,
+    comments: [],
+    defaultCollapsed: false
+  }))
+}
+
 /**
  * A card's details, in a panel beside the board: a header with the one action that matters now, then tabs.
  * Title and description save on blur; everything else saves as you change it.
@@ -48,8 +129,13 @@ export function TaskDialog({
   columns,
   epics,
   harnesses = [],
+  attachments: initialAttachments,
   artifacts: initialArtifacts,
   runs: initialRuns,
+  initialDiff,
+  initialDiffError,
+  initialDiffLayout,
+  initialPrDetails,
   act,
   onOpenReviewGuide,
   onClose
@@ -58,12 +144,47 @@ export function TaskDialog({
   const [description, setDescription] = useState(task.description)
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
-  const [diff, setDiff] = useState<string | null>(null)
+  const [diff, setDiff] = useState<DiffState>(() =>
+    initialDiffError !== undefined
+      ? { status: 'error', message: initialDiffError }
+      : initialDiff !== undefined
+        ? { status: 'loaded', rawDiff: initialDiff }
+        : { status: 'loading' }
+  )
+  const [diffLayout, setDiffLayout] = useState<DiffLayout>(() => initialDiffLayout ?? readDiffLayout())
+  const [viewedFiles, setViewedFiles] = useState<Set<string>>(() => new Set())
+  const [navigationTarget, setNavigationTarget] = useState<DiffNavigationTarget | null>(null)
+  const navigationRequest = useRef(0)
+  const [prDetails, setPrDetails] = useState<PrDetailsState>(() => initialPrDetails ?? { status: 'loading' })
+  const [generatingGuide, setGeneratingGuide] = useState(false)
+  const [guideError, setGuideError] = useState<string | null>(null)
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
+  const defaultGuideHarness = task.harness || column?.trigger?.harness || harnesses.find((h) => h.path)?.id || harnesses[0]?.id || ''
+  const defaultGuideModel = task.model ?? column?.trigger?.model ?? ''
+
+  const generateGuide = async () => {
+    if (task.pr_number == null || generatingGuide) return
+    if (!defaultGuideHarness) {
+      setGuideError('No agent is installed. Check Settings.')
+      return
+    }
+    setGeneratingGuide(true)
+    setGuideError(null)
+    try {
+      await call('startReviewGuide', board.id, task.pr_number, { harness: defaultGuideHarness, model: defaultGuideModel })
+      const updated = await act(call('listArtifacts', task.id))
+      if (updated) setArtifacts(updated)
+    } catch (err) {
+      setGuideError(errorMessage(err))
+    } finally {
+      setGeneratingGuide(false)
+    }
+  }
   const busy = task.status === 'queued' || task.status === 'running' || task.status === 'waiting'
   const question = task.status === 'waiting' ? runs.find((r) => r.question)?.question : null
   const runsRef = useRef(runs)
@@ -75,6 +196,7 @@ export function TaskDialog({
     const load = () => {
       act(call('listRuns', task.id)).then((r) => r && setRuns(r))
       act(call('listArtifacts', task.id)).then((a) => a && setArtifacts(a))
+      act(call('listTaskAttachments', task.id)).then((a) => a && setAttachments(a))
     }
     load()
     // Runs are listed without transcripts, so reloading them is cheap; each SessionView loads and streams its own.
@@ -84,8 +206,84 @@ export function TaskDialog({
     })
   }, [task.id, act])
 
-  const loadDiff = () => act(call('getChanges', task.id)).then((d) => setDiff(d ?? ''))
-  useEffect(() => { if (tab === 'changes') loadDiff() }, [tab, task.id])
+  const uploadTaskFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addTaskAttachment', task.id, f))
+    if (added.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const pickTaskFiles = async () => {
+    const added = await act(call('pickTaskAttachments', task.id))
+    if (added?.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const removeTaskAttachment = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setAttachments((cur) => cur.filter((x) => x.id !== id))
+  }
+  const overviewDrop = useFileDrop(uploadTaskFiles)
+
+  const diffRequest = useRef(0)
+  const loadDiff = () => {
+    const request = ++diffRequest.current
+    setDiff({ status: 'loading' })
+    act(call('getChanges', task.id)).then(
+      (d) => {
+        if (request !== diffRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from an empty diff.
+        if (d === undefined) setDiff({ status: 'error', message: 'The changes request failed.' })
+        else setDiff({ status: 'loaded', rawDiff: d })
+      },
+      (err) => {
+        if (request !== diffRequest.current) return
+        setDiff({ status: 'error', message: errorMessage(err) })
+      }
+    )
+  }
+  useEffect(() => {
+    if (tab !== 'changes' || !task.branch) return
+    loadDiff()
+    return () => { diffRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id, task.branch])
+
+  const prDetailsRequest = useRef(0)
+  useEffect(() => {
+    if (!shouldLoadPrDetails(tab, task.pr_number)) return
+    const request = ++prDetailsRequest.current
+    setPrDetails({ status: 'loading' })
+    act(call('getPrDetails', task.id)).then(
+      (details) => {
+        if (request !== prDetailsRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from missing details.
+        if (details === undefined) setPrDetails({ status: 'error', message: 'The PR details request failed.' })
+        else setPrDetails({ status: 'loaded', details })
+      },
+      (err) => {
+        if (request !== prDetailsRequest.current) return
+        setPrDetails({ status: 'error', message: errorMessage(err) })
+      }
+    )
+    return () => { prDetailsRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id, task.pr_number, act])
+
+  useEffect(() => { setViewedFiles(new Set()) }, [task.id])
+
+  const changeDiffLayout = (next: DiffLayout) => {
+    setDiffLayout(next)
+    writeDiffLayout(next)
+  }
+  const toggleFileViewed = (file: string) => {
+    setViewedFiles((prev) => {
+      const next = new Set(prev)
+      if (next.has(file)) next.delete(file)
+      else next.add(file)
+      return next
+    })
+  }
+
+  /** Jump to an inline draft's line in the Changes tab, expanding and highlighting it there. */
+  const goToFile = (location: PrDiffLocation) => {
+    navigationRequest.current += 1
+    setNavigationTarget({ ...location, requestId: navigationRequest.current })
+    setTab('changes')
+  }
 
   const saveTitle = () => {
     const t = title.trim()
@@ -121,11 +319,13 @@ export function TaskDialog({
     if (await act(call('deleteTask', task.id).then(() => true))) onClose()
   }
 
+  const hasPrReviewSection = task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0
+  const hasChangesTab = Boolean(task.branch || hasPrReviewSection || primaryGuide)
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'activity', label: 'Activity', count: runs.length },
     { id: 'artifacts', label: 'Artifacts', count: artifacts.length },
-    ...(task.branch ? [{ id: 'changes' as const, label: 'Changes' }] : [])
+    ...(hasChangesTab ? [{ id: 'changes' as const, label: 'Changes' }] : [])
   ]
 
   return (
@@ -151,7 +351,12 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} />
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act}
+          guide={task.pr_number != null ? {
+            exists: primaryGuide !== null,
+            harness: task.harness || column?.trigger?.harness || (harnesses.find((h) => h.path) ?? harnesses[0])?.id || '',
+            onStarted: () => setTab('activity')
+          } : undefined} />
 
         <nav className="-mb-px flex gap-4 text-sm" role="tablist">
           {tabs.map((t) => (
@@ -165,11 +370,24 @@ export function TaskDialog({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
-          <label>
-            <span className="label">Description</span>
-            <textarea className="input h-40" value={description} placeholder="What should the agents do?"
-              onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription} />
-          </label>
+          <div {...overviewDrop.dropProps}
+            className={`flex flex-col gap-2 rounded-md transition-colors ${overviewDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
+            <label>
+              <span className="label">Description</span>
+              <textarea className="input h-40" value={description} placeholder="What should the agents do?"
+                onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription}
+                onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadTaskFiles(files) }} />
+            </label>
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
+                <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => void pickTaskFiles()}>📎 Attach photo or doc</button>
+              </div>
+              {attachments.length > 0
+                ? <AttachmentList attachments={attachments} onRemove={(id) => void removeTaskAttachment(id)} act={act} />
+                : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
+            </div>
+          </div>
           <div className="flex flex-wrap gap-3">
             <label className="w-56">
               <span className="label">Epic</span>
@@ -182,11 +400,6 @@ export function TaskDialog({
             <Blockers task={task} tasks={tasks} act={act} />
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
-
-          {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
-            <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} />
-          )}
-          {primaryGuide && <GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} />}
 
           {task.worktree_path && (
             <div>
@@ -216,10 +429,45 @@ export function TaskDialog({
           ))}
         </div>
 
-        {task.branch && (
+        {hasChangesTab && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
-            <FinishPanel task={task} board={board} busy={busy} act={act} />
-            {diff === null ? <p className="text-xs text-neutral-500">Loading…</p> : <DiffView diff={diff} />}
+            {primaryGuide ? (
+              <GuideBanner
+                guide={primaryGuide}
+                onOpen={onOpenReviewGuide}
+                onGenerate={task.pr_number != null ? () => void generateGuide() : undefined}
+                generating={generatingGuide}
+                error={guideError}
+              />
+            ) : task.pr_number != null ? (
+              <GenerateGuideBanner
+                prNumber={task.pr_number}
+                generating={generatingGuide}
+                error={guideError}
+                onGenerate={() => void generateGuide()}
+              />
+            ) : null}
+            {hasPrReviewSection && (
+              <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} onGoToFile={goToFile} />
+            )}
+            {task.pr_number != null && <PrDetailsSections state={prDetails} />}
+            {task.branch && (
+              <ChangesTab
+                task={task}
+                board={board}
+                busy={busy}
+                act={act}
+                diff={diff}
+                layout={diffLayout}
+                onLayoutChange={changeDiffLayout}
+                viewedFiles={viewedFiles}
+                onToggleViewed={toggleFileViewed}
+                onRetry={loadDiff}
+                onGoToFile={goToFile}
+                navigationTarget={navigationTarget}
+                prInlineComments={prDetails.status === 'loaded' ? prDetails.details.inlineComments : []}
+              />
+            )}
           </div>
         )}
       </div>
@@ -234,23 +482,44 @@ export function TaskDialog({
 }
 
 /** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
-function PrimaryAction({ task, board, column, busy, act }: {
+function PrimaryAction({ task, board, column, busy, act, guide }: {
   task: Task; board: Board; column?: Column; busy: boolean; act: Act
+  /** PR cards: generate (or redo) the review guide with this agent. */
+  guide?: { exists: boolean; harness: string; onStarted: () => void }
 }) {
   const [working, setWorking] = useState(false)
+  const [guiding, setGuiding] = useState(false)
+  async function startGuide() {
+    setGuiding(true)
+    const ok = await act(call('startReviewGuide', board.id, task.pr_number!, { harness: guide!.harness, model: task.model ?? '' }).then(() => true))
+    setGuiding(false)
+    if (ok) guide!.onStarted()
+  }
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  // Notify mode: finishing normally keeps the worktree, so offer a second action that removes it.
+  const canFinishAndRemove = !busy && board.finish_mode === 'notify' && !!task.branch && task.pr_number == null && !!task.worktree_path
   const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canRun && !task.finish_error) return null
+  if (!busy && !canFinish && !canFinishAndRemove && !canRun && !guide && !task.finish_error) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
+        {guide && (
+          <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
+            onClick={() => void startGuide()}>{guiding ? 'Starting…' : guide.exists ? '↻ Regenerate review guide' : '🧭 Generate review guide'}</button>
+        )}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
         {canFinish && (
           <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+        {canFinishAndRemove && (
+          <button className="btn" disabled={working} title="Mark finished and delete the worktree folder; leftover work is committed to the branch first"
+            onClick={async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }}>
+            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>
@@ -259,22 +528,71 @@ function PrimaryAction({ task, board, column, busy, act }: {
   )
 }
 
-function GuideBanner({ guide, onOpen }: { guide: NonNullable<ReturnType<typeof findReviewGuideArtifacts>[number]>; onOpen?: (artifactName: string) => void }) {
+function GuideBanner({
+  guide,
+  onOpen,
+  onGenerate,
+  generating = false,
+  error = null
+}: {
+  guide: NonNullable<ReturnType<typeof findReviewGuideArtifacts>[number]>
+  onOpen?: (artifactName: string) => void
+  onGenerate?: () => void
+  generating?: boolean
+  error?: string | null
+}) {
   const stats = countComments(guide.guide.steps.flatMap((s) => s.comments))
   const steps = guide.guide.steps.length
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-          <span>Review Guide</span>
-          <Pill tone="neutral" label={`${steps} step${steps === 1 ? '' : 's'}`} />
-          {stats.errors > 0 && <Pill tone="danger" label={`✕ ${stats.errors} issue${stats.errors === 1 ? '' : 's'}`} />}
-          {stats.warnings > 0 && <Pill tone="attention" label={`⚠ ${stats.warnings} warning${stats.warnings === 1 ? '' : 's'}`} />}
-          {stats.infos > 0 && <span className="text-xs font-normal text-neutral-500">{stats.infos} note{stats.infos === 1 ? '' : 's'}</span>}
+    <div className="flex flex-col gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+            <span>Review Guide</span>
+            <Pill tone="neutral" label={`${steps} step${steps === 1 ? '' : 's'}`} />
+            {stats.errors > 0 && <Pill tone="danger" label={`✕ ${stats.errors} issue${stats.errors === 1 ? '' : 's'}`} />}
+            {stats.warnings > 0 && <Pill tone="attention" label={`⚠ ${stats.warnings} warning${stats.warnings === 1 ? '' : 's'}`} />}
+            {stats.infos > 0 && <span className="text-xs font-normal text-neutral-500">{stats.infos} note{stats.infos === 1 ? '' : 's'}</span>}
+          </div>
+          <div className="mt-0.5 truncate text-xs text-neutral-500">{guide.artifact.name}: a step-by-step walkthrough with inline comments</div>
         </div>
-        <div className="mt-0.5 truncate text-xs text-neutral-500">{guide.artifact.name}: a step-by-step walkthrough with inline comments</div>
+        <div className="flex shrink-0 items-center gap-2">
+          {onGenerate && (
+            <button type="button" className="btn" disabled={generating} onClick={onGenerate}>
+              {generating ? 'Generating…' : 'Regenerate'}
+            </button>
+          )}
+          {onOpen && <button type="button" className="btn-primary" onClick={() => onOpen(guide.artifact.name)}>Open Review Guide</button>}
+        </div>
       </div>
-      {onOpen && <button type="button" className="btn-primary shrink-0" onClick={() => onOpen(guide.artifact.name)}>Open Review Guide</button>}
+      {error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{error}</div>}
+    </div>
+  )
+}
+
+function GenerateGuideBanner({
+  prNumber,
+  generating,
+  error,
+  onGenerate
+}: {
+  prNumber: number
+  generating: boolean
+  error: string | null
+  onGenerate: () => void
+}) {
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-neutral-200 bg-neutral-50/80 p-3 dark:border-neutral-800 dark:bg-neutral-900/60">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold">Review Guide</div>
+          <div className="mt-0.5 text-xs text-neutral-500">Generate a step-by-step walkthrough with inline comments for PR #{prNumber}.</div>
+        </div>
+        <button type="button" className="btn-primary shrink-0" disabled={generating} onClick={onGenerate}>
+          {generating ? 'Generating…' : 'Generate review guide'}
+        </button>
+      </div>
+      {error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{error}</div>}
     </div>
   )
 }
@@ -491,9 +809,24 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
   const [picked, setPicked] = useState<ComposerMode | null>(null)
   const mode = picked && modes.includes(picked) ? picked : modes[0]
   const [text, setText] = useState('')
+  const [staged, setStaged] = useState<Attachment[]>([])
   const [sending, setSending] = useState(false)
   const running = task.status === 'running' || task.status === 'queued'
   const steer = mode === 'continue' && running
+
+  const stageFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('stageAttachment', 'task', task.id, f))
+    if (added.length) setStaged((cur) => [...cur, ...added])
+  }
+  const pickStaged = async () => {
+    const added = await act(call('pickStagedAttachments', 'task', task.id))
+    if (added?.length) setStaged((cur) => [...cur, ...added])
+  }
+  const removeStaged = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setStaged((cur) => cur.filter((x) => x.id !== id))
+  }
+  const drop = useFileDrop(stageFiles)
 
   const placeholder = mode === 'answer' ? 'Your answer…'
     : mode === 'new' ? `Instructions for a new session with ${agent}…`
@@ -501,19 +834,21 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
         : task.pr_number != null ? 'Ask a follow-up, request draft comments, or refine the review…'
           : 'Follow up on the last session…'
   const button = sending ? 'Sending…' : mode === 'answer' ? 'Answer' : mode === 'new' ? 'Start session' : steer ? 'Steer' : 'Send'
+  const canSend = (text.trim().length > 0 || staged.length > 0) && !sending
 
   async function send() {
     const t = text.trim()
-    if (!t || sending) return
+    if ((!t && staged.length === 0) || sending) return
     setSending(true)
     const name = mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
-    const ok = await act(call(name, task.id, t).then(() => true))
+    const ids = staged.map((a) => a.id)
+    const ok = await act(call(name, task.id, t, ids).then(() => true))
     setSending(false)
-    if (ok) { setText(''); setPicked(null); onSent?.() }
+    if (ok) { setText(''); setStaged([]); setPicked(null); onSent?.() }
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div {...drop.dropProps} className={`flex flex-col gap-2 rounded-md transition-colors ${drop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
       {question && mode === 'answer' && (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/40">
           <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">The agent asks</div>
@@ -530,11 +865,16 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
           ))}
         </div>
       )}
+      {staged.length > 0 && (
+        <AttachmentList compact attachments={staged} onRemove={(id) => void removeStaged(id)} act={act} />
+      )}
       <div className="flex items-end gap-2">
+        <button type="button" className="btn px-2" title="Attach photo or document" aria-label="Attach file" onClick={() => void pickStaged()}>📎</button>
         <textarea aria-label="Message" className="input max-h-48 min-h-16 flex-1 resize-y" rows={2} placeholder={`${placeholder} (${IS_MAC ? '⌘↵' : 'Ctrl+Enter'})`}
           value={text} onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => { const files = pastedFiles(e); if (files) void stageFiles(files) }}
           onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) { e.preventDefault(); void send() } }} />
-        <button className="btn-primary" disabled={!text.trim() || sending} onClick={() => void send()}>{button}</button>
+        <button className="btn-primary" disabled={!canSend} onClick={() => void send()}>{button}</button>
       </div>
     </div>
   )
@@ -561,10 +901,199 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
   }
 }
 
+/** Read-only PR context shown above the diff: the PR description, then its comments and reviews. */
+export function PrDetailsSections({ state }: { state: PrDetailsState }) {
+  const details = state.status === 'loaded' ? state.details : null
+  const status = (loading: string, empty: string) =>
+    state.status === 'loading'
+      ? <p className="text-sm text-neutral-500">{loading}</p>
+      : state.status === 'error'
+        ? <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>
+        : !details
+          ? null
+          : details.body.trim()
+            ? <Markdown text={details.body} className="text-sm" />
+            : <p className="text-sm text-neutral-500">{empty}</p>
+
+  return (
+    <>
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Description</summary>
+        <div className="border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {status('Loading PR description…', 'No description provided.')}
+        </div>
+      </details>
+
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Conversation</summary>
+        <div className="flex flex-col gap-3 border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {state.status === 'loading' && <p className="text-sm text-neutral-500">Loading conversation…</p>}
+          {state.status === 'error' && <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>}
+          {details && details.comments.length === 0 && details.reviews.length === 0 && (
+            <p className="text-sm text-neutral-500">No comments or reviews yet.</p>
+          )}
+          {details?.comments.map((comment, i) => (
+            <div key={`comment-${comment.id ?? i}`} className="border-l-2 border-neutral-200 pl-3 dark:border-neutral-700">
+              <div className="text-xs text-neutral-500"><span className="font-medium text-neutral-700 dark:text-neutral-300">{comment.author ? `@${comment.author}` : 'Unknown author'}</span> commented</div>
+              {comment.body.trim()
+                ? <Markdown text={comment.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No comment text.</p>}
+            </div>
+          ))}
+          {details?.reviews.map((review, i) => (
+            <div key={`review-${review.id ?? i}`} className="border-l-2 border-indigo-200 pl-3 dark:border-indigo-800">
+              <div className="text-xs text-neutral-500">
+                <span className="font-medium text-neutral-700 dark:text-neutral-300">{review.author ? `@${review.author}` : 'Unknown author'}</span> reviewed
+                {review.state && <span className="ml-1.5 rounded bg-neutral-100 px-1.5 py-0.5 font-medium text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{review.state}</span>}
+              </div>
+              {review.body.trim()
+                ? <Markdown text={review.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No review text.</p>}
+            </div>
+          ))}
+        </div>
+      </details>
+    </>
+  )
+}
+
+/** The Changes tab: finish controls, layout toggle, and the parsed diff with explicit loading/error/empty states. */
+export function ChangesTab({
+  task,
+  board,
+  busy,
+  act,
+  diff,
+  layout,
+  onLayoutChange,
+  viewedFiles,
+  onToggleViewed,
+  onRetry,
+  prInlineComments = [],
+  onGoToFile,
+  navigationTarget = null
+}: {
+  task: Task
+  board: Board
+  busy: boolean
+  act: Act
+  diff: DiffState
+  layout: DiffLayout
+  onLayoutChange: (layout: DiffLayout) => void
+  viewedFiles: ReadonlySet<string>
+  onToggleViewed: (file: string) => void
+  onRetry: () => void
+  /** GitHub inline review comments, anchored to their file/line/side in the diff. */
+  prInlineComments?: readonly PrInlineComment[]
+  /** Jump from an inline draft callout to its file and line. */
+  onGoToFile?: (location: PrDiffLocation) => void
+  /** A requested jump from elsewhere in the dialog, revealed and highlighted by the diff. */
+  navigationTarget?: DiffNavigationTarget | null
+}) {
+  const entries = useMemo(() => (diff.status === 'loaded' ? buildChangesEntries(diff.rawDiff) : []), [diff])
+  // Only inline drafts belong next to their diff line; general ones stay in the PR drafts panel.
+  const inlinePrDrafts = useMemo(
+    () => (task.pr_comment_drafts ?? []).filter((d) => d.kind === 'inline' && d.status !== 'discarded'),
+    [task.pr_comment_drafts]
+  )
+  const canEditPrComments = task.pr_number != null
+  const hasPrCommentContent = inlinePrDrafts.length > 0 || prInlineComments.length > 0
+
+  return (
+    <div className="flex flex-col gap-3">
+      <FinishPanel task={task} board={board} busy={busy} act={act} />
+
+      <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+        role="group" aria-label="Diff layout">
+        {(['unified', 'split'] as const).map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={layout === option}
+            onClick={() => onLayoutChange(option)}
+            className={`rounded px-2.5 py-0.5 font-medium ${layout === option
+              ? 'bg-white text-neutral-900 shadow-2xs dark:bg-neutral-950 dark:text-neutral-100'
+              : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'}`}
+          >
+            {option === 'unified' ? 'Unified' : 'Split'}
+          </button>
+        ))}
+      </div>
+
+      {diff.status === 'loading' && (
+        <div className="rounded-md border border-neutral-200 p-4 text-center text-sm text-neutral-500 dark:border-neutral-800">
+          Loading changes…
+        </div>
+      )}
+
+      {diff.status === 'error' && (
+        <div className="rounded-md border border-red-200 bg-red-50/60 p-3 text-sm dark:border-red-900/70 dark:bg-red-950/30">
+          <div className="font-medium text-red-800 dark:text-red-300">Could not load changes</div>
+          <p className="mt-1 text-xs whitespace-pre-wrap text-red-700 dark:text-red-400">{diff.message}</p>
+          <button type="button" className="btn mt-2 text-xs" onClick={onRetry}>Retry</button>
+        </div>
+      )}
+
+      {diff.status === 'loaded' && entries.length === 0 && !hasPrCommentContent && (
+        <div className="rounded-md border border-dashed border-neutral-300 p-6 text-center text-sm text-neutral-500 dark:border-neutral-800">
+          No changes found for this task.
+        </div>
+      )}
+
+      {diff.status === 'loaded' && (entries.length > 0 || hasPrCommentContent) && (
+        <DiffViewer
+          entries={entries}
+          layout={layout}
+          viewedFiles={viewedFiles}
+          onToggleViewed={onToggleViewed}
+          prDrafts={inlinePrDrafts}
+          prInlineComments={prInlineComments}
+          onUpdatePrDraft={
+            canEditPrComments
+              ? async (draftId, patch) => {
+                  await act(call('updatePrCommentDraft', task.id, draftId, patch))
+                }
+              : undefined
+          }
+          onPostPrDraft={
+            canEditPrComments
+              ? async (draftId) => {
+                  await act(call('postPrComment', task.id, draftId))
+                }
+              : undefined
+          }
+          onOpenExternal={(url) => void act(call('openExternal', url))}
+          onGoToFile={onGoToFile}
+          navigationTarget={navigationTarget}
+          onAddPrComment={
+            canEditPrComments
+              ? async ({ path, line, side, body }) => {
+                  const saved = await act(
+                    call('addPrCommentDraft', task.id, {
+                      kind: 'inline',
+                      path,
+                      line,
+                      side,
+                      body,
+                      status: 'approved'
+                    })
+                  )
+                  // Keep the composer open on failure (act resolves undefined) so the body isn't lost.
+                  if (!saved) throw new Error('Saving the PR comment failed.')
+                }
+              : undefined
+          }
+        />
+      )}
+    </div>
+  )
+}
+
 /** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
 export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
   const [working, setWorking] = useState(false)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
+  const finishAndRemove = async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }
   if (!task.branch) return null // never ran: nothing to finish
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
@@ -585,6 +1114,12 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
         {canFinishAgain(board, task) && (
           <button className="btn-primary" disabled={busy || working} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
+          </button>
+        )}
+        {board.finish_mode === 'notify' && task.worktree_path && (
+          <button className="btn" disabled={busy || working} onClick={finishAndRemove}
+            title="Mark finished and delete the worktree folder; leftover work is committed to the branch first">
+            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>

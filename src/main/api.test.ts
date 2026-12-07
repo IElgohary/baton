@@ -1,6 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { createApi } from './api'
+import { createAttachments } from './attachments'
 import { createDb } from './db'
+import { createPrs } from './prs'
 import { fake } from '../../test/fake-harness'
 
 /** API with real DB and stubbed side effects: enough to test input validation. */
@@ -17,6 +22,16 @@ function setup(o: Partial<Parameters<typeof createApi>[0]> = {}) {
     ...o
   })
   return { db, api, col: db.getBoard(boardId).columns[1], boardId }
+}
+
+/** API with a real DB and the real PR service, but a fake gh runner. */
+function setupWithPrs(db: ReturnType<typeof createDb>, prs: ReturnType<typeof createPrs>) {
+  return createApi({
+    db, harnesses: [fake],
+    runner: {} as never, breakdowns: {} as never, finisher: {} as never, prs, git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
 }
 
 test('updateColumn rejects malformed triggers and unknown permissions (renderer input is untrusted)', () => {
@@ -54,20 +69,41 @@ test('createTask refuses a column from another board', () => {
   expect(db.getBoard(other).tasks).toEqual([])
 })
 
-test('deleteBoard stops the breakdown sessions of its epics', async () => {
-  const { db, boardId } = setup()
+test('deleteBoard stops the breakdown sessions of its epics and the review guides of its cards', async () => {
+  const { db, boardId, col } = setup()
   const epic = db.createEpic(boardId, 'e', 'd', '#000000')
+  const card = db.createTask(boardId, col.id, 'PR #1')
   const stopped: number[] = []
+  const guides: number[] = []
   const api = createApi({
     db, harnesses: [fake],
-    runner: { forget: () => {} } as never,
+    runner: { forget: () => {}, pause: () => {}, resume: () => {}, waitForIdle: async () => true, pump: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
-    finisher: { cleanup: async () => {} } as never, prs: {} as never,
+    reviewGuides: { forget: (id: number) => guides.push(id) } as never,
+    finisher: { cleanup: async () => {}, removeEpicWorktree: async () => {} } as never, prs: {} as never,
     git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
   await api.deleteBoard(boardId)
   expect(stopped).toEqual([epic])
+  expect(guides).toEqual([card])
+})
+
+test('deleteEpic removes the epic combined worktree before deleting', async () => {
+  const { db, boardId } = setup()
+  const epic = db.createEpic(boardId, 'e', 'd', '#000000')
+  const removed: number[] = []
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: { stop: () => {} } as never,
+    finisher: { removeEpicWorktree: async (id: number) => { removed.push(id) } } as never, prs: {} as never,
+    git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+  await api.deleteEpic(epic)
+  expect(removed).toEqual([epic])
+  expect(db.getEpic(epic)).toBeUndefined()
 })
 
 test('startBrainstorm and answerBreakdown delegate to the breakdown session', () => {
@@ -95,7 +131,7 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   expect(answers).toEqual([])
 
   api.answerBreakdown(epic, '  use sqlite  ')
-  expect(answers).toEqual([[epic, 'use sqlite']])
+  expect(answers).toEqual([[epic, 'use sqlite', []]])
 })
 
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
@@ -176,7 +212,7 @@ test('openPrSession reuses the card on second call without spawning a second see
   const db = createDb(':memory:')
   const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
   const colId = db.getBoard(boardId).columns[0].id
-  const startAdhocCalls: Array<{ taskId: number; opts: { harness: string; model: string; permission: string; prompt: string } }> = []
+  const startAdhocCalls: number[] = []
   let createdTaskId: number | null = null
 
   const api = createApi({
@@ -189,9 +225,7 @@ test('openPrSession reuses the card on second call without spawning a second see
       stop: () => {},
       forget: () => {},
       pump: () => {},
-      startAdhoc: (taskId: number, opts: { harness: string; model: string; permission: string; prompt: string }) => {
-        startAdhocCalls.push({ taskId, opts })
-      }
+      startAdhoc: (taskId: number) => { startAdhocCalls.push(taskId) }
     } as never,
     breakdowns: {} as never,
     finisher: {} as never,
@@ -217,12 +251,7 @@ test('openPrSession reuses the card on second call without spawning a second see
   expect(first.reused).toBe(false)
   expect(first.task.harness).toBe('fake')
   expect(first.task.model).toBe('custom-model')
-  expect(startAdhocCalls).toEqual([
-    {
-      taskId: first.task.id,
-      opts: { harness: 'fake', model: 'custom-model', permission: 'full', prompt: 'Seed prompt' }
-    }
-  ])
+  expect(startAdhocCalls).toEqual([first.task.id])
 
   const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
   expect(second.reused).toBe(true)
@@ -263,36 +292,105 @@ test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff hel
   ])
 })
 
-test('getChanges diffs PR cards against the PR base ref and falls back to gh pr diff', async () => {
-  const calls: { fn: string; args: unknown[] }[] = []
+test('getChanges diffs a worktree card from its recorded baseline, never from the moving board base', async () => {
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-api-worktree-'))
+  try {
+    const calls: { fn: string; args: unknown[] }[] = []
+    const db = createDb(':memory:')
+    const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+    const col = db.getBoard(boardId).columns[1]
+    const task = db.createTask(boardId, col.id, 'worktree-task')
+    db.setTaskState(task, { branch: 'baton/3-worktree', worktree_path: worktree, merge_base: 'abc123' })
+    const legacy = db.createTask(boardId, col.id, 'legacy-worktree-task')
+    db.setTaskState(legacy, { branch: 'baton/4-legacy', worktree_path: worktree }) // no baseline yet
+
+    const api = createApi({
+      db, harnesses: [fake],
+      runner: { pump: () => {}, onEnter: () => {} } as never,
+      breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+      git: {
+        diff: async (...args: unknown[]) => { calls.push({ fn: 'diff', args }); return 'worktree-diff' }
+      } as never,
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+      pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+    })
+
+    expect(await api.getChanges(task, true)).toBe('worktree-diff')
+    expect(await api.getChanges(legacy, true)).toBe('worktree-diff')
+    // The base branch is only a name now: with a baseline, git.diff compares from that immutable commit.
+    expect(calls).toEqual([
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000, from: 'abc123' }] },
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000 }] } // legacy fallback
+    ])
+  } finally {
+    rmSync(worktree, { recursive: true, force: true })
+  }
+})
+
+test('getChanges uses the GitHub PR diff as the primary source for PR cards', async () => {
+  const gitCalls: { fn: string; args: unknown[] }[] = []
+  const prBaseCalls: unknown[][] = []
+  const prDiffCalls: unknown[][] = []
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const col = db.getBoard(boardId).columns[1]
-  const tStaging = db.createTask(boardId, col.id, 'PR #792')
-  db.setTaskState(tStaging, { branch: 'feat/x', pr_number: 792 })
-  const tFallback = db.createTask(boardId, col.id, 'PR #793')
-  db.setTaskState(tFallback, { branch: 'feat/y', pr_number: 793 })
+  const task = db.createTask(boardId, col.id, 'PR #792')
+  db.setTaskState(task, { branch: 'feat/x', merge_base: 'abc123', pr_number: 792 })
 
   const api = createApi({
     db, harnesses: [fake],
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never,
     prs: {
-      resolvePrBaseRef: async (_repo: string, num: number) => (num === 792 ? 'origin/staging' : null),
-      getPrDiff: async (_repo: string, num: number) => `gh-diff-${num}`
+      resolvePrBaseRef: async (...args: unknown[]) => { prBaseCalls.push(args); return 'origin/staging' },
+      getPrDiff: async (...args: unknown[]) => { prDiffCalls.push(args); return `gh-diff-${args[1]}` }
     } as never,
     git: {
-      diffBranch: async (...args: unknown[]) => { calls.push({ fn: 'diffBranch', args }); return 'pr-git-diff' }
+      diff: async (...args: unknown[]) => { gitCalls.push({ fn: 'diff', args }); return 'local-worktree-diff' },
+      diffBranch: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffBranch', args }); return 'local-branch-diff' },
+      diffRange: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffRange', args }); return 'local-range-diff' }
     } as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
 
-  expect(await api.getChanges(tStaging)).toBe('pr-git-diff')
-  expect(calls).toEqual([
-    { fn: 'diffBranch', args: ['/repo', 'origin/staging', 'feat/x', { ignoreWhitespace: false, maxChars: 1_000_000 }] }
+  expect(await api.getChanges(task)).toBe('gh-diff-792')
+  expect(await api.getChanges(task, true)).toBe('gh-diff-792')
+  expect(prDiffCalls).toEqual([
+    ['/repo', 792, 1_000_000],
+    ['/repo', 792, 1_000_000]
   ])
-  expect(await api.getChanges(tFallback)).toBe('gh-diff-793')
+  expect(prBaseCalls).toEqual([])
+  expect(gitCalls).toEqual([])
+})
+
+test('getChanges propagates gh pr diff errors for PR cards without a local fallback', async () => {
+  const gitCalls: { fn: string; args: unknown[] }[] = []
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const task = db.createTask(boardId, col.id, 'PR #793')
+  db.setTaskState(task, { branch: 'feat/y', pr_number: 793 })
+
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never,
+    prs: {
+      resolvePrBaseRef: async () => 'origin/main',
+      getPrDiff: async () => { throw new Error('GitHub CLI is not authenticated. Run `gh auth login` in your terminal.') }
+    } as never,
+    git: {
+      diff: async (...args: unknown[]) => { gitCalls.push({ fn: 'diff', args }); return 'local-worktree-diff' },
+      diffBranch: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffBranch', args }); return 'local-branch-diff' },
+      diffRange: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffRange', args }); return 'local-range-diff' }
+    } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  await expect(api.getChanges(task)).rejects.toThrow('GitHub CLI is not authenticated. Run `gh auth login` in your terminal.')
+  expect(gitCalls).toEqual([])
 })
 
 test('addPrCommentDraft validates input and stores normalized drafts; submitPrReview delegates to prs', async () => {
@@ -373,4 +471,164 @@ test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing c
   expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
   expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
   expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
+})
+
+test('getPrDetails delegates to prs.getPrDetails with the same task id and returns its result', async () => {
+  const details = { title: 'T', body: 'B', comments: [], reviews: [], inlineComments: [] }
+  const calls: number[] = []
+  const { api } = setup({
+    prs: {
+      getPrDetails: async (taskId: number) => {
+        calls.push(taskId)
+        return details
+      }
+    } as never
+  })
+
+  await expect(api.getPrDetails(7)).resolves.toBe(details)
+  expect(calls).toEqual([7])
+})
+
+test('getPrDetails reads a linked card through gh and leaves its task and board unchanged', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const taskId = db.createTask(boardId, col.id, 'PR #5')
+  db.setTaskState(taskId, { pr_number: 5 })
+  const before = { ...db.getTask(taskId) }
+  const tasksBefore = db.getBoard(boardId).tasks
+
+  const ghCalls: string[][] = []
+  const prs = createPrs({
+    db,
+    gh: async (args) => {
+      ghCalls.push(args)
+      if (args[0] === 'pr') {
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            title: 'Fix login',
+            body: 'Fixes #12',
+            comments: [{ id: 'IC_1', author: { login: 'alice' }, body: 'Nice' }],
+            reviews: [{ id: 'PRR_1', author: { login: 'bob' }, state: 'APPROVED', body: 'LGTM' }]
+          })
+        }
+      }
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify([
+          { id: 1, path: 'src/a.ts', line: 4, original_line: 4, side: 'RIGHT', user: { login: 'bob' }, body: 'Nit' }
+        ])
+      }
+    }
+  })
+  const api = setupWithPrs(db, prs)
+
+  const details = await api.getPrDetails(taskId)
+  expect(details).toMatchObject({
+    title: 'Fix login',
+    body: 'Fixes #12',
+    comments: [{ author: 'alice', body: 'Nice', id: 'IC_1' }],
+    reviews: [{ author: 'bob', state: 'APPROVED', body: 'LGTM', id: 'PRR_1' }],
+    inlineComments: [{ id: 1, path: 'src/a.ts', line: 4, original_line: 4, side: 'RIGHT', author: 'bob', body: 'Nit' }]
+  })
+  expect(ghCalls).toEqual([
+    ['pr', 'view', '5', '--json', 'title,body,comments,reviews'],
+    ['api', 'repos/{owner}/{repo}/pulls/5/comments']
+  ])
+  expect(db.getTask(taskId)).toEqual(before)
+  expect(db.getBoard(boardId).tasks).toEqual(tasksBefore)
+})
+
+test('getPrDetails refuses an unlinked card through the service without creating another task', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const taskId = db.createTask(boardId, col.id, 'Regular card')
+  const countBefore = db.getBoard(boardId).tasks.length
+
+  const ghCalls: string[][] = []
+  const prs = createPrs({
+    db,
+    gh: async (args) => {
+      ghCalls.push(args)
+      return { code: 0, stdout: '{}', stderr: '' }
+    }
+  })
+  const api = setupWithPrs(db, prs)
+
+  await expect(api.getPrDetails(taskId)).rejects.toThrow(/not linked to a PR/)
+  expect(ghCalls).toEqual([])
+  expect(db.getBoard(boardId).tasks).toHaveLength(countBefore)
+  expect(db.getTask(taskId).title).toBe('Regular card')
+})
+
+test('attachments API manages task, epic, and staged photos/docs and allows attachment-only answers/steering', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[0]
+  const taskId = db.createTask(boardId, col.id, 'Task')
+  const epicId = db.createEpic(boardId, 'Epic', 'd', '#000000')
+  const attachments = createAttachments({ db, rootDir: mkdtempSync(join(tmpdir(), 'baton-api-att-')) })
+
+  const srcDir = mkdtempSync(join(tmpdir(), 'baton-api-src-'))
+  const docPath = join(srcDir, 'spec.md')
+  writeFileSync(docPath, '# Spec')
+
+  const calls: unknown[][] = []
+  const opened: string[] = []
+  const api = createApi({
+    db, harnesses: [fake], attachments,
+    pickAttachments: async () => [docPath],
+    runner: {
+      pump: () => {}, onEnter: () => {}, forget: () => {},
+      answer: (...a: unknown[]) => calls.push(['answer', ...a]),
+      followUp: (...a: unknown[]) => calls.push(['followUp', ...a]),
+      newSession: (...a: unknown[]) => calls.push(['newSession', ...a])
+    } as never,
+    breakdowns: {
+      stop: () => {},
+      answer: (...a: unknown[]) => calls.push(['breakdownAnswer', ...a])
+    } as never,
+    finisher: { cleanup: async () => {} } as never, prs: {} as never, git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async (p) => { opened.push(p) }, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  const picked = await api.pickTaskAttachments(taskId)
+  expect(picked).toHaveLength(1)
+  expect(api.listTaskAttachments(taskId)).toHaveLength(1)
+
+  const epicPhoto = api.addEpicAttachment(epicId, {
+    name: 'wireframe.png',
+    mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  expect(api.listEpicAttachments(epicId)).toHaveLength(1)
+  expect(api.getAttachmentPreview(epicPhoto.id)).toMatch(/^data:image\/png;base64,/)
+  await api.openAttachment(picked[0].id)
+  expect(opened).toHaveLength(1)
+
+  const stagedTask = api.stageAttachment('task', taskId, { name: 'err.txt', mimeType: 'text/plain', dataBase64: Buffer.from('err').toString('base64') })
+  const stagedEpic = api.stageAttachment('epic', epicId, { name: 'note.txt', mimeType: 'text/plain', dataBase64: Buffer.from('note').toString('base64') })
+  expect(api.listTaskAttachments(taskId)).toHaveLength(1) // staged is separate
+
+  api.answerQuestion(taskId, '  ', [stagedTask.id])
+  api.followUpTask(taskId, 'see attached', [stagedTask.id])
+  api.newTaskSession(taskId, '', [stagedTask.id])
+  api.answerBreakdown(epicId, '', [stagedEpic.id])
+  expect(calls).toEqual([
+    ['answer', taskId, '', [stagedTask.id]],
+    ['followUp', taskId, 'see attached', [stagedTask.id]],
+    ['newSession', taskId, '', [stagedTask.id]],
+    ['breakdownAnswer', epicId, '', [stagedEpic.id]]
+  ])
+
+  expect(() => api.answerQuestion(taskId, '   ')).toThrow(/empty/)
+  expect(() => api.followUpTask(taskId, '   ')).toThrow(/empty/)
+
+  api.deleteAttachment(epicPhoto.id)
+  expect(api.listEpicAttachments(epicId)).toEqual([])
 })

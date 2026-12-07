@@ -113,6 +113,20 @@ test('session events round-trip; reopen clears the result', () => {
   expect(db.listRuns(t)[0]).toMatchObject({ ended_at: null, ok: null, summary: null })
 })
 
+test('appendEvent on a deleted run is dropped, not thrown', () => {
+  const { db, id, cols } = setup()
+  const t = db.createTask(id, cols[1].id, 't')
+  const r = db.createRun({ task_id: t, column_id: cols[1].id, harness: 'h', model: 'm' })
+  expect(db.appendEvent(r, { kind: 'info', text: 'kept' })).toBe(true)
+  expect(db.runEvents(r)).toEqual([{ kind: 'info', text: 'kept' }])
+  db.deleteTask(t) // cascades runs + run_events
+  expect(db.listRuns(t)).toHaveLength(0)
+
+  expect(() => db.appendEvent(r, { kind: 'info', text: 'after delete' })).not.toThrow()
+  expect(db.appendEvent(r, { kind: 'info', text: 'again' })).toBe(false)
+  expect(db.runEvents(r)).toEqual([]) // nothing persisted for the missing run
+})
+
 test('epics: tasks join an epic; deleting the epic keeps its tasks', () => {
   const { db, id, cols } = setup()
   const e = db.createEpic(id, 'Auth', 'Login & signup', '#ff0000')
@@ -399,4 +413,27 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
     ['task', 'done card', 'done', 'alpha', 'Backlog', null],
     ['epic', 'epic', 'done', 'beta', null, null]
   ])
+})
+
+test('attachments persist on tasks and epics, attachment_count excludes staged/message, and queued attachmentIds survive', () => {
+  const { db, id, cols } = setup()
+  const taskId = db.createTask(id, cols[0].id, 'T')
+  const epicId = db.createEpic(id, 'E', 'd', '#000000')
+
+  const a1 = db.addAttachment({ task_id: taskId, epic_id: null, scope: 'task', name: 'shot.png', mime_type: 'image/png', size: 120, storage_key: 'tasks/1/a.png' })
+  const a2 = db.addAttachment({ task_id: taskId, epic_id: null, scope: 'staged', name: 'msg.pdf', mime_type: 'application/pdf', size: 340, storage_key: 'tasks/1/b.pdf' })
+  const a3 = db.addAttachment({ task_id: null, epic_id: epicId, scope: 'epic', name: 'spec.md', mime_type: 'text/markdown', size: 80, storage_key: 'epics/1/c.md' })
+
+  expect(db.getTask(taskId).attachment_count).toBe(1) // only scope = 'task'
+  expect(db.listTaskAttachments(taskId).map((x) => x.id)).toEqual([a1.id])
+  expect(db.listEpicAttachments(epicId).map((x) => x.id)).toEqual([a3.id])
+
+  db.enqueue(taskId, true, 'reply', [a2.id])
+  expect(db.queued()).toEqual([{ taskId, resume: true, message: 'reply', attachmentIds: [a2.id] }])
+
+  db.deleteTask(taskId)
+  expect(db.getAttachment(a1.id)).toBeUndefined()
+  expect(db.getAttachment(a2.id)).toBeUndefined()
+  db.deleteEpic(epicId)
+  expect(db.getAttachment(a3.id)).toBeUndefined()
 })

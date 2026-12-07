@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger, type UploadAttachmentInput } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
+import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -24,6 +25,8 @@ export interface ApiDeps {
   harnesses: Harness[]
   exec: (bin: string, args: string[]) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
+  attachments?: Attachments
+  pickAttachments?: () => Promise<string[]>
   pickDirectory: () => Promise<string | null>
   openPath: (path: string) => Promise<void>
   /** Open an http(s) URL in the browser. */
@@ -59,6 +62,19 @@ export function createApi(d: ApiDeps) {
     return column
   }
 
+  const requireAttachments = () => {
+    if (!d.attachments) throw new Error('Attachments are not configured')
+    return d.attachments
+  }
+  async function pickAttachmentsInto(target: AttachmentTarget, scope: AttachmentScope): Promise<Attachment[]> {
+    const store = requireAttachments()
+    if (!d.pickAttachments) throw new Error('File picker is not configured')
+    if (target.kind === 'task') d.db.getTask(target.id)
+    else if (!d.db.getEpic(target.id)) throw new Error(`Epic ${target.id} not found`)
+    const paths = await d.pickAttachments()
+    return paths.map((p) => store.saveFromPath(target, scope, p))
+  }
+
   /** Renderer input is untrusted: check the whole trigger, and only an explicit 'full' may run unrestricted. */
   const validTrigger = (t: Trigger | null) => {
     if (t === null) return t
@@ -79,17 +95,13 @@ export function createApi(d: ApiDeps) {
     listPrs: (boardId: number, opts?: { includeClosed?: boolean }) =>
       d.prs.list(d.db.getBoard(boardId).board.repo_path, opts),
     getPrContext: (boardId: number, number: number) => d.prs.getPrContext(boardId, number),
+    getPrDetails: (taskId: number) => d.prs.getPrDetails(taskId),
     async openPrSession(boardId: number, number: number, harness: string, model: string) {
       if (!d.harnesses.some((h) => h.id === harness)) throw new Error(`Unknown harness "${harness}"`)
       const res = await d.prs.getPrContext(boardId, number)
       if (!res.reused) {
         d.db.updateTask(res.task.id, { harness, model: model || null })
-        d.runner.startAdhoc(res.task.id, {
-          harness,
-          model,
-          permission: 'full',
-          prompt: res.seedPrompt ?? res.task.description
-        })
+        d.runner.startAdhoc(res.task.id)
       }
       return { task: d.db.getTask(res.task.id), reused: res.reused }
     },
@@ -176,10 +188,20 @@ export function createApi(d: ApiDeps) {
     /** Removes the board's worktree folders too (leftover work is committed; branches stay in the repo). */
     async deleteBoard(id: number) {
       const { tasks, epics } = d.db.getBoard(id)
-      epics.forEach((e) => d.breakdowns.stop(e.id))
-      tasks.forEach((t) => d.runner.forget(t.id))
-      await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id, { waitForStop: true }).catch(() => {})))
-      d.db.deleteBoard(id)
+      d.runner.pause() // don't start a queued task on the board that is being torn down
+      try {
+        epics.forEach((e) => d.breakdowns.stop(e.id))
+        tasks.forEach((t) => { d.runner.forget(t.id); d.reviewGuides?.forget(t.id) }) // detach + kill every session before any row is deleted
+        await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id))) // bounded: a stuck harness can't hang the delete
+        await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id).catch(() => {}))) // best-effort; refuses fast if still active
+        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // notify-mode combined epic worktrees
+        tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
+        epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
+        d.db.deleteBoard(id)
+      } finally {
+        d.runner.resume()
+      }
+      d.runner.pump()
     },
 
     // columns
@@ -210,8 +232,11 @@ export function createApi(d: ApiDeps) {
     },
     /** Removes the task's worktree too (leftover work is committed; the branch stays in the repo). */
     async deleteTask(id: number) {
-      d.runner.forget(id)
-      await d.finisher.cleanup(id, { waitForStop: true }).catch(() => {}) // a missing/broken worktree mustn't block deleting
+      d.runner.forget(id) // detach + kill before anything is cascade-deleted
+      d.reviewGuides?.forget(id)
+      await d.runner.waitForIdle(id) // wait for the process to actually exit (bounded), not just activeWaitMs
+      await d.finisher.cleanup(id).catch(() => {}) // best-effort; a missing/broken worktree mustn't block deleting
+      d.attachments?.removeTaskFiles(id)
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
     },
@@ -228,56 +253,62 @@ export function createApi(d: ApiDeps) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
     archiveDone: (columnId: number) => d.db.archiveDone(columnId),
-    answerQuestion(id: number, text: string) {
-      if (!text.trim()) throw new Error('Answer is empty')
-      d.runner.answer(id, text.trim())
+    answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
+      d.runner.answer(id, text.trim(), attachmentIds)
     },
     /** A fresh session on the card with the user's instruction (any column; the card stays where it is). */
-    newTaskSession(id: number, text: string) {
-      if (!text.trim()) throw new Error('Write an instruction for the new session')
-      d.runner.newSession(id, text.trim())
+    newTaskSession(id: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Write an instruction for the new session')
+      d.runner.newSession(id, text.trim(), attachmentIds)
     },
-    followUpTask(id: number, text: string) {
-      if (!text.trim()) throw new Error('Follow-up message is empty')
-      d.runner.followUp(id, text.trim())
+    followUpTask(id: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Follow-up message is empty')
+      d.runner.followUp(id, text.trim(), attachmentIds)
     },
+    // attachments
+    listTaskAttachments: (taskId: number) => requireAttachments().listTask(taskId),
+    listEpicAttachments: (epicId: number) => requireAttachments().listEpic(epicId),
+    pickTaskAttachments: (taskId: number) => pickAttachmentsInto({ kind: 'task', id: taskId }, 'task'),
+    pickEpicAttachments: (epicId: number) => pickAttachmentsInto({ kind: 'epic', id: epicId }, 'epic'),
+    addTaskAttachment: (taskId: number, file: UploadAttachmentInput) =>
+      requireAttachments().saveFromBase64({ kind: 'task', id: taskId }, 'task', file),
+    addEpicAttachment: (epicId: number, file: UploadAttachmentInput) =>
+      requireAttachments().saveFromBase64({ kind: 'epic', id: epicId }, 'epic', file),
+    pickStagedAttachments: (kind: 'task' | 'epic', targetId: number) =>
+      pickAttachmentsInto({ kind, id: targetId }, 'staged'),
+    stageAttachment: (kind: 'task' | 'epic', targetId: number, file: UploadAttachmentInput) =>
+      requireAttachments().saveFromBase64({ kind, id: targetId }, 'staged', file),
+    deleteAttachment: (id: number) => requireAttachments().remove(id),
+    getAttachmentPreview: (id: number) => requireAttachments().getPreviewDataUrl(id),
+    openAttachment: (id: number) => d.openPath(requireAttachments().getFilePath(id)),
     listArtifacts: (taskId: number) => d.db.listArtifacts(taskId),
     stopTask: (id: number) => d.runner.stop(id),
     listRuns: (taskId: number) => d.db.listRuns(taskId),
     getRunEvents: (runId: number) => d.db.runEvents(runId),
     finishTask: (id: number) => d.finisher.finish(id),
+    /** Notify mode only: mark the task finished and delete its worktree (leftover work is committed to the branch). */
+    finishTaskAndRemoveWorktree: (id: number) => d.finisher.finishAndCleanup(id),
     removeWorktree: (id: number) => d.finisher.cleanup(id),
-    /** The task's changes vs the base branch (or PR base ref for PR cards). */
+    /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
       const opts = { ignoreWhitespace, maxChars: 1_000_000 }
       const t = d.db.getTask(id)
       const { board } = d.db.getBoard(t.board_id)
-      let base = board.base_branch
-      if (t.pr_number != null) {
-        const prBase = d.prs?.resolvePrBaseRef
-          ? await d.prs.resolvePrBaseRef(board.repo_path, t.pr_number).catch(() => null)
-          : null
-        if (prBase) {
-          base = prBase
-        } else if (d.prs?.getPrDiff) {
-          const ghDiff = await d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars).catch(() => null)
-          if (ghDiff) return ghDiff
-        }
-      }
+      if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
       if (t.worktree_path && existsSync(t.worktree_path)) {
-        diff = await d.git.diff(t.worktree_path, base, opts)
+        // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
+        // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
+        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
-        // After a local merge base...branch is empty: diff from where the branch left base instead.
+        // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
+        // one keep the old moving-merge-base fallback).
         diff = t.merge_base
           ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
-          : await d.git.diffBranch(board.repo_path, base, t.branch, opts)
-      }
-      if (t.pr_number != null && diff === '(no changes)' && d.prs?.getPrDiff) {
-        const ghDiff = await d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars).catch(() => null)
-        if (ghDiff) return ghDiff
+          : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
       }
       return diff
     },
@@ -307,8 +338,17 @@ export function createApi(d: ApiDeps) {
     createEpic: (boardId: number, title: string, description = '', color = '#6366f1') =>
       d.db.createEpic(boardId, title.trim() || 'Untitled epic', description, color),
     updateEpic: (id: number, patch: { title?: string; description?: string; color?: string }) => d.db.updateEpic(id, patch),
-    deleteEpic(id: number) {
+    /** Open a notify-mode epic's combined worktree (all finished task branches merged). */
+    openEpicWorktree(epicId: number) {
+      const p = d.db.getEpic(epicId)?.worktree_path
+      if (!p) throw new Error('This epic has no combined worktree')
+      return d.openPath(p)
+    },
+    removeEpicWorktree: (epicId: number) => d.finisher.removeEpicWorktree(epicId),
+    async deleteEpic(id: number) {
       d.breakdowns.stop(id)
+      d.attachments?.removeEpicFiles(id)
+      await d.finisher.removeEpicWorktree(id).catch(() => {}) // a missing/broken worktree mustn't block deleting
       d.db.deleteEpic(id)
     },
     /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */
@@ -321,9 +361,9 @@ export function createApi(d: ApiDeps) {
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
-    answerBreakdown(epicId: number, text: string) {
-      if (!text.trim()) throw new Error('Answer is empty')
-      d.breakdowns.answer(epicId, text.trim())
+    answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
+      if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
+      d.breakdowns.answer(epicId, text.trim(), attachmentIds)
     },
     stopBreakdown: (epicId: number) => d.breakdowns.stop(epicId),
     discardDraft(epicId: number) {

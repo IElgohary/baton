@@ -9,10 +9,12 @@ import type { Api } from './api'
 type Check = (v: unknown) => boolean
 
 const MAX_TEXT = 200_000
+const MAX_ATTACHMENT_BASE64 = 28_000_000
 const id: Check = (v) => Number.isSafeInteger(v) && (v as number) > 0
 const index: Check = (v) => Number.isSafeInteger(v) && (v as number) >= 0
 const flag: Check = (v) => v === 0 || v === 1
 const str: Check = (v) => typeof v === 'string' && v.length <= MAX_TEXT
+const base64Str: Check = (v) => typeof v === 'string' && v.length <= MAX_ATTACHMENT_BASE64
 const bool: Check = (v) => typeof v === 'boolean'
 const color: Check = (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
 const obj: Check = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -29,6 +31,8 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
   Object.entries(fields).every(([k, c]) => c((v as Record<string, unknown>)[k]))
 
 const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
+const attachmentUpload = shape({ name: str, mimeType: str, dataBase64: base64Str })
+const attachmentIds = opt(arrayOf(id, 50))
 
 export const ARGS: { [K in keyof Api]: Check[] } = {
   // boards
@@ -54,14 +58,26 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   archiveDone: [id],
   seenTask: [id],
   retryTask: [id],
-  answerQuestion: [id, str],
-  followUpTask: [id, str],
-  newTaskSession: [id, str],
+  answerQuestion: [id, str, attachmentIds],
+  followUpTask: [id, str, attachmentIds],
+  newTaskSession: [id, str, attachmentIds],
+  listTaskAttachments: [id],
+  listEpicAttachments: [id],
+  pickTaskAttachments: [id],
+  pickEpicAttachments: [id],
+  addTaskAttachment: [id, attachmentUpload],
+  addEpicAttachment: [id, attachmentUpload],
+  pickStagedAttachments: [oneOf('task', 'epic'), id],
+  stageAttachment: [oneOf('task', 'epic'), id, attachmentUpload],
+  deleteAttachment: [id],
+  getAttachmentPreview: [id],
+  openAttachment: [id],
   listArtifacts: [id],
   stopTask: [id],
   listRuns: [id],
   getRunEvents: [id],
   finishTask: [id],
+  finishTaskAndRemoveWorktree: [id],
   removeWorktree: [id],
   getChanges: [id, opt(bool)],
   openPr: [id],
@@ -76,12 +92,14 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getBreakdown: [id],
   startBreakdown: [id, str, str],
   startBrainstorm: [id, str, str],
-  answerBreakdown: [id, str],
+  answerBreakdown: [id, str, attachmentIds],
   stopBreakdown: [id],
   discardDraft: [id],
   approveDraft: [id, arrayOf(draftTask), opt(bool)],
   addVerifyTask: [id],
   addAdhocColumn: [id],
+  openEpicWorktree: [id],
+  removeEpicWorktree: [id],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],
@@ -90,6 +108,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   // prs
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],
+  getPrDetails: [id],
   openPrSession: [id, id, str, str],
   startReviewGuide: [id, id, shape({ harness: str, model: str })],
   addPrCommentDraft: [

@@ -11,8 +11,9 @@ src/main/db.ts                      createDb(path): schema, versioned upgrades, 
 src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
+src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup
+src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
 src/main/proc.ts                    exec without a shell, login-shell PATH, which
 src/main/security.ts                isAppUrl(): what counts as the app's own page
@@ -39,6 +40,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question |
 | `run_events` | the session transcript, one normalized event per row |
 | `artifacts` | documents agents saved, one per task and name |
+| `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
 
 ## Sessions
@@ -62,6 +64,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 2. **A session starts.**
    - The task's worktree is created on first use. The branch and folder names are picked so they never collide with leftovers.
    - The blockers' branches are merged into the worktree.
+   - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.
@@ -72,15 +75,23 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 5. **Messages from the user.** The queue entry's message says what to send: an answer (resume, after a question), a follow-up (resume the card's latest session; a running one is interrupted first, which is how steering works), or a new session (`runner.newSession`: no resume, the message is the instruction, full-auto, and the card stays in its column). These run in any column, ⚡ or not.
 6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
 
+**Deleting a card or a board.** `api.deleteTask` / `api.deleteBoard` tear a session down before any row disappears: `runner.forget` **detaches** it (late `record` / `onSessionId` / `onArtifact` calls become no-ops), drops a follow-up queued behind it (so the exit doesn't start a fresh session), the process is killed, and the caller waits (bounded by `stopWaitMs`) for it to actually exit. Only then is the worktree removed and the task (or board) row deleted, cascading to `runs` and `run_events`. A running review guide on the card is killed too (`reviewGuides.forget`). `deleteBoard` also pauses the queue first, so a queued task on the board cannot start mid-teardown. `db.appendEvent` is the last line of defence: it drops an event whose run is already gone (returns `false` and warns) instead of letting a racing stdout line trip the `run_events → runs` foreign key.
+
 ## Verify cards
 
 Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
+
+## Review guides
+
+`reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time; deleting the card kills its guide.
+
+The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
 
 ## Finishing
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
 
-In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification.
+In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification. The card also offers **Finish & remove worktree**, which commits any leftover work to the branch and then deletes the folder. Once every (non-verify) task in an epic is finished, notify mode creates one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic; it is removed from the epic dialog or with the epic.
 
 In `merge`, `pr`, and `publish` modes:
 

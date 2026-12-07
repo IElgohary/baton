@@ -46,6 +46,8 @@ export interface Task {
   status: TaskStatus
   /** Number of artifacts saved for this task. */
   artifacts: number
+  /** Number of files attached to this task. */
+  attachment_count?: number
   /** Ids of tasks that must be resolved before this task's trigger runs. */
   blocked_by: number[]
   /** A blocker is still unresolved (computed). */
@@ -56,7 +58,10 @@ export interface Task {
   auto_start: number
   /** Set once finished by a local merge. */
   merged_at: string | null
-  /** Where the branch left base when it was merged (to still show its changes afterwards). */
+  /**
+   * The card's immutable diff baseline: the worktree commit (base plus blocker context) its own changes are measured
+   * from. Recorded once when the card first runs; finishing never replaces it.
+   */
   merge_base: string | null
   /** Set once finished by opening a pull request. */
   pr_url: string | null
@@ -157,6 +162,8 @@ export interface Epic {
   title: string
   description: string
   color: string
+  /** Notify-mode only: one worktree holding every finished task branch merged, for reviewing the whole epic. */
+  worktree_path: string | null
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null
   /** Something happened the user hasn't looked at yet (cleared when they view/open the epic or start a new session). */
@@ -184,9 +191,31 @@ export interface Artifact {
   updated_at: string
 }
 
+/** Where an attached file belongs: persistent on a task/epic, sent in a user turn, or staged before sending. */
+export type AttachmentScope = 'task' | 'epic' | 'message' | 'staged'
+
+/** Metadata for a photo or document attached by the user. */
+export interface Attachment {
+  id: number
+  task_id: number | null
+  epic_id: number | null
+  scope: AttachmentScope
+  name: string
+  mime_type: string
+  size: number
+  created_at: string
+}
+
+/** Payload sent from renderer when uploading a dropped or pasted file. */
+export interface UploadAttachmentInput {
+  name: string
+  mimeType: string
+  dataBase64: string
+}
+
 /** One entry of a session transcript, normalized across harnesses. */
 export type SessionEvent =
-  | { kind: 'user'; text: string } // a turn the app sent
+  | { kind: 'user'; text: string; attachments?: Attachment[] } // a turn the app sent
   | { kind: 'text'; text: string } // assistant text (streamed in chunks)
   | { kind: 'thinking'; text: string } // assistant reasoning, when the harness streams it
   | { kind: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }
@@ -266,6 +295,63 @@ export interface PrSummary {
   reviewDecision: PrReviewDecision | null
   updatedAt: string
   url: string
+}
+
+/** An issue-style comment on a PR (from `gh pr view --json comments`). */
+export interface PrComment {
+  author: string
+  body: string
+}
+
+/** A submitted review on a PR (from `gh pr view --json reviews`). */
+export interface PrReview {
+  author: string
+  state: string
+  body: string
+}
+
+/** A PR issue comment with the metadata the read-only details view shows. */
+export interface PrDetailsComment extends PrComment {
+  id?: string
+  createdAt?: string
+  url?: string
+}
+
+/** A PR review with the metadata the read-only details view shows. */
+export interface PrDetailsReview extends PrReview {
+  id?: string
+  submittedAt?: string
+}
+
+/**
+ * An inline PR review comment (from the REST pull comments endpoint). `line` is null once the comment is outdated;
+ * `original_line` keeps where it was written.
+ */
+export interface PrInlineComment {
+  id: number
+  path: string
+  line: number | null
+  original_line: number | null
+  side: 'LEFT' | 'RIGHT'
+  author: string
+  body: string
+  created_at?: string
+  updated_at?: string
+  html_url?: string
+  diff_hunk?: string
+  commit_id?: string
+  start_line?: number | null
+  original_start_line?: number | null
+  in_reply_to_id?: number | null
+}
+
+/** Everything the read-only PR details view shows. Fetching it never creates or changes a task. */
+export interface PrDetails {
+  title: string
+  body: string
+  comments: PrDetailsComment[]
+  reviews: PrDetailsReview[]
+  inlineComments: PrInlineComment[]
 }
 
 export interface ReviewComment {

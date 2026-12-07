@@ -228,6 +228,8 @@ function fakeDb(existingTask?: Task) {
     }),
     findTaskByPr: (boardId: number, prNumber: number) =>
       [...tasks.values()].find((t) => t.board_id === boardId && t.pr_number === prNumber),
+    findTaskByBranch: (boardId: number, branch: string) =>
+      [...tasks.values()].find((t) => t.board_id === boardId && t.branch === branch),
     createTask: (boardId: number, columnId: number, title: string, description = '') => {
       const id = nextId++
       tasks.set(id, {
@@ -394,6 +396,70 @@ describe('getPrContext', () => {
     expect(calls).toHaveLength(0)
   })
 
+  it('reuses an existing card for the same branch when the PR link was never recorded', async () => {
+    const existing = fakeDb().createTask(1, 1, 'Existing card', 'desc')
+    const db = fakeDb({
+      id: existing,
+      board_id: 1,
+      epic_id: null,
+      column_id: 1,
+      position: 0,
+      title: 'Existing card',
+      description: 'desc',
+      branch: 'baton/113-block-axis',
+      worktree_path: '/tmp/wt/113',
+      status: 'succeeded',
+      artifacts: 0,
+      blocked_by: [],
+      blocked: false,
+      resolved: false,
+      auto_start: 0,
+      merged_at: null,
+      merge_base: null,
+      pr_url: null,
+      pr_number: null,
+      published_at: null,
+      finished_at: null,
+      harness: null,
+      model: null,
+      attention: null,
+      finish_error: null,
+      archived_at: null,
+      failure_bounces: 0,
+      pr_comment_drafts: null
+    })
+    const { gh } = fakeGh((args) => {
+      if (args[1] === 'view') {
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            title: 'Block axis slack notification',
+            body: '',
+            url: 'https://github.com/o/r/pull/1576',
+            headRefName: 'baton/113-block-axis',
+            baseRefName: 'main',
+            files: [],
+            comments: [],
+            reviews: [],
+            statusCheckRollup: [],
+            isCrossRepository: false
+          })
+        }
+      }
+      return { code: 0, stderr: '', stdout: '' }
+    })
+    const git = fakeGit()
+    const prs = createPrs({ gh, db, git })
+
+    const res = await prs.getPrContext(1, 1576)
+    expect(res.reused).toBe(true)
+    expect(res.task.id).toBe(existing)
+    expect(res.task.pr_number).toBe(1576)
+    expect(res.task.pr_url).toBe('https://github.com/o/r/pull/1576')
+    expect(git.fetched).toHaveLength(0) // never fetches into the branch checked out in the card's worktree
+  })
+
   it("rejects fork PRs with 'Fork PRs aren't supported yet'", async () => {
     const { gh } = fakeGh(() => ({
       code: 0,
@@ -413,6 +479,213 @@ describe('getPrContext', () => {
 
     const prs = createPrs({ gh, db: fakeDb(), git: fakeGit() })
     await expect(prs.getPrContext(1, 99)).rejects.toThrow("Fork PRs aren't supported yet")
+  })
+})
+
+describe('getPrDetails', () => {
+  const viewPayload = {
+    title: 'Fix login bug',
+    body: 'Fixes #12',
+    comments: [
+      {
+        id: 'IC_1',
+        author: { login: 'alice' },
+        body: 'Looks good!',
+        createdAt: '2026-11-30T10:00:00Z',
+        url: 'https://github.com/o/r/pull/42#issuecomment-1'
+      },
+      { author: null, body: null }
+    ],
+    reviews: [
+      {
+        id: 'PRR_1',
+        author: { login: 'bob' },
+        state: 'CHANGES_REQUESTED',
+        body: 'Add a test',
+        submittedAt: '2026-11-30T11:00:00Z'
+      },
+      { author: null, state: null, body: null }
+    ]
+  }
+
+  const inlinePayload = [
+    {
+      id: 1001,
+      path: 'src/auth.ts',
+      line: 12,
+      original_line: 12,
+      side: 'RIGHT',
+      start_line: 10,
+      original_start_line: 10,
+      user: { login: 'alice' },
+      body: 'Handle the null case',
+      created_at: '2026-11-30T10:00:00Z',
+      updated_at: '2026-11-30T10:05:00Z',
+      html_url: 'https://github.com/o/r/pull/42#discussion_r1001',
+      diff_hunk: '@@ -10,3 +10,4 @@',
+      commit_id: 'abc123',
+      in_reply_to_id: 999
+    },
+    {
+      id: 1002,
+      path: 'src/login.ts',
+      line: null,
+      original_line: 20,
+      side: null,
+      user: { login: 'bob' },
+      body: 'Old comment'
+    }
+  ]
+
+  function linkedTask(prNumber = 42) {
+    const db = fakeDb()
+    const taskId = db.createTask(1, 1, `PR #${prNumber}`)
+    db.setTaskState(taskId, { pr_number: prNumber })
+    return { db, taskId }
+  }
+
+  it('returns title, body, issue comments, reviews and inline comments', async () => {
+    const { gh, calls } = fakeGh((args) => (args[0] === 'pr' ? ok(viewPayload) : ok(inlinePayload)))
+    const { db, taskId } = linkedTask(42)
+    const prs = createPrs({ gh, db })
+
+    const details = await prs.getPrDetails(taskId)
+    expect(details).toEqual({
+      title: 'Fix login bug',
+      body: 'Fixes #12',
+      comments: [
+        {
+          author: 'alice',
+          body: 'Looks good!',
+          id: 'IC_1',
+          createdAt: '2026-11-30T10:00:00Z',
+          url: 'https://github.com/o/r/pull/42#issuecomment-1'
+        },
+        { author: '', body: '' }
+      ],
+      reviews: [
+        {
+          author: 'bob',
+          state: 'CHANGES_REQUESTED',
+          body: 'Add a test',
+          id: 'PRR_1',
+          submittedAt: '2026-11-30T11:00:00Z'
+        },
+        { author: '', state: '', body: '' }
+      ],
+      inlineComments: [
+        {
+          id: 1001,
+          path: 'src/auth.ts',
+          line: 12,
+          original_line: 12,
+          side: 'RIGHT',
+          author: 'alice',
+          body: 'Handle the null case',
+          start_line: 10,
+          original_start_line: 10,
+          created_at: '2026-11-30T10:00:00Z',
+          updated_at: '2026-11-30T10:05:00Z',
+          html_url: 'https://github.com/o/r/pull/42#discussion_r1001',
+          diff_hunk: '@@ -10,3 +10,4 @@',
+          commit_id: 'abc123',
+          in_reply_to_id: 999
+        },
+        {
+          id: 1002,
+          path: 'src/login.ts',
+          line: null,
+          original_line: 20,
+          side: 'RIGHT',
+          author: 'bob',
+          body: 'Old comment'
+        }
+      ]
+    })
+
+    expect(calls).toEqual([
+      { args: ['pr', 'view', '42', '--json', 'title,body,comments,reviews'], cwd: '/repos/my-app' },
+      { args: ['api', 'repos/{owner}/{repo}/pulls/42/comments'], cwd: '/repos/my-app' }
+    ])
+  })
+
+  it('keeps original_line for outdated inline comments whose line is null', async () => {
+    const { gh } = fakeGh((args) =>
+      args[0] === 'pr'
+        ? ok({ title: 'T', body: '', comments: [], reviews: [] })
+        : ok([{ id: 7, path: 'src/a.ts', line: null, original_line: 3, side: 'LEFT', user: { login: 'eve' }, body: 'outdated' }])
+    )
+    const { db, taskId } = linkedTask()
+    const prs = createPrs({ gh, db })
+
+    const details = await prs.getPrDetails(taskId)
+    expect(details.inlineComments).toEqual([
+      { id: 7, path: 'src/a.ts', line: null, original_line: 3, side: 'LEFT', author: 'eve', body: 'outdated' }
+    ])
+  })
+
+  it('rejects a task that is not linked to a PR before any gh call', async () => {
+    const { gh, calls } = fakeGh(() => ok({}))
+    const db = fakeDb()
+    const taskId = db.createTask(1, 1, 'Regular card')
+    const prs = createPrs({ gh, db })
+
+    await expect(prs.getPrDetails(taskId)).rejects.toThrow(/not linked to a PR/)
+    expect(calls).toEqual([])
+  })
+
+  it('rejects an unknown task before any gh call', async () => {
+    const { gh, calls } = fakeGh(() => ok({}))
+    const prs = createPrs({ gh, db: fakeDb() })
+
+    await expect(prs.getPrDetails(9999)).rejects.toThrow('Task 9999 not found')
+    expect(calls).toEqual([])
+  })
+
+  it('maps gh pr view failures through mapGhError', async () => {
+    const { gh, calls } = fakeGh(() => ({ code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' }))
+    const { db, taskId } = linkedTask()
+    const prs = createPrs({ gh, db })
+
+    await expect(prs.getPrDetails(taskId)).rejects.toThrow('HTTP 502: Bad Gateway')
+    expect(calls).toEqual([{ args: ['pr', 'view', '42', '--json', 'title,body,comments,reviews'], cwd: '/repos/my-app' }])
+  })
+
+  it('maps gh api failures through mapGhError', async () => {
+    const { gh } = fakeGh((args) =>
+      args[0] === 'pr'
+        ? ok({ title: 'T', body: '', comments: [], reviews: [] })
+        : { code: 1, stdout: '', stderr: 'none of the git remotes configured for this repository point to a known GitHub host' }
+    )
+    const { db, taskId } = linkedTask()
+    const prs = createPrs({ gh, db })
+
+    await expect(prs.getPrDetails(taskId)).rejects.toThrow(/no GitHub remote/)
+  })
+
+  it('neither creates nor mutates a task', async () => {
+    const { gh } = fakeGh((args) => (args[0] === 'pr' ? ok(viewPayload) : ok(inlinePayload)))
+    const base = linkedTask()
+    const before = { ...base.db.getTask(base.taskId) }
+    const created: unknown[][] = []
+    const mutated: unknown[][] = []
+    const db = {
+      ...base.db,
+      createTask: (...args: Parameters<typeof base.db.createTask>) => {
+        created.push(args)
+        return base.db.createTask(...args)
+      },
+      setTaskState: (...args: Parameters<typeof base.db.setTaskState>) => {
+        mutated.push(args)
+        base.db.setTaskState(...args)
+      }
+    }
+    const prs = createPrs({ gh, db })
+
+    await prs.getPrDetails(base.taskId)
+    expect(created).toEqual([])
+    expect(mutated).toEqual([])
+    expect(base.db.getTask(base.taskId)).toEqual(before)
   })
 })
 
@@ -739,6 +1012,22 @@ describe('posting PR comment drafts via gh', () => {
     expect(fetchCalls).toEqual(['staging'])
 
     expect(await prs.getPrDiff('/tmp/repo', 792)).toBe('diff --git a/a.ts b/a.ts\n')
+    expect(ghCalls).toEqual([
+      ['pr', 'view', '792', '--json', 'baseRefName'],
+      ['pr', 'diff', '792']
+    ])
+  })
+
+  it('getPrDiff surfaces gh pr diff errors instead of resolving null', async () => {
+    const { gh, calls } = fakeGh(() => ({
+      code: 1,
+      stdout: '',
+      stderr: 'could not find pull request #404'
+    }))
+    const prs = createPrs({ gh })
+
+    await expect(prs.getPrDiff('/tmp/repo', 404)).rejects.toThrow('could not find pull request #404')
+    expect(calls).toEqual([{ args: ['pr', 'diff', '404'], cwd: '/tmp/repo' }])
   })
 
   it('submitTaskReview submits gh pr review when no inline comments are approved', async () => {

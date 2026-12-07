@@ -30,8 +30,9 @@ function setup(mode: FinishMode) {
   let active = new Set<number>()
   const prs = new Map<string, object>() // `gh pr view <key>` answers
   const notes: string[] = [] // notifications: "title | body"
+  const worktreeRoot = join(root, 'worktrees')
   const finisher = createFinisher({
-    db, git, push: () => {}, notify: (_kind, t, b) => notes.push(`${t} | ${b}`), isActive: (id) => active.has(id), activeWaitMs: 300,
+    db, git, worktreeRoot, push: () => {}, notify: (_kind, t, b) => notes.push(`${t} | ${b}`), isActive: (id) => active.has(id), activeWaitMs: 300,
     gh: async (args) => {
       gh.push(args)
       if (args[0] === 'pr' && args[1] === 'view') {
@@ -43,20 +44,22 @@ function setup(mode: FinishMode) {
     }
   })
   /** A task that "ran": worktree on its own branch with one committed file (plus optional blockers merged in). */
-  async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean; empty?: boolean } = {}) {
+  async function task(title: string, o: { epic?: number; blockers?: number[]; uncommitted?: boolean; empty?: boolean; baseline?: boolean } = {}) {
     const id = db.createTask(boardId, backlog.id, title)
     if (o.epic) db.updateTask(id, { epic_id: o.epic })
     if (o.blockers) db.setBlockers(id, o.blockers)
     const branch = `baton/${id}-${title}`, wt = join(root, `wt-${id}`)
     await git.ensureWorktree(repo, 'main', branch, wt)
     for (const b of o.blockers ?? []) await git.merge(wt, db.getTask(b).branch!)
+    // The runner records the card's baseline after merging blockers and before the agent works.
+    if (o.baseline) db.setTaskState(id, { merge_base: await git.headSha(wt) })
     if (!o.empty) writeFileSync(join(wt, `${title}.txt`), `${title}\n`)
     if (!o.uncommitted && !o.empty) await git.commitAll(wt, title)
     db.setTaskState(id, { branch, worktree_path: wt })
     for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(id, s)
     return id
   }
-  return { db, boardId, repo, origin, finisher, gh, prs, task, git, notes, setActive: (s: Set<number>) => { active = s } }
+  return { db, boardId, repo, origin, finisher, gh, prs, task, git, notes, worktreeRoot, setActive: (s: Set<number>) => { active = s } }
 }
 
 test('merge mode: commits leftover work, merges into main, removes the worktree, keeps the branch', async () => {
@@ -147,13 +150,28 @@ test('auto-finish skips a task that never ran, without an error', async () => {
   await expect(finisher.finish(id)).rejects.toThrow(/no branch/) // a manual finish still explains
 })
 
-test('merge mode: two tasks finishing at once both merge (serialized per repo); merge_base is recorded', async () => {
+test('merge mode: two tasks finishing at once both merge (serialized per repo); the baseline is kept', async () => {
   const { db, repo, finisher, task, git } = setup('merge')
-  const a = await task('a'), b = await task('b')
+  const a = await task('a', { baseline: true }), b = await task('b', { baseline: true })
+  const baseline = db.getTask(a).merge_base
   await Promise.all([finisher.finish(a), finisher.finish(b), finisher.finish(a)])
   expect(db.getTask(a).merged_at && db.getTask(b).merged_at).toBeTruthy()
   const t = db.getTask(a)
+  expect(t.merge_base).toBe(baseline) // finishing never replaces the card's diff baseline
   expect(await git.diffRange(repo, t.merge_base!, t.branch!)).toContain('+a') // changes still viewable after merge
+})
+
+test('merge mode: a finished card still shows only its own change, not its blocker’s', async () => {
+  const { db, boardId, repo, finisher, task, git } = setup('merge')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const blocker = await task('blocker', { epic })
+  const own = await task('own', { epic, blockers: [blocker], baseline: true })
+  const baseline = db.getTask(own).merge_base!
+  await finisher.finish(own)
+  expect(db.getTask(own).merge_base).toBe(baseline)
+  const diff = await git.diffRange(repo, baseline, db.getTask(own).branch!)
+  expect(diff).toContain('own.txt')
+  expect(diff).not.toContain('blocker.txt') // merged-in blocker work is not the card's own change
 })
 
 test('PR mode: a merged PR is not reused — new work gets a new PR', async () => {
@@ -226,14 +244,14 @@ test('auto-finish notifies its result; a finish the user started does not', asyn
   expect(notes[1]).toMatch(/^Couldn't finish: broken \| /)
 })
 
-test('cleanup with waitForStop waits for a just-killed session, then removes the worktree (deleting a task)', async () => {
+test('cleanup refuses while a session runs, then removes the worktree once it has exited', async () => {
   const { db, finisher, task, setActive } = setup('merge')
   const id = await task('feat', { uncommitted: true })
   const wt = db.getTask(id).worktree_path!
   setActive(new Set([id]))
-  setTimeout(() => setActive(new Set()), 100)
   await expect(finisher.cleanup(id)).rejects.toThrow(/still running/)
-  await finisher.cleanup(id, { waitForStop: true })
+  setActive(new Set())
+  await finisher.cleanup(id)
   expect(existsSync(wt)).toBe(false)
 })
 
@@ -361,6 +379,92 @@ test('notify mode: makes zero git and gh calls, leaves uncommitted changes and w
   expect(existsSync(wt)).toBe(true)
   expect(existsSync(join(wt, 'feat.txt'))).toBe(true)
   expect(sh(wt, 'status', '--porcelain')).toContain('?? feat.txt')
+})
+
+test('notify mode: finishAndCleanup commits leftover work, sets finished_at, removes the worktree, keeps the branch', async () => {
+  const { db, repo, finisher, task } = setup('notify')
+  const id = await task('feat', { uncommitted: true })
+  const wt = db.getTask(id).worktree_path!
+  await finisher.finishAndCleanup(id)
+  const t = db.getTask(id)
+  expect(t.finished_at).not.toBeNull()
+  expect(t.worktree_path).toBeNull()
+  expect(existsSync(wt)).toBe(false)
+  expect(sh(repo, 'show', `${t.branch}:feat.txt`)).toBe('feat') // leftover work committed to the branch first
+  expect(sh(repo, 'branch', '--list', t.branch!)).toContain(t.branch!)
+})
+
+test('notify mode: finishAndCleanup refuses while a session is running and leaves the worktree', async () => {
+  const { db, finisher, task, setActive } = setup('notify')
+  const id = await task('feat')
+  const wt = db.getTask(id).worktree_path
+  setActive(new Set([id]))
+  await expect(finisher.finishAndCleanup(id)).rejects.toThrow(/still running/)
+  expect(db.getTask(id).worktree_path).toBe(wt)
+})
+
+test('finishAndCleanup on a non-notify board finishes the task normally', async () => {
+  const { db, finisher, task } = setup('merge')
+  const id = await task('feat')
+  await finisher.finishAndCleanup(id)
+  expect(db.getTask(id).merged_at).not.toBeNull()
+  expect(db.getTask(id).worktree_path).toBeNull()
+})
+
+test('notify mode: finishing the last epic task creates one combined worktree with every branch merged', async () => {
+  const { db, boardId, finisher, task, worktreeRoot } = setup('notify')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const a = await task('a', { epic })
+  const b = await task('b', { epic, blockers: [a] })
+  await finisher.finishAndCleanup(a)
+  expect(db.getEpic(epic)!.worktree_path).toBeNull() // b is still open
+  await finisher.finishAndCleanup(b)
+  const combined = db.getEpic(epic)!.worktree_path!
+  expect(combined).toBe(join(worktreeRoot, String(boardId), `epic-${epic}-combined`))
+  expect(existsSync(join(combined, 'a.txt'))).toBe(true)
+  expect(existsSync(join(combined, 'b.txt'))).toBe(true)
+})
+
+test('notify mode: finishing the last epic task normally (worktree kept) still creates the combined worktree', async () => {
+  const { db, boardId, finisher, task } = setup('notify')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const a = await task('a', { epic })
+  await finisher.finish(a) // keeps a's own worktree; the epic is complete either way
+  expect(db.getEpic(epic)!.worktree_path).not.toBeNull()
+  expect(db.getTask(a).worktree_path).not.toBeNull()
+})
+
+test('notify mode: a verify card does not block the combined epic worktree', async () => {
+  const { db, boardId, finisher, task } = setup('notify')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const a = await task('a', { epic })
+  const adhoc = db.addColumn(boardId, 'Ad-hoc')
+  db.updateColumn(adhoc, { trigger: { harness: 'h', model: '', permission: 'full', prompt: 'x', onSuccess: null, onFailure: null } })
+  const verify = db.createTask(boardId, adhoc, 'Verify: E')
+  db.updateTask(verify, { epic_id: epic })
+  db.setBlockers(verify, [a])
+  await finisher.finishAndCleanup(a)
+  expect(db.getEpic(epic)!.worktree_path).not.toBeNull()
+})
+
+test('non-notify boards never create a combined epic worktree', async () => {
+  const { db, boardId, finisher, task } = setup('merge')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const a = await task('a', { epic })
+  await finisher.finish(a)
+  expect(db.getEpic(epic)!.worktree_path).toBeNull()
+})
+
+test('removeEpicWorktree deletes the combined folder and clears the epic path', async () => {
+  const { db, boardId, finisher, task } = setup('notify')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const a = await task('a', { epic })
+  await finisher.finishAndCleanup(a)
+  const combined = db.getEpic(epic)!.worktree_path!
+  expect(existsSync(combined)).toBe(true)
+  await finisher.removeEpicWorktree(epic)
+  expect(existsSync(combined)).toBe(false)
+  expect(db.getEpic(epic)!.worktree_path).toBeNull()
 })
 
 test('PR mode: a card whose only commits are its blockers\' merged work (a verify card) finishes without a PR', async () => {
