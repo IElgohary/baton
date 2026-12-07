@@ -40,6 +40,7 @@ function makeEpic(id: number, title: string): Epic {
     title,
     description: '',
     color: '#6366f1',
+    worktree_path: null,
     draft: null,
     attention: null,
   }

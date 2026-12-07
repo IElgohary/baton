@@ -281,7 +281,6 @@ test('cards are marked, so pressing one switches the side panel instead of closi
   const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
   expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).toContain('data-card="true"')
 })
-
 const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData => ({
   board: {
     id: 1,
@@ -430,7 +429,7 @@ const cardTask: Task = {
   branch: 'baton/7-verification', worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [],
   blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null,
   published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
-  harness: null, model: null, failure_bounces: 0, pr_comment_drafts: null
+  harness: null, model: null, failure_bounces: 0, pr_comment_drafts: null, attachment_count: 0
 }
 
 const cardCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({

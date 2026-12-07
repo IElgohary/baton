@@ -2,9 +2,10 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Column, NotifyKind, PushEvent, SessionEvent, Task, VerificationRun } from '../shared/types'
 import { formatVerificationOutput } from '../shared/verification'
+import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
-import type { Harness } from './harnesses/types'
+import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 import type { Verifier } from './verify'
@@ -14,16 +15,20 @@ export interface RunnerDeps {
   harnesses: Harness[]
   /** Runs the board's trusted checks for a verification column (and on demand). */
   verifier?: Pick<Verifier, 'run' | 'cancel'>
-  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll'>
+  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
   worktreeRoot: string
+  /** Persistent attachment store (optional in unit tests). */
+  attachments?: Attachments
   push: (e: PushEvent) => void
   /** Desktop notification (e.g. the agent asked a question). */
   notify?: (kind: NotifyKind, title: string, body: string) => void
   /** A card entered a column with a finish action (merge / PR). */
   onFinishColumn?: (taskId: number) => void
+  /** Hard cap on how long `waitForIdle` waits for a killed session to actually exit. */
+  stopWaitMs?: number
 }
 
 /** Fills `{{a.b}}` placeholders; unknown ones become ''. */
@@ -39,6 +44,8 @@ interface BaseActive {
   route: boolean
   /** False when killed for card move/delete/follow-up interruption: don't overwrite task status. */
   updateStatus: boolean
+  /** True once the task is being deleted: record/onSessionId/onArtifact become no-ops. */
+  detached: boolean
 }
 
 interface AgentActive extends BaseActive {
@@ -64,8 +71,34 @@ type Active = AgentActive | VerificationActive
 export function createRunner(d: RunnerDeps) {
   type Queued = ReturnType<Db['queued']>[number] // the queue is the tasks table (status 'queued')
   const active = new Map<number, Active>() // taskId → session
+  const idleWaiters = new Map<number, Set<(idle: boolean) => void>>() // taskId → waiters for its session to exit
 
   const changed = () => d.push({ type: 'changed' })
+
+  /** Wake every `waitForIdle` caller once the task's session has actually finished. */
+  function releaseIdle(taskId: number) {
+    const waiters = idleWaiters.get(taskId)
+    if (!waiters) return
+    idleWaiters.delete(taskId)
+    for (const resolve of waiters) resolve(true)
+  }
+
+  /** Resolve true once the task has no active session; false after `ms` (a harness that ignores SIGTERM cannot hang). */
+  async function waitForIdle(taskId: number, ms = d.stopWaitMs ?? 15_000): Promise<boolean> {
+    if (!active.has(taskId)) return true
+    return new Promise<boolean>((resolve) => {
+      const waiters = idleWaiters.get(taskId) ?? new Set()
+      idleWaiters.set(taskId, waiters)
+      let timer: NodeJS.Timeout
+      const done = (idle: boolean) => {
+        clearTimeout(timer)
+        waiters.delete(done)
+        resolve(idle)
+      }
+      timer = setTimeout(() => done(false), ms)
+      waiters.add(done)
+    })
+  }
 
   function kill(taskId: number, reason: string, route: boolean, updateStatus = route) {
     const a = active.get(taskId)
@@ -83,6 +116,7 @@ export function createRunner(d: RunnerDeps) {
   }
 
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
+  let paused = 0 // boards being torn down: don't start queued work until they are gone (a count: deletes can overlap)
 
   function enter(taskId: number, resume: boolean) {
     kill(taskId, 'Card moved while running', false)
@@ -121,7 +155,7 @@ export function createRunner(d: RunnerDeps) {
   }
 
   function pump() {
-    if (closing) return
+    if (closing || paused) return
     advanceReady()
     const max = Math.max(1, d.db.getSettings().maxConcurrency)
     while (active.size < max) {
@@ -133,7 +167,7 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
-  async function start({ taskId, resume, message }: Queued) {
+  async function start({ taskId, resume, message, attachmentIds = [] }: Queued) {
     // Verification columns run deterministic checks, never an agent session.
     const initial = d.db.getTask(taskId)
     const initialCol = d.db.getColumn(initial.column_id)
@@ -141,9 +175,8 @@ export function createRunner(d: RunnerDeps) {
 
     let a: AgentActive | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
-      if (!a) return
-      d.db.appendEvent(a.runId, event)
-      d.push({ type: 'session', runId: a.runId, taskId, event })
+      if (!a || a.detached) return
+      if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
     }
 
     try {
@@ -174,11 +207,12 @@ export function createRunner(d: RunnerDeps) {
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
       // A new session the user started stays in its column; everything else routes like the column says.
-      a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh }
+      a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
-      // New work isn't merged yet; auto-start has done its job once a session runs.
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, merge_base: null, auto_start: 0 })
+      // New work isn't merged yet; auto-start has done its job once a session runs. The card's diff baseline
+      // (`merge_base`) is deliberately kept: it is the immutable point its own changes are measured from.
+      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0 })
       changed()
 
       const harness = d.harnesses.find((h) => h.id === trigger.harness)
@@ -193,16 +227,33 @@ export function createRunner(d: RunnerDeps) {
       for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
       await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
-      const notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
       if (a.killReason) throw new Error(a.killReason)
+      // The card's immutable diff baseline: the worktree as prepared (base plus cleanly merged blocker context). It is
+      // recorded once and kept, so the card's own changes accumulate across sessions while inherited blocker work
+      // stays out. A baseline that no longer exists / no longer contains this worktree is replaced with the current
+      // worktree state, never compared against a moving merge-base (which could expose unrelated changes).
+      const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
-      const prompt = render(trigger.prompt, {
+      const taskAtts = d.attachments?.resolveTask(taskId) ?? []
+      const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
+      const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
+      const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
+      const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
+      const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
+      const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
+      const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
+      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
+      let prompt = render(trigger.prompt, {
         'task.title': task.title,
         'task.description': task.description,
+        'task.attachments': taskAttSection,
         'epic.title': epic?.title ?? '',
         'epic.description': epic?.description ?? '',
+        'epic.attachments': epicAttSection,
         'prev.summary': d.db.lastSummary(taskId),
         // Latest non-passing checks for this card only; empty once they pass or when there is no evidence.
         'verification.output': formatVerificationOutput({
@@ -214,35 +265,47 @@ export function createRunner(d: RunnerDeps) {
         branch,
         base: board.base_branch,
         worktree,
-        diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch) : '',
+        diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
         artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
+      if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
+      if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
-      const context = `Task: ${task.title}\n\n${task.description}`
+      const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
+      const newContextSection = reuse ? formatAttachmentsSection('Newly attached files', newContextAtts) : ''
+      const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
+      const userTurnText = newContextSection
+        ? (rawUserTurnText ? `${rawUserTurnText}\n\n${newContextSection}` : newContextSection)
+        : rawUserTurnText
       const firstTurn = fresh
-        ? `${context}\n\nInstruction from the user:\n${message}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
+        ? `${context}\n\nInstruction from the user:\n${userTurnText}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
         : message !== undefined
           ? (isPrSession
-            ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
-            : reuse ? message
-              : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${message}${rules}`
-                : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
+            ? (reuse ? `${userTurnText}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${userTurnText}`)
+            : reuse ? userTurnText
+              : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${userTurnText}${rules}`
+                : `${prompt}\n\nMessage from the user:\n${userTurnText}${rules}`)
           : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
+      const firstTurnAttachments: HarnessAttachment[] =
+        reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
         resume: reuse?.session_id ?? undefined,
+        addDirs,
         firstTurn,
+        firstTurnAttachments,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
         onEvent: record,
-        onSessionId: (id) => d.db.setRunSession(runId, id),
+        onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(runId, id) },
         onArtifact: (x) => {
+          if (a?.detached) return
           d.db.saveArtifact({ task_id: taskId, run_id: runId, column_id: col.id, ...x })
           if (x.name === PR_COMMENTS_ARTIFACT) {
             const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
@@ -268,12 +331,30 @@ export function createRunner(d: RunnerDeps) {
   }
 
   /**
+   * The card's immutable diff baseline (`tasks.merge_base`): the worktree commit its own changes are measured from.
+   * Recorded on the first session, after blocker branches were merged; later sessions never replace it. A merge left
+   * in progress by a conflict is not a baseline yet (its content would be blamed on the card), and a baseline that
+   * is gone or no longer an ancestor of the worktree (branch recreated) is re-established from the current state.
+   */
+  async function ensureBaseline(taskId: number, repo: string, worktree: string, conflicted: boolean): Promise<string | null> {
+    const head = await d.git.headSha(worktree)
+    const current = d.db.getTask(taskId).merge_base
+    if (current && (await d.git.isAncestor(repo, current, head).catch(() => false))) return current
+    // A merge left in progress is not a baseline yet: the conflict (and the blocker behind it) would be attributed
+    // to the card. The diff falls back to the legacy range until the merge is resolved and committed.
+    if (conflicted) return null
+    d.db.setTaskState(taskId, { merge_base: head })
+    return head
+  }
+
+  /**
    * Bring blockers' work into this task's worktree: merge each blocker branch (committing a blocker's leftover
    * uncommitted work first). Runs at every session start; already-merged branches are a no-op. Returns notes for
-   * the agent about anything that didn't merge cleanly.
+   * the agent about anything that didn't merge cleanly, and `conflicted` when a merge is left in progress.
    */
   async function mergeBlockers(blockerIds: number[], worktree: string, canResolve: boolean, record: (e: SessionEvent) => void) {
     const notes: string[] = []
+    let conflicted = false
     for (const b of blockerIds.map((id) => d.db.getTask(id))) {
       if (!b.branch) continue // never ran: nothing to merge
       if (b.worktree_path && !active.has(b.id) && await d.git.isDirty(b.worktree_path).catch(() => false)) {
@@ -284,6 +365,7 @@ export function createRunner(d: RunnerDeps) {
       if (r.ok) {
         if (r.changed) record({ kind: 'info', text: `Merged blocker branch ${b.branch} ("${b.title}")` })
       } else if (r.conflicts.length && canResolve) {
+        conflicted = true
         record({ kind: 'info', text: `Merging ${b.branch} conflicted in: ${r.conflicts.join(', ')}` })
         notes.push(`Merging the branch ${b.branch} (from the finished task "${b.title}") into this worktree produced conflicts in: ${r.conflicts.join(', ')}. Resolve them and commit the merge before anything else.`)
       } else {
@@ -292,7 +374,7 @@ export function createRunner(d: RunnerDeps) {
         notes.push(`Note: the changes from the finished task "${b.title}" (branch ${b.branch}) could not be merged into this worktree${r.conflicts.length ? ' because they conflict' : ''}, so they are missing here.`)
       }
     }
-    return notes
+    return { notes, conflicted }
   }
 
   /** Record an app note on the task's latest session, when it has one. */
@@ -316,7 +398,7 @@ export function createRunner(d: RunnerDeps) {
       return changed()
     }
     const a: VerificationActive = {
-      kind: 'verification', columnId: col.id, route: true, updateStatus: true, cancelled: false, reason: null
+      kind: 'verification', columnId: col.id, route: true, updateStatus: true, detached: false, cancelled: false, reason: null
     }
     active.set(taskId, a) // before any checkout work, so stop/quit can cancel it
     changed()
@@ -348,7 +430,16 @@ export function createRunner(d: RunnerDeps) {
 
   /** Classify persisted verification evidence and route exactly once. Environment problems never bounce. */
   function finishVerification(taskId: number, a: VerificationActive, o: { runs: VerificationRun[]; error?: string }) {
-    if (active.get(taskId) === a) active.delete(taskId)
+    const wasActive = active.get(taskId) === a
+    if (wasActive) {
+      active.delete(taskId)
+      releaseIdle(taskId)
+    }
+    if (a.detached) {
+      changed()
+      pump()
+      return
+    }
     try {
       const task = d.db.getTask(taskId)
       if (a.cancelled) {
@@ -426,7 +517,17 @@ export function createRunner(d: RunnerDeps) {
   }
 
   function finish(taskId: number, a: AgentActive, o: Marker) {
-    if (active.get(taskId) === a) active.delete(taskId)
+    const wasActive = active.get(taskId) === a
+    if (wasActive) {
+      active.delete(taskId)
+      releaseIdle(taskId)
+    }
+    if (a.detached) {
+      // The task's rows are being (or have been) cascade-deleted: touch no DB row, route nothing, notify nobody.
+      changed()
+      pump()
+      return
+    }
     try {
       if (o.type === 'question' && a.updateStatus && !a.killReason) {
         // Session stays open (ended_at NULL) until the user answers; it doesn't hold a concurrency slot.
@@ -452,8 +553,7 @@ export function createRunner(d: RunnerDeps) {
               to = undefined
               const limitMsg = `Stopped: reached failure-bounce limit (${maxFailureBounces}).`
               const event = { kind: 'info' as const, text: limitMsg }
-              d.db.appendEvent(a.runId, event)
-              d.push({ type: 'session', runId: a.runId, taskId, event })
+              if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
               summary = summary ? `${summary}\n${limitMsg}` : limitMsg
             }
           }
@@ -485,51 +585,16 @@ export function createRunner(d: RunnerDeps) {
   return {
     /** A task landed in a column (moved or created): start a new session if it has a trigger. */
     onEnter: (taskId: number) => enter(taskId, false),
-    /** Start a one-off session on a task (e.g. from the PRs view) in its existing worktree without requiring a column trigger. */
-    startAdhoc(taskId: number, opts: { harness: string; model: string; permission: 'read' | 'full'; prompt: string }) {
+    /**
+     * Start a PR card's first session (the PRs view's "Start session"). It goes through the queue like any other
+     * session, so it respects the concurrency limit and a board teardown; `start` runs it with the card's
+     * harness/model, full-auto, on the card's description (the PR seed prompt), in its existing worktree.
+     */
+    startAdhoc(taskId: number) {
       if (active.has(taskId)) return
-      const harness = d.harnesses.find((h) => h.id === opts.harness)
-      if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
-      const bin = d.resolveBin(harness.id)
-      if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
-      const task = d.db.getTask(taskId)
-      if (!task.worktree_path) throw new Error('Task has no worktree')
-
-      const runId = d.db.createRun({ task_id: taskId, column_id: task.column_id, harness: opts.harness, model: opts.model })
-      const a: AgentActive = { kind: 'agent', stop: null, forceStop: null, runId, columnId: task.column_id, killReason: null, route: false, updateStatus: true, move: false }
-      active.set(taskId, a)
-      if (task.status !== 'queued') d.db.setStatus(taskId, 'queued')
-      d.db.setStatus(taskId, 'running')
+      d.db.enqueue(taskId, false)
       changed()
-
-      const record = (e: SessionEvent) => {
-        d.db.appendEvent(runId, e)
-        d.push({ type: 'session', runId, taskId, event: e })
-      }
-      const settings = d.db.getSettings()
-      const firstTurn = opts.prompt + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
-      record({ kind: 'info', text: `Started ${harness.name} session · ${opts.model || 'default model'} · ${opts.permission === 'read' ? 'read-only' : 'full-auto'} · ${task.worktree_path}` })
-      const session = startSession({
-        harness, bin, cwd: task.worktree_path, model: opts.model, permission: opts.permission,
-        firstTurn,
-        maxTurns: settings.maxTurns,
-        idleTimeoutMin: settings.idleTimeoutMin,
-        spawn: d.spawn,
-        onEvent: record,
-        onSessionId: (id) => d.db.setRunSession(runId, id),
-        onArtifact: (x) => {
-          d.db.saveArtifact({ task_id: taskId, run_id: runId, column_id: task.column_id, ...x })
-          if (x.name === PR_COMMENTS_ARTIFACT) {
-            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
-            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
-          }
-          changed()
-        }
-      })
-      a.stop = session.kill
-      a.forceStop = session.forceKill
-      if (a.killReason) session.kill(a.killReason)
-      void session.result.then((res) => finish(taskId, a, res))
+      pump()
     },
     /** "Run again": continue the task's last session in its current column. */
     retry: (taskId: number) => {
@@ -537,9 +602,10 @@ export function createRunner(d: RunnerDeps) {
       enter(taskId, true)
     },
     /** Send the user's answer to the session paused on a question. */
-    answer(taskId: number, text: string) {
+    answer(taskId: number, text: string, attachmentIds: number[] = []) {
       if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')
-      d.db.enqueue(taskId, true, text)
+      if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
+      d.db.enqueue(taskId, true, text, attachmentIds)
       changed()
       pump()
     },
@@ -547,26 +613,33 @@ export function createRunner(d: RunnerDeps) {
      * Send a message to a card's latest session, resuming it; a running session is interrupted first (steering).
      * Works on any card that has had a session, in any column.
      */
-    followUp(taskId: number, text: string) {
+    followUp(taskId: number, text: string, attachmentIds: number[] = []) {
       const task = d.db.getTask(taskId)
       if (task.pr_number == null && !task.worktree_path && d.db.listRuns(taskId).length === 0) {
         throw new Error('This task has no session to follow up on')
       }
+      if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Interrupted by follow-up', false)
-      d.db.enqueue(taskId, true, text)
+      d.db.enqueue(taskId, true, text, attachmentIds)
       changed()
       pump()
     },
     /** Start a fresh session on any card with the user's instruction; one still running is stopped first. */
-    newSession(taskId: number, text: string) {
+    newSession(taskId: number, text: string, attachmentIds: number[] = []) {
+      if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
       d.db.closeOpenRuns(taskId, 'Replaced by a new session')
-      d.db.enqueue(taskId, false, text)
+      d.db.enqueue(taskId, false, text, attachmentIds)
       changed()
       pump()
     },
     /** Re-check blocked tasks (e.g. after dependencies changed). */
     pump,
+    /** Stop the queue while a board is torn down so queued tasks on it can't start mid-delete. */
+    pause: () => { paused++ },
+    resume: () => { paused-- },
+    /** True once the task has no active session; bounded by `stopWaitMs` so a stuck harness can't hang a delete. */
+    waitForIdle,
     /** Stop a running, queued or waiting task; it stays in its column, marked failed. */
     stop(taskId: number) {
       const { status } = d.db.getTask(taskId)
@@ -584,8 +657,12 @@ export function createRunner(d: RunnerDeps) {
       else if (status === 'waiting' || status === 'running') d.db.setStatus(taskId, 'failed') // running: start() died early
       changed()
     },
-    /** Before deleting a task: kill its session without routing (deleting the row takes it off the queue). */
+    /** Before deleting a task: detach its session from the database, then kill it without routing. */
     forget(taskId: number) {
+      const a = active.get(taskId)
+      if (a) a.detached = true // stop every DB write before any row is cascade-deleted
+      // A queued follow-up would otherwise start a fresh, undetached session as soon as this one exits.
+      if (d.db.getTask(taskId).status === 'queued') d.db.setStatus(taskId, 'idle')
       kill(taskId, 'Task deleted', false)
     },
     /** App quitting: SIGTERM every session; `force` = SIGKILL whatever is still alive. */

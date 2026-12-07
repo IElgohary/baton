@@ -5,12 +5,14 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { createApi } from './api'
+import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
 import { createPrs } from './prs'
 import { createReviewGuides } from './reviewGuide'
 import { createDb } from './db'
+import { onProcessError } from './crash'
 import { createGit } from './git'
 import { harnesses } from './harnesses'
 import { adoptLoginShellPath, exec, which } from './proc'
@@ -35,6 +37,21 @@ const appUrl = process.env.ELECTRON_RENDERER_URL ?? pathToFileURL(rendererFile).
 let win: BrowserWindow | null = null
 const rawPush = (e: PushEvent) => win?.webContents.send('push', e)
 
+// Top-level guard: after startup, an uncaught throw from a callback (e.g. a session's onEvent) is logged
+// and the app keeps running. Before startup finishes, the error is fatal so a broken init is visible.
+let started = false
+const guard = (kind: 'uncaughtException' | 'unhandledRejection') => (err: unknown) => {
+  onProcessError(kind, err, {
+    started,
+    exit: (code) => {
+      dialog.showErrorBox('Baton failed to start', err instanceof Error ? (err.stack ?? err.message) : String(err))
+      app.exit(code)
+    }
+  })
+}
+process.on('uncaughtException', guard('uncaughtException'))
+process.on('unhandledRejection', guard('unhandledRejection'))
+
 /** Run a command (a harness's interactive sign-in) in a new terminal window. */
 async function openTerminal(argv: string[]) {
   const l = terminalLauncher(process.platform, argv, which)
@@ -56,6 +73,8 @@ app.whenReady().then(async () => {
 
   const db = createDb(join(app.getPath('userData'), 'baton.db'))
   db.recover()
+  const attachments = createAttachments({ db, rootDir: join(app.getPath('userData'), 'attachments') })
+  attachments.cleanupStaged()
   const activeNotifications = new Set<Notification>()
   const notify = (kind: NotifyKind, title: string, body: string) => {
     if (!db.getSettings().notifications[kind]) return
@@ -79,26 +98,40 @@ app.whenReady().then(async () => {
   }
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
+  const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push, verifier,
+    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot
   })
-  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, worktreeRoot })
+  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot })
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.' }
     return exec(bin, args, { cwd, timeoutMs: 120_000 })
   }
   const prs = createPrs({ gh, db, git })
-  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn })
+  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
-  const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
+  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
   const api = createApi({
-    db, runner, verifier, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
+    db, runner, verifier, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
+    pickAttachments: async () => {
+      const r = await dialog.showOpenDialog({
+        properties: ['openFile', 'multiSelections'],
+        message: 'Attach photos or documents',
+        filters: [
+          { name: 'Photos & Documents', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic', 'pdf', 'md', 'txt', 'json', 'csv', 'yaml', 'yml', 'xml', 'html', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'log'] },
+          { name: 'Photos', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic'] },
+          { name: 'Documents', extensions: ['pdf', 'md', 'txt', 'json', 'csv', 'yaml', 'yml', 'xml', 'html', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'log'] },
+          { name: 'All Files', extensions: ['*'] }
+        ]
+      })
+      return r.canceled ? [] : r.filePaths
+    },
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]
@@ -127,15 +160,17 @@ app.whenReady().then(async () => {
   // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
-    if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !verifier.activeCount())) return
+    if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount() && !verifier.activeCount())) return
     quitting = true
     e.preventDefault()
     runner.killAll()
     breakdowns.killAll()
+    reviewGuides.killAll()
     verifier.killAll()
     setTimeout(() => {
       runner.killAll({ force: true })
       breakdowns.killAll({ force: true })
+      reviewGuides.killAll({ force: true })
       verifier.forceKillAll()
       app.quit()
     }, 1500)
@@ -158,6 +193,7 @@ app.whenReady().then(async () => {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else win.loadFile(rendererFile)
+  started = true // startup is done; later uncaught errors are contained by the guard above
 })
 
 app.on('window-all-closed', () => app.quit())

@@ -42,6 +42,47 @@ describe('Markdown', () => {
     expect(html).toContain('diagram')
     expect(html).not.toContain('<img')
   })
+
+  test('renders sanitized GitHub HTML comments cleanly and strips HTML comments and picture/source tags', () => {
+    const greptileComment = [
+      '<!-- greptile_summary --> <h2>Confidence Score: 4/5<a href="https://app.greptile.com/api/retrigger?id=1&amp;sig=abc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://example.com/dark.svg"><img alt="Retrigger" src="https://example.com/light.svg" align="right"></picture></a></h2>',
+      '',
+      '<h2>Findings</h2>',
+      '<img alt="P2" src="https://example.com/p2.svg" align="top"> Screen cleanup lacks tests <a href="https://github.com/org/repo/pull/1#discussion_r1">▶</a>',
+      '<h3>Summary</h3>',
+      '<!-- greptile_confidence_score:4 -->',
+      '<sub>Reviews (1) · Reviewed by Greptile</sub>'
+    ].join('\n')
+
+    const html = render(greptileComment)
+    expect(html).toContain('<h2')
+    expect(html).toContain('Confidence Score: 4/5')
+    expect(html).toContain('Retrigger')
+    expect(html).toContain('href="https://app.greptile.com/api/retrigger?id=1&amp;sig=abc"')
+    expect(html).toContain('Findings')
+    expect(html).toContain('P2')
+    expect(html).toContain('Screen cleanup lacks tests')
+    expect(html).toContain('<h3')
+    expect(html).toContain('<sub')
+    expect(html).toContain('Reviews (1) · Reviewed by Greptile')
+    expect(html).not.toContain('greptile_summary')
+    expect(html).not.toContain('greptile_confidence_score')
+    expect(html).not.toContain('&lt;h2&gt;')
+    expect(html).not.toContain('<picture')
+    expect(html).not.toContain('<source')
+    expect(html).not.toContain('<img')
+  })
+
+  test('sanitizes unsafe raw HTML links and preserves HTML inside fenced code blocks', () => {
+    const unsafe = render('<a href="javascript:alert(1)" onclick="alert(2)">click</a>')
+    expect(unsafe).not.toContain('href')
+    expect(unsafe).not.toContain('onclick')
+    expect(unsafe).toContain('click')
+
+    const fenced = render('```html\n<h2>literal</h2>\n```')
+    expect(fenced).toContain('&lt;h2&gt;literal&lt;/h2&gt;')
+    expect(fenced).not.toContain('<h2')
+  })
 })
 
 describe('safeHref', () => {

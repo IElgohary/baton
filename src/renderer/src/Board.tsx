@@ -657,6 +657,7 @@ export function CardView({ task, meta, verification }: { task: Task; meta: Meta;
           </span>
         )}
         {task.finish_error && <span className={TONE.danger.text} title={task.finish_error}>⚠ finish failed</span>}
+        {(task.attachment_count ?? 0) > 0 && <span title={`${task.attachment_count} attached file${task.attachment_count === 1 ? '' : 's'}`}>📎 {task.attachment_count}</span>}
         {task.blocked && <span title={task.auto_start ? 'Moves to the next ⚡ column and starts once every blocker has succeeded or is done' : 'Waiting for blockers'}>🔒 {task.auto_start ? 'auto-start' : 'blocked'}</span>}
       </div>
     </div>

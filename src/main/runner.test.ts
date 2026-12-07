@@ -1,11 +1,15 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { PassThrough } from 'node:stream'
+import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
+import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
 
@@ -37,7 +41,24 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; verifier?: RunnerDeps['verifier'] } = {}) {
+/** A ChildProcess the test drives by hand: emit fake-harness JSON lines on `stdout`. */
+function manualChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: PassThrough
+    stderr: PassThrough
+    stdin: PassThrough
+    pid: number
+    kill: (signal?: NodeJS.Signals) => boolean
+  }
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.stdin = new PassThrough()
+  child.pid = 4242
+  child.kill = () => true
+  return child
+}
+
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; verifier?: RunnerDeps['verifier']; git?: Partial<RunnerDeps['git']>; spawn?: RunnerDeps['spawn'] } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -53,16 +74,21 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const root = mkdtempSync(join(tmpdir(), 'baton-runner-'))
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
+  const diffs: { dir: string; base: string; from?: string }[] = []
+  const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const deps: RunnerDeps = {
-    db, harnesses: [fake], spawn, verifier: o.verifier,
+    db, harnesses: [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       freeBranch: async (_r, name) => name,
-      diff: async () => 'DIFF',
+      diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return 'DIFF' },
       isDirty: async () => false,
       commitAll: async () => {},
       merge: async (dir, branch) => { merges.push([dir, branch]); return { ok: true, changed: true, conflicts: [], error: '' } },
-      abortMerge: async () => {}
+      abortMerge: async () => {},
+      headSha: async (dir) => heads.get(dir) ?? `sha:${dir}`,
+      isAncestor: async (_repo, a, b) => a === b,
+      ...o.git
     },
     resolveBin: () => process.execPath,
     worktreeRoot: root,
@@ -72,7 +98,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const runner = createRunner(deps)
   const trigger = (model: string, prompt = 'go', onSuccess: number | null = null, onFailure: number | null = null): Trigger =>
     ({ harness: 'fake', model, permission: 'read', prompt, onSuccess, onFailure })
-  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, root, restart: () => createRunner(deps) }
+  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, restart: () => createRunner(deps) }
 }
 
 const until = async (cond: () => boolean, ms = 5000) => {
@@ -145,6 +171,83 @@ test('"Run again" continues the same session', async () => {
   expect(runs).toHaveLength(1)
   expect(runs[0].id).toBe(run.id)
   expect(db.runEvents(runs[0].id)).toContainEqual({ kind: 'text', text: `resumed:${run.session_id}` })
+})
+
+test('events emitted after the run is deleted are dropped; no throw, no partial transcript', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #7: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://example.test/o/r/pull/7', branch: 'feat/pr-7', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
+  const [run] = db.listRuns(id)
+  expect(run).toBeDefined()
+
+  // Normal recording is persisted in order: the info "Started …" line, then the user turn.
+  const before = db.runEvents(run!.id)
+  expect(before[0]).toMatchObject({ kind: 'info' })
+  expect(before.some((e) => e.kind === 'user')).toBe(true)
+  expect(before.length).toBeGreaterThan(0)
+
+  // Detach the session (as deleteTask does) before removing the run while it is still streaming.
+  runner.forget(id)
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([]) // no partial transcript left behind
+})
+
+test('forget detaches recording before the cascade: late events are dropped before and after delete', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-fk-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #8: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 8, pr_url: 'https://example.test/o/r/pull/8', branch: 'feat/pr-8', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  await vi.waitFor(() => expect(db.runEvents(db.listRuns(id)[0]!.id).some((e) => e.kind === 'user')).toBe(true)) // queued → spawned
+  const [run] = db.listRuns(id)
+  const before = db.runEvents(run!.id).length
+  expect(before).toBeGreaterThan(0)
+
+  // Detach: the run still exists, so only the detached flag can explain the dropped event.
+  runner.forget(id)
+  const line = JSON.stringify({ t: 'text', v: 'still working' }) + '\n'
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toHaveLength(before)
+
+  // Delete the task and stream again: record() must be a no-op, not an FK error.
+  db.deleteTask(id)
+  expect(db.listRuns(id)).toHaveLength(0)
+  expect(() => child.stdout.emit('data', line)).not.toThrow()
+  expect(db.runEvents(run!.id)).toEqual([])
+})
+
+test('waitForIdle is bounded while running and released when the session finishes', async () => {
+  const child = manualChild()
+  const { db, boardId, backlog, runner } = setup({ spawn: (() => child) as unknown as RunnerDeps['spawn'] })
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-idle-wt-'))
+  const id = db.createTask(boardId, backlog.id, 'PR #9: fix', 'ctx')
+  db.setTaskState(id, { pr_number: 9, pr_url: 'https://example.test/o/r/pull/9', branch: 'feat/pr-9', worktree_path: worktree })
+
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
+  const t0 = Date.now()
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(false) // never exits: bounded, doesn't hang
+  expect(Date.now() - t0).toBeLessThan(2000)
+  expect(runner.isActive(id)).toBe(true)
+
+  // Finishing the session releases the waiter immediately.
+  child.stdout.emit('data', JSON.stringify({ t: 'end', v: 'ok\n[DONE]' }) + '\n')
+  child.emit('close', 0)
+  await until(() => !runner.isActive(id))
+  await expect(runner.waitForIdle(id, 50)).resolves.toBe(true)
 })
 
 test('concurrency limit queues extra tasks', async () => {
@@ -340,6 +443,100 @@ test('when a blocker succeeds, a parked dependent moves to the next ⚡ column, 
   expect(db.getTask(dep).column_id).toBe(backlog.id)
 })
 
+test('the diff baseline is recorded after blockers are merged, before the agent starts, and reused by {{diff}}', async () => {
+  const order: string[] = []
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      merge: async (_dir, branch) => { order.push(`merge:${branch}`); return { ok: true, changed: false, conflicts: [], error: '' } },
+      headSha: async () => { order.push('head'); return 'MERGED-HEAD' },
+      diff: async (dir, base, opts) => { order.push('diff'); diffs.push({ dir, base, from: opts?.from }); return 'CARD-ONLY-DIFF' }
+    }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'baton/1-blocker' })
+  for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(blocker, s) // resolved earlier
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const dep = db.createTask(boardId, backlog.id, 'dep')
+  db.setBlockers(dep, [blocker])
+  runner.onEnter(dep)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  // Merge happens first; the baseline is HEAD right after it; only then is the diff shown to the agent.
+  expect(order).toEqual(['merge:baton/1-blocker', 'head', 'diff'])
+  expect(db.getTask(dep).merge_base).toBe('MERGED-HEAD')
+  expect(diffs).toEqual([{ dir: db.getTask(dep).worktree_path, base: 'main', from: 'MERGED-HEAD' }])
+  const sent = db.runEvents(db.listRuns(dep)[0].id).find((e) => e.kind === 'user')
+  expect(sent?.kind === 'user' && sent.text).toContain('changes:CARD-ONLY-DIFF')
+})
+
+test('later sessions keep the original baseline, so the card’s own changes accumulate', async () => {
+  let head = 'H1'
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      headSha: async () => head,
+      isAncestor: async (_repo, a, b) => a === b || (a === 'H1' && b === 'H2')
+    }
+  })
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).merge_base).toBe('H1')
+
+  head = 'H2' // the card committed its own work in the first session
+  diffs.length = 0
+  runner.followUp(id, 'more')
+  await until(() => db.listRuns(id)[0].ended_at !== null && db.getTask(id).status === 'succeeded' && diffs.length > 0)
+  expect(db.getTask(id).merge_base).toBe('H1') // untouched: the baseline is immutable
+  expect(diffs.every((c) => c.from === 'H1')).toBe(true)
+})
+
+test('a conflicted blocker merge does not become the baseline (blocker content stays out of the card diff)', async () => {
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      merge: async () => ({ ok: false, changed: false, conflicts: ['a.txt'], error: '' }),
+      headSha: async () => 'CONFLICTING-HEAD'
+    }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'baton/1-blocker' })
+  for (const s of ['queued', 'running', 'succeeded'] as const) db.setStatus(blocker, s)
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const dep = db.createTask(boardId, backlog.id, 'dep')
+  db.setBlockers(dep, [blocker])
+  runner.onEnter(dep)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  expect(db.getTask(dep).merge_base).toBeNull() // the conflict (blocker content) must not be blamed on the card
+  expect(diffs.every((c) => c.from === undefined)).toBe(true) // legacy range, never an unrelated baseline
+})
+
+test('a baseline that is gone or no longer in the card history is re-established from the worktree', async () => {
+  const { db, boardId, backlog, plan, runner, diffs } = setup({
+    git: {
+      headSha: async () => 'FRESH-HEAD',
+      isAncestor: async () => false // e.g. the branch was recreated: the old baseline is meaningless
+    }
+  })
+  db.updateColumn(plan.id, {
+    trigger: { harness: 'fake', model: 'echo', permission: 'full', prompt: 'changes:{{diff}}', onSuccess: null, onFailure: null }
+  })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.setTaskState(id, { merge_base: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).merge_base).toBe('FRESH-HEAD')
+  expect(diffs).toEqual([{ dir: db.getTask(id).worktree_path, base: 'main', from: 'FRESH-HEAD' }])
+})
+
 test('a card entering a finish column calls the finish hook (not for ⚡ columns)', async () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
@@ -349,7 +546,7 @@ test('a card entering a finish column calls the finish hook (not for ⚡ columns
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {} },
+    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -548,7 +745,8 @@ test('followUp on a PR card resumes the same session and retains PR draft/approv
   const id = db.createTask(boardId, backlog.id, 'PR #42: Fix bug', 'PR context for #42')
   db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', branch: 'feat/pr-42', worktree_path: worktree })
 
-  runner.startAdhoc(id, { harness: 'fake', model: 'ok', permission: 'full', prompt: 'PR context for #42' })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -573,12 +771,8 @@ test('PR session output with gh/post attempt and pre-approved pr-comments.json c
 
   // Model 'echo' echoes the prompt; we also verify parsePrCommentDrafts with forceDraftStatus
   // via an artifact event or direct runner behavior:
-  runner.startAdhoc(id, {
-    harness: 'fake',
-    model: 'ok',
-    permission: 'full',
-    prompt: 'Attempted gh pr comment 43 --body "bypass"'
-  })
+  db.updateTask(id, { harness: 'fake', model: 'ok' }) // openPrSession sets these
+  runner.startAdhoc(id)
   await until(() => !['queued', 'running'].includes(db.getTask(id).status))
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
@@ -639,7 +833,6 @@ test('followUp steers a running session on any card: the turn is interrupted and
   expect(db.runEvents(run.id).some((e) => e.kind === 'text' && e.text === `resumed:${run.session_id}`)).toBe(true)
   expect(db.getTask(id).column_id).toBe(backlog.id)
 })
-
 
 const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
@@ -826,4 +1019,121 @@ test('a custom template that does not use verification.output renders exactly as
   const prompt = userTurns(db, id)[0]
   expect(prompt.startsWith('got:previous agent summary')).toBe(true)
   expect(prompt).not.toContain('should not appear')
+})
+
+test('runner passes task, epic, steering, and answer attachments to the harness and records them in transcript events', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
+  const boardId = db.createBoard('b', '/repo', 'main', 'spy')
+  const [backlog, plan] = db.getBoard(boardId).columns
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}}', onSuccess: null, onFailure: null } })
+
+  const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
+  const seenAddDirs: (string[] | undefined)[] = []
+  const spy = {
+    ...fake,
+    id: 'spy',
+    sessionArgs: (o: Parameters<typeof fake.sessionArgs>[0]) => {
+      seenAddDirs.push(o.addDirs)
+      return fake.sessionArgs(o)
+    },
+    encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
+      encoded.push({ text, attachments: atts })
+      return fake.encodeTurn(text, atts)
+    }
+  }
+  const root = mkdtempSync(join(tmpdir(), 'baton-runner-att-'))
+  const attachments = createAttachments({ db, rootDir: join(root, 'attachments') })
+  const runner = createRunner({
+    db, harnesses: [spy], attachments, spawn,
+    git: {
+      ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
+      freeBranch: async (_r, name) => name, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
+      merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
+      headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true
+    },
+    resolveBin: () => process.execPath,
+    worktreeRoot: join(root, 'wt'),
+    push: () => {}
+  })
+
+  const epicId = db.createEpic(boardId, 'E', 'Epic desc', '#000000')
+  const taskId = db.createTask(boardId, backlog.id, 'UI Fix')
+  db.updateTask(taskId, { epic_id: epicId })
+
+  const epicDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'epic', {
+    name: 'prd.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# PRD').toString('base64')
+  })
+  const taskImg = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'mockup.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+
+  db.moveTask(taskId, plan.id, 0)
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'waiting')
+
+  expect(seenAddDirs[0]).toEqual([attachments.dirForTask(taskId), attachments.dirForEpic(epicId)])
+  expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id, taskImg.id])
+  expect(encoded[0].text).toContain('mockup.png')
+  expect(encoded[0].text).toContain('prd.md')
+
+  // Answer the question with only a staged screenshot (empty text)
+  const answerImg = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'staged', {
+    name: 'choice.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  runner.answer(taskId, '', [answerImg.id])
+  await until(() => db.getTask(taskId).status === 'succeeded')
+  expect(encoded[1].attachments?.map((a) => a.id)).toEqual([answerImg.id])
+  const userEvents = db.runEvents(db.listRuns(taskId)[0].id).filter((e) => e.kind === 'user')
+  expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['prd.md', 'mockup.png'])
+  expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['choice.png'])
+
+  // Follow-up (steering) with a new document
+  const steerDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'staged', {
+    name: 'notes.txt', mimeType: 'text/plain', dataBase64: Buffer.from('extra').toString('base64')
+  })
+  runner.followUp(taskId, 'Check this too', [steerDoc.id])
+  await until(() => encoded.length === 3 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[2].attachments?.map((a) => a.id)).toEqual([steerDoc.id])
+  expect(encoded[2].text).toContain('Check this too')
+  expect(encoded[2].text).toContain('notes.txt')
+
+  // Resumed "Run again" does NOT re-send persistent task/epic attachments (only message attachments, which is [])
+  runner.retry(taskId)
+  await until(() => encoded.length === 4 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[3].attachments).toEqual([])
+
+  // A new task attachment added after the session started IS listed and sent once on the next resumed follow-up, not repeated after
+  const lateTaskDoc = attachments.saveFromBase64({ kind: 'task', id: taskId }, 'task', {
+    name: 'late-spec.md', mimeType: 'text/markdown', dataBase64: Buffer.from('# Late').toString('base64')
+  })
+  runner.followUp(taskId, 'Also check the new spec')
+  await until(() => encoded.length === 5 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[4].attachments?.map((a) => a.id)).toEqual([lateTaskDoc.id])
+  expect(encoded[4].text).toContain('Newly attached files')
+  expect(encoded[4].text).toContain('late-spec.md')
+
+  runner.followUp(taskId, 'One more tweak')
+  await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
+  expect(encoded[5].attachments).toEqual([])
+  expect(encoded[5].text).not.toContain('late-spec.md')
+})
+
+test('a PR session (startAdhoc) waits for a free slot instead of exceeding maxConcurrency', async () => {
+  const { db, boardId, backlog, runner } = setup({ maxConcurrency: 1 })
+  const busy = db.createTask(boardId, backlog.id, 'busy', 'x')
+  db.setTaskState(busy, { pr_number: 1, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-busy-')) })
+  db.updateTask(busy, { harness: 'fake', model: 'slow' })
+  runner.startAdhoc(busy)
+  const id = db.createTask(boardId, backlog.id, 'PR #2', 'seed')
+  db.setTaskState(id, { pr_number: 2, worktree_path: mkdtempSync(join(tmpdir(), 'baton-pr-wait-')) })
+  db.updateTask(id, { harness: 'fake', model: 'ok' })
+  runner.startAdhoc(id)
+
+  expect(runner.activeCount()).toBe(1)
+  expect(db.getTask(id).status).toBe('queued')
+  await until(() => db.getTask(id).status === 'succeeded') // starts once the slot frees up
+  expect(db.getTask(busy).status).toBe('succeeded')
 })
