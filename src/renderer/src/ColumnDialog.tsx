@@ -89,7 +89,7 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
   const [isDone, setIsDone] = useState(!!column.is_done)
   const [finish, setFinish] = useState(!!column.finish_on_enter)
   const [enabled, setEnabled] = useState(!!column.trigger)
-  const [verifyEnabled, setVerifyEnabled] = useState(!!column.verify)
+  const [verifyEnabled, setVerifyEnabled] = useState(!!(column.script ?? column.verify))
   const [t, setT] = useState<Trigger>(initial)
   const [runners, setRunners] = useState<AgentRunnerConfig[]>(() => runnerConfigs(initial))
   const initialScript: ColumnScript = column.script ?? (column.verify ? { ...column.verify } : { onSuccess: null, onFailure: null })

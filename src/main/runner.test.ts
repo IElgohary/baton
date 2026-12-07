@@ -1779,6 +1779,31 @@ test('a blocked script column pauses without bouncing, and a script failure foll
   expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
 })
 
+test('a repeated equivalent script-column block keeps its occurrence count and notifies once', async () => {
+  const { db, boardId, build, review, runner, trigger, notes } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runScripts: async () => [verificationRun('environment_blocked', { check_id: 'unit', exit_code: 127 })]
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  const verify = db.addColumn(boardId, 'Scripts')
+  db.moveColumn(verify, 3)
+  db.updateColumn(verify, { script: { onSuccess: review.id, onFailure: build.id } })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'build', verify) })
+
+  const id = db.createTask(boardId, build.id, 'blocked again')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked' && db.getTask(id).blocker?.occurrence_count === 1)
+  expect(notes).toEqual(['Environment blocked: blocked again'])
+
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).status === 'blocked' && db.getTask(id).blocker?.occurrence_count === 2)
+  expect(notes).toHaveLength(1)
+  expect(db.getTask(id).failure_bounces).toBe(0)
+})
+
 test('script.output and its verification.output alias reach the next Build prompt', async () => {
   const { db, boardId, build, runner, trigger } = setup()
   db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })

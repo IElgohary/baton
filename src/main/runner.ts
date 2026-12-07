@@ -1115,7 +1115,8 @@ export function createRunner(d: RunnerDeps) {
 
       const script = columnScript(col)
       if (!script) return finishVerification(taskId, a, { runs: [], error: 'This column has no script step' })
-      if (fresh.blocker) d.db.setTaskState(taskId, { blocker: null }) // a fresh run starts without the old block
+      // Keep any previous blocker until this run produces evidence: an equivalent environment block then increments
+      // its occurrence count instead of notifying again, and a pass/failure clears it in finishVerification below.
       const pending = runScriptSelection(taskId, board, script.scriptIds)
       if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last script and the verifier registering
       const runs = await pending

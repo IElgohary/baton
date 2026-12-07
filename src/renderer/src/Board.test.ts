@@ -444,6 +444,28 @@ test('ColumnDialog exposes verification mode and its save patch keeps agent and 
   })
 })
 
+test('ColumnDialog opens a canonical script column and selects only non-preflight board scripts', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const scripts = [
+    rendererCheck({ id: 'lint', name: 'Lint', args: ['run', 'lint'] }),
+    rendererCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true })
+  ]
+  db.setScriptConfig(board, { scripts_required: 1, scripts })
+  const cols = db.getBoard(board).columns
+  const done = cols.find((c) => c.is_done)!
+  const column = { ...cols[2], trigger: null, script: { scriptIds: ['lint'], onSuccess: done.id, onFailure: null }, verify: null }
+  const html = renderToStaticMarkup(createElement(ColumnDialog, {
+    column, columns: cols, harnesses: [], scripts: db.getBoard(board).board.scripts, act: vi.fn(), onClose: () => {}
+  }))
+  expect(html).toContain('data-script-column-config')
+  expect(html).toContain('data-script-option="lint"')
+  expect(html).not.toContain('data-script-option="docker"') // preflights are environment gates, not column work
+  expect(html).toContain('Running 1 selected script.')
+  expect(html).toContain('On success')
+  expect(html).toContain('On failure')
+})
+
 test('ColumnDialog edits an ordered read-only runner list and canonicalizes one runner to the old shape', () => {
   const db = createDb(':memory:')
   const board = db.createBoard('b', '/r', 'main', 'h')
