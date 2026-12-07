@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Column, NotifyKind, PushEvent, SessionEvent, Task, VerificationRun } from '../shared/types'
+import { formatVerificationOutput } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
@@ -203,6 +204,11 @@ export function createRunner(d: RunnerDeps) {
         'epic.title': epic?.title ?? '',
         'epic.description': epic?.description ?? '',
         'prev.summary': d.db.lastSummary(taskId),
+        // Latest non-passing checks for this card only; empty once they pass or when there is no evidence.
+        'verification.output': formatVerificationOutput({
+          checks: board.verification_checks ?? [],
+          evidence: d.db.listTaskVerificationEvidence(taskId)
+        }),
         'column.name': col.name,
         'board.name': board.name,
         branch,

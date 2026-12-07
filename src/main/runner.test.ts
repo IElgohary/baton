@@ -740,3 +740,90 @@ test('stopping an active verification cancels it and leaves the card failed in i
   expect(db.getTask(id).column_id).toBe(verify) // cancelled results never route to onSuccess
   await until(() => !runner.isActive(id))
 })
+
+/** Persist one verification run (and optionally its output) for a card. */
+const seedVerification = (
+  db: ReturnType<typeof createDb>, boardId: number, taskId: number,
+  o: { outcome: VerificationRun['outcome']; output?: string; checkId?: string }
+) => {
+  const checkId = o.checkId ?? 'unit'
+  const outputRef = o.output === undefined ? null : `out-${taskId}-${checkId}-${o.outcome}`
+  if (outputRef) db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: o.output! })
+  db.saveVerificationRun({
+    board_id: boardId, task_id: taskId, check_id: checkId, commit_sha: 'sha', cmd: 'npm', args: ['test'], cwd: '/repo',
+    worktree_dirty: 0, outcome: o.outcome, exit_code: o.outcome === 'passed' ? 0 : 1,
+    ended_at: '2024-01-01 10:00:01', output_ref: outputRef
+  })
+}
+
+const seedSummary = (db: ReturnType<typeof createDb>, taskId: number, columnId: number, summary: string) => {
+  const id = db.createRun({ task_id: taskId, column_id: columnId, harness: 'fake', model: 'echo' })
+  db.finishRun(id, true, summary)
+}
+
+test('a failed verification run reaches the next Build prompt, without replacing prev.summary or leaking another card', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'PREV[{{prev.summary}}]\nVERIFY[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'target')
+  const other = db.createTask(boardId, build.id, 'other')
+  seedSummary(db, id, plan.id, 'previous agent summary')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'FAIL src/a.test.ts\nAssertionError: expected 1 to be 2' })
+  seedVerification(db, boardId, other, { outcome: 'failed', output: 'OTHER CARD FAILURE' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('PREV[previous agent summary]')
+  expect(prompt).toContain('VERIFY[Check: Unit tests (unit)')
+  expect(prompt).toContain('Command: npm test')
+  expect(prompt).toContain('Exit code: 1')
+  expect(prompt).toContain('Outcome: failed')
+  expect(prompt).toContain('AssertionError: expected 1 to be 2')
+  expect(prompt).not.toContain('OTHER CARD FAILURE')
+})
+
+test('a blocked verification run reaches the next Build prompt with its diagnostic', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'VERIFY[{{verification.output}}]') })
+  const id = db.createTask(boardId, build.id, 'blocked')
+  seedVerification(db, boardId, id, { outcome: 'environment_blocked', output: 'cwd: (unresolved)\nnote: command is not executable' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt).toContain('Outcome: environment_blocked')
+  expect(prompt).toContain('command is not executable')
+})
+
+test('a passing latest run or no evidence leaves verification.output empty', async () => {
+  const { db, boardId, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'VERIFY[{{verification.output}}]') })
+  const passed = db.createTask(boardId, build.id, 'passed')
+  const missing = db.createTask(boardId, build.id, 'missing')
+  seedVerification(db, boardId, passed, { outcome: 'failed', output: 'old failure' })
+  seedVerification(db, boardId, passed, { outcome: 'passed', output: 'now passes' })
+
+  runner.onEnter(passed)
+  runner.onEnter(missing)
+  await until(() => db.getTask(passed).status === 'succeeded' && db.getTask(missing).status === 'succeeded')
+  expect(userTurns(db, passed)[0]).toContain('VERIFY[]')
+  expect(userTurns(db, missing)[0]).toContain('VERIFY[]')
+})
+
+test('a custom template that does not use verification.output renders exactly as before', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [verificationCheck()] })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'got:{{prev.summary}}') })
+  const id = db.createTask(boardId, build.id, 'custom')
+  seedSummary(db, id, plan.id, 'previous agent summary')
+  seedVerification(db, boardId, id, { outcome: 'failed', output: 'should not appear' })
+
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const prompt = userTurns(db, id)[0]
+  expect(prompt.startsWith('got:previous agent summary')).toBe(true)
+  expect(prompt).not.toContain('should not appear')
+})

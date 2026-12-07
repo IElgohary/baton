@@ -327,3 +327,40 @@ test('checks, outputs, stale state and overrides stay inspectable after an app r
     reopened.close()
   }
 }, 30_000)
+
+test('a failed npm test bounces to Build with the failing test output in the next prompt', async () => {
+  const s = setup()
+  // Insert Verify between Build and Review; a failure routes back to Build, one bounce only.
+  const verify = s.db.addColumn(s.boardId, 'Verify')
+  s.db.moveColumn(verify, 3) // Backlog, Plan, Build, Verify, Review, Done, Ad-hoc
+  s.db.updateColumn(verify, { verify: { onSuccess: s.review.id, onFailure: s.build.id } })
+  s.db.updateColumn(s.build.id, { trigger: { ...s.build.trigger!, model: 'ok', onSuccess: verify } })
+  s.db.saveSettings({ ...s.db.getSettings(), maxFailureBounces: 1 })
+  s.setChecks([check({ id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '' })])
+
+  const script = "node -e \"console.error('FAIL: expected 1 to be 2'); process.exit(1)\""
+  const task = await s.makeTask('npm-failure', {
+    files: { 'package.json': JSON.stringify({ name: 'fixture', private: true, scripts: { test: script } }) }
+  })
+  s.api.moveTask(task.id, s.build.id, 0)
+
+  await until(() => {
+    const buildRuns = s.db.listRuns(task.id).filter((r) => r.column_id === s.build.id)
+    return buildRuns.length >= 2 && s.db.runEvents(buildRuns[0].id).some((e) => e.kind === 'user')
+  }, 30_000)
+
+  const [secondBuild] = s.db.listRuns(task.id).filter((r) => r.column_id === s.build.id)
+  const prompt = s.db.runEvents(secondBuild.id).filter((e) => e.kind === 'user')
+    .map((e) => (e as { text: string }).text).join('\n')
+  expect(prompt).toContain('Latest non-passing verification checks')
+  expect(prompt).toContain('Check: Unit tests (unit)')
+  expect(prompt).toContain('Command: npm test')
+  expect(prompt).toContain('Outcome: failed')
+  expect(prompt).toContain('FAIL: expected 1 to be 2')
+
+  // The evidence is the real failed npm test run for this card.
+  const evidence = s.db.listTaskVerificationRuns(task.id)[0]
+  expect(evidence).toMatchObject({ task_id: task.id, check_id: 'unit', outcome: 'failed' })
+  expect(evidence.exit_code).not.toBe(0)
+  expect(s.api.getVerificationOutput(evidence.output_ref!)?.content).toContain('FAIL: expected 1 to be 2')
+}, 60_000)

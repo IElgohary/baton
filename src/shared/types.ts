@@ -73,6 +73,12 @@ export type VerificationRunInput = Omit<VerificationRun, 'id' | 'started_at' | '
   output_ref?: string | null
 }
 
+/** One persisted run with the output captured for it (null when none was recorded). */
+export interface VerificationEvidence {
+  run: VerificationRun
+  output: string | null
+}
+
 export interface VerificationOutput {
   output_ref: string
   board_id: number

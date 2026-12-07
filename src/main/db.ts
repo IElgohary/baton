@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, BoardVerificationConfig, Column, ColumnVerification, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -37,7 +37,12 @@ CREATE TABLE IF NOT EXISTS task_deps (
  * transaction. Append new steps — never edit or reorder old ones. Steps use addColumn (add-if-missing) because
  * databases from before versioning may already have some of these columns.
  */
-type Step = (h: { exec: (sql: string) => void; addColumn: (table: string, col: string, def: string) => boolean; all: (sql: string) => Row[] }) => void
+type Step = (h: {
+  exec: (sql: string) => void
+  addColumn: (table: string, col: string, def: string) => boolean
+  all: (sql: string) => Row[]
+  run: (sql: string, ...p: (string | number | null)[]) => void
+}) => void
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -161,6 +166,16 @@ const STEPS: Step[] = [
     // Nullable on purpose: runs recorded before this migration have no trustworthy task attribution.
     addColumn('verification_runs', 'task_id', 'INTEGER')
     exec('CREATE INDEX IF NOT EXISTS verification_runs_task ON verification_runs (task_id, check_id, id)')
+  },
+  // 17: the stock Build prompt shows the latest non-passing verification output
+  ({ all, run }) => {
+    for (const row of all("SELECT id, trigger_json FROM columns WHERE name = 'Build' AND trigger_json IS NOT NULL")) {
+      const trigger = JSON.parse(String(row.trigger_json)) as Trigger
+      if (trigger.prompt !== LEGACY_STOCK_BUILD_PROMPT) continue
+      // Only the prompt changes: harness, model, permissions and routes are preserved.
+      run('UPDATE columns SET trigger_json = ? WHERE id = ?',
+        JSON.stringify({ ...trigger, prompt: STOCK_BUILD_PROMPT }), Number(row.id))
+    }
   }
 ]
 
@@ -192,6 +207,12 @@ const DEFAULT_SETTINGS: Settings = {
   notifications: { question: true, done: true, failed: true, finished: true, epic: true }
 }
 
+/** The Build prompt shipped before verification output was available; the migration recognizes exactly this text. */
+export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
+/** The stock Build prompt, including the latest non-passing verification evidence for this card. */
+export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
 function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true }[] {
@@ -201,8 +222,7 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
     { name: 'Backlog' },
     { name: 'Plan', trigger: t('read',
       'Task: {{task.title}}\n\n{{task.description}}\n\nInvestigate the repository and write a concise, step-by-step implementation plan for this task. Save the full plan as an artifact named plan.md. Ask me if a requirement is unclear.') },
-    { name: 'Build', trigger: t('full',
-      'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.') },
+    { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
     { name: 'Review', failBack: true, trigger: t('read',
       'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
       'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
@@ -231,9 +251,10 @@ export function createDb(file: string) {
       return true
     }
     const exec = (sql: string) => db.exec(sql)
+    const run = (sql: string, ...p: (string | number | null)[]) => { db.prepare(sql).run(...p) }
     for (let v = Number((db.prepare('PRAGMA user_version').get() as Row).user_version); v < STEPS.length; v++) {
       db.exec('BEGIN')
-      try { STEPS[v]({ exec, addColumn, all }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
+      try { STEPS[v]({ exec, addColumn, all, run }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
     }
   }
 
@@ -761,6 +782,14 @@ export function createDb(file: string) {
     /** Newest first, scoped to the task whose checkout was verified. */
     listTaskVerificationRuns: (taskId: number): VerificationRun[] =>
       all<Row>('SELECT * FROM verification_runs WHERE task_id = ? ORDER BY id DESC', taskId).map(toVerificationRun),
+    /** Newest first, task-scoped evidence with its captured output; never includes another card's runs. */
+    listTaskVerificationEvidence: (taskId: number): VerificationEvidence[] =>
+      all<Row>(`SELECT r.*, o.content AS output_content FROM verification_runs r
+        LEFT JOIN verification_outputs o ON o.output_ref = r.output_ref AND o.board_id = r.board_id
+        WHERE r.task_id = ? ORDER BY r.id DESC`, taskId).map(({ output_content, ...row }) => ({
+        run: toVerificationRun(row),
+        output: typeof output_content === 'string' ? output_content : null
+      })),
     /** Upsert by output_ref, so output may be stored before or after its run. */
     saveVerificationOutput(o: VerificationOutputInput) {
       run(`INSERT INTO verification_outputs (output_ref, board_id, content, created_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))

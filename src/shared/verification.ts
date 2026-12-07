@@ -2,6 +2,7 @@ import type {
   TaskVerificationOverride,
   VerificationCheck,
   VerificationCheckEvaluation,
+  VerificationEvidence,
   VerificationOutcome,
   VerificationOverride,
   VerificationRun
@@ -85,4 +86,66 @@ export function taskOverrideApplies(
 /** True when every required check has a passing run that still describes the current clean revision. */
 export function requiredChecksPass(checks: VerificationCheckEvaluation[]): boolean {
   return checks.every((e) => !e.check.required || (e.outcome === 'passed' && !e.stale))
+}
+
+/** Bounds for the prompt variable: keep each check's tail and the whole summary small enough to be useful. */
+export const VERIFICATION_OUTPUT_CHECK_LIMIT = 8_000
+export const VERIFICATION_OUTPUT_TOTAL_LIMIT = 32_000
+const OUTPUT_TRUNCATED = '… (truncated)\n'
+const OUTPUT_NOT_CAPTURED = '(output not captured)'
+const OUTPUT_OMITTED = '(output omitted: combined limit reached)'
+
+/** Keep the suffix (where assertions and errors usually are) within `max` characters, marking the cut. */
+function outputTail(text: string, max: number): string {
+  if (text.length <= max) return text
+  if (max <= OUTPUT_TRUNCATED.length) return OUTPUT_TRUNCATED.slice(0, max)
+  return OUTPUT_TRUNCATED + text.slice(-(max - OUTPUT_TRUNCATED.length))
+}
+
+/**
+ * Deterministic prompt summary of the latest run per check whose outcome is not `passed`.
+ * Evidence is expected to be task-scoped by the caller; a newer passing run replaces an older failure.
+ */
+export function formatVerificationOutput(input: {
+  checks: VerificationCheck[]
+  evidence: VerificationEvidence[]
+}): string {
+  const latest = new Map<string, VerificationEvidence>()
+  for (const item of input.evidence) {
+    const current = latest.get(item.run.check_id)
+    if (!current || newestRun(current.run, item.run) === item.run) latest.set(item.run.check_id, item)
+  }
+
+  const checks = new Map(input.checks.map((check) => [check.id, check]))
+  // Configured order first, then any stray run ids sorted, so the same evidence always formats identically.
+  const checkIds = input.checks.map((check) => check.id)
+  for (const id of [...latest.keys()].sort()) if (!checks.has(id)) checkIds.push(id)
+
+  const blocks: string[] = []
+  let remaining = VERIFICATION_OUTPUT_TOTAL_LIMIT
+  for (const id of checkIds) {
+    const item = latest.get(id)
+    if (!item || item.run.outcome === 'passed') continue
+    const { run } = item
+    const name = checks.get(id)?.name || run.check_id
+    let output = OUTPUT_NOT_CAPTURED
+    if (item.output !== null) {
+      const budget = Math.min(VERIFICATION_OUTPUT_CHECK_LIMIT, remaining)
+      if (budget <= 0) {
+        output = OUTPUT_OMITTED
+      } else {
+        output = outputTail(item.output, budget)
+        remaining -= Math.min(item.output.length, budget)
+      }
+    }
+    blocks.push([
+      `Check: ${name} (${run.check_id})`,
+      `Command: ${[run.cmd, ...run.args].join(' ')}`,
+      `Exit code: ${run.exit_code === null ? 'none' : run.exit_code}`,
+      `Outcome: ${run.outcome}`,
+      'Output:',
+      output
+    ].join('\n'))
+  }
+  return blocks.join('\n\n')
 }

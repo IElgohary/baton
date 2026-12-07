@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test } from 'vitest'
 import type { VerificationCheck } from '../shared/types'
-import { createDb } from './db'
+import { createDb, LEGACY_STOCK_BUILD_PROMPT, STOCK_BUILD_PROMPT } from './db'
 
 const setup = () => {
   const db = createDb(':memory:')
@@ -23,6 +23,9 @@ test('new board gets the default columns', () => {
   // pipeline is chained on success: Plan → Build → Review → Done; a failed Review goes back to Build
   expect(cols.slice(1, 4).map((c) => [c.trigger?.onSuccess, c.trigger?.onFailure])).toEqual([[cols[2].id, null], [cols[3].id, null], [cols[4].id, cols[2].id]])
   expect(cols[2].trigger?.permission).toBe('full')
+  // The stock Build prompt shows the latest non-passing verification output next to the last summary.
+  expect(cols[2].trigger?.prompt).toContain('{{prev.summary}}')
+  expect(cols[2].trigger?.prompt).toContain('{{verification.output}}')
   expect(cols[0].trigger).toBeNull()
   // Ad-hoc (where verify cards wait) is a full-auto ⚡ column at the end, going nowhere on its own
   expect(cols[5].trigger).toMatchObject({ harness: 'antigravity', permission: 'full', prompt: '{{task.title}}\n\n{{task.description}}', onSuccess: null, onFailure: null })
@@ -608,4 +611,34 @@ test('verification columns are runnable stages for advancing, nextTriggerColumn 
   db.moveColumn(verify, 0)
   const [draftTask] = db.createTasksFromDraft(db.createEpic(id, 'E', '', '#000'), [{ title: 'one', description: '', blockedBy: [] }])
   expect(db.getTask(draftTask).column_id).toBe(backlog.id)
+})
+
+test('the stock Build prompt migration upgrades exactly the previous prompt and preserves custom prompts', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const stockBoard = db.createBoard('stock', '/repo', 'main', 'h')
+  const customBoard = db.createBoard('custom', '/repo2', 'main', 'h')
+  const stockBuild = db.getBoard(stockBoard).columns.find((c) => c.name === 'Build')!
+  const customBuild = db.getBoard(customBoard).columns.find((c) => c.name === 'Build')!
+  const stockTrigger = stockBuild.trigger!
+  const customTrigger = customBuild.trigger!
+  db.close()
+
+  const raw = new DatabaseSync(file) // simulate a version-16 database with the previous stock prompt
+  raw.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?')
+    .run(JSON.stringify({ ...stockTrigger, prompt: LEGACY_STOCK_BUILD_PROMPT }), stockBuild.id)
+  raw.prepare('UPDATE columns SET trigger_json = ? WHERE id = ?')
+    .run(JSON.stringify({ ...customTrigger, prompt: 'My custom build prompt' }), customBuild.id)
+  raw.exec('PRAGMA user_version = 16;')
+  raw.close()
+
+  db = createDb(file)
+  const upgraded = db.getColumn(stockBuild.id)!.trigger!
+  expect(upgraded).toEqual({ ...stockTrigger, prompt: STOCK_BUILD_PROMPT })
+  expect(upgraded.prompt).toContain('{{verification.output}}')
+  expect(upgraded.prompt).toContain('{{prev.summary}}')
+  // Harness, model, permissions and routes are preserved.
+  expect(upgraded).toMatchObject({ harness: stockTrigger.harness, model: stockTrigger.model, permission: stockTrigger.permission, onSuccess: stockTrigger.onSuccess, onFailure: stockTrigger.onFailure })
+  expect(db.getColumn(customBuild.id)!.trigger).toEqual({ ...customTrigger, prompt: 'My custom build prompt' })
+  db.close()
 })

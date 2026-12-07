@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
-import type { VerificationCheck, VerificationOutcome, VerificationOverride, VerificationRun } from './types'
-import { evaluateVerification } from './verification'
+import type { VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOverride, VerificationRun } from './types'
+import { evaluateVerification, formatVerificationOutput, VERIFICATION_OUTPUT_CHECK_LIMIT, VERIFICATION_OUTPUT_TOTAL_LIMIT } from './verification'
 
 const check = (id: string, patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id, name: id, cmd: 'npm', args: ['test'], cwd: '/repo', env: {}, required: true, timeoutSeconds: 60, ...patch
@@ -93,4 +93,81 @@ test('the latest override per check wins regardless of input order', () => {
   for (const overrides of [[older, newer], [newer, older]]) {
     expect(evaluate({ overrides })[0].override).toMatchObject({ id: 2, reason: 'new' })
   }
+})
+
+// --- {{verification.output}}: prompt evidence for the next agent step -------------------------------
+
+const evidence = (patch: Partial<VerificationRun> = {}, output: string | null = 'boom'): VerificationEvidence => ({
+  run: run(patch), output
+})
+const format = (patch: Partial<Parameters<typeof formatVerificationOutput>[0]> = {}) =>
+  formatVerificationOutput({ checks: [check('unit', { name: 'Unit tests' })], evidence: [], ...patch })
+
+test('a failed run contributes its check name, command, exit code, outcome and output', () => {
+  const out = format({ evidence: [evidence({ outcome: 'failed', exit_code: 1 }, 'FAIL src/a.test.ts\nAssertionError: expected 1 to be 2')] })
+  expect(out).toContain('Check: Unit tests (unit)')
+  expect(out).toContain('Command: npm test')
+  expect(out).toContain('Exit code: 1')
+  expect(out).toContain('Outcome: failed')
+  expect(out).toContain('AssertionError: expected 1 to be 2')
+})
+
+test('an environment-blocked run keeps its distinct outcome and diagnostic output', () => {
+  const out = format({ evidence: [evidence({ outcome: 'environment_blocked', exit_code: null }, 'cwd: (unresolved)\nnote: command is not executable')] })
+  expect(out).toContain('Outcome: environment_blocked')
+  expect(out).toContain('Exit code: none')
+  expect(out).toContain('command is not executable')
+})
+
+test('a passed run produces nothing, even when an older run failed', () => {
+  expect(format({ evidence: [evidence({ outcome: 'passed', exit_code: 0 })] })).toBe('')
+  expect(format({ evidence: [
+    evidence({ id: 1, outcome: 'failed', exit_code: 1 }, 'old failure'),
+    evidence({ id: 2, outcome: 'passed', exit_code: 0 }, 'now passes')
+  ] })).toBe('')
+})
+
+test('missing evidence produces an empty value', () => {
+  expect(format()).toBe('')
+})
+
+test('multiple checks include only each check’s latest non-passing run', () => {
+  const checks = [check('unit', { name: 'Unit tests' }), check('lint', { name: 'Lint' })]
+  const out = format({ checks, evidence: [
+    evidence({ id: 1, check_id: 'unit', outcome: 'failed' }, 'old unit failure'),
+    evidence({ id: 2, check_id: 'unit', outcome: 'passed' }, 'unit passes'),
+    evidence({ id: 3, check_id: 'lint', outcome: 'failed' }, 'lint failure'),
+    evidence({ id: 4, check_id: 'types', outcome: 'environment_blocked' }, 'types blocked')
+  ] })
+  expect(out).toContain('Check: Lint (lint)')
+  expect(out).toContain('Check: types (types)') // a stray run id is still attributed deterministically
+  expect(out).not.toContain('Check: Unit tests')
+  expect(out).not.toContain('old unit failure')
+})
+
+test('a run without captured output keeps its metadata and says so', () => {
+  const out = format({ evidence: [evidence({ outcome: 'failed', exit_code: 2 }, null)] })
+  expect(out).toContain('Check: Unit tests (unit)')
+  expect(out).toContain('Outcome: failed')
+  expect(out).toContain('(output not captured)')
+})
+
+test('output is tail-truncated deterministically, keeping the failing suffix', () => {
+  const long = `start\n${'x'.repeat(20_000)}\nFAILED ASSERTION: expected 2`
+  const once = format({ evidence: [evidence({ outcome: 'failed' }, long)] })
+  expect(once).toContain('FAILED ASSERTION: expected 2')
+  expect(once).toContain('(truncated)')
+  expect(once.length).toBeLessThan(VERIFICATION_OUTPUT_CHECK_LIMIT + 500)
+  expect(format({ evidence: [evidence({ outcome: 'failed' }, long)] })).toBe(once)
+})
+
+test('combined output is bounded across many failing checks, in configured order', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e']
+  const checks = ids.map((id) => check(id, { name: id.toUpperCase() }))
+  const out = format({ checks, evidence: ids.map((id, i) => evidence({ id: i + 1, check_id: id, outcome: 'failed' }, `${id}:${'y'.repeat(9_000)}`)) })
+  expect(out.length).toBeLessThan(VERIFICATION_OUTPUT_TOTAL_LIMIT + 2_000)
+  expect(out).toContain('Check: A (a)')
+  expect(out).toContain('Check: D (d)')
+  expect(out).toContain('Check: E (e)') // metadata stays; only the output is omitted
+  expect(out).toContain('(output omitted: combined limit reached)')
 })
