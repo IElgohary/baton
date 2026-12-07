@@ -3,6 +3,7 @@ import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
+import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type BoardVerificationConfig, type Column, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type VerificationCheck } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
 import { compactDraft, type Breakdowns } from './breakdown'
@@ -57,7 +58,7 @@ const MAX_ENV_VALUE = 10_000
 const MAX_TIMEOUT_SECONDS = 3600
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
-const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'preflight', 'timeoutSeconds'] as const
+const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'preflight', 'suggestedAction', 'timeoutSeconds'] as const
 const REQUIRED_CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
 
 /** The trusted human identity for an override: the local OS account, never a renderer-supplied actor. */
@@ -150,6 +151,11 @@ function validVerificationCheck(check: unknown, repoPath: string, ids: Set<strin
   if (check.preflight !== undefined && typeof check.preflight !== 'boolean') {
     throw new Error(`Verification check "${id}" preflight must be a boolean`)
   }
+  if (check.suggestedAction !== undefined) {
+    if (typeof check.suggestedAction !== 'string' || check.suggestedAction.length > MAX_SUGGESTED_ACTION || hasNullByte(check.suggestedAction)) {
+      throw new Error(`Verification check "${id}" suggestedAction is invalid`)
+    }
+  }
   if (!Number.isInteger(check.timeoutSeconds) || (check.timeoutSeconds as number) < 1
     || (check.timeoutSeconds as number) > MAX_TIMEOUT_SECONDS) {
     throw new Error(`Verification check "${id}" timeoutSeconds must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}`)
@@ -163,6 +169,7 @@ function validVerificationCheck(check: unknown, repoPath: string, ids: Set<strin
     env: validVerificationEnv(check.env, id),
     required: check.required,
     preflight: check.preflight === true,
+    ...(check.suggestedAction !== undefined ? { suggestedAction: check.suggestedAction.trim() } : {}),
     timeoutSeconds: check.timeoutSeconds as number
   }
 }
@@ -392,11 +399,14 @@ export function createApi(d: ApiDeps) {
     moveTask(id: number, columnId: number, index: number) {
       const from = d.db.moveTask(id, columnId, index)
       if (from !== columnId) {
-        d.db.setTaskState(id, { auto_start: 0, failure_bounces: 0 }) // you moved it yourself: no auto-start (a blocked card in a ⚡ column still waits there)
+        // You moved it yourself: no auto-start, and a stale environment block no longer applies here.
+        d.db.setTaskState(id, { auto_start: 0, failure_bounces: 0, blocker: null })
         d.runner.onEnter(id)
       }
     },
     retryTask: (id: number) => d.runner.retry(id),
+    /** Explicitly resume a paused environment-blocked card: rerun preflight, then continue the step. */
+    resumeBlockedTask: (id: number) => d.runner.resumeBlocked(id),
     /** The user opened the card: clear its attention mark. */
     seenTask(id: number) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
@@ -460,7 +470,12 @@ export function createApi(d: ApiDeps) {
       d.db.clearTaskVerificationOverrides(taskId)
       return { ok: true }
     },
-    finishTask: (id: number) => d.finisher.finish(id),
+    finishTask(id: number) {
+      if (d.db.getTask(id).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Resume it first; finishing cannot bypass the paused step.')
+      }
+      return d.finisher.finish(id)
+    },
     removeWorktree: (id: number) => d.finisher.cleanup(id),
     /** The task's changes vs the base branch (or PR base ref for PR cards). */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {

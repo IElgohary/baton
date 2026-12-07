@@ -714,10 +714,11 @@ test('environment_blocked stops in the verification column without routing or co
   runner.onEnter(id)
   await until(() => {
     const t = db.getTask(id)
-    return t.column_id === verify && t.status === 'failed' && calls.length === 1
+    return t.column_id === verify && t.status === 'blocked' && calls.length === 1
   }, 10000)
   await new Promise((r) => setTimeout(r, 200)) // no Build rerun is queued
-  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'failed', failure_bounces: 0 })
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(db.getTask(id).blocker).toMatchObject({ check_id: 'unit', outcome: 'environment_blocked' })
   expect(db.listRuns(id)).toHaveLength(1) // only the Build session; verification never bounced back
 })
 
@@ -763,7 +764,7 @@ test('a write column runs preflight before creating an agent run or starting the
 
   await until(() => preflightCalls === 1)
   expect(db.listRuns(id)).toEqual([]) // no agent run exists while the environment gate is running
-  expect(runner.isActive(id)).toBe(false)
+  expect(runner.isActive(id)).toBe(true) // preflight itself holds a slot and can be cancelled
 
   release()
   await until(() => db.getTask(id).status === 'succeeded')
@@ -785,11 +786,12 @@ test('a failed write-column preflight starts no harness, creates no run, and con
   const id = db.createTask(boardId, build.id, 'blocked-before-agent')
   runner.onEnter(id)
 
-  await until(() => db.getTask(id).status === 'failed')
-  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'failed', failure_bounces: 0, attention: 'failed' })
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(db.getTask(id).blocker).toMatchObject({ check_id: 'docker', outcome: 'environment_blocked', exit_code: 7 })
   expect(db.listRuns(id)).toEqual([]) // the harness was never invoked, so no tokens were spent
   expect(regularCalls).toBe(0)
-  expect(notes).toEqual(['Failed: blocked-before-agent'])
+  expect(notes).toEqual(['Environment blocked: blocked-before-agent'])
 })
 
 test('a read-only agent column does not run preflight checks', async () => {
@@ -827,7 +829,233 @@ test('a verification column runs preflight before regular checks and stops after
   const id = db.createTask(boardId, verify, 'verify-preflight')
   runner.onEnter(id)
 
-  await until(() => db.getTask(id).status === 'failed')
+  await until(() => db.getTask(id).status === 'blocked')
   expect(order).toEqual(['preflight'])
-  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'failed', failure_bounces: 0, attention: 'failed' })
+  expect(db.getTask(id)).toMatchObject({ column_id: verify, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(db.getTask(id).blocker).toMatchObject({ check_id: 'docker', outcome: 'environment_blocked' })
+})
+
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+test('a blocked card pauses in place, repeated equivalent blockers notify once, and Resume reruns preflight', async () => {
+  let fail = true
+  let revision = 'rev-1'
+  let preflightCalls = 0
+  const { db, boardId, backlog, build, runner, trigger, notes } = setup({
+    maxFailureBounces: 2,
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => {
+        preflightCalls++
+        return [fail
+          ? verificationRun('environment_blocked', { check_id: 'docker', commit_sha: revision, exit_code: 7 })
+          : verificationRun('passed', { check_id: 'docker', commit_sha: revision, exit_code: 0 })]
+      },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, {
+    verification_required: 1,
+    verification_checks: [preflightCheck({ suggestedAction: 'Start Docker, then Resume.' })]
+  })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build', null, backlog.id), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'paused')
+  db.setTaskState(id, { failure_bounces: 2 })
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'blocked', attention: 'blocked', failure_bounces: 2 })
+  expect(db.listRuns(id)).toEqual([]) // no agent session was created
+  expect(notes).toEqual(['Environment blocked: paused'])
+  const first = db.getTask(id).blocker!
+  expect(first).toMatchObject({
+    check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev-1',
+    exit_code: 7, occurrence_count: 1, notified: true, suggested_action: 'Start Docker, then Resume.'
+  })
+  // Generic paths cannot continue a blocked card or reset its bounce counter.
+  expect(() => runner.retry(id)).toThrow(/environment-blocked/)
+  expect(() => runner.followUp(id, 'go')).toThrow(/environment-blocked/)
+  expect(() => runner.newSession(id, 'go')).toThrow(/environment-blocked/)
+  expect(db.getTask(id).failure_bounces).toBe(2)
+
+  // Same check + outcome + revision: only the evidence/count changes; no notification and no automatic attempt.
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).blocker?.occurrence_count === 2 && db.getTask(id).status === 'blocked')
+  expect(preflightCalls).toBe(2)
+  expect(notes).toHaveLength(1)
+  expect(db.getTask(id).failure_bounces).toBe(2)
+  expect(db.listRuns(id)).toEqual([])
+
+  // A changed revision is a distinct blocker: it may notify again.
+  revision = 'rev-2'
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).blocker?.commit_sha === 'rev-2' && db.getTask(id).status === 'blocked')
+  expect(db.getTask(id).blocker).toMatchObject({ occurrence_count: 1, notified: true })
+  expect(notes).toHaveLength(2)
+
+  // Resume runs preflight first; only a pass clears the blocker and starts the harness.
+  fail = false
+  runner.resumeBlocked(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(preflightCalls).toBe(4)
+  expect(db.getTask(id).blocker).toBeNull()
+  expect(db.listRuns(id)).toHaveLength(1)
+})
+
+test('Resume respects unresolved dependencies and does not start work', async () => {
+  let preflightCalls = 0
+  const { db, boardId, backlog, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [], cancel: () => false,
+      runPreflight: async () => { preflightCalls++; return [verificationRun('environment_blocked', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'dependent-block')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  const callsAfterBlock = preflightCalls
+
+  const dep = db.createTask(boardId, backlog.id, 'unfinished dependency')
+  db.setBlockers(id, [dep])
+  runner.resumeBlocked(id)
+  await delay(100)
+  expect(db.getTask(id).status).toBe('queued')
+  expect(preflightCalls).toBe(callsAfterBlock)
+  expect(db.listRuns(id)).toEqual([])
+
+  runner.stop(id) // stopping the queued Resume preserves the paused block
+  expect(db.getTask(id)).toMatchObject({ status: 'blocked', attention: 'blocked' })
+})
+
+test('a resumed preflight holds a concurrency slot, so queued work waits', async () => {
+  let calls = 0
+  let release: () => void = () => {}
+  const { db, boardId, build, runner, trigger } = setup({
+    maxConcurrency: 1,
+    verifier: {
+      run: async () => [], cancel: () => false,
+      runPreflight: async () => {
+        calls++
+        if (calls === 1) return [verificationRun('environment_blocked', { check_id: 'docker' })]
+        if (calls === 2) { await new Promise<void>((r) => { release = r }); return [verificationRun('passed', { check_id: 'docker' })] }
+        return [verificationRun('passed', { check_id: 'docker' })]
+      },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'first')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+
+  runner.resumeBlocked(id)
+  await until(() => calls === 2 && runner.isActive(id))
+  const second = db.createTask(boardId, build.id, 'second')
+  runner.onEnter(second)
+  await delay(50)
+  expect(db.getTask(second).status).toBe('queued') // the resumed preflight holds the only slot
+
+  release()
+  await until(() => db.getTask(id).status === 'succeeded')
+  await until(() => db.getTask(second).status === 'succeeded')
+})
+
+test('stopping an active Resume preflight cancels it and preserves the block without notifying again', async () => {
+  let calls = 0
+  let cancelCalls = 0
+  let release: () => void = () => {}
+  const { db, boardId, build, runner, trigger, notes } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => { cancelCalls++; release(); return true },
+      runPreflight: async () => {
+        calls++
+        if (calls === 1) return [verificationRun('environment_blocked', { check_id: 'docker' })]
+        await new Promise<void>((r) => { release = r })
+        return [verificationRun('passed', { check_id: 'docker' })]
+      },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'cancel-resume')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  const blocked = db.getTask(id).blocker
+  expect(notes).toHaveLength(1)
+
+  runner.resumeBlocked(id)
+  await until(() => calls === 2 && runner.isActive(id))
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'blocked' && !runner.isActive(id))
+  expect(cancelCalls).toBe(1)
+  expect(db.getTask(id).blocker).toEqual(blocked)
+  expect(db.getTask(id).failure_bounces).toBe(0)
+  expect(db.listRuns(id)).toEqual([])
+  expect(notes).toHaveLength(1) // no second notification
+})
+
+test('stopping a queued Resume returns the card to blocked', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxConcurrency: 1 })
+  db.updateColumn(review.id, { trigger: trigger('hang') }) // read-only, no preflight: holds the only slot
+  const hold = db.createTask(boardId, review.id, 'hold')
+  runner.onEnter(hold)
+  await until(() => db.getTask(hold).status === 'running')
+
+  const id = db.createTask(boardId, build.id, 'queued-resume')
+  db.enqueue(id, false)
+  db.setStatus(id, 'running')
+  db.setStatus(id, 'blocked')
+  db.setTaskState(id, {
+    attention: 'blocked',
+    blocker: {
+      check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev', exit_code: 7,
+      verification_run_id: null, output_ref: null, evidence: 'connection refused', suggested_action: 'Start Docker, then Resume.',
+      detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+    }
+  })
+  runner.resumeBlocked(id)
+  expect(db.getTask(id).status).toBe('queued')
+  runner.stop(id)
+  expect(db.getTask(id)).toMatchObject({ status: 'blocked', attention: 'blocked' })
+  expect(db.getTask(id).blocker?.check_id).toBe('docker')
+  runner.stop(hold)
+})
+
+test('a restart leaves a blocked card paused: recover does not auto-run or notify again', async () => {
+  const { db, boardId, build, runner, trigger, notes, restart } = setup({
+    verifier: {
+      run: async () => [], cancel: () => false,
+      runPreflight: async () => [verificationRun('environment_blocked', { check_id: 'docker' })],
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'restart-blocked')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'blocked')
+  expect(notes).toHaveLength(1)
+
+  runner.killAll()
+  db.recover()
+  const restarted = restart()
+  restarted.pump()
+  await delay(100)
+  expect(db.getTask(id)).toMatchObject({ status: 'blocked', attention: 'blocked' })
+  expect(db.getTask(id).blocker?.occurrence_count).toBe(1)
+  expect(db.listRuns(id)).toEqual([])
+  expect(notes).toHaveLength(1)
+
+  // A Resume after the restart still recognizes the persisted blocker key: no second notification.
+  restarted.resumeBlocked(id)
+  await until(() => db.getTask(id).blocker?.occurrence_count === 2 && db.getTask(id).status === 'blocked')
+  expect(notes).toHaveLength(1)
+  expect(db.listRuns(id)).toEqual([])
 })

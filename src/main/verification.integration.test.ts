@@ -337,10 +337,13 @@ test('a stopped-service preflight blocks a write step before the fake harness is
 
   const id = s.api.createTask(s.boardId, s.backlog.id, 'preflight-blocked')
   s.api.moveTask(id, s.build.id, 0)
-  await until(() => s.db.getTask(id).status === 'failed')
+  await until(() => s.db.getTask(id).status === 'blocked')
 
   const task = s.db.getTask(id)
-  expect(task).toMatchObject({ column_id: s.build.id, status: 'failed', failure_bounces: 0, attention: 'failed' })
+  expect(task).toMatchObject({ column_id: s.build.id, status: 'blocked', failure_bounces: 0, attention: 'blocked' })
+  expect(task.blocker).toMatchObject({ check_id: 'service', check_name: 'Service reachable', outcome: 'environment_blocked', exit_code: 7 })
+  expect(task.blocker?.evidence).toContain('connection refused: service is stopped')
+  expect(task.blocker?.suggested_action).toBe('Resolve the environment issue, then Resume.')
   expect(s.db.listRuns(id)).toEqual([]) // the fake harness never ran: no tokens were spent
 
   const [run] = s.db.listVerificationRuns(s.boardId).filter((r) => r.task_id === id)

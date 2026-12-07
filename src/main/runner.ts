@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Board, Column, NotifyKind, PushEvent, SessionEvent, Task, VerificationRun } from '../shared/types'
+import type { Board, Column, NotifyKind, PushEvent, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
+import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { preflightChecks, regularChecks } from '../shared/verification'
 import type { Db } from './db'
 import type { Git } from './git'
@@ -59,7 +60,16 @@ interface VerificationActive extends BaseActive {
   reason: string | null
 }
 
-type Active = AgentActive | VerificationActive
+/** Checkout/preflight work before an agent run exists. It holds a concurrency slot and can be cancelled. */
+interface PreflightActive extends BaseActive {
+  kind: 'preflight'
+  cancelled: boolean
+  reason: string | null
+  /** The block this Resume attempt is retrying; restored if the attempt is cancelled. */
+  previousBlocker: TaskBlocker | null
+}
+
+type Active = AgentActive | VerificationActive | PreflightActive
 
 export function createRunner(d: RunnerDeps) {
   type Queued = ReturnType<Db['queued']>[number] // the queue is the tasks table (status 'queued')
@@ -91,7 +101,7 @@ export function createRunner(d: RunnerDeps) {
     if (!a) return
     a.route = route
     a.updateStatus = updateStatus
-    if (a.kind === 'verification') {
+    if (a.kind === 'verification' || a.kind === 'preflight') {
       a.reason ??= reason
       a.cancelled = true
       d.verifier?.cancel(taskId)
@@ -99,6 +109,59 @@ export function createRunner(d: RunnerDeps) {
     }
     a.killReason ??= reason
     a.stop?.(reason)
+  }
+
+  /**
+   * Persist an environment block and notify once per distinct blocker key. Repeated equivalent blockers only
+   * update the evidence/count: no second notification and no automatic attempt.
+   */
+  function recordBlocker(task: Task, col: Column, board: Board, runs: VerificationRun[]): TaskBlocker | null {
+    const run = runs.find((r) => r.outcome === 'environment_blocked')
+    if (!run) return null
+    const check = (board.verification_checks ?? []).find((c) => c.id === run.check_id)
+    const output = run.output_ref ? d.db.getVerificationOutput(run.output_ref)?.content : undefined
+    const evidence = evidenceExcerpt(output) ||
+      `${run.check_id}: environment_blocked${run.exit_code === null ? '' : ` (exit ${run.exit_code})`}`
+    const current = d.db.getTask(task.id)
+    const previous = current.blocker
+    const base: TaskBlocker = {
+      check_id: run.check_id,
+      check_name: check?.name || run.check_id,
+      outcome: run.outcome,
+      commit_sha: run.commit_sha,
+      exit_code: run.exit_code,
+      verification_run_id: run.id,
+      output_ref: run.output_ref,
+      evidence,
+      suggested_action: suggestedBlockerAction(check),
+      detected_at: new Date().toISOString(),
+      occurrence_count: 1,
+      notified: true
+    }
+    const repeated = previous !== null && blockerKey(previous) === blockerKey(base)
+    const blocker: TaskBlocker = repeated
+      ? { ...base, detected_at: previous.detected_at, occurrence_count: previous.occurrence_count + 1, notified: true }
+      : base
+    if (current.status !== 'blocked') d.db.setStatus(task.id, 'blocked')
+    d.db.setTaskState(task.id, { attention: 'blocked', blocker })
+    if (!repeated) {
+      const exit = run.exit_code === null ? '' : ` (exit ${run.exit_code})`
+      const shortEvidence = evidence.length > 100 ? `…${evidence.slice(-99)}` : evidence
+      d.notify?.('blocked', `Environment blocked: ${task.title}`,
+        `${col.name}: ${blocker.check_name} failed${exit}. ${shortEvidence} Suggested: ${blocker.suggested_action}`)
+    }
+    return blocker
+  }
+
+  /** Stop/quit during checkout or preflight: a blocked Resume returns to its paused state without a new notification. */
+  function cancelPreflight(taskId: number, a: PreflightActive) {
+    if (!a.updateStatus) return
+    if (a.previousBlocker) {
+      d.db.setStatus(taskId, 'blocked')
+      d.db.setTaskState(taskId, { attention: 'blocked', blocker: a.previousBlocker })
+    } else {
+      d.db.setStatus(taskId, 'failed')
+    }
   }
 
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
@@ -110,7 +173,10 @@ export function createRunner(d: RunnerDeps) {
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
     if (col?.trigger || col?.verify) d.db.enqueue(taskId, resume)
-    else if (['queued', 'running', 'waiting'].includes(task.status)) d.db.setStatus(taskId, 'idle')
+    else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
+      if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
+      d.db.setStatus(taskId, 'idle')
+    }
     changed()
     if (col?.finish_on_enter && !col.trigger && !col.verify) d.onFinishColumn?.(taskId)
     pump() // also advances/starts dependents this card may have just unblocked
@@ -192,8 +258,16 @@ export function createRunner(d: RunnerDeps) {
       // A write-enabled agent step must not spend tokens in a broken environment. Prepare the same checkout and
       // blocker merges a session would use, run only the environment gates, and create no run/session until they pass.
       const needsPreflight = trigger.permission === 'full' && preflightChecks(board.verification_checks ?? []).length > 0
+      const previousBlocker = task.blocker
+      let preflight: PreflightActive | undefined
       let prepared: { branch: string; worktree: string; notes: string[]; events: SessionEvent[] } | undefined
       if (needsPreflight) {
+        preflight = {
+          kind: 'preflight', columnId: col.id, route: Boolean(col.trigger), updateStatus: true,
+          cancelled: false, reason: null, previousBlocker
+        }
+        active.set(taskId, preflight) // holds a concurrency slot and is cancellable before any run exists
+        changed()
         const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
         let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
         for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
@@ -201,16 +275,48 @@ export function createRunner(d: RunnerDeps) {
         d.db.setTaskState(taskId, { branch, worktree_path: worktree })
         const events: SessionEvent[] = []
         const notes = await mergeBlockers(task.blocked_by, worktree, true, (event) => events.push(event))
-        const preflight = await runPreflight(taskId, board)
+        if (preflight.cancelled) {
+          active.delete(taskId)
+          cancelPreflight(taskId, preflight)
+          changed()
+          pump()
+          return
+        }
+        const preflightRuns = await runPreflight(taskId, board)
+        if (preflight.cancelled) {
+          active.delete(taskId)
+          cancelPreflight(taskId, preflight)
+          changed()
+          pump()
+          return
+        }
         const current = d.db.getTask(taskId)
-        if (current.column_id !== col.id || current.status !== 'running') return changed() // moved/stopped while checking
-        if (preflight.some((run) => run.outcome !== 'passed')) {
-          d.db.setStatus(taskId, 'failed')
-          d.db.setTaskState(taskId, { attention: 'failed' })
-          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: a preflight check failed in this environment.`)
+        if (current.column_id !== col.id || current.status !== 'running') { // moved while checking
+          active.delete(taskId)
           return changed()
         }
+        const failed = preflightRuns.find((run) => run.outcome !== 'passed')
+        if (failed) {
+          active.delete(taskId)
+          if (failed.outcome === 'environment_blocked') {
+            recordBlocker(task, col, board, preflightRuns)
+          } else {
+            if (previousBlocker) d.db.setTaskState(taskId, { blocker: null })
+            d.db.setStatus(taskId, 'failed')
+            d.db.setTaskState(taskId, { attention: 'failed' })
+            d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: a preflight check failed.`)
+          }
+          changed()
+          pump()
+          return
+        }
+        active.delete(taskId) // the agent run below takes over the slot
+        if (previousBlocker) d.db.setTaskState(taskId, { blocker: null }) // fresh preflight passed
+        preflight = undefined
         prepared = { branch, worktree, notes, events }
+      } else if (previousBlocker) {
+        // There is nothing to gate now (e.g. the board's preflights were removed): the fresh preflight passes.
+        d.db.setTaskState(taskId, { blocker: null })
       }
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
@@ -307,6 +413,18 @@ export function createRunner(d: RunnerDeps) {
       const msg = e instanceof Error ? e.message : String(e)
       if (!a) { // failed before the session existed: don't leave the card 'running' with nothing behind it
         console.error('session start failed', e)
+        const pending = active.get(taskId)
+        if (pending?.kind === 'preflight') {
+          active.delete(taskId)
+          if (pending.cancelled) cancelPreflight(taskId, pending)
+          else if (pending.previousBlocker) {
+            d.db.setStatus(taskId, 'blocked')
+            d.db.setTaskState(taskId, { attention: 'blocked', blocker: pending.previousBlocker })
+          } else d.db.setStatus(taskId, 'failed')
+          changed()
+          pump()
+          return
+        }
         d.db.setStatus(taskId, 'failed')
         return changed()
       }
@@ -392,10 +510,12 @@ export function createRunner(d: RunnerDeps) {
         if (a.cancelled) d.verifier.cancel(taskId)
         if (a.cancelled) return finishVerification(taskId, a, { runs, error: a.reason ?? 'Verification cancelled' })
         if (runs.some((run) => run.outcome !== 'passed')) return finishVerification(taskId, a, { runs })
+        if (fresh.blocker) d.db.setTaskState(taskId, { blocker: null }) // the fresh preflight passed
         const regular = await runRegular(taskId, board)
         if (a.cancelled) d.verifier.cancel(taskId)
         runs = [...runs, ...regular]
       } else {
+        if (fresh.blocker) d.db.setTaskState(taskId, { blocker: null })
         const pending = d.verifier.run(taskId)
         if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last check and the verifier registering
         runs = await pending
@@ -413,26 +533,37 @@ export function createRunner(d: RunnerDeps) {
     try {
       const task = d.db.getTask(taskId)
       if (a.cancelled) {
-        // Stop marks it failed in place; a card move/quit must not overwrite its new stage.
-        if (a.updateStatus && task.status === 'running') d.db.setStatus(taskId, 'failed')
+        // Stop marks it failed in place; a blocked Resume returns to its paused state; a card move/quit must not
+        // overwrite its new stage.
+        if (a.updateStatus && task.status === 'running') {
+          if (task.blocker) {
+            d.db.setStatus(taskId, 'blocked')
+            d.db.setTaskState(taskId, { attention: 'blocked' })
+          } else d.db.setStatus(taskId, 'failed')
+        }
         return
       }
       const col = d.db.getColumn(a.columnId)
       if (!col || task.column_id !== a.columnId) return // moved away without a cancellation: never route the old stage
       if (o.error) {
-        d.db.setStatus(taskId, 'failed')
-        d.db.setTaskState(taskId, { attention: 'failed' })
-        d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: ${o.error}`)
+        if (task.blocker) {
+          // A Resume attempt that could not complete (checkout/verifier error) stays paused, with its evidence.
+          d.db.setStatus(taskId, 'blocked')
+          d.db.setTaskState(taskId, { attention: 'blocked' })
+        } else {
+          d.db.setStatus(taskId, 'failed')
+          d.db.setTaskState(taskId, { attention: 'failed' })
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: ${o.error}`)
+        }
         return
       }
 
-      const checks = d.db.getBoard(task.board_id).board.verification_checks ?? []
+      const board = d.db.getBoard(task.board_id).board
+      const checks = board.verification_checks ?? []
       const latest = new Map<string, VerificationRun>()
       for (const run of o.runs) latest.set(run.check_id, run)
-      const preflightIds = new Set(preflightChecks(checks).map((check) => check.id))
-      // A preflight that did not pass is environmental by definition; a regular check's failure never is.
-      const environmentBlocked = o.runs.some((run) =>
-        run.outcome === 'environment_blocked' || (preflightIds.has(run.check_id) && run.outcome !== 'passed'))
+      // Only an explicit environment_blocked outcome is an environment block. A regular failed check stays a failure.
+      const environmentBlocked = o.runs.some((run) => run.outcome === 'environment_blocked')
       const requiredPassed = regularChecks(checks).filter((check) => check.required).every((check) => {
         const run = latest.get(check.id)
         return !!run && run.outcome === 'passed' && !run.worktree_dirty
@@ -441,10 +572,9 @@ export function createRunner(d: RunnerDeps) {
 
       if (environmentBlocked) {
         // The checks could not run here at all: this is not a code failure and must not consume a bounce.
-        d.db.setStatus(taskId, 'failed')
-        d.db.setTaskState(taskId, { attention: 'failed' })
-        d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: verification could not run in this environment.`)
+        recordBlocker(task, col, board, o.runs)
       } else if (requiredPassed) {
+        if (task.blocker) d.db.setTaskState(taskId, { blocker: null })
         d.db.setStatus(taskId, 'succeeded')
         const next = verify?.onSuccess ? d.db.getColumn(verify.onSuccess) : undefined
         const to = next?.board_id === task.board_id ? next : undefined
@@ -460,6 +590,7 @@ export function createRunner(d: RunnerDeps) {
           d.notify?.('done', `Done: ${task.title}`, `${col.name}: all required verification checks passed.`)
         }
       } else {
+        if (task.blocker) d.db.setTaskState(taskId, { blocker: null })
         d.db.setStatus(taskId, 'failed')
         const next = verify?.onFailure ? d.db.getColumn(verify.onFailure) : undefined
         let to = next?.board_id === task.board_id ? next : undefined
@@ -595,10 +726,24 @@ export function createRunner(d: RunnerDeps) {
       if (a.killReason) session.kill(a.killReason)
       void session.result.then((res) => finish(taskId, a, res))
     },
-    /** "Run again": continue the task's last session in its current column. */
+    /** "Run again": continue the task's last session in its current column. Never a way out of a block. */
     retry: (taskId: number) => {
+      if (d.db.getTask(taskId).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
+      }
       d.db.setTaskState(taskId, { failure_bounces: 0 })
       enter(taskId, true)
+    },
+    /**
+     * Explicitly resume a blocked card: queue it normally (dependencies and concurrency still apply) and let the
+     * normal start path rerun preflight from scratch. The blocker and bounce count are preserved until it passes.
+     */
+    resumeBlocked(taskId: number) {
+      const task = d.db.getTask(taskId)
+      if (task.status !== 'blocked') throw new Error('This card is not environment-blocked')
+      d.db.enqueue(taskId, true)
+      changed()
+      pump()
     },
     /** Send the user's answer to the session paused on a question. */
     answer(taskId: number, text: string) {
@@ -613,6 +758,9 @@ export function createRunner(d: RunnerDeps) {
      */
     followUp(taskId: number, text: string) {
       const task = d.db.getTask(taskId)
+      if (task.status === 'blocked') {
+        throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
+      }
       if (task.pr_number == null && !task.worktree_path && d.db.listRuns(taskId).length === 0) {
         throw new Error('This task has no session to follow up on')
       }
@@ -623,6 +771,9 @@ export function createRunner(d: RunnerDeps) {
     },
     /** Start a fresh session on any card with the user's instruction; one still running is stopped first. */
     newSession(taskId: number, text: string) {
+      if (d.db.getTask(taskId).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
+      }
       if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
       d.db.closeOpenRuns(taskId, 'Replaced by a new session')
       d.db.enqueue(taskId, false, text)
@@ -631,21 +782,32 @@ export function createRunner(d: RunnerDeps) {
     },
     /** Re-check blocked tasks (e.g. after dependencies changed). */
     pump,
-    /** Stop a running, queued or waiting task; it stays in its column, marked failed. */
+    /** Stop a running, queued or waiting task; it stays in its column, marked failed (or blocked on a Resume). */
     stop(taskId: number) {
-      const { status } = d.db.getTask(taskId)
+      const task = d.db.getTask(taskId)
+      const { status } = task
       const a = active.get(taskId)
       if (status === 'running' && a) {
         if (a.kind === 'agent') {
           a.move = false
           return kill(taskId, 'Stopped by user', true) // the session's end marks it failed
         }
-        return kill(taskId, 'Stopped by user', false, true) // cancel the checks, mark failed in place
+        return kill(taskId, 'Stopped by user', false, true) // cancel checks/preflight, mark in place
       }
       // Queued (maybe behind its previous session, which was already told to exit and won't route it) or waiting.
       d.db.closeOpenRuns(taskId, 'Stopped by user')
-      if (status === 'queued') d.db.setStatus(taskId, 'idle')
-      else if (status === 'waiting' || status === 'running') d.db.setStatus(taskId, 'failed') // running: start() died early
+      if (status === 'queued') {
+        if (task.blocker) {
+          d.db.setStatus(taskId, 'blocked') // stopping a queued Resume returns to the paused state
+          d.db.setTaskState(taskId, { attention: 'blocked' })
+        } else d.db.setStatus(taskId, 'idle')
+      } else if (status === 'waiting') d.db.setStatus(taskId, 'failed')
+      else if (status === 'running') {
+        if (task.blocker) {
+          d.db.setStatus(taskId, 'blocked')
+          d.db.setTaskState(taskId, { attention: 'blocked' })
+        } else d.db.setStatus(taskId, 'failed') // running: start() died early
+      }
       changed()
     },
     /** Before deleting a task: kill its session without routing (deleting the row takes it off the queue). */
@@ -656,7 +818,7 @@ export function createRunner(d: RunnerDeps) {
     killAll({ force = false } = {}) {
       closing = true
       for (const [id, a] of active) {
-        if (a.kind === 'verification') kill(id, 'Interrupted (app closed)', false)
+        if (a.kind === 'verification' || a.kind === 'preflight') kill(id, 'Interrupted (app closed)', false)
         else if (force) a.forceStop?.()
         else kill(id, 'Interrupted (app closed)', false)
       }

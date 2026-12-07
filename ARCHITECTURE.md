@@ -33,7 +33,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 |---|---|
 | `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column) |
-| `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
+| `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question |
@@ -81,9 +81,22 @@ Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, al
 A board may configure trusted, user-supplied verification checks (executable + argument array, relative cwd, env, timeout). Checks run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. Every run is bound to the HEAD and worktree state before execution, and its command, cwd, exit code and bounded stdout/stderr are persisted as evidence.
 
 - **Regular checks** are correctness assertions. A non-zero exit is `failed`; an agent's summary, transcript, artifact or `[FAILED]` marker never creates, changes or reclassifies this evidence.
-- **Preflight checks** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a verification column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any regular checks run or any agent run/session is created. Read-only agent columns do not run preflights.
-- Both outcomes stop the card in place with attention `failed`; neither routes to `onFailure` nor consumes a failure bounce. A preflight never counts as a required regular check, so it can neither satisfy nor weaken the finish gate.
-- Boards with no preflight checks (including every board created before the field existed) keep the existing check and agent flow unchanged.
+- **Preflight checks** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a verification column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any regular checks run or any agent run/session is created. Read-only agent columns do not run preflights. A check may carry a display-only `suggestedAction`; Baton shows it and never executes or repairs anything from it.
+- Only an explicit `environment_blocked` outcome becomes the paused `blocked` state. A regular `failed` check keeps the existing failure routing and bounce behavior.
+- A preflight never counts as a required regular check, so it can neither satisfy nor weaken the finish gate. Boards with no preflight checks (including every board created before the field existed) keep the existing check and agent flow unchanged.
+
+### Environment-blocked cards
+
+An environment block is a pause, not a failure:
+
+- The card stays in its column with status and attention `blocked`; it is not resolved, so dependents stay blocked, and it never follows `onSuccess`/`onFailure`.
+- `failure_bounces` is neither incremented nor reset by blocking, by a Resume attempt, or by cancelling one.
+- The blocker is persisted on the task (`blocker_json`) as a small snapshot: failing check id/name, outcome, checked revision, exit code, verification run id and output reference, a bounded evidence excerpt, the suggested action, detection time, occurrence count, and whether it has notified. The full stdout/stderr remains in `verification_outputs`.
+- A blocker's equivalence key is `(check id, outcome, revision)`. Re-detecting the same key updates the evidence/count but emits no second notification and starts no automatic attempt. A different check, outcome or revision is a new blocker and may notify once.
+- **Resume** is the only automatic way out. It validates the card is blocked, queues it through the normal database queue (so dependencies and the concurrency limit still apply), and preserves the blocker and bounce count. The normal start path reruns the board's current preflights from scratch; only a clean pass clears the blocker and continues the column's step (the existing session in an agent column, or the regular checks in a verification column). A repeated failure leaves the card blocked in place.
+- Generic Run again, follow-up, new-session and finish paths refuse a blocked card. An explicit move to another column clears the stale blocker and follows the normal move semantics.
+- Checkout/preflight work is registered as an active runner operation, so it holds a concurrency slot and Stop/quit can cancel the verifier process group. Stopping a queued or running Resume returns the card to its previous blocked state and evidence without routing or notifying again.
+- A restart keeps blocked cards untouched (`recover` does not start them). If the app closes during a Resume preflight, the persisted blocker makes `recover` restore `blocked` rather than turning the interrupted run into a generic failure. Baton never auto-repairs the environment: no database resets, dependency upgrades or configuration rewrites.
 
 ## Finishing
 

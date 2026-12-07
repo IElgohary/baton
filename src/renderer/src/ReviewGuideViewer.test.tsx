@@ -52,6 +52,7 @@ const task: Task = {
   archived_at: null,
   attention: null,
   failure_bounces: 0,
+  blocker: null,
   pr_number: null,
   pr_comment_drafts: []
 }

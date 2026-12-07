@@ -7,7 +7,7 @@ import { Transcript } from './Transcript'
 import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
-import { VerificationPanel } from './VerificationPanel'
+import { VerificationPanel, VerificationOutputViewer } from './VerificationPanel'
 import { verificationGate } from './status'
 
 interface Props {
@@ -183,6 +183,7 @@ export function TaskDialog({
             <textarea className="input h-40" value={description} placeholder="What should the agents do?"
               onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription} />
           </label>
+          <BlockerPanel task={task} act={act} />
           <div className="flex flex-wrap gap-3">
             <label className="w-56">
               <span className="label">Epic</span>
@@ -240,9 +241,11 @@ export function TaskDialog({
       </div>
 
       <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
-        <Composer task={task} question={question ?? null} hasSession={runs.length > 0}
-          agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
-          act={act} onSent={() => setTab('activity')} />
+        {task.status === 'blocked'
+          ? <p className="text-xs text-amber-700 dark:text-amber-300">This card is environment-blocked. Resolve the blocker, then press Resume above; Resume reruns preflight before continuing.</p>
+          : <Composer task={task} question={question ?? null} hasSession={runs.length > 0}
+            agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
+            act={act} onSent={() => setTab('activity')} />}
       </footer>
     </aside>
   )
@@ -255,15 +258,23 @@ function PrimaryAction({ task, board, column, busy, act, verification }: {
   const [working, setWorking] = useState(false)
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const gate = verificationGate(board, verification)
-  const finishCandidate = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  const blocked = task.status === 'blocked'
+  const finishCandidate = !busy && !blocked && task.branch && task.pr_number == null && canFinishAgain(board, task)
   const canFinish = finishCandidate && gate.allowed
-  const canRun = !busy && column?.trigger
-  if (!busy && !finishCandidate && !canRun && !task.finish_error) return null
+  const canRun = !busy && !blocked && column?.trigger
+  if (!busy && !finishCandidate && !canRun && !task.finish_error && !blocked) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
+        {blocked && (
+          <>
+            <span className="flex-1 text-sm text-amber-700 dark:text-amber-300">Environment blocked: the step is paused, not failed.</span>
+            <button className="btn-primary" onClick={() => act(call('resumeBlockedTask', task.id))}
+              title="Rerun preflight first, then continue this step">Resume</button>
+          </>
+        )}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
         {finishCandidate && (
           <button className="btn-primary" disabled={working || !gate.allowed}
@@ -278,6 +289,29 @@ function PrimaryAction({ task, board, column, busy, act, verification }: {
       )}
       {task.finish_error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
+  )
+}
+
+/** A paused environment block: the failing check, bounded evidence, the full persisted output, and Resume. */
+export function BlockerPanel({ task, act }: { task: Task; act: Act }) {
+  const blocker = task.blocker
+  if (!blocker) return null
+  return (
+    <section data-task-blocker={blocker.check_id} className="flex flex-col gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 dark:border-amber-800 dark:bg-amber-950/30">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold">Environment blocked</span>
+        <Pill tone="attention" label={blocker.check_name || blocker.check_id} />
+        <span className="text-xs text-neutral-500">{blocker.outcome}{blocker.exit_code === null ? '' : ` · exit ${blocker.exit_code}`}</span>
+        {blocker.commit_sha && <code className="text-xs text-neutral-500">{blocker.commit_sha.slice(0, 12)}</code>}
+        <span className="text-xs text-neutral-500">seen {blocker.occurrence_count}×</span>
+        <div className="flex-1" />
+        <button type="button" className="btn-primary" onClick={() => act(call('resumeBlockedTask', task.id))}
+          title="Rerun preflight first, then continue this step">Resume</button>
+      </div>
+      {blocker.evidence && <pre className="max-h-40 overflow-auto rounded bg-white/70 p-2 text-xs whitespace-pre-wrap dark:bg-neutral-950/60">{blocker.evidence}</pre>}
+      <p className="text-xs"><span className="font-medium">Suggested action:</span> {blocker.suggested_action}</p>
+      <VerificationOutputViewer key={blocker.output_ref ?? blocker.check_id} outputRef={blocker.output_ref} act={act} />
+    </section>
   )
 }
 
@@ -590,6 +624,11 @@ export function FinishPanel({ task, board, busy, act, verification }: {
   const [working, setWorking] = useState(false)
   const gate = verificationGate(board, verification)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
+  if (task.status === 'blocked') return (
+    <div className="rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+      This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
+    </div>
+  )
   if (!task.branch) return null // never ran: nothing to finish
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">

@@ -321,6 +321,24 @@ describe('TaskDialog side panel', () => {
     expect(header({ pr_url: 'https://x/pull/1', finished_at: 't' })).toContain('⇡ Update PR') // a PR can take new commits
   })
 
+  it('makes Resume primary for a blocked card and suppresses generic run again/finish actions', () => {
+    const blocker = {
+      check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked' as const, commit_sha: 'abcdef123456',
+      exit_code: 7, verification_run_id: 3, output_ref: 'verify-3', evidence: 'connection refused: service is stopped',
+      suggested_action: 'Start Docker, then Resume.', detected_at: '2024-01-01T00:00:00Z', occurrence_count: 2, notified: true
+    }
+    const html = render({ status: 'blocked', attention: 'blocked', blocker })
+    expect(html).toContain('Environment blocked')
+    expect(html).toContain('Docker')
+    expect(html).toContain('connection refused: service is stopped')
+    expect(html).toContain('Start Docker, then Resume.')
+    expect(html).toContain('data-task-blocker="docker"')
+    expect(html).toContain('>Resume<')
+    expect(html).toContain('Resume reruns preflight')
+    expect(html).not.toContain('↻ Run Build again')
+    expect(html).not.toContain('⇡ Open PR')
+  })
+
   it('does not offer finishing a card again once it is merged, published or finished', () => {
     for (const mode of ['merge', 'publish', 'notify'] as const) {
       for (const done of [{ merged_at: 't' }, { published_at: 't' }, { finished_at: 't' }]) {

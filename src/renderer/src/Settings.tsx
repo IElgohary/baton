@@ -4,12 +4,13 @@ import { call, type Act } from './api'
 import type { Tone } from './status'
 import { Pill } from './StatusBadge'
 
-const NOTIFY_LABELS: Record<NotifyKind, string> = {
+export const NOTIFY_LABELS: Record<NotifyKind, string> = {
   question: 'An agent asks you a question',
   done: 'A card’s step succeeded',
   failed: 'A card’s step failed',
   finished: 'A card in a finish column was finished, or could not be',
-  epic: 'An epic’s planning session asks, finishes or fails'
+  epic: 'An epic’s planning session asks, finishes or fails',
+  blocked: 'A card is paused by an environment problem'
 }
 
 /** Whether an agent CLI can be used, and what to do if not. */
