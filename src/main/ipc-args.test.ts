@@ -1,12 +1,18 @@
 import { expect, test } from 'vitest'
 import { checkArgs } from './ipc-args'
 
+const fanout = { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null,
+  runners: [{ harness: 'fake', model: 'a', prompt: 'one' }, { harness: 'fake', model: 'b', prompt: 'two' }] }
+
 test('valid calls pass', () => {
   expect(() => checkArgs('listBoards', [])).not.toThrow()
   expect(() => checkArgs('moveTask', [3, 7, 0])).not.toThrow()
   expect(() => checkArgs('createTask', [1, 2, 'title'])).not.toThrow()
   expect(() => checkArgs('createTask', [1, 2, 'title', '', null])).not.toThrow()
   expect(() => checkArgs('updateColumn', [1, { name: 'x', is_done: 1, trigger: null }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { trigger: null, verify: { onSuccess: 2, onFailure: null } }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { verify: null }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { trigger: fanout }])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [] }, { title: 'b', description: 'd', blockedBy: [0] }]])).not.toThrow()
   expect(() => checkArgs('setFinishMode', [1, 'pr'])).not.toThrow()
   for (const mode of ['merge', 'pr', 'publish', 'notify']) expect(() => checkArgs('setFinishMode', [1, mode])).not.toThrow()
@@ -33,6 +39,12 @@ test('valid calls pass', () => {
   expect(() => checkArgs('addPrCommentDraft', [1, { kind: 'inline', path: 'src/a.ts', line: 10, side: 'RIGHT', body: 'Fix', status: 'approved' }])).not.toThrow()
   expect(() => checkArgs('submitPrReview', [1, { event: 'APPROVE' }])).not.toThrow()
   expect(() => checkArgs('submitPrReview', [1, { event: 'REQUEST_CHANGES', body: 'Needs tests' }])).not.toThrow()
+  expect(() => checkArgs('runTaskVerification', [1])).not.toThrow()
+  expect(() => checkArgs('getTaskVerification', [1])).not.toThrow()
+  expect(() => checkArgs('getVerificationOutput', ['verify-1'])).not.toThrow()
+  expect(() => checkArgs('overrideTaskVerification', [1, 'Manually reviewed the failing check'])).not.toThrow()
+  expect(() => checkArgs('clearTaskVerificationOverride', [1])).not.toThrow()
+  expect(() => checkArgs('resumeBlockedTask', [1])).not.toThrow()
   expect(() => checkArgs('listTaskAttachments', [1])).not.toThrow()
   expect(() => checkArgs('listEpicAttachments', [1])).not.toThrow()
   expect(() => checkArgs('pickTaskAttachments', [1])).not.toThrow()
@@ -57,6 +69,22 @@ test('malformed calls are rejected before reaching the method', () => {
     ['setFinishMode', [1, 'yolo']], ['setFinishMode', [1, '']], ['setFinishMode', [1, null]],
     ['setFinishMode', [1, 'Merge']], ['setFinishMode', [1, 'pr', 'extra']],
     ['updateColumn', [1, { name: 'x', evil: true }]], ['updateColumn', [1, { is_done: 2 }]], ['updateColumn', [1, null]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: 'x' } }]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', extra: true }] } }]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 1 }] } }]],
+    ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x' }], extra: true } }]],
+    ['updateColumn', [1, { verify: { onSuccess: 2 } }]], ['updateColumn', [1, { verify: { onSuccess: null, onFailure: null, extra: 1 } }]],
+    ['updateColumn', [1, { verify: { onSuccess: 0, onFailure: null } }]], ['updateColumn', [1, { verify: { onSuccess: '2', onFailure: null } }]],
+    ['runTaskVerification', [0]], ['runTaskVerification', ['1']], ['runTaskVerification', []],
+    ['getTaskVerification', [1.5]], ['getTaskVerification', []],
+    ['getVerificationOutput', [1]], ['getVerificationOutput', []], ['getVerificationOutput', ['out', 'extra']],
+    ['overrideTaskVerification', [0, 'reason']], ['overrideTaskVerification', [1.5, 'reason']],
+    ['overrideTaskVerification', ['1', 'reason']], ['overrideTaskVerification', [1]], ['overrideTaskVerification', [1, '']],
+    ['overrideTaskVerification', [1, '   ']], ['overrideTaskVerification', [1, 'x'.repeat(10_001)]],
+    ['overrideTaskVerification', [1, 'bad\u0000reason']], ['overrideTaskVerification', [1, 'reason', 'extra']],
+    ['clearTaskVerificationOverride', []], ['clearTaskVerificationOverride', [0]],
+    ['clearTaskVerificationOverride', ['1']], ['clearTaskVerificationOverride', [1, 'extra']],
+    ['resumeBlockedTask', [0]], ['resumeBlockedTask', ['1']], ['resumeBlockedTask', []], ['resumeBlockedTask', [1, 'extra']],
     ['updateTask', [1, { epic_id: 'x' }]], ['updateTask', [1, { __proto__: 1, toString: 'x' }]],
     ['createEpic', [1, 'E', '', 'red']], ['setBlockers', [1, [2, 'x']]],
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],
@@ -102,4 +130,71 @@ test('malformed calls are rejected before reaching the method', () => {
   for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 60)}`).toThrow(/Invalid arguments/)
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)
   expect(() => checkArgs('nope', [])).toThrow(/Unknown method/)
+})
+
+const trustedCheck = (patch: Record<string, unknown> = {}) => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: 'src', env: { CI: '1' },
+  required: true, timeoutSeconds: 60, ...patch
+})
+const trustedConfig = (checks: unknown[], required: unknown = 1) =>
+  ({ verification_required: required, verification_checks: checks })
+
+test('updateBoardVerification accepts a complete trusted config', () => {
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([
+    trustedCheck({ id: 'types', name: 'Types', cmd: 'npm', args: ['run', 'typecheck'], cwd: '', env: {}, required: false, timeoutSeconds: 3600 })
+  ])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([], 0)])).not.toThrow()
+})
+
+test('updateBoardVerification accepts an optional boolean preflight flag and bounded suggested action', () => {
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ preflight: true })])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ preflight: false })])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
+  expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck({ suggestedAction: 'Start Docker, then Resume.' })])])).not.toThrow()
+})
+
+test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env and bad timeouts', () => {
+  const bad: [string, unknown[]][] = [
+    ['missing config', [1]],
+    ['extra argument', [1, trustedConfig([trustedCheck()]), 'extra']],
+    ['bad board id', [0, trustedConfig([trustedCheck()])]],
+    ['null config', [1, null]],
+    ['wrong required flag', [1, trustedConfig([], 2)]],
+    ['checks not an array', [1, { verification_required: 1, verification_checks: {} }]],
+    ['unknown top-level field', [1, { ...trustedConfig([trustedCheck()]), extra: true }]],
+    ['empty id', [1, trustedConfig([trustedCheck({ id: '  ' })])]],
+    ['empty name', [1, trustedConfig([trustedCheck({ name: ' ' })])]],
+    ['empty cmd', [1, trustedConfig([trustedCheck({ cmd: ' ' })])]],
+    ['shell command line', [1, trustedConfig([trustedCheck({ cmd: 'npm test' })])]],
+    ['args not an array', [1, trustedConfig([trustedCheck({ args: 'test' })])]],
+    ['non-string arg', [1, trustedConfig([trustedCheck({ args: ['test', 1] })])]],
+    ['absolute cwd', [1, trustedConfig([trustedCheck({ cwd: '/tmp' })])]],
+    ['windows absolute cwd', [1, trustedConfig([trustedCheck({ cwd: 'C:\\tmp' })])]],
+    ['parent cwd', [1, trustedConfig([trustedCheck({ cwd: '../out' })])]],
+    ['parent cwd segment', [1, trustedConfig([trustedCheck({ cwd: 'src/../../out' })])]],
+    ['null byte cwd', [1, trustedConfig([trustedCheck({ cwd: 'src\u0000x' })])]],
+    ['invalid env name', [1, trustedConfig([trustedCheck({ env: { 'BAD-NAME': '1' } })])]],
+    ['non-string env value', [1, trustedConfig([trustedCheck({ env: { CI: 1 } })])]],
+    ['GIT_DIR', [1, trustedConfig([trustedCheck({ env: { GIT_DIR: '/tmp/g' } })])]],
+    ['GIT_WORK_TREE', [1, trustedConfig([trustedCheck({ env: { GIT_WORK_TREE: '/tmp/w' } })])]],
+    ['GIT_COMMON_DIR', [1, trustedConfig([trustedCheck({ env: { GIT_COMMON_DIR: '/tmp/c' } })])]],
+    ['GIT_INDEX_FILE', [1, trustedConfig([trustedCheck({ env: { GIT_INDEX_FILE: '/tmp/i' } })])]],
+    ['git env lowercase', [1, trustedConfig([trustedCheck({ env: { git_dir: '/tmp/g' } })])]],
+    ['non-boolean required', [1, trustedConfig([trustedCheck({ required: 'yes' })])]],
+    ['non-boolean preflight', [1, trustedConfig([trustedCheck({ preflight: 'yes' })])]],
+    ['non-string suggested action', [1, trustedConfig([trustedCheck({ suggestedAction: 1 })])]],
+    ['oversized suggested action', [1, trustedConfig([trustedCheck({ suggestedAction: 'x'.repeat(2_001) })])]],
+    ['null byte suggested action', [1, trustedConfig([trustedCheck({ suggestedAction: 'bad\u0000action' })])]],
+    ['missing timeout', [1, trustedConfig([{ ...trustedCheck(), timeoutSeconds: undefined }])]],
+    ['fractional timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 1.5 })])]],
+    ['zero timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 0 })])]],
+    ['negative timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: -1 })])]],
+    ['unbounded timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: 3601 })])]],
+    ['string timeout', [1, trustedConfig([trustedCheck({ timeoutSeconds: '60' })])]],
+    ['unknown check field', [1, trustedConfig([{ ...trustedCheck(), extra: true }])]],
+    ['missing check field', [1, trustedConfig([{ ...trustedCheck(), name: undefined }])]],
+    ['duplicate ids', [1, trustedConfig([trustedCheck(), trustedCheck({ name: 'Again' })])]]
+  ]
+  for (const [label, args] of bad) expect(() => checkArgs('updateBoardVerification', args), label).toThrow(/Invalid arguments/)
 })

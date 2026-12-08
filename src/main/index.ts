@@ -20,6 +20,7 @@ import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
 import { isAppUrl } from './security'
+import { createVerifier, evaluateTaskVerification } from './verify'
 
 // Separate data dir for testing/demo runs: BATON_USER_DATA=/tmp/x npm run dev
 if (process.env.BATON_USER_DATA) app.setPath('userData', process.env.BATON_USER_DATA)
@@ -89,15 +90,16 @@ app.whenReady().then(async () => {
   }
   const { push } = createEpicWatcher({ db, push: rawPush, notify })
   const git = createGit(exec)
+  const worktreeRoot = join(app.getPath('userData'), 'worktrees')
+  const verifier = createVerifier({ db, git, spawn, worktreeRoot })
   const resolveBin = (id: string) => {
     const h = harnesses.find((x) => x.id === id)
     return h ? which(db.getSettings().binPaths[id] || h.bin) : null
   }
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
-  const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push, attachments,
+    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot
@@ -110,9 +112,12 @@ app.whenReady().then(async () => {
   }
   const prs = createPrs({ gh, db, git })
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
-  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh })
+  // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
+  const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
+  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
   const api = createApi({
-    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({
         properties: ['openFile', 'multiSelections'],
@@ -150,17 +155,24 @@ app.whenReady().then(async () => {
   }
 
   runner.pump() // tasks still queued from the last run
-  // Quit: SIGTERM all agent sessions, give them a moment, then SIGKILL what's left (they run in their own
-  // process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
+  // Quit: SIGTERM all agent sessions and verification commands, give them a moment, then SIGKILL what's left (they
+  // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
-    if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount())) return
+    if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount() && !verifier.activeCount())) return
     quitting = true
     e.preventDefault()
     runner.killAll()
     breakdowns.killAll()
     reviewGuides.killAll()
-    setTimeout(() => { runner.killAll({ force: true }); breakdowns.killAll({ force: true }); reviewGuides.killAll({ force: true }); app.quit() }, 1500)
+    verifier.killAll()
+    setTimeout(() => {
+      runner.killAll({ force: true })
+      breakdowns.killAll({ force: true })
+      reviewGuides.killAll({ force: true })
+      verifier.forceKillAll()
+      app.quit()
+    }, 1500)
   })
 
   // Packaged builds get build/icon.icns from the bundle; in dev, show it in the Dock/window too.

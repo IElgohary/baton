@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
+import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger, type UploadAttachmentInput } from '../shared/types'
-import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
+import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
+import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -13,10 +16,14 @@ import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Runner } from './runner'
+import { evaluateTaskVerification, type Verifier } from './verify'
 
 export interface ApiDeps {
   db: Db
   runner: Runner
+  verifier?: Pick<Verifier, 'run'>
+  /** The same live verification snapshot the finish gate uses. */
+  verification?: (taskId: number) => Promise<TaskVerification>
   breakdowns: Breakdowns
   finisher: Finisher
   prs: Prs
@@ -45,6 +52,210 @@ export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this wor
 3. Ask the user to check the app by hand ([QUESTION]), listing what to look at.
 4. Once they confirm, list the epic's pull requests in the order they should be merged. Do not merge them.`
 
+const MAX_VERIFICATION_CHECKS = 100
+const MAX_OVERRIDE_REASON = 10_000
+const MAX_CHECK_ID = 200
+const MAX_CHECK_NAME = 500
+const MAX_COMMAND = 4096
+const MAX_ENV_KEY = 200
+const MAX_ENV_VALUE = 10_000
+const MAX_TIMEOUT_SECONDS = 3600
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
+const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'preflight', 'suggestedAction', 'timeoutSeconds'] as const
+const REQUIRED_CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
+
+/** The trusted human identity for an override: the local OS account, never a renderer-supplied actor. */
+function humanActor(): string {
+  try {
+    const name = userInfo().username.trim()
+    if (name) return name
+  } catch { /* fall back to the environment below */ }
+  return process.env.USER?.trim() || process.env.USERNAME?.trim() || 'local-user'
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const hasExactFields = (v: Record<string, unknown>, fields: readonly string[]) =>
+  Object.keys(v).length === fields.length && Object.keys(v).every((k) => fields.includes(k))
+const hasNullByte = (v: string) => v.includes('\u0000')
+
+/** A command is one executable value; arguments belong in `args` and are never parsed by a shell. */
+function validVerificationCommand(cmd: unknown): string {
+  if (typeof cmd !== 'string' || cmd.length > MAX_COMMAND) throw new Error('Invalid verification command')
+  const value = cmd.trim()
+  if (!value) throw new Error('Verification command cannot be empty')
+  if (hasNullByte(value)) throw new Error('Verification command cannot contain a null byte')
+  if (/\s/.test(value) || /[;&|<>`]/.test(value)) {
+    throw new Error('Verification command must be one executable; put arguments in args')
+  }
+  return value
+}
+
+/** Relative to the board checkout only: no absolute paths, parent traversal or null bytes. */
+function validVerificationCwd(cwd: unknown, repoPath: string): string {
+  if (typeof cwd !== 'string' || cwd.length > MAX_COMMAND) throw new Error('Invalid verification cwd')
+  if (hasNullByte(cwd)) throw new Error('Verification cwd cannot contain a null byte')
+  if (isAbsolute(cwd) || /^[A-Za-z]:/.test(cwd) || /^[\\/]/.test(cwd)) {
+    throw new Error('Verification cwd must be relative to the checkout')
+  }
+  if (cwd.split(/[\\/]+/).some((part) => part === '..')) {
+    throw new Error('Verification cwd cannot traverse outside the checkout')
+  }
+  const root = resolve(repoPath)
+  const target = resolve(root, cwd)
+  const rel = relative(root, target)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('Verification cwd must stay inside the checkout')
+  }
+  return cwd
+}
+
+function validVerificationEnv(env: unknown, checkId: string): Record<string, string> {
+  if (!isRecord(env)) throw new Error(`Invalid env for verification check "${checkId}"`)
+  const entries = Object.entries(env)
+  if (entries.length > 100) throw new Error(`Too many env overrides for verification check "${checkId}"`)
+  const normalized: Record<string, string> = {}
+  for (const [key, value] of entries) {
+    if (key.length > MAX_ENV_KEY || !ENV_NAME.test(key)) {
+      throw new Error(`Invalid environment variable name "${key}" for verification check "${checkId}"`)
+    }
+    if (GIT_MOUNT_OVERRIDES.has(key.toUpperCase())) {
+      throw new Error(`Verification check "${checkId}" may not override ${key.toUpperCase()}`)
+    }
+    if (typeof value !== 'string' || value.length > MAX_ENV_VALUE || hasNullByte(value)) {
+      throw new Error(`Invalid value for environment variable "${key}" in verification check "${checkId}"`)
+    }
+    normalized[key] = value
+  }
+  return normalized
+}
+
+function validVerificationCheck(check: unknown, repoPath: string, ids: Set<string>): VerificationCheck {
+  if (!isRecord(check)) throw new Error('Invalid verification check')
+  // `preflight` is optional for backward compatibility; every other field remains required.
+  if (!REQUIRED_CHECK_FIELDS.every((field) => Object.hasOwn(check, field))
+    || !Object.keys(check).every((field) => (CHECK_FIELDS as readonly string[]).includes(field))) {
+    throw new Error('Invalid verification check')
+  }
+  if (typeof check.id !== 'string' || !check.id.trim() || check.id.length > MAX_CHECK_ID || hasNullByte(check.id)) {
+    throw new Error('Verification check id cannot be empty')
+  }
+  const id = check.id.trim()
+  if (ids.has(id)) throw new Error(`Duplicate verification check id "${id}"`)
+  ids.add(id)
+  if (typeof check.name !== 'string' || !check.name.trim() || check.name.length > MAX_CHECK_NAME || hasNullByte(check.name)) {
+    throw new Error(`Verification check "${id}" needs a name`)
+  }
+  const args = check.args
+  if (!Array.isArray(args) || args.length > MAX_VERIFICATION_CHECKS
+    || args.some((arg) => typeof arg !== 'string' || arg.length > MAX_COMMAND || hasNullByte(arg))) {
+    throw new Error(`Verification check "${id}" args must be an array of strings`)
+  }
+  if (typeof check.required !== 'boolean') throw new Error(`Verification check "${id}" required must be a boolean`)
+  if (check.preflight !== undefined && typeof check.preflight !== 'boolean') {
+    throw new Error(`Verification check "${id}" preflight must be a boolean`)
+  }
+  if (check.suggestedAction !== undefined) {
+    if (typeof check.suggestedAction !== 'string' || check.suggestedAction.length > MAX_SUGGESTED_ACTION || hasNullByte(check.suggestedAction)) {
+      throw new Error(`Verification check "${id}" suggestedAction is invalid`)
+    }
+  }
+  if (!Number.isInteger(check.timeoutSeconds) || (check.timeoutSeconds as number) < 1
+    || (check.timeoutSeconds as number) > MAX_TIMEOUT_SECONDS) {
+    throw new Error(`Verification check "${id}" timeoutSeconds must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}`)
+  }
+  return {
+    id,
+    name: check.name.trim(),
+    cmd: validVerificationCommand(check.cmd),
+    args: [...args],
+    cwd: validVerificationCwd(check.cwd, repoPath),
+    env: validVerificationEnv(check.env, id),
+    required: check.required,
+    preflight: check.preflight === true,
+    ...(check.suggestedAction !== undefined ? { suggestedAction: check.suggestedAction.trim() } : {}),
+    timeoutSeconds: check.timeoutSeconds as number
+  }
+}
+
+/** The only trusted verification command source: a complete config supplied by an explicit user action. */
+export function validVerificationConfig(config: unknown, repoPath: string): BoardVerificationConfig {
+  if (!isRecord(config) || !hasExactFields(config, ['verification_required', 'verification_checks'])) {
+    throw new Error('Invalid verification config')
+  }
+  if (config.verification_required !== 0 && config.verification_required !== 1) {
+    throw new Error('verification_required must be 0 or 1')
+  }
+  if (!Array.isArray(config.verification_checks) || config.verification_checks.length > MAX_VERIFICATION_CHECKS) {
+    throw new Error(`verification_checks must be an array of at most ${MAX_VERIFICATION_CHECKS} checks`)
+  }
+  const ids = new Set<string>()
+  const checks = config.verification_checks.map((check) => validVerificationCheck(check, repoPath, ids))
+  return { verification_required: config.verification_required, verification_checks: checks }
+}
+
+/** Canonical board-script config. Legacy field names are accepted so existing callers can migrate without a flag day. */
+export function validScriptConfig(config: unknown, repoPath: string): BoardScriptConfig {
+  if (!isRecord(config)) throw new Error('Invalid script config')
+  const allowed = ['scripts_required', 'verification_required', 'scripts', 'verification_checks']
+  if (!Object.keys(config).every((key) => allowed.includes(key))) throw new Error('Invalid script config')
+  const required = config.scripts_required ?? config.verification_required
+  const list = config.scripts ?? config.verification_checks
+  if (required !== 0 && required !== 1) throw new Error('scripts_required must be 0 or 1')
+  if (!Array.isArray(list) || list.length > MAX_VERIFICATION_CHECKS) {
+    throw new Error(`scripts must be an array of at most ${MAX_VERIFICATION_CHECKS} scripts`)
+  }
+  const ids = new Set<string>()
+  const scripts = list.map((script) => validVerificationCheck(script, repoPath, ids)) as BoardScript[]
+  return { scripts_required: required, scripts }
+}
+
+/** A script column's explicit subset must reference known, non-preflight board scripts. */
+function validColumnScript(script: unknown, boardScripts: BoardScript[]): ColumnScript | null {
+  if (script === null) return null
+  if (!isRecord(script)) throw new Error('Invalid script routes')
+  const allowed = ['scriptIds', 'onSuccess', 'onFailure']
+  if (!Object.keys(script).every((key) => allowed.includes(key))) throw new Error('Invalid script routes')
+  const route = (x: unknown) => x === null || (Number.isSafeInteger(x) && (x as number) > 0)
+  if (!route(script.onSuccess) || !route(script.onFailure)) throw new Error('Invalid script routes')
+  let scriptIds: string[] | undefined
+  if (script.scriptIds !== undefined) {
+    if (!Array.isArray(script.scriptIds) || script.scriptIds.length > MAX_VERIFICATION_CHECKS) {
+      throw new Error('scriptIds must be an array of script ids')
+    }
+    const ids = new Set<string>()
+    for (const id of script.scriptIds) {
+      if (typeof id !== 'string' || !id.trim() || hasNullByte(id)) throw new Error('Invalid script id')
+      if (ids.has(id)) throw new Error(`Duplicate script id "${id}"`)
+      ids.add(id)
+      const match = boardScripts.find((item) => item.id === id)
+      if (!match) throw new Error(`Script "${id}" is not configured for this board`)
+      if (isPreflightCheck(match)) throw new Error(`Script "${id}" is a preflight and cannot be selected as column work`)
+    }
+    scriptIds = [...ids]
+  }
+  return {
+    ...(scriptIds !== undefined ? { scriptIds } : {}),
+    onSuccess: script.onSuccess as number | null,
+    onFailure: script.onFailure as number | null
+  }
+}
+
+/** Reject a board update that would silently turn a column's explicit subset into "run every script". */
+function assertScriptReferences(boardId: number, db: Db, next: BoardScriptConfig) {
+  const { columns } = db.getBoard(boardId)
+  const byId = new Map(next.scripts.map((script) => [script.id, script]))
+  for (const column of columns) {
+    const script = (column.script ?? column.verify) as ColumnScript | null
+    if (!script?.scriptIds) continue
+    for (const id of script.scriptIds) {
+      const match = byId.get(id)
+      if (!match) throw new Error(`Column "${column.name}" uses script "${id}"; update or remove that column selection first`)
+      if (isPreflightCheck(match)) throw new Error(`Column "${column.name}" uses script "${id}", which cannot become a preflight while selected`)
+    }
+  }
+}
+
 /**
  * Everything the renderer can call. Each key becomes an IPC channel (see index.ts).
  * Methods starting with "list" or "get" are reads; every other call tells the renderer to refetch.
@@ -52,6 +263,8 @@ export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this wor
 export function createApi(d: ApiDeps) {
   let harnessCache: HarnessInfo[] | null = null
   const { resolveBin } = d
+  const verificationSnapshot = (taskId: number) =>
+    d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
 
   /** The ⚡ column an epic's verify card waits in; an error the renderer turns into "create one?" if there is none. */
   const verifyColumn = (epicId: number) => {
@@ -76,16 +289,21 @@ export function createApi(d: ApiDeps) {
   }
 
   /** Renderer input is untrusted: check the whole trigger, and only an explicit 'full' may run unrestricted. */
-  const validTrigger = (t: Trigger | null) => {
+  const validTrigger = (t: Trigger | null): Trigger | null => {
     if (t === null) return t
-    const route = (v: unknown) => v === null || Number.isInteger(v)
-    if (typeof t !== 'object' || typeof t.prompt !== 'string' || typeof t.model !== 'string' || !route(t.onSuccess) || !route(t.onFailure)) {
-      throw new Error('Invalid trigger')
-    }
-    if (t.permission !== 'read' && t.permission !== 'full') throw new Error(`Invalid permission "${String(t.permission)}"`)
-    if (!d.harnesses.some((h) => h.id === t.harness)) throw new Error(`Unknown harness "${t.harness}"`)
-    if (!t.prompt.trim()) throw new Error('Trigger prompt is empty')
-    return t
+    const valid = validateTriggerShape(t, {
+      isHarness: (id) => d.harnesses.some((h) => h.id === id),
+      maxConcurrency: d.db.getSettings().maxConcurrency
+    })
+    return canonicalTrigger(valid)
+  }
+
+  const validColumnVerification = (v: ColumnVerification | null): ColumnVerification | null => {
+    if (v === null) return null
+    if (!isRecord(v) || !hasExactFields(v, ['onSuccess', 'onFailure'])) throw new Error('Invalid verification routes')
+    const route = (x: unknown) => x === null || (Number.isSafeInteger(x) && (x as number) > 0)
+    if (!route(v.onSuccess) || !route(v.onFailure)) throw new Error('Invalid verification routes')
+    return { onSuccess: v.onSuccess as number | null, onFailure: v.onFailure as number | null }
   }
 
   const api = {
@@ -185,6 +403,31 @@ export function createApi(d: ApiDeps) {
       if (!['merge', 'pr', 'publish', 'notify'].includes(mode)) throw new Error(`Unknown finish mode "${mode}"`)
       d.db.setFinishMode(id, mode)
     },
+    /** Explicit user-only mutation: agent text, artifacts and transcripts may never become trusted commands. */
+    updateBoardVerification(boardId: number, config: BoardVerificationConfig): BoardVerificationConfig {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      const { board } = d.db.getBoard(boardId)
+      const valid = validVerificationConfig(config, board.repo_path)
+      assertScriptReferences(boardId, d.db, { scripts_required: valid.verification_required, scripts: valid.verification_checks })
+      d.db.setVerificationConfig(boardId, valid)
+      return d.db.getVerificationConfig(boardId)
+    },
+    /** Canonical script mutation. Same trusted-user-only path as updateBoardVerification. */
+    updateBoardScripts(boardId: number, config: BoardScriptConfig): BoardScriptConfig {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      const { board } = d.db.getBoard(boardId)
+      const valid = validScriptConfig(config, board.repo_path)
+      assertScriptReferences(boardId, d.db, valid)
+      d.db.setScriptConfig(boardId, valid)
+      return d.db.getScriptConfig(boardId)
+    },
+    updateBoardScriptConfig(boardId: number, config: BoardScriptConfig): BoardScriptConfig {
+      return api.updateBoardScripts(boardId, config)
+    },
+    getBoardScripts(boardId: number): BoardScriptConfig {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      return d.db.getScriptConfig(boardId)
+    },
     /** Removes the board's worktree folders too (leftover work is committed; branches stay in the repo). */
     async deleteBoard(id: number) {
       const { tasks, epics } = d.db.getBoard(id)
@@ -204,20 +447,88 @@ export function createApi(d: ApiDeps) {
       d.runner.pump()
     },
 
+    // workflows
+    createWorkflow(boardId: number, name: string, entryColumn: { name: string }): Workflow {
+      if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
+      d.db.getBoard(boardId) // board must exist
+      return d.db.createWorkflow(boardId, name, entryColumn?.name ?? name)
+    },
+    updateWorkflow(id: number, patch: { name?: string; entry_column_id?: number }) {
+      if (patch.name !== undefined && !patch.name.trim()) throw new Error('A workflow needs a name')
+      d.db.updateWorkflow(id, patch)
+    },
+    deleteWorkflow: (id: number) => d.db.deleteWorkflow(id),
+
     // columns
-    addColumn: (boardId: number, name: string) => d.db.addColumn(boardId, name.trim() || 'New column'),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger'>>) {
-      if (patch.trigger !== undefined) validTrigger(patch.trigger)
-      d.db.updateColumn(id, patch)
+    addColumn: (boardId: number, name: string, workflowId?: number | null) =>
+      d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
+    duplicateColumn: (id: number) => d.db.duplicateColumn(id),
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify'>>) {
+      const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
+      if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
+      const current = d.db.getColumn(id)
+      if (!current) throw new Error(`Column ${id} not found`)
+      const boardScripts = d.db.getBoard(current.board_id).board.scripts ?? []
+      let script: ColumnScript | null | undefined
+      if (patch.script !== undefined) script = validColumnScript(patch.script, boardScripts)
+      else if (patch.verify !== undefined) {
+        const verify = validColumnVerification(patch.verify)
+        script = verify ? { onSuccess: verify.onSuccess, onFailure: verify.onFailure } : null
+      }
+      const nextScript = script !== undefined ? script : (current.script ?? current.verify)
+      const trigger = patch.trigger !== undefined ? patch.trigger : current.trigger
+      const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
+      if (trigger && nextScript) throw new Error('A column cannot both run an agent and a script (verification)')
+      if (nextScript && finishOnEnter) throw new Error('A script (verification) column cannot finish cards on entry')
+      if (nextScript) {
+        for (const route of [nextScript.onSuccess, nextScript.onFailure]) {
+          if (route !== null && d.db.getColumn(route)?.board_id !== current.board_id) {
+            throw new Error(`Script (verification) route ${route} is not a column on this board`)
+          }
+        }
+      }
+      const nextPatch = script === undefined
+        ? patch
+        : { ...patch, script, verify: script ? { onSuccess: script.onSuccess, onFailure: script.onFailure } : null }
+      d.db.updateColumn(id, nextPatch)
       d.runner.pump() // marking a column done can unblock tasks
     },
     deleteColumn: (id: number) => d.db.deleteColumn(id),
     moveColumn: (id: number, toIndex: number) => d.db.moveColumn(id, toIndex),
 
     // tasks
-    createTask(boardId: number, columnId: number, title: string, description = '', epicId: number | null = null) {
+    /**
+     * Two shapes are supported:
+     *  - createTask(boardId, columnId, title, description?, epicId?) — the low-level per-column call;
+     *  - createTask(boardId, title, description?, epicId?, workflowId?) — creates in the workflow's entry
+     *    column, or in shared Backlog when no workflow is chosen.
+     */
+    createTask(
+      boardId: number,
+      columnIdOrTitle: number | string,
+      titleOrDescription = '',
+      descriptionOrEpicId: string | number | null = '',
+      epicIdOrWorkflowId: number | null = null
+    ) {
+      const byColumn = typeof columnIdOrTitle === 'number'
+      const title = byColumn ? titleOrDescription : columnIdOrTitle
+      const description = byColumn ? (typeof descriptionOrEpicId === 'string' ? descriptionOrEpicId : '') : titleOrDescription
+      const epicId = byColumn ? epicIdOrWorkflowId : (typeof descriptionOrEpicId === 'number' ? descriptionOrEpicId : null)
+      const workflowId = byColumn ? null : epicIdOrWorkflowId
       const epic = epicId ? d.db.getEpic(epicId) : undefined // ignore a stale/foreign epic rather than half-create the task
-      const id = d.db.createTask(boardId, columnId, title.trim() || 'Untitled', description)
+      let columnId: number
+      if (byColumn) columnId = columnIdOrTitle
+      else if (workflowId !== null) {
+        const workflow = d.db.getWorkflow(workflowId)
+        if (!workflow || workflow.board_id !== boardId) throw new Error('Workflow is not on this board')
+        columnId = workflow.entry_column_id
+      } else {
+        const { columns } = d.db.getBoard(boardId)
+        const backlog = columns.find((c) => c.shared_role === 'backlog')
+        if (!backlog) throw new Error('The board has no shared Backlog column')
+        columnId = backlog.id
+      }
+      const id = d.db.createTask(boardId, columnId, title.trim() || 'Untitled', description, byColumn ? undefined : workflowId ?? undefined)
       if (epic?.board_id === boardId) d.db.updateTask(id, { epic_id: epic.id })
       d.runner.onEnter(id)
       return id
@@ -240,14 +551,17 @@ export function createApi(d: ApiDeps) {
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
     },
-    moveTask(id: number, columnId: number, index: number) {
-      const from = d.db.moveTask(id, columnId, index)
+    moveTask(id: number, columnId: number, index: number, workflowId?: number | null) {
+      const from = d.db.moveTask(id, columnId, index, workflowId)
       if (from !== columnId) {
-        d.db.setTaskState(id, { auto_start: 0, failure_bounces: 0 }) // you moved it yourself: no auto-start (a blocked card in a ⚡ column still waits there)
+        // You moved it yourself: no auto-start, and a stale environment block no longer applies here.
+        d.db.setTaskState(id, { auto_start: 0, failure_bounces: 0, blocker: null })
         d.runner.onEnter(id)
       }
     },
     retryTask: (id: number) => d.runner.retry(id),
+    /** Explicitly resume a paused environment-blocked card: rerun preflight, then continue the step. */
+    resumeBlockedTask: (id: number) => d.runner.resumeBlocked(id),
     /** The user opened the card: clear its attention mark. */
     seenTask(id: number) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
@@ -286,9 +600,60 @@ export function createApi(d: ApiDeps) {
     stopTask: (id: number) => d.runner.stop(id),
     listRuns: (taskId: number) => d.db.listRuns(taskId),
     getRunEvents: (runId: number) => d.db.runEvents(runId),
-    finishTask: (id: number) => d.finisher.finish(id),
+    /** Run the board's trusted checks now, in the task's existing worktree, without changing its stage or routing. */
+    runTaskVerification(taskId: number) {
+      const task = d.db.getTask(taskId)
+      if (!d.verifier) throw new Error('Verification is not configured')
+      return d.verifier.run(task.id)
+    },
+    /** Persisted verification evidence and overrides evaluated against the task's live revision and worktree. */
+    getTaskVerification: (taskId: number): Promise<TaskVerification> => verificationSnapshot(taskId),
+    getVerificationOutput: (outputRef: string) => d.db.getVerificationOutput(outputRef),
+    /**
+     * Record a human waiver for the task's current clean revision. It never changes a check run or outcome; it is
+     * separate, attributed metadata that only a manual finish may use.
+     */
+    async overrideTaskVerification(taskId: number, reason: string): Promise<TaskVerificationOverride> {
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) throw new Error('Invalid task id')
+      if (typeof reason !== 'string') throw new Error('A reason is required to override verification')
+      const trimmed = reason.trim()
+      if (!trimmed) throw new Error('A reason is required to override verification')
+      if (trimmed.length > MAX_OVERRIDE_REASON) throw new Error('The verification override reason is too long')
+      if (trimmed.includes('\u0000')) throw new Error('The verification override reason cannot contain a null byte')
+      const task = d.db.getTask(taskId)
+      if (!task.branch) throw new Error('This task has no branch yet, so there is no revision to override.')
+      const status = await verificationSnapshot(taskId)
+      if (!status.currentSha) throw new Error('This task has no current revision to override.')
+      if (status.isDirty) {
+        throw new Error('Commit or discard the uncommitted changes in this task\'s worktree before overriding verification.')
+      }
+      return d.db.saveTaskVerificationOverride({
+        task_id: task.id,
+        actor: humanActor(),
+        reason: trimmed,
+        commit_sha: status.currentSha,
+        created_at: new Date().toISOString()
+      })
+    },
+    /** Remove every task-level override for the task. Recorded check runs stay untouched. */
+    clearTaskVerificationOverride(taskId: number) {
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) throw new Error('Invalid task id')
+      d.db.clearTaskVerificationOverrides(taskId)
+      return { ok: true }
+    },
+    finishTask(id: number) {
+      if (d.db.getTask(id).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Resume it first; finishing cannot bypass the paused step.')
+      }
+      return d.finisher.finish(id)
+    },
     /** Notify mode only: mark the task finished and delete its worktree (leftover work is committed to the branch). */
-    finishTaskAndRemoveWorktree: (id: number) => d.finisher.finishAndCleanup(id),
+    finishTaskAndRemoveWorktree(id: number) {
+      if (d.db.getTask(id).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Resume it first; finishing cannot bypass the paused step.')
+      }
+      return d.finisher.finishAndCleanup(id)
+    },
     removeWorktree: (id: number) => d.finisher.cleanup(id),
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
@@ -370,13 +735,19 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    /** Create the (possibly edited) draft's tasks in the first column, plus a verify card if asked. */
-    approveDraft(epicId: number, draft: DraftTask[], verify = false) {
+    /** Create the (possibly edited) draft's tasks in the first column or a chosen workflow's entry, plus a verify card if asked. */
+    approveDraft(epicId: number, draft: DraftTask[], verify = false, workflowId?: number | null) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
+      if (workflowId !== undefined && workflowId !== null) {
+        const epic = d.db.getEpic(epicId)
+        if (!epic) throw new Error(`Epic ${epicId} not found`)
+        const workflow = d.db.getWorkflow(workflowId)
+        if (!workflow || workflow.board_id !== epic.board_id) throw new Error('Workflow is on another board')
+      }
       if (verify) verifyColumn(epicId) // refuse before creating anything
       d.db.setEpicState(epicId, { attention: null })
-      const ids = d.db.createTasksFromDraft(epicId, clean)
+      const ids = d.db.createTasksFromDraft(epicId, clean, workflowId)
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids
     },

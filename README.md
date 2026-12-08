@@ -14,7 +14,9 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 ## Features
 
-- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure.
+- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. A read-only column can run several reviewers in parallel on the same card.
+- **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. Full-auto columns run exactly one agent.
+- **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown, or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
 - **Live agent sessions.** One session per card per column, with the full transcript streamed live: prompts, agent text, and every tool call with its input and output. If the agent stops early, Baton tells it to continue in the same session.
 - **Questions, artifacts and notifications.** Agents can pause and ask you something; your reply continues the same session. Agents can also save documents (plans, review findings) that later columns use as prompt variables. Desktop notifications and unread rings/counts mark cards and boards when an agent asks a question, finishes, or fails.
 - **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards.
@@ -85,9 +87,9 @@ npm install
 npm run dev
 ```
 
-1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks and epic verify cards.
+1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks and epic verify cards. **Backlog** and **Done** are shared by every workflow; Plan, Build, Review and Ad-hoc belong to the default workflow. Use **+ Add workflow** in the header to create another lane with its own entry column, then add or duplicate columns inside it.
 2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
-3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session.
+3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session. With several workflows, choose a workflow when adding the card to start it at that lane's entry, or drag it from Backlog onto any lane stage.
 4. Click **⚙** on a column to change its harness, model, permissions, prompt, or where cards go on success or failure.
 
 To run the production build instead of dev mode: `npm run build && npm start`. To build the DMGs yourself: `npm run dist:mac`, or the AppImage: `npm run dist:linux` (output in `dist/`).
@@ -100,13 +102,27 @@ Prompts are templates. Available variables:
 |---|---|
 | `{{task.title}}`, `{{task.description}}` | The card |
 | `{{epic.title}}`, `{{epic.description}}` | Its epic, if any |
-| `{{prev.summary}}` | Result of the card's last successful session |
+| `{{prev.summary}}` | Result of the card's last successful session, or the combined labelled result of a read-only fan-out (including a failed review) |
+| `{{script.output}}` | Latest non-passing script output for the card (empty when the scripts pass) |
+| `{{verification.output}}` | Exact compatibility alias of `{{script.output}}` for older custom prompts |
 | `{{artifact.<name>}}`, `{{artifacts}}` | One saved artifact, or all of them |
 | `{{diff}}` | The card's changes vs the base branch |
 | `{{branch}}`, `{{base}}`, `{{worktree}}` | Git details |
 | `{{column.name}}`, `{{board.name}}` | Where it runs |
 
+In a read-only fan-out column, every runner gets its own prompt rendered against the same card, worktree and `{{diff}}`. Each runner is a separate session in the card's Activity tab. The column's success/failure routes run once, after every runner has a terminal result.
+
 Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks.
+
+## Scripts, script columns and preflight
+
+A board owns a list of trusted **scripts** (formerly verification checks): one executable plus a literal argument array, a relative working directory, environment overrides and a timeout. Scripts run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. They may have side effects (a formatter, code generation, `gh pr create`). Every run is stored with the commit SHA, exit code and bounded stdout/stderr; if a script leaves the worktree dirty or moves HEAD, the run is recorded as dirty and its evidence is stale for the current revision.
+
+A **script column** runs board scripts instead of an agent. It can select a subset by id, or omit the selection to run every non-preflight script (exactly what a legacy verify column did). All selected scripts exit 0 → the column follows `onSuccess`; any non-zero exit → `onFailure`, with the usual failure-bounce count. A spawn failure or a failed preflight is `environment_blocked`: the card pauses in the column and never bounces. Script output reaches the next agent through `{{script.output}}` (and its alias `{{verification.output}}`).
+
+The finish gate is unchanged: when **Require scripts for this board** is on, every `required` non-preflight script must have a current, clean, non-stale passing run on the card's current commit, wherever it ran. A lane cannot bypass a required script by omitting the column. Existing boards migrate automatically: checks become scripts and verify columns become all-scripts columns with their routes intact.
+
+**Preflight scripts** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a script column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any selected script runs or any agent run/session is created. Read-only agent columns do not run preflights. A script may carry a display-only `suggestedAction`; Baton shows it and never executes or repairs anything from it.
 
 ## Safety
 

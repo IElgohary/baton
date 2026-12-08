@@ -12,7 +12,8 @@ import type {
   PrInlineComment,
   Run,
   SessionEvent,
-  Task
+  Task,
+  TaskVerification
 } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
@@ -22,6 +23,8 @@ import { DiffViewer, type DiffLayout, type DiffNavigationTarget, type DiffViewer
 import type { PrDiffLocation } from './prDiffLocation'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
+import { VerificationPanel, VerificationOutputViewer } from './VerificationPanel'
+import { verificationGate } from './status'
 
 interface Props {
   task: Task
@@ -147,6 +150,7 @@ export function TaskDialog({
   const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
+  const [verification, setVerification] = useState<TaskVerification | null>(null)
   const [diff, setDiff] = useState<DiffState>(() =>
     initialDiffError !== undefined
       ? { status: 'error', message: initialDiffError }
@@ -186,7 +190,11 @@ export function TaskDialog({
     }
   }
   const busy = task.status === 'queued' || task.status === 'running' || task.status === 'waiting'
-  const question = task.status === 'waiting' ? runs.find((r) => r.question)?.question : null
+  // Several fan-out runners may ask at once: answer them oldest first, each labelled by its runner.
+  const questionRun = task.status === 'waiting'
+    ? [...runs].filter((r) => r.question).sort((a, b) => a.id - b.id)[0] ?? null
+    : null
+  const question = questionRun?.question ?? null
   const runsRef = useRef(runs)
   runsRef.current = runs
 
@@ -285,6 +293,16 @@ export function TaskDialog({
     setTab('changes')
   }
 
+  // Verification evidence is reloaded after every app change (a run, a commit, a moved card, an override).
+  const configuredChecks = (board.scripts ?? board.verification_checks)?.length ?? 0
+  useEffect(() => {
+    if (!configuredChecks) return
+    const load = () => { act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v)) }
+    load()
+    return onPush((e) => { if (e.type === 'changed') load() })
+  }, [task.id, act, configuredChecks])
+  const reloadVerification = () => act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v))
+
   const saveTitle = () => {
     const t = title.trim()
     if (!t) return setTitle(task.title)
@@ -351,7 +369,7 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act}
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} verification={verification}
           guide={task.pr_number != null ? {
             exists: primaryGuide !== null,
             harness: task.harness || column?.trigger?.harness || (harnesses.find((h) => h.path) ?? harnesses[0])?.id || '',
@@ -388,6 +406,7 @@ export function TaskDialog({
                 : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
             </div>
           </div>
+          <BlockerPanel task={task} act={act} />
           <div className="flex flex-wrap gap-3">
             <label className="w-56">
               <span className="label">Epic</span>
@@ -400,6 +419,7 @@ export function TaskDialog({
             <Blockers task={task} tasks={tasks} act={act} />
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+          <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} />
 
           {task.worktree_path && (
             <div>
@@ -431,6 +451,7 @@ export function TaskDialog({
 
         {hasChangesTab && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
+            <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} heading="Verification before finishing" />
             {primaryGuide ? (
               <GuideBanner
                 guide={primaryGuide}
@@ -457,6 +478,7 @@ export function TaskDialog({
                 board={board}
                 busy={busy}
                 act={act}
+                verification={verification}
                 diff={diff}
                 layout={diffLayout}
                 onLayoutChange={changeDiffLayout}
@@ -473,17 +495,19 @@ export function TaskDialog({
       </div>
 
       <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
-        <Composer task={task} question={question ?? null} hasSession={runs.length > 0}
-          agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
-          act={act} onSent={() => setTab('activity')} />
+        {task.status === 'blocked'
+          ? <p className="text-xs text-amber-700 dark:text-amber-300">This card is environment-blocked. Resolve the blocker, then press Resume above; Resume reruns preflight before continuing.</p>
+          : <Composer task={task} question={question} questionLabel={questionRun?.runner_label ?? null} hasSession={runs.length > 0}
+            agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
+            act={act} onSent={() => setTab('activity')} />}
       </footer>
     </aside>
   )
 }
 
 /** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
-function PrimaryAction({ task, board, column, busy, act, guide }: {
-  task: Task; board: Board; column?: Column; busy: boolean; act: Act
+function PrimaryAction({ task, board, column, busy, act, verification, guide }: {
+  task: Task; board: Board; column?: Column; busy: boolean; act: Act; verification?: TaskVerification | null
   /** PR cards: generate (or redo) the review guide with this agent. */
   guide?: { exists: boolean; harness: string; onStarted: () => void }
 }) {
@@ -496,11 +520,13 @@ function PrimaryAction({ task, board, column, busy, act, guide }: {
     if (ok) guide!.onStarted()
   }
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
-  const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
+  const gate = verificationGate(board, verification)
+  const blocked = task.status === 'blocked'
+  const finishCandidate = !busy && !blocked && task.branch && task.pr_number == null && canFinishAgain(board, task)
   // Notify mode: finishing normally keeps the worktree, so offer a second action that removes it.
-  const canFinishAndRemove = !busy && board.finish_mode === 'notify' && !!task.branch && task.pr_number == null && !!task.worktree_path
-  const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canFinishAndRemove && !canRun && !guide && !task.finish_error) return null
+  const canFinishAndRemove = !busy && !blocked && board.finish_mode === 'notify' && !!task.branch && task.pr_number == null && !!task.worktree_path
+  const canRun = !busy && !blocked && column?.trigger
+  if (!busy && !finishCandidate && !canFinishAndRemove && !canRun && !guide && !task.finish_error && !blocked) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -510,9 +536,18 @@ function PrimaryAction({ task, board, column, busy, act, guide }: {
           <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
             onClick={() => void startGuide()}>{guiding ? 'Starting…' : guide.exists ? '↻ Regenerate review guide' : '🧭 Generate review guide'}</button>
         )}
+        {blocked && (
+          <>
+            <span className="flex-1 text-sm text-amber-700 dark:text-amber-300">Environment blocked: the step is paused, not failed.</span>
+            <button className="btn-primary" onClick={() => act(call('resumeBlockedTask', task.id))}
+              title="Rerun preflight first, then continue this step">Resume</button>
+          </>
+        )}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
-        {canFinish && (
-          <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
+        {finishCandidate && (
+          <button className="btn-primary" disabled={working || !gate.allowed}
+            title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
+            onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
           </button>
         )}
@@ -523,8 +558,34 @@ function PrimaryAction({ task, board, column, busy, act, guide }: {
           </button>
         )}
       </div>
+      {finishCandidate && !gate.allowed && gate.blockedReason && (
+        <div className="rounded bg-amber-50 p-2 text-xs whitespace-pre-wrap text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{gate.blockedReason}</div>
+      )}
       {task.finish_error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
+  )
+}
+
+/** A paused environment block: the failing check, bounded evidence, the full persisted output, and Resume. */
+export function BlockerPanel({ task, act }: { task: Task; act: Act }) {
+  const blocker = task.blocker
+  if (!blocker) return null
+  return (
+    <section data-task-blocker={blocker.check_id} className="flex flex-col gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 dark:border-amber-800 dark:bg-amber-950/30">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold">Environment blocked</span>
+        <Pill tone="attention" label={blocker.check_name || blocker.check_id} />
+        <span className="text-xs text-neutral-500">{blocker.outcome}{blocker.exit_code === null ? '' : ` · exit ${blocker.exit_code}`}</span>
+        {blocker.commit_sha && <code className="text-xs text-neutral-500">{blocker.commit_sha.slice(0, 12)}</code>}
+        <span className="text-xs text-neutral-500">seen {blocker.occurrence_count}×</span>
+        <div className="flex-1" />
+        <button type="button" className="btn-primary" onClick={() => act(call('resumeBlockedTask', task.id))}
+          title="Rerun preflight first, then continue this step">Resume</button>
+      </div>
+      {blocker.evidence && <pre className="max-h-40 overflow-auto rounded bg-white/70 p-2 text-xs whitespace-pre-wrap dark:bg-neutral-950/60">{blocker.evidence}</pre>}
+      <p className="text-xs"><span className="font-medium">Suggested action:</span> {blocker.suggested_action}</p>
+      <VerificationOutputViewer key={blocker.output_ref ?? blocker.check_id} outputRef={blocker.output_ref} act={act} />
+    </section>
   )
 }
 
@@ -615,6 +676,7 @@ function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Colum
       className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
         <b>{column?.name ?? 'Deleted column'}</b>
+        {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
         <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
         <span className="flex-1" />
         {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
@@ -802,8 +864,8 @@ const MODE_LABEL: Record<ComposerMode, string> = { answer: 'Answer', continue: '
  * The one place to talk to the card's agent, pinned under the conversation: the agent's question sits right above
  * it, and a toggle picks between continuing the session (steering it while it runs) and starting a new one.
  */
-export function Composer({ task, question, hasSession, agent, act, onSent }: {
-  task: Task; question: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
+export function Composer({ task, question, questionLabel, hasSession, agent, act, onSent }: {
+  task: Task; question: string | null; questionLabel?: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
 }) {
   const modes = composerModes(question, hasSession)
   const [picked, setPicked] = useState<ComposerMode | null>(null)
@@ -851,7 +913,9 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
     <div {...drop.dropProps} className={`flex flex-col gap-2 rounded-md transition-colors ${drop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
       {question && mode === 'answer' && (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/40">
-          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">The agent asks</div>
+          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+            {questionLabel ? `${questionLabel} asks` : 'The agent asks'}
+          </div>
           <Markdown text={question} className="max-h-40 overflow-y-auto text-sm" />
         </div>
       )}
@@ -963,6 +1027,7 @@ export function ChangesTab({
   board,
   busy,
   act,
+  verification,
   diff,
   layout,
   onLayoutChange,
@@ -977,6 +1042,7 @@ export function ChangesTab({
   board: Board
   busy: boolean
   act: Act
+  verification?: TaskVerification | null
   diff: DiffState
   layout: DiffLayout
   onLayoutChange: (layout: DiffLayout) => void
@@ -1001,7 +1067,7 @@ export function ChangesTab({
 
   return (
     <div className="flex flex-col gap-3">
-      <FinishPanel task={task} board={board} busy={busy} act={act} />
+      <FinishPanel task={task} board={board} busy={busy} act={act} verification={verification} />
 
       <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
         role="group" aria-label="Diff layout">
@@ -1090,10 +1156,18 @@ export function ChangesTab({
 }
 
 /** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
-export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
+export function FinishPanel({ task, board, busy, act, verification }: {
+  task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
+}) {
   const [working, setWorking] = useState(false)
+  const gate = verificationGate(board, verification)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
   const finishAndRemove = async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }
+  if (task.status === 'blocked') return (
+    <div className="rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+      This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
+    </div>
+  )
   if (!task.branch) return null // never ran: nothing to finish
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
@@ -1112,7 +1186,8 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
           }}>Remove worktree</button>
         )}
         {canFinishAgain(board, task) && (
-          <button className="btn-primary" disabled={busy || working} onClick={finish}>
+          <button className="btn-primary" disabled={busy || working || !gate.allowed}
+            title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
           </button>
         )}
@@ -1123,6 +1198,9 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
           </button>
         )}
       </div>
+      {!gate.allowed && gate.blockedReason && (
+        <div className="mt-2 rounded bg-amber-50 p-2 text-xs whitespace-pre-wrap text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{gate.blockedReason}</div>
+      )}
       {task.finish_error && <div className="mt-2 rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
   )

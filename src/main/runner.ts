@@ -1,16 +1,22 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { NotifyKind, PushEvent, SessionEvent } from '../shared/types'
+import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
+import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
+import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
+import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
+import type { Verifier } from './verify'
 
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
+  /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
+  verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
   git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
@@ -34,23 +40,90 @@ export function render(template: string, vars: Record<string, string>): string {
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task'
 
-interface Active {
+interface BaseActive {
+  columnId: number
+  /** False when the user moved/deleted the card mid-session: don't touch or route it afterwards. */
+  route: boolean
+  /** False when killed for card move/delete/follow-up interruption: don't overwrite task status. */
+  updateStatus: boolean
+  /** True once the task is being deleted: record/onSessionId/onArtifact become no-ops. */
+  detached: boolean
+}
+
+interface AgentActive extends BaseActive {
+  kind: 'agent'
   /** Kills the session process; null until it has started. */
   stop: ((reason: string) => void) | null
   forceStop: (() => void) | null
   runId: number
-  columnId: number
   /** Set when we kill the session; becomes the failure summary unless the agent already finished. */
   killReason: string | null
-  /** False when the user moved/deleted the card mid-session: don't touch it afterwards. */
-  route: boolean
-  /** False when killed for card move/delete/follow-up interruption: don't overwrite task status. */
-  updateStatus: boolean
   /** False after Stop: set the status but keep the card in its column. */
   move: boolean
-  /** True once the task is being deleted: record/onSessionId/onArtifact become no-ops. */
-  detached: boolean
 }
+
+interface VerificationActive extends BaseActive {
+  kind: 'verification'
+  cancelled: boolean
+  reason: string | null
+}
+
+/** Checkout/preflight work before an agent run exists. It holds a concurrency slot and can be cancelled. */
+interface PreflightActive extends BaseActive {
+  kind: 'preflight'
+  cancelled: boolean
+  reason: string | null
+  /** The block this Resume attempt is retrying; restored if the attempt is cancelled. */
+  previousBlocker: TaskBlocker | null
+}
+
+/** Everything a fan-out child needs to render its prompt; prepared once for the whole group. */
+interface FanoutContext {
+  task: Task
+  column: Column
+  boardName: string
+  baseBranch: string
+  worktree: string
+  branch: string
+  notes: string[]
+  epicTitle: string
+  epicDescription: string
+  artifacts: { name: string; content: string }[]
+  diff: string
+  prevSummary: string
+  maxTurns: number
+  idleTimeoutMin: number
+}
+
+interface FanoutChild {
+  index: number
+  config: AgentRunnerConfig
+  label: string
+  runId: number
+  /** A process is running (or about to start) and holds a concurrency slot. */
+  live: boolean
+  /** This runner has a final done/failed result for the current fan-in. */
+  terminal: boolean
+  /** Paused on a question; the group waits until it is answered. */
+  question: boolean
+  stop: ((reason: string) => void) | null
+  forceStop: (() => void) | null
+  killReason: string | null
+}
+
+interface FanoutActive extends BaseActive {
+  kind: 'fanout'
+  /** False after Stop: set the status but keep the card in its column. */
+  move: boolean
+  groupId: number
+  children: FanoutChild[]
+  outcomes: Map<number, Marker>
+  cancelled: boolean
+  killReason: string | null
+  context: FanoutContext | null
+}
+
+type Active = AgentActive | VerificationActive | PreflightActive | FanoutActive
 
 export function createRunner(d: RunnerDeps) {
   type Queued = ReturnType<Db['queued']>[number] // the queue is the tasks table (status 'queued')
@@ -84,13 +157,135 @@ export function createRunner(d: RunnerDeps) {
     })
   }
 
-  function kill(taskId: number, reason: string, route: boolean) {
+  /**
+   * Run only the board's environment gates. The fallback keeps simple test doubles (which only implement `run`)
+   * usable; the real verifier always provides the subset operation.
+   */
+  const scriptsOf = (board: Board) => board.scripts ?? board.verification_checks ?? []
+
+  async function runPreflight(taskId: number, board: Board): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runPreflight) return d.verifier.runPreflight(taskId)
+    const ids = new Set(preflightScripts(scriptsOf(board)).map((script) => script.id))
+    return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
+
+  /** Run only the ordinary scripts. */
+  async function runRegular(taskId: number, board: Board): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runRegular) return d.verifier.runRegular(taskId)
+    const ids = new Set(regularScripts(scriptsOf(board)).map((script) => script.id))
+    return (await d.verifier.run(taskId)).filter((run) => ids.has(run.check_id))
+  }
+
+  /**
+   * Run a script column's selected scripts. The real verifier owns preflight ordering and blocking; a simple test
+   * double that only implements `run` is filtered down to the same selection.
+   */
+  async function runScriptSelection(taskId: number, board: Board, scriptIds?: string[]): Promise<VerificationRun[]> {
+    if (!d.verifier) return []
+    if (d.verifier.runScripts) return d.verifier.runScripts(taskId, scriptIds)
+    const scripts = scriptsOf(board)
+    const selected = resolveScriptSelection(scripts, scriptIds === undefined ? null : { scriptIds })
+    const ids = new Set(selected.map((script) => script.id))
+    const gateIds = new Set(preflightScripts(scripts).map((script) => script.id))
+    // A double that implements the subset operations still gets the same preflight-before-work ordering.
+    if (d.verifier.runPreflight || d.verifier.runRegular) {
+      const preflight = await runPreflight(taskId, board)
+      if (preflight.some((run) => run.outcome !== 'passed')) return preflight
+      const regular = await runRegular(taskId, board)
+      return [...preflight, ...regular.filter((run) => ids.has(run.check_id))]
+    }
+    const runs = await d.verifier.run(taskId)
+    // Legacy doubles return only the runs for the configured board; keep them when no script ids are known.
+    return ids.size || scripts.length ? runs.filter((run) => ids.has(run.check_id) || gateIds.has(run.check_id)) : runs
+  }
+
+  function kill(taskId: number, reason: string, route: boolean, updateStatus = route) {
     const a = active.get(taskId)
     if (!a) return
-    a.killReason ??= reason
     a.route = route
-    a.updateStatus = route
+    a.updateStatus = updateStatus
+    if (a.kind === 'verification' || a.kind === 'preflight') {
+      a.reason ??= reason
+      a.cancelled = true
+      d.verifier?.cancel(taskId)
+      return
+    }
+    if (a.kind === 'fanout') {
+      a.cancelled = true
+      a.killReason ??= reason
+      d.db.cancelFanoutGroup(a.groupId)
+      d.db.closeOpenRuns(taskId, reason)
+      for (const child of a.children) {
+        if (!child.live) child.terminal = true
+        child.killReason ??= reason
+        child.stop?.(reason)
+      }
+      if (a.updateStatus) {
+        const status = d.db.getTask(taskId).status
+        if (status === 'running' || status === 'waiting') d.db.setStatus(taskId, 'failed')
+      }
+      maybeFinishCancelledFanout(taskId, a)
+      changed()
+      pump()
+      return
+    }
+    a.killReason ??= reason
     a.stop?.(reason)
+  }
+
+  /**
+   * Persist an environment block and notify once per distinct blocker key. Repeated equivalent blockers only
+   * update the evidence/count: no second notification and no automatic attempt.
+   */
+  function recordBlocker(task: Task, col: Column, board: Board, runs: VerificationRun[]): TaskBlocker | null {
+    const run = runs.find((r) => r.outcome === 'environment_blocked')
+    if (!run) return null
+    const check = scriptsOf(board).find((c) => c.id === run.check_id)
+    const output = run.output_ref ? d.db.getVerificationOutput(run.output_ref)?.content : undefined
+    const evidence = evidenceExcerpt(output) ||
+      `${run.check_id}: environment_blocked${run.exit_code === null ? '' : ` (exit ${run.exit_code})`}`
+    const current = d.db.getTask(task.id)
+    const previous = current.blocker
+    const base: TaskBlocker = {
+      check_id: run.check_id,
+      check_name: check?.name || run.check_id,
+      outcome: run.outcome,
+      commit_sha: run.commit_sha,
+      exit_code: run.exit_code,
+      verification_run_id: run.id,
+      output_ref: run.output_ref,
+      evidence,
+      suggested_action: suggestedBlockerAction(check),
+      detected_at: new Date().toISOString(),
+      occurrence_count: 1,
+      notified: true
+    }
+    const repeated = previous !== null && blockerKey(previous) === blockerKey(base)
+    const blocker: TaskBlocker = repeated
+      ? { ...base, detected_at: previous.detected_at, occurrence_count: previous.occurrence_count + 1, notified: true }
+      : base
+    if (current.status !== 'blocked') d.db.setStatus(task.id, 'blocked')
+    d.db.setTaskState(task.id, { attention: 'blocked', blocker })
+    if (!repeated) {
+      const exit = run.exit_code === null ? '' : ` (exit ${run.exit_code})`
+      const shortEvidence = evidence.length > 100 ? `…${evidence.slice(-99)}` : evidence
+      d.notify?.('blocked', `Environment blocked: ${task.title}`,
+        `${col.name}: ${blocker.check_name} failed${exit}. ${shortEvidence} Suggested: ${blocker.suggested_action}`)
+    }
+    return blocker
+  }
+
+  /** Stop/quit during checkout or preflight: a blocked Resume returns to its paused state without a new notification. */
+  function cancelPreflight(taskId: number, a: PreflightActive) {
+    if (!a.updateStatus) return
+    if (a.previousBlocker) {
+      d.db.setStatus(taskId, 'blocked')
+      d.db.setTaskState(taskId, { attention: 'blocked', blocker: a.previousBlocker })
+    } else {
+      d.db.setStatus(taskId, 'failed')
+    }
   }
 
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
@@ -102,10 +297,13 @@ export function createRunner(d: RunnerDeps) {
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger) d.db.enqueue(taskId, resume)
-    else if (['queued', 'running', 'waiting'].includes(task.status)) d.db.setStatus(taskId, 'idle')
+    if (col?.trigger || columnScript(col)) d.db.enqueue(taskId, resume)
+    else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
+      if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
+      d.db.setStatus(taskId, 'idle')
+    }
     changed()
-    if (col?.finish_on_enter && !col.trigger) d.onFinishColumn?.(taskId)
+    if (col?.finish_on_enter && !col.trigger && !columnScript(col)) d.onFinishColumn?.(taskId)
     pump() // also advances/starts dependents this card may have just unblocked
   }
 
@@ -121,7 +319,10 @@ export function createRunner(d: RunnerDeps) {
     try {
       for (const id of d.db.readyToAdvance()) {
         const t = d.db.getTask(id)
-        const next = d.db.nextTriggerColumn(t.board_id, d.db.getColumn(t.column_id)!.position)
+        const col = d.db.getColumn(t.column_id)!
+        // A card parked in shared Backlog starts at its own workflow's entry, never at another lane's first stage.
+        const entry = col.shared_role === 'backlog' && t.workflow_id != null ? d.db.workflowEntryColumn(t.workflow_id) : undefined
+        const next = entry && (entry.trigger || columnScript(entry)) ? entry : d.db.nextTriggerColumn(t.board_id, col.position, t.workflow_id)
         d.db.setTaskState(id, { auto_start: 0 }) // once; dragging it back later leaves it alone
         if (!next) continue
         d.db.moveTask(id, next.id, Number.MAX_SAFE_INTEGER)
@@ -132,21 +333,54 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
+  /** Live child processes across all tasks (a fan-out consumes one slot per runner). */
+  function slotsUsed() {
+    let n = 0
+    for (const a of active.values()) {
+      if (a.kind === 'fanout') n += a.children.filter((c) => c.live).length
+      else n++
+    }
+    return n
+  }
+
+  /** Slots this queue entry needs before it can start; a resumed fan-out question needs only its one runner. */
+  function neededSlots(q: Queued) {
+    const task = d.db.getTask(q.taskId)
+    const col = d.db.getColumn(task.column_id)
+    if (!col?.trigger) return 1
+    if (q.resume && d.db.pendingRun(q.taskId)?.fanout_group_id) return 1
+    return Math.max(1, runnerConfigs(col.trigger).length)
+  }
+
   function pump() {
     if (closing || paused) return
     advanceReady()
     const max = Math.max(1, d.db.getSettings().maxConcurrency)
-    while (active.size < max) {
-      // Skip tasks whose previous session is still shutting down, and tasks whose blockers aren't done.
-      const q = d.db.queued().find((q) => !active.has(q.taskId) && !d.db.isBlocked(q.taskId))
+    // A group is admitted atomically: if all of its child slots don't fit, it stays queued as a whole.
+    for (;;) {
+      const q = d.db.queued().find((x) => !active.has(x.taskId) && !d.db.isBlocked(x.taskId)
+        && slotsUsed() + neededSlots(x) <= max)
       if (!q) break
       d.db.setStatus(q.taskId, 'running') // off the queue now, even if start() throws early
       start(q).catch((e) => console.error('session start failed', e))
     }
   }
 
-  async function start({ taskId, resume, message, attachmentIds = [] }: Queued) {
-    let a: Active | undefined // set once the session's run exists
+  async function start(q: Queued) {
+    // Verification columns run deterministic checks, never an agent session.
+    const initial = d.db.getTask(q.taskId)
+    const initialCol = d.db.getColumn(initial.column_id)
+    if (initialCol && columnScript(initialCol)) return startScriptColumn(initial, initialCol)
+    const fresh = q.message !== undefined && !q.resume
+    const pending = q.resume ? d.db.pendingRun(q.taskId) : undefined
+    if (!fresh && initialCol?.trigger && (isFanout(initialCol.trigger) || pending?.fanout_group_id)) {
+      return startFanout(q)
+    }
+    return startSingle(q)
+  }
+
+  async function startSingle({ taskId, resume, message, attachmentIds = [] }: Queued) {
+    let a: AgentActive | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a || a.detached) return
       if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
@@ -176,11 +410,79 @@ export function createRunner(d: RunnerDeps) {
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
+      // A write-enabled agent step must not spend tokens in a broken environment. Prepare the same checkout and
+      // blocker merges a session would use, run only the environment gates, and create no run/session until they pass.
+      const needsPreflight = trigger.permission === 'full' && preflightScripts(scriptsOf(board)).length > 0
+      const previousBlocker = task.blocker
+      let preflight: PreflightActive | undefined
+      let prepared: { branch: string; worktree: string; notes: string[]; conflicted: boolean; events: SessionEvent[] } | undefined
+      if (needsPreflight) {
+        preflight = {
+          kind: 'preflight', columnId: col.id, route: Boolean(col.trigger), updateStatus: true, detached: false,
+          cancelled: false, reason: null, previousBlocker
+        }
+        active.set(taskId, preflight) // holds a concurrency slot and is cancellable before any run exists
+        changed()
+        const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+        let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+        d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+        const events: SessionEvent[] = []
+        const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, true, (event) => events.push(event))
+        if (preflight.cancelled) {
+          active.delete(taskId)
+          releaseIdle(taskId)
+          if (!preflight.detached) cancelPreflight(taskId, preflight)
+          changed()
+          pump()
+          return
+        }
+        const preflightRuns = await runPreflight(taskId, board)
+        if (preflight.cancelled) {
+          active.delete(taskId)
+          releaseIdle(taskId)
+          if (!preflight.detached) cancelPreflight(taskId, preflight)
+          changed()
+          pump()
+          return
+        }
+        const current = d.db.getTask(taskId)
+        if (current.column_id !== col.id || current.status !== 'running') { // moved while checking
+          active.delete(taskId)
+          releaseIdle(taskId)
+          return changed()
+        }
+        const failed = preflightRuns.find((run) => run.outcome !== 'passed')
+        if (failed) {
+          active.delete(taskId)
+          releaseIdle(taskId)
+          if (failed.outcome === 'environment_blocked') {
+            recordBlocker(task, col, board, preflightRuns)
+          } else {
+            if (previousBlocker) d.db.setTaskState(taskId, { blocker: null })
+            d.db.setStatus(taskId, 'failed')
+            d.db.setTaskState(taskId, { attention: 'failed' })
+            d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: a preflight check failed.`)
+          }
+          changed()
+          pump()
+          return
+        }
+        active.delete(taskId) // the agent run below takes over the slot
+        if (previousBlocker) d.db.setTaskState(taskId, { blocker: null }) // fresh preflight passed
+        preflight = undefined
+        prepared = { branch, worktree, notes, conflicted, events }
+      } else if (previousBlocker) {
+        // There is nothing to gate now (e.g. the board's preflights were removed): the fresh preflight passes.
+        d.db.setTaskState(taskId, { blocker: null })
+      }
+
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
       // A new session the user started stays in its column; everything else routes like the column says.
-      a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
+      a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
       // New work isn't merged yet; auto-start has done its job once a session runs. The card's diff baseline
@@ -195,12 +497,26 @@ export function createRunner(d: RunnerDeps) {
 
       // First session: pick a branch and folder nobody else uses (task ids restart with a fresh database, and a
       // leftover baton/1-… branch or folder must not hand its old work to a new task). Later sessions reuse them.
-      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
-      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
-      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
-      const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+      let branch: string
+      let worktree: string
+      let notes: string[]
+      let conflicted: boolean
+      if (prepared) {
+        branch = prepared.branch
+        worktree = prepared.worktree
+        notes = prepared.notes
+        conflicted = prepared.conflicted
+        for (const event of prepared.events) record(event) // merge notes happened before the run existed
+      } else {
+        branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+        worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+        d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+        const merged = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+        notes = merged.notes
+        conflicted = merged.conflicted
+      }
       if (a.killReason) throw new Error(a.killReason)
       // The card's immutable diff baseline: the worktree as prepared (base plus cleanly merged blocker context). It is
       // recorded once and kept, so the card's own changes accumulate across sessions while inherited blocker work
@@ -228,6 +544,16 @@ export function createRunner(d: RunnerDeps) {
         'epic.description': epic?.description ?? '',
         'epic.attachments': epicAttSection,
         'prev.summary': d.db.lastSummary(taskId),
+        // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
+        'script.output': formatScriptOutput({
+          checks: scriptsOf(board),
+          evidence: d.db.listTaskVerificationEvidence(taskId)
+        }),
+        // Exact compatibility alias for custom prompts written before scripts were generalized.
+        'verification.output': formatScriptOutput({
+          checks: scriptsOf(board),
+          evidence: d.db.listTaskVerificationEvidence(taskId)
+        }),
         'column.name': col.name,
         'board.name': board.name,
         branch,
@@ -290,12 +616,413 @@ export function createRunner(d: RunnerDeps) {
       const msg = e instanceof Error ? e.message : String(e)
       if (!a) { // failed before the session existed: don't leave the card 'running' with nothing behind it
         console.error('session start failed', e)
+        const pending = active.get(taskId)
+        if (pending?.kind === 'preflight') {
+          active.delete(taskId)
+          if (pending.cancelled) cancelPreflight(taskId, pending)
+          else if (pending.previousBlocker) {
+            d.db.setStatus(taskId, 'blocked')
+            d.db.setTaskState(taskId, { attention: 'blocked', blocker: pending.previousBlocker })
+          } else d.db.setStatus(taskId, 'failed')
+          changed()
+          pump()
+          return
+        }
         d.db.setStatus(taskId, 'failed')
         return changed()
       }
       record({ kind: 'info', text: msg })
       finish(taskId, a, { type: 'failed', text: msg })
     }
+  }
+
+
+  const fanoutLabel = (index: number, harness: string, model: string) =>
+    `Runner ${index + 1} — ${harness} · ${model || 'default model'}`
+
+  const recordFanout = (taskId: number, child: FanoutChild, event: SessionEvent) => {
+    if (!child.runId) return
+    d.db.appendEvent(child.runId, event)
+    d.push({ type: 'session', runId: child.runId, taskId, event })
+  }
+
+  function abortFanoutStart(taskId: number, a: FanoutActive) {
+    for (const child of a.children) {
+      child.live = false
+      child.terminal = true
+      child.stop = null
+      child.forceStop = null
+    }
+    d.db.closeOpenRuns(taskId, a.killReason ?? 'Stopped')
+    maybeFinishCancelledFanout(taskId, a)
+  }
+
+  /**
+   * Start a read-only fan-out: prepare the card's worktree once, render each runner's prompt against the same
+   * context, launch all child sessions together, then route only from the group's fan-in.
+   */
+  async function startFanout({ taskId, resume, message }: Queued) {
+    let a: FanoutActive | undefined
+    try {
+      const task = d.db.getTask(taskId)
+      const col = d.db.getColumn(task.column_id)
+      if (!col?.trigger) {
+        d.db.setStatus(taskId, 'idle')
+        return changed()
+      }
+      const trigger = validateTriggerShape(col.trigger)
+      const configs = runnerConfigs(trigger)
+      const pending = resume ? d.db.pendingRun(taskId) : undefined
+      const pendingGroup = pending?.fanout_group_id ? d.db.getFanoutGroup(pending.fanout_group_id) : undefined
+      const resuming = !!pendingGroup && pendingGroup.status === 'waiting'
+        && pendingGroup.task_id === taskId && pendingGroup.column_id === col.id
+      if (!resuming && configs.length <= 1) return startSingle({ taskId, resume, message })
+      if (trigger.permission !== 'read' && configs.length > 1) {
+        throw new Error('A full-auto column can only run one agent')
+      }
+
+      const groupRuns = resuming ? d.db.listFanoutRuns(pendingGroup!.id) : []
+      const effective = resuming
+        ? Array.from({ length: pendingGroup!.expected_count }, (_, i) => {
+          const saved = groupRuns.find((r) => r.runner_index === i)
+          return configs[i] ?? { harness: saved?.harness ?? trigger.harness, model: saved?.model ?? trigger.model, prompt: trigger.prompt }
+        })
+        : configs
+      const groupId = resuming
+        ? pendingGroup!.id
+        : d.db.createFanoutGroup({ task_id: taskId, column_id: col.id, expected_count: effective.length })
+      const children: FanoutChild[] = effective.map((config, index) => {
+        const harness = d.harnesses.find((h) => h.id === config.harness)
+        return {
+          index, config, label: fanoutLabel(index, harness?.name ?? config.harness, config.model),
+          runId: 0, live: true, terminal: false, question: false, stop: null, forceStop: null, killReason: null
+        }
+      })
+      a = {
+        kind: 'fanout', columnId: col.id, route: true, updateStatus: true, detached: false, move: true,
+        groupId, children, outcomes: new Map(), cancelled: false, killReason: null, context: null
+      }
+      active.set(taskId, a)
+      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0, attention: null })
+      changed()
+
+      if (resuming) {
+        d.db.setFanoutGroup(groupId, { status: 'running' })
+        for (const child of children) {
+          const run = groupRuns.find((r) => r.runner_index === child.index)
+          if (!run) continue
+          child.runId = run.id
+          if (run.question) {
+            child.question = true
+            child.live = false
+          } else if (run.ended_at !== null) {
+            child.live = false
+            child.terminal = true
+            a!.outcomes.set(child.index, { type: run.ok ? 'done' : 'failed', text: run.summary ?? '' })
+          } else {
+            child.live = false
+          }
+        }
+      } else {
+        for (const child of children) {
+          child.runId = d.db.createRun({
+            task_id: taskId, column_id: col.id, harness: child.config.harness, model: child.config.model,
+            fanout_group_id: groupId, runner_index: child.index, runner_label: child.label
+          })
+        }
+      }
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      const { board } = d.db.getBoard(task.board_id)
+      const settings = d.db.getSettings()
+      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, false, (e) => {
+        for (const child of a!.children) recordFanout(taskId, child, e)
+      })
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+      const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+
+      const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
+      const artifacts = d.db.listArtifacts(taskId)
+      const prevSummary = d.db.lastSummary(taskId)
+      const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
+        ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
+        : ''
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+
+      a!.context = {
+        task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
+        worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
+        artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
+        diff, prevSummary, maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
+      }
+
+      const toStart = resuming
+        ? children.filter((child) => child.runId === pending!.id)
+        : children
+      if (!toStart.length) throw new Error('The paused runner session could not be found')
+      await Promise.all(toStart.map((child) => launchFanoutChild(taskId, a!, child, resuming ? message : undefined)))
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      if (!a) {
+        console.error('fan-out start failed', e)
+        d.db.setStatus(taskId, 'failed')
+        return changed()
+      }
+      if (a!.cancelled) return abortFanoutStart(taskId, a!)
+      for (const child of a.children) {
+        if (child.terminal) continue
+        child.live = false
+        child.terminal = true
+        child.killReason = msg
+        if (child.runId) {
+          recordFanout(taskId, child, { kind: 'info', text: msg })
+          if (d.db.getRun(child.runId)?.ended_at === null) d.db.finishRun(child.runId, false, msg)
+        }
+        a.outcomes.set(child.index, { type: 'failed', text: msg })
+      }
+      maybeFinishFanout(taskId, a)
+    }
+  }
+
+  async function launchFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, answer?: string) {
+    const ctx = a.context
+    if (!ctx) return
+    const run = child.runId ? d.db.getRun(child.runId) : undefined
+    const reuse = run?.session_id && run.harness === child.config.harness ? run : undefined
+    const asked = run?.question ?? null
+    // An answer resumes the paused run; "Run again" also resumes it, just without an answer to send.
+    const resuming = answer !== undefined || asked !== null
+    if (resuming && run) {
+      d.db.reopenRun(run.id)
+      d.db.setRunQuestion(run.id, null)
+    }
+    child.live = true
+    child.terminal = false
+    child.question = false
+    child.killReason = null
+    a.outcomes.delete(child.index)
+
+    try {
+      const harness = d.harnesses.find((h) => h.id === child.config.harness)
+      if (!harness) throw new Error(`Unknown harness "${child.config.harness}"`)
+      const bin = d.resolveBin(harness.id)
+      if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
+
+      const prompt = render(child.config.prompt, {
+        'task.title': ctx.task.title,
+        'task.description': ctx.task.description,
+        'epic.title': ctx.epicTitle,
+        'epic.description': ctx.epicDescription,
+        'prev.summary': ctx.prevSummary,
+        'script.output': formatScriptOutput({
+          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
+          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
+        }),
+        'verification.output': formatScriptOutput({
+          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
+          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
+        }),
+        'column.name': ctx.column.name,
+        'board.name': ctx.boardName,
+        branch: ctx.branch,
+        base: ctx.baseBranch,
+        worktree: ctx.worktree,
+        diff: ctx.diff,
+        artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
+        ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
+      })
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
+      const firstTurn = answer !== undefined
+        ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
+        : resuming && reuse
+          ? `Run this step again on the current state of the worktree.\n\n${prompt}`
+          : prompt + rules
+
+      recordFanout(taskId, child, {
+        kind: 'info',
+        text: `${resuming ? 'Resumed' : 'Started'} ${harness.name} session · ${child.config.model || 'default model'} · read-only · ${ctx.worktree}`
+      })
+      const session = startSession({
+        harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
+        resume: reuse?.session_id ?? undefined,
+        firstTurn,
+        maxTurns: ctx.maxTurns,
+        idleTimeoutMin: ctx.idleTimeoutMin,
+        spawn: d.spawn,
+        onEvent: (e) => recordFanout(taskId, child, e),
+        onSessionId: (id) => d.db.setRunSession(child.runId, id),
+        onArtifact: (x) => {
+          d.db.saveArtifact({ task_id: taskId, run_id: child.runId, column_id: a.columnId, ...x })
+          if (x.name === PR_COMMENTS_ARTIFACT) {
+            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
+            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
+          }
+          changed()
+        }
+      })
+      child.stop = session.kill
+      child.forceStop = session.forceKill
+      if (a.killReason) session.kill(a.killReason)
+      finishFanoutChild(taskId, a, child, await session.result)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      recordFanout(taskId, child, { kind: 'info', text: msg })
+      finishFanoutChild(taskId, a, child, { type: 'failed', text: msg })
+    }
+  }
+
+  function finishFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, o: Marker) {
+    child.live = false
+    child.stop = null
+    child.forceStop = null
+    if (a.cancelled) {
+      if (!child.terminal) {
+        child.terminal = true
+        const run = d.db.getRun(child.runId)
+        if (run?.ended_at === null) d.db.finishRun(child.runId, false, a.killReason ?? child.killReason ?? 'Stopped')
+        d.db.setRunQuestion(child.runId, null)
+      }
+      maybeFinishCancelledFanout(taskId, a)
+      return
+    }
+    if (o.type === 'question') {
+      child.question = true
+      child.terminal = false
+      a.outcomes.delete(child.index)
+      d.db.setRunQuestion(child.runId, o.text)
+      d.db.setFanoutGroup(a.groupId, { status: 'waiting' })
+      const task = d.db.getTask(taskId)
+      if (a.updateStatus) {
+        if (task.status === 'running' || task.status === 'queued') d.db.setStatus(taskId, 'waiting')
+        d.db.setTaskState(taskId, { attention: 'question' })
+      }
+      d.notify?.('question', `Question: ${task.title}`, `${child.label}: ${o.text}`)
+      changed()
+      pump()
+      return
+    }
+    child.question = false
+    child.terminal = true
+    const ok = o.type === 'done'
+    d.db.setRunQuestion(child.runId, null) // a retried question must not leave a stale prompt behind
+    d.db.finishRun(child.runId, ok, o.text)
+    a.outcomes.set(child.index, o)
+    maybeFinishFanout(taskId, a)
+  }
+
+  function maybeFinishFanout(taskId: number, a: FanoutActive) {
+    if (a.cancelled) return maybeFinishCancelledFanout(taskId, a)
+    // A question is a pause, not a terminal result: wait for every live sibling, then pause again for the
+    // oldest unanswered runner instead of routing.
+    const waiting = a.children.some((c) => c.question)
+    if (a.children.some((c) => !c.terminal && !c.question)) return
+    if (waiting) {
+      d.db.setFanoutGroup(a.groupId, { status: 'waiting' })
+      if (a.updateStatus) {
+        const task = d.db.getTask(taskId)
+        const wasRunning = task.status === 'running' || task.status === 'queued'
+        if (wasRunning) d.db.setStatus(taskId, 'waiting')
+        d.db.setTaskState(taskId, { attention: 'question' })
+        if (wasRunning) {
+          const asking = a.children.find((c) => c.question)
+          if (asking) {
+            const question = d.db.getRun(asking.runId)?.question ?? ''
+            d.notify?.('question', `Question: ${task.title}`, `${asking.label}: ${question}`)
+          }
+        }
+      }
+      changed()
+      return
+    }
+
+    const failed = a.children.some((c) => a.outcomes.get(c.index)?.type === 'failed')
+    const summary = a.children.map((c) => {
+      const o = a.outcomes.get(c.index)
+      return `## ${c.label}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : 'Done')}`
+    }).join('\n\n')
+    const claimed = d.db.finalizeFanoutGroup(a.groupId, {
+      status: failed ? 'failed' : 'succeeded',
+      outcome: failed ? 'failed' : 'done',
+      combined_summary: summary
+    })
+    if (!claimed) {
+      if (active.get(taskId) === a) active.delete(taskId)
+      changed()
+      pump()
+      return
+    }
+    routeFanout(taskId, a, !failed, summary)
+  }
+
+  function maybeFinishCancelledFanout(taskId: number, a: FanoutActive) {
+    if (!a.children.every((c) => c.terminal)) return
+    if (active.get(taskId) === a) active.delete(taskId)
+    changed()
+    pump()
+  }
+
+  function routeFanout(taskId: number, a: FanoutActive, ok: boolean, summary: string) {
+    if (active.get(taskId) === a) active.delete(taskId)
+    try {
+      if (!a.updateStatus) return
+      const task = d.db.getTask(taskId)
+      d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
+      const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
+      const next = ok ? trigger?.onSuccess : trigger?.onFailure
+      const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
+      let to = nextCol?.board_id === task.board_id ? nextCol : undefined
+      if (!ok && to) {
+        const { maxFailureBounces } = d.db.getSettings()
+        if (task.failure_bounces < maxFailureBounces) {
+          d.db.setTaskState(taskId, { failure_bounces: task.failure_bounces + 1 })
+        } else {
+          to = undefined
+          const limitMsg = `Stopped: reached failure-bounce limit (${maxFailureBounces}).`
+          const runs = d.db.listFanoutRuns(a.groupId)
+          const lastRun = runs[runs.length - 1]
+          if (lastRun) {
+            const event = { kind: 'info' as const, text: limitMsg }
+            d.db.appendEvent(lastRun.id, event)
+            d.push({ type: 'session', runId: lastRun.id, taskId, event })
+          }
+          summary = summary ? `${summary}\n${limitMsg}` : limitMsg
+          d.db.setFanoutGroup(a.groupId, { combined_summary: summary })
+        }
+      }
+      if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
+        d.db.setTaskState(taskId, { failure_bounces: 0 })
+      }
+      if (to) {
+        d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+        enter(taskId, false)
+      }
+      if (!to?.trigger && !columnScript(to) && !to?.finish_on_enter) {
+        d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
+        d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`,
+          `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
+      }
+    } catch (e) {
+      console.error('fan-out finish failed', e)
+    } finally {
+      changed()
+      pump()
+    }
+  }
+
+  async function resumeFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, text: string) {
+    if (!a.context) {
+      d.db.enqueue(taskId, true, text)
+      changed()
+      return pump()
+    }
+    await launchFanoutChild(taskId, a, child, text)
   }
 
   /**
@@ -345,7 +1072,171 @@ export function createRunner(d: RunnerDeps) {
     return { notes, conflicted }
   }
 
-  function finish(taskId: number, a: Active, o: Marker) {
+  /** Record an app note on the task's latest session, when it has one. */
+  function appendTaskInfo(taskId: number, text: string) {
+    const [run] = d.db.listRuns(taskId)
+    if (!run) return
+    const event = { kind: 'info' as const, text }
+    d.db.appendEvent(run.id, event)
+    d.push({ type: 'session', runId: run.id, taskId, event })
+  }
+
+  /**
+   * Run a script column: prepare the task's own checkout, merge blocker work without an agent resolving conflicts,
+   * then run the column's selected board scripts (preflights first). Deterministic; routes only when not cancelled.
+   */
+  async function startScriptColumn(task: Task, col: Column) {
+    const taskId = task.id
+    if (!d.verifier) {
+      d.db.setStatus(taskId, 'failed')
+      d.db.setTaskState(taskId, { attention: 'failed' })
+      return changed()
+    }
+    const a: VerificationActive = {
+      kind: 'verification', columnId: col.id, route: true, updateStatus: true, detached: false, cancelled: false, reason: null
+    }
+    active.set(taskId, a) // before any checkout work, so stop/quit can cancel it
+    changed()
+
+    try {
+      const { board } = d.db.getBoard(task.board_id)
+      // Same collision-safe branch/folder naming as an agent session: this task's first run may be a script column.
+      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
+      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
+      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+      await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
+      d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })
+
+      const fresh = d.db.getTask(taskId)
+      // A deterministic step cannot ask an agent to resolve conflicts, so a conflicting blocker merge is aborted.
+      await mergeBlockers(fresh.blocked_by, worktree, false, () => {})
+      if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })
+
+      const script = columnScript(col)
+      if (!script) return finishVerification(taskId, a, { runs: [], error: 'This column has no script step' })
+      // Keep any previous blocker until this run produces evidence: an equivalent environment block then increments
+      // its occurrence count instead of notifying again, and a pass/failure clears it in finishVerification below.
+      const pending = runScriptSelection(taskId, board, script.scriptIds)
+      if (a.cancelled) d.verifier.cancel(taskId) // stopped between the last script and the verifier registering
+      const runs = await pending
+      finishVerification(taskId, a, { runs })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      finishVerification(taskId, a, { runs: [], error: a.cancelled ? (a.reason ?? msg) : msg })
+    }
+  }
+
+  /** Classify a script column's persisted evidence and route exactly once. Environment problems never bounce. */
+  function finishVerification(taskId: number, a: VerificationActive, o: { runs: VerificationRun[]; error?: string }) {
+    const wasActive = active.get(taskId) === a
+    if (wasActive) {
+      active.delete(taskId)
+      releaseIdle(taskId)
+    }
+    if (a.detached) {
+      changed()
+      pump()
+      return
+    }
+    try {
+      const task = d.db.getTask(taskId)
+      if (a.cancelled) {
+        // Stop marks it failed in place; a blocked Resume returns to its paused state; a card move/quit must not
+        // overwrite its new stage.
+        if (a.updateStatus && task.status === 'running') {
+          if (task.blocker) {
+            d.db.setStatus(taskId, 'blocked')
+            d.db.setTaskState(taskId, { attention: 'blocked' })
+          } else d.db.setStatus(taskId, 'failed')
+        }
+        return
+      }
+      const col = d.db.getColumn(a.columnId)
+      if (!col || task.column_id !== a.columnId) return // moved away without a cancellation: never route the old stage
+      if (o.error) {
+        if (task.blocker) {
+          // A Resume attempt that could not complete (checkout/verifier error) stays paused, with its evidence.
+          d.db.setStatus(taskId, 'blocked')
+          d.db.setTaskState(taskId, { attention: 'blocked' })
+        } else {
+          d.db.setStatus(taskId, 'failed')
+          d.db.setTaskState(taskId, { attention: 'failed' })
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: ${o.error}`)
+        }
+        return
+      }
+
+      const board = d.db.getBoard(task.board_id).board
+      const scripts = scriptsOf(board)
+      const script = columnScript(col) ?? { onSuccess: null, onFailure: null }
+      const selected = resolveScriptSelection(scripts, script)
+      const selectedIds = new Set(selected.map((item) => item.id))
+      const latest = new Map<string, VerificationRun>()
+      for (const run of o.runs) latest.set(run.check_id, run)
+      // Only an explicit environment_blocked outcome is an environment block. A regular failed script stays a failure.
+      const environmentBlocked = o.runs.some((run) => run.outcome === 'environment_blocked')
+      // A legacy verify column (no scriptIds) runs every non-preflight script, exactly as before. An explicit
+      // subset is judged only on its own scripts; unrelated board-wide required scripts are the finish gate's job.
+      const passed = selectedIds.size > 0
+        ? selected.every((item) => latest.get(item.id)?.outcome === 'passed')
+        : script.scriptIds !== undefined
+          ? true // an explicit empty selection is vacuously complete
+          : o.runs.length > 0
+            ? o.runs.every((run) => run.outcome === 'passed')
+            : true
+
+      if (environmentBlocked) {
+        // The scripts could not run here at all: this is not a code failure and must not consume a bounce.
+        recordBlocker(task, col, board, o.runs)
+      } else if (passed) {
+        if (task.blocker) d.db.setTaskState(taskId, { blocker: null })
+        d.db.setStatus(taskId, 'succeeded')
+        const next = script.onSuccess ? d.db.getColumn(script.onSuccess) : undefined
+        const to = next?.board_id === task.board_id ? next : undefined
+        if (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter) {
+          d.db.setTaskState(taskId, { failure_bounces: 0 })
+        }
+        if (to) {
+          d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+          enter(taskId, false)
+        }
+        if (!to || (!to.trigger && !columnScript(to) && !to.finish_on_enter)) {
+          d.db.setTaskState(taskId, { attention: 'done' })
+          d.notify?.('done', `Done: ${task.title}`, `${col.name}: all selected scripts passed.`)
+        }
+      } else {
+        if (task.blocker) d.db.setTaskState(taskId, { blocker: null })
+        d.db.setStatus(taskId, 'failed')
+        const next = script.onFailure ? d.db.getColumn(script.onFailure) : undefined
+        let to = next?.board_id === task.board_id ? next : undefined
+        if (to) {
+          const { maxFailureBounces } = d.db.getSettings()
+          if (task.failure_bounces < maxFailureBounces) {
+            d.db.setTaskState(taskId, { failure_bounces: task.failure_bounces + 1 })
+          } else {
+            to = undefined
+            appendTaskInfo(taskId, `Stopped: reached failure-bounce limit (${maxFailureBounces}).`)
+          }
+        }
+        if (to) {
+          d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+          enter(taskId, false)
+        }
+        if (!to || (!to.trigger && !columnScript(to) && !to.finish_on_enter)) {
+          d.db.setTaskState(taskId, { attention: 'failed' })
+          d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: scripts failed.`)
+        }
+      }
+    } catch (e) {
+      console.error('script column finish failed', e) // e.g. task deleted mid-run
+    } finally {
+      changed()
+      pump()
+    }
+  }
+
+  function finish(taskId: number, a: AgentActive, o: Marker) {
     const wasActive = active.get(taskId) === a
     if (wasActive) {
       active.delete(taskId)
@@ -386,7 +1277,7 @@ export function createRunner(d: RunnerDeps) {
               summary = summary ? `${summary}\n${limitMsg}` : limitMsg
             }
           }
-          if (ok && (!to || !to.trigger || to.is_done || to.finish_on_enter)) {
+          if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
           d.db.finishRun(a.runId, ok, summary)
@@ -396,7 +1287,7 @@ export function createRunner(d: RunnerDeps) {
           }
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
-          if (!a.killReason && !to?.trigger && !to?.finish_on_enter) {
+          if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.finish_on_enter) {
             d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
@@ -425,15 +1316,42 @@ export function createRunner(d: RunnerDeps) {
       changed()
       pump()
     },
-    /** "Run again": continue the task's last session in its current column. */
+    /** "Run again": continue the task's last session in its current column. Never a way out of a block. */
     retry: (taskId: number) => {
+      if (d.db.getTask(taskId).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
+      }
       d.db.setTaskState(taskId, { failure_bounces: 0 })
       enter(taskId, true)
     },
-    /** Send the user's answer to the session paused on a question. */
+    /**
+     * Explicitly resume a blocked card: queue it normally (dependencies and concurrency still apply) and let the
+     * normal start path rerun preflight from scratch. The blocker and bounce count are preserved until it passes.
+     */
+    resumeBlocked(taskId: number) {
+      const task = d.db.getTask(taskId)
+      if (task.status !== 'blocked') throw new Error('This card is not environment-blocked')
+      d.db.enqueue(taskId, true)
+      changed()
+      pump()
+    },
+    /** Send the user's answer to the session paused on a question (oldest pending runner first). */
     answer(taskId: number, text: string, attachmentIds: number[] = []) {
-      if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')
+      const pending = d.db.pendingRun(taskId)
+      if (!pending) throw new Error('This task is not waiting for an answer')
       if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
+      const a = active.get(taskId)
+      if (a?.kind === 'fanout' && pending.fanout_group_id === a.groupId) {
+        const child = a.children.find((c) => c.runId === pending.id)
+        if (!child) throw new Error('This task is not waiting for an answer')
+        if (d.db.getTask(taskId).status === 'waiting') d.db.setStatus(taskId, 'queued')
+        if (d.db.getTask(taskId).status === 'queued') d.db.setStatus(taskId, 'running')
+        d.db.setTaskState(taskId, { attention: null })
+        d.db.setFanoutGroup(a.groupId, { status: 'running' })
+        changed()
+        void resumeFanoutChild(taskId, a, child, text)
+        return
+      }
       d.db.enqueue(taskId, true, text, attachmentIds)
       changed()
       pump()
@@ -444,6 +1362,9 @@ export function createRunner(d: RunnerDeps) {
      */
     followUp(taskId: number, text: string, attachmentIds: number[] = []) {
       const task = d.db.getTask(taskId)
+      if (task.status === 'blocked') {
+        throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
+      }
       if (task.pr_number == null && !task.worktree_path && d.db.listRuns(taskId).length === 0) {
         throw new Error('This task has no session to follow up on')
       }
@@ -455,6 +1376,9 @@ export function createRunner(d: RunnerDeps) {
     },
     /** Start a fresh session on any card with the user's instruction; one still running is stopped first. */
     newSession(taskId: number, text: string, attachmentIds: number[] = []) {
+      if (d.db.getTask(taskId).status === 'blocked') {
+        throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
+      }
       if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
       d.db.closeOpenRuns(taskId, 'Replaced by a new session')
@@ -469,18 +1393,36 @@ export function createRunner(d: RunnerDeps) {
     resume: () => { paused-- },
     /** True once the task has no active session; bounded by `stopWaitMs` so a stuck harness can't hang a delete. */
     waitForIdle,
-    /** Stop a running, queued or waiting task; it stays in its column, marked failed. */
+    /** Stop a running, queued or waiting task; it stays in its column, marked failed (or blocked on a Resume). */
     stop(taskId: number) {
-      const { status } = d.db.getTask(taskId)
+      const task = d.db.getTask(taskId)
+      const { status } = task
       const a = active.get(taskId)
-      if (status === 'running' && a) {
+      if ((status === 'running' || status === 'waiting') && a?.kind === 'fanout') {
         a.move = false
-        return kill(taskId, 'Stopped by user', true) // the session's end marks it failed
+        return kill(taskId, 'Stopped by user', true, true)
+      }
+      if (status === 'running' && a) {
+        if (a.kind === 'agent') {
+          a.move = false
+          return kill(taskId, 'Stopped by user', true) // the session's end marks it failed
+        }
+        return kill(taskId, 'Stopped by user', false, true) // cancel checks/preflight, mark in place
       }
       // Queued (maybe behind its previous session, which was already told to exit and won't route it) or waiting.
       d.db.closeOpenRuns(taskId, 'Stopped by user')
-      if (status === 'queued') d.db.setStatus(taskId, 'idle')
-      else if (status === 'waiting' || status === 'running') d.db.setStatus(taskId, 'failed') // running: start() died early
+      if (status === 'queued') {
+        if (task.blocker) {
+          d.db.setStatus(taskId, 'blocked') // stopping a queued Resume returns to the paused state
+          d.db.setTaskState(taskId, { attention: 'blocked' })
+        } else d.db.setStatus(taskId, 'idle')
+      } else if (status === 'waiting') d.db.setStatus(taskId, 'failed')
+      else if (status === 'running') {
+        if (task.blocker) {
+          d.db.setStatus(taskId, 'blocked')
+          d.db.setTaskState(taskId, { attention: 'blocked' })
+        } else d.db.setStatus(taskId, 'failed') // running: start() died early
+      }
       changed()
     },
     /** Before deleting a task: detach its session from the database, then kill it without routing. */
@@ -494,10 +1436,23 @@ export function createRunner(d: RunnerDeps) {
     /** App quitting: SIGTERM every session; `force` = SIGKILL whatever is still alive. */
     killAll({ force = false } = {}) {
       closing = true
-      for (const [id, a] of active) force ? a.forceStop?.() : kill(id, 'Interrupted (app closed)', false)
+      for (const [id, a] of active) {
+        if (a.kind === 'verification' || a.kind === 'preflight') kill(id, 'Interrupted (app closed)', false)
+        else if (a.kind === 'fanout') {
+          if (force) {
+            a.cancelled = true
+            d.db.cancelFanoutGroup(a.groupId)
+            for (const child of a.children) child.forceStop?.()
+          } else kill(id, 'Interrupted (app closed)', false)
+        } else if (force) a.forceStop?.()
+        else kill(id, 'Interrupted (app closed)', false)
+      }
     },
-    activeCount: () => active.size,
-    isActive: (taskId: number) => active.has(taskId)
+    activeCount: () => slotsUsed(),
+    isActive: (taskId: number) => {
+      const a = active.get(taskId)
+      return !!a && (a.kind !== 'fanout' || a.children.some((c) => c.live))
+    }
   }
 }
 

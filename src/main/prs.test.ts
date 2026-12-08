@@ -221,8 +221,8 @@ function fakeDb(existingTask?: Task) {
   let nextId = 100
   return {
     getBoard: (boardId: number) => ({
-      board: { id: boardId, name: 'App', repo_path: '/repos/my-app', base_branch: 'main', finish_mode: 'pr' as const },
-      columns: [{ id: 1, board_id: boardId, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null }],
+      board: { id: boardId, name: 'App', repo_path: '/repos/my-app', base_branch: 'main', finish_mode: 'pr' as const, verification_required: 0, verification_checks: [] },
+      columns: [{ id: 1, board_id: boardId, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null }],
       tasks: [...tasks.values()],
       epics: []
     }),
@@ -260,6 +260,7 @@ function fakeDb(existingTask?: Task) {
         finish_error: null,
         archived_at: null,
         failure_bounces: 0,
+        blocker: null,
         pr_comment_drafts: null
       })
       return id
@@ -385,6 +386,7 @@ describe('getPrContext', () => {
       finish_error: null,
       archived_at: null,
       failure_bounces: 0,
+      blocker: null,
       pr_comment_drafts: null
     })
     const { gh, calls } = fakeGh(() => ({ code: 0, stdout: '', stderr: '' }))
@@ -426,6 +428,7 @@ describe('getPrContext', () => {
       finish_error: null,
       archived_at: null,
       failure_bounces: 0,
+      blocker: null,
       pr_comment_drafts: null
     })
     const { gh } = fakeGh((args) => {
