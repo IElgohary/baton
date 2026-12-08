@@ -25,6 +25,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 - **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable).
 - **Talk to any card's agent.** A composer under each card's conversation answers the agent's question, steers a running session (the current turn stops and it continues with your message), follows up on a finished one, or starts a new session with your instruction, in any column.
 - **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
+- **Remote access over Tailscale.** Turn on **Settings → Remote access** and open the link it shows on your phone or another computer in your tailnet: the whole app runs in the browser, with live updates. Needs the built app (`npm start` or a release), not `npm run dev`.
 
 ## Screenshots
 
@@ -130,6 +131,7 @@ The finish gate is unchanged: when **Require scripts for this board** is on, eve
 - **Read-only columns are enforced by the harness.** For Claude Code, only the `Read`, `Grep` and `Glob` tools are loaded (no Bash, edits or subagents), with no MCP servers and no settings or hooks from the repository's `.claude/` folder. For Codex, sessions run in its read-only sandbox (shell commands can read but not write or reach the network) with MCP servers, apps, plugins, computer use and browser use turned off. For pi, only the `read`, `grep`, `find` and `ls` tools are enabled, with no MCP tools and no project extensions. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
 - **Local merges** only run when your main checkout is clean and on the base branch, and are aborted on conflict.
 - **PR sessions are comment-only and gated.** Agents in PR sessions never push or post directly to GitHub; proposed comments are saved as drafts and require explicit user approval before posting.
+- **Remote access is off by default.** When on, Baton listens on port 4747 but only answers Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and loopback addresses. Every request also needs the secret from the Settings link (kept as a cookie after the first visit). Anyone with that link can run agents on your machine, so open it only on your own devices. To revoke it, delete `remote-token` from the data folder and restart.
 - **Quitting** stops all agent sessions. Anything still running after a short grace period is killed.
 
 ## Linux notes (experimental)

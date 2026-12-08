@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type RemoteAccess, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import type { AttachmentTarget, Attachments } from './attachments'
@@ -40,6 +40,7 @@ export interface ApiDeps {
   openExternal: (url: string) => Promise<void>
   /** Run a command line in a visible terminal window. */
   openTerminal: (argv: string[]) => Promise<void>
+  remoteAccess?: () => RemoteAccess
 }
 
 export const NO_VERIFY_COLUMN = 'This board has no Ad-hoc ⚡ column for verify cards to wait in.'
@@ -782,18 +783,20 @@ export function createApi(d: ApiDeps) {
 
     // settings & harnesses
     getSettings: () => d.db.getSettings(),
+    getRemoteAccess: (): RemoteAccess => d.remoteAccess?.() ?? { urls: [], error: 'Not available' },
     saveSettings(s: Settings) {
       const int = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max
       if (!s || !int(s.maxConcurrency, 1, 16) || !int(s.idleTimeoutMin, 1, 1440) || !int(s.maxTurns, 1, 100)
         || !int(s.maxFailureBounces, 0, 50)
         || typeof s.binPaths !== 'object' || s.binPaths === null || Object.values(s.binPaths).some((v) => typeof v !== 'string')
-        || typeof s.notifications !== 'object' || s.notifications === null || NOTIFY_KINDS.some((k) => typeof s.notifications[k] !== 'boolean')) {
+        || typeof s.notifications !== 'object' || s.notifications === null || NOTIFY_KINDS.some((k) => typeof s.notifications[k] !== 'boolean')
+        || typeof s.remoteAccess !== 'boolean') {
         throw new Error('Invalid settings')
       }
       const notifications = Object.fromEntries(NOTIFY_KINDS.map((k) => [k, s.notifications[k]])) as Settings['notifications']
       d.db.saveSettings({
         maxConcurrency: s.maxConcurrency, idleTimeoutMin: s.idleTimeoutMin, maxTurns: s.maxTurns,
-        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, notifications
+        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, notifications, remoteAccess: s.remoteAccess
       })
       harnessCache = null
     },
