@@ -6,7 +6,7 @@ import type { ParsedEvent } from './types'
 
 /** Feed a captured `agy --output-format stream-json` stream through the parser. */
 function replay(fixture: string): ParsedEvent[] {
-  const p = antigravity.parser()
+  const p = antigravity.parser({ model: '', permission: 'read' })
   return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
     .split('\n').filter(Boolean).flatMap((l) => p.line(l))
 }
@@ -42,7 +42,7 @@ test('sessionArgs: stream mode, read-only via deny settings, resume, model', () 
 })
 
 test('encodeTurn is a stream-json user message', () => {
-  expect(JSON.parse(antigravity.encodeTurn('hi'))).toEqual({ event: 'user', message: { role: 'user', content: 'hi' } })
+  expect(JSON.parse(antigravity.encodeTurn!('hi'))).toEqual({ event: 'user', message: { role: 'user', content: 'hi' } })
 })
 
 test('probe parses `agy models`', async () => {

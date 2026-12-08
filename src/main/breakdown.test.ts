@@ -262,7 +262,7 @@ test('brainstorm & answer pass epic and message attachments to the harness', asy
     id: 'spy',
     encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
       encoded.push({ text, attachments: atts })
-      return fake.encodeTurn(text, atts)
+      return fake.encodeTurn!(text, atts)
     }
   }
   const bd = createBreakdowns({ ...c, db, harnesses: [spy], attachments, resolveBin: () => process.execPath, spawn, push: () => {} })

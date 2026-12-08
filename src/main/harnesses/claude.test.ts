@@ -7,7 +7,7 @@ import type { ParsedEvent } from './types'
 
 /** Feed a captured `claude -p --output-format stream-json` stdout through the parser. */
 function replay(fixture: string): ParsedEvent[] {
-  const p = claude.parser()
+  const p = claude.parser({ model: '', permission: 'read' })
   return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
     .split('\n').filter(Boolean).flatMap((l) => p.line(l))
 }
@@ -44,7 +44,7 @@ test('an API error fails the turn with the CLI message', () => {
 })
 
 test('tool_result content blocks and non-JSON lines', () => {
-  const p = claude.parser()
+  const p = claude.parser({ model: '', permission: 'read' })
   p.line(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } }))
   expect(p.line(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }] }] } })))
     .toEqual([{ kind: 'tool', id: 't1', name: 'Read', output: 'ab', done: true }])
@@ -63,7 +63,7 @@ test('sessionArgs: stream-json both ways, read-only tool set without MCP (fail c
   expect(full).toEqual(expect.arrayContaining(['--model', 'opus', '--resume', 'abc', '--permission-mode', 'bypassPermissions']))
   expect(full).not.toContain('--tools')
   expect(claude.env).toEqual({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }) // a background subagent would end the turn early
-  expect(JSON.parse(claude.encodeTurn('hi'))).toEqual({ type: 'user', message: { role: 'user', content: 'hi' } })
+  expect(JSON.parse(claude.encodeTurn!('hi'))).toEqual({ type: 'user', message: { role: 'user', content: 'hi' } })
 })
 
 test('probe reads `claude auth status`', async () => {
@@ -98,7 +98,7 @@ test('sessionArgs passes --add-dir and encodeTurn embeds base64 images and PDFs 
   writeFileSync(pdfPath, Buffer.from('%PDF-1.4'))
   writeFileSync(txtPath, 'hello')
 
-  const payload = JSON.parse(claude.encodeTurn('Look at these', [
+  const payload = JSON.parse(claude.encodeTurn!('Look at these', [
     { id: 1, name: 'shot.png', mimeType: 'image/png', size: pngBytes.length, path: imgPath },
     { id: 2, name: 'cam.png', mimeType: 'image/png', size: jpgBytes.length, path: misnamedJpgPath },
     { id: 3, name: 'heic.png', mimeType: 'image/png', size: 12, path: heicDisguisedPath },
@@ -114,7 +114,7 @@ test('sessionArgs passes --add-dir and encodeTurn embeds base64 images and PDFs 
   ])
 
   // Misnamed or text-only attachments keep plain string content (no API rejection)
-  const plain = JSON.parse(claude.encodeTurn('Read notes', [
+  const plain = JSON.parse(claude.encodeTurn!('Read notes', [
     { id: 3, name: 'heic.png', mimeType: 'image/png', size: 12, path: heicDisguisedPath },
     { id: 6, name: 'notes.txt', mimeType: 'text/plain', size: 5, path: txtPath }
   ]))
