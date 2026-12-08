@@ -1252,7 +1252,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
     },
     encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
       encoded.push({ text, attachments: atts })
-      return fake.encodeTurn(text, atts)
+      return fake.encodeTurn!(text, atts)
     }
   }
   const root = mkdtempSync(join(tmpdir(), 'baton-runner-att-'))
