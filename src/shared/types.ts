@@ -517,6 +517,14 @@ export interface Settings {
   maxFailureBounces: number
   binPaths: Record<string, string>
   notifications: Record<NotifyKind, boolean>
+  /** Serve the app to this machine's Tailscale network. */
+  remoteAccess: boolean
+}
+
+/** Where the app can be opened remotely: links carrying the access token, or why it can't be. */
+export interface RemoteAccess {
+  urls: string[]
+  error: string | null
 }
 
 /** Events pushed main → renderer. */
