@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron'
-import type { NotifyKind, PushEvent } from '../shared/types'
+import type { NotifyKind, PushEvent, RemoteAccess } from '../shared/types'
 import { createApi } from './api'
 import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
@@ -21,6 +22,7 @@ import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
 import { isAppUrl } from './security'
 import { createVerifier, evaluateTaskVerification } from './verify'
+import { createRemoteServer, REMOTE_PORT, tailscaleAddresses, type CallResult } from './remote'
 
 // Separate data dir for testing/demo runs: BATON_USER_DATA=/tmp/x npm run dev
 if (process.env.BATON_USER_DATA) app.setPath('userData', process.env.BATON_USER_DATA)
@@ -35,7 +37,18 @@ const rendererFile = join(__dirname, '../renderer/index.html')
 const appUrl = process.env.ELECTRON_RENDERER_URL ?? pathToFileURL(rendererFile).href
 
 let win: BrowserWindow | null = null
-const rawPush = (e: PushEvent) => win?.webContents.send('push', e)
+let remote: ReturnType<typeof createRemoteServer> | null = null
+let remoteError: string | null = null
+const rawPush = (e: PushEvent) => { win?.webContents.send('push', e); remote?.push(e) }
+
+/** The remote-access token, kept across restarts so a device's saved link keeps working. Delete the file to revoke. */
+function remoteToken(): string {
+  const file = join(app.getPath('userData'), 'remote-token')
+  try { return readFileSync(file, 'utf8').trim() } catch { /* first use */ }
+  const token = randomBytes(24).toString('base64url')
+  writeFileSync(file, token, { mode: 0o600 })
+  return token
+}
 
 // Top-level guard: after startup, an uncaught throw from a callback (e.g. a session's onEvent) is logged
 // and the app keeps running. Before startup finishes, the error is fatal so a broken init is visible.
@@ -136,23 +149,49 @@ app.whenReady().then(async () => {
       return r.canceled ? null : r.filePaths[0]
     },
     openPath: async (p) => { const err = await shell.openPath(p); if (err) throw new Error(err) },
-    openExternal: (url) => shell.openExternal(url)
+    openExternal: (url) => shell.openExternal(url),
+    remoteAccess: (): RemoteAccess => {
+      if (remoteError || !remote) return { urls: [], error: remoteError }
+      const ips = tailscaleAddresses()
+      if (!ips.length) return { urls: [], error: 'Tailscale isn\'t connected on this computer.' }
+      const token = remoteToken()
+      return { urls: ips.map((ip) => `http://${ip}:${REMOTE_PORT}/?token=${token}`), error: null }
+    }
   })
 
-  // Every api method is an IPC channel. Errors come back as { error } so the renderer gets a clean message.
-  for (const [name, fn] of Object.entries(api) as [string, (...a: unknown[]) => unknown][]) {
-    ipcMain.handle(name, async (e, ...args) => {
-      if (!isAppUrl(e.senderFrame?.url, appUrl)) return { error: 'Blocked: not the app page' }
-      try {
-        checkArgs(name, args)
-        const value = await fn(...args)
-        if (!/^(list|get)/.test(name)) push({ type: 'changed' })
-        return { value }
-      } catch (e) {
-        return { error: e instanceof Error ? e.message : String(e) }
-      }
+  // Every api method is an IPC channel (and, with remote access on, an HTTP route).
+  // Errors come back as { error } so the renderer gets a clean message.
+  const methods = api as unknown as Record<string, (...a: unknown[]) => unknown>
+  async function call(name: string, args: unknown[]): Promise<CallResult> {
+    try {
+      checkArgs(name, args) // also rejects names that aren't API methods
+      const value = await methods[name](...args)
+      if (name === 'saveSettings') await syncRemote()
+      if (!/^(list|get)/.test(name)) push({ type: 'changed' })
+      return { value }
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+  for (const name of Object.keys(api)) {
+    ipcMain.handle(name, (e, ...args) =>
+      isAppUrl(e.senderFrame?.url, appUrl) ? call(name, args) : { error: 'Blocked: not the app page' })
+  }
+
+  /** Start or stop the remote server to match the setting. Resolves once it is listening or has failed. */
+  async function syncRemote() {
+    const want = db.getSettings().remoteAccess
+    if (!want) { remote?.close(); remote = null; remoteError = null; return }
+    if (remote) return
+    if (process.env.ELECTRON_RENDERER_URL) { remoteError = 'Remote access needs a built app (npm start), not the dev server.'; return }
+    const r = createRemoteServer({ token: remoteToken(), rendererDir: join(__dirname, '../renderer'), call })
+    await new Promise<void>((resolve) => {
+      r.server.once('listening', () => { remote = r; remoteError = null; resolve() })
+      r.server.once('error', (e) => { remoteError = `Couldn't listen on port ${REMOTE_PORT}: ${e.message}`; resolve() })
+      r.server.listen(REMOTE_PORT)
     })
   }
+  await syncRemote()
 
   runner.pump() // tasks still queued from the last run
   // Quit: SIGTERM all agent sessions and verification commands, give them a moment, then SIGKILL what's left (they
