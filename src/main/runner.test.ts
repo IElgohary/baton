@@ -1022,3 +1022,108 @@ test('a manual Review -> Build move starts fresh even when the task has an earli
   runner.stop(id)
   await until(() => db.getTask(id).status === 'failed')
 })
+
+test('a missing harness session starts one fresh builder from the handoff, without a bounce', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 2, log: 'LOG-NOSESSION', stat: 'STAT-NOSESSION'
+  })
+  db.updateColumn(build.id, { trigger: trigger('nosessionfallbackhang', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  // The fresh fallback stays in Build, so the test can inspect it while it is still running.
+  db.updateColumn(build.id, { trigger: trigger('nosessionfallbackhang', 'BUILD-PROMPT', null, null, 'full') })
+
+  const hasFallback = () => db.listRuns(id).some((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))
+  await until(hasFallback, 10_000)
+  await until(() => {
+    const fresh = db.listRuns(id).find((r) =>
+      db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))
+    return !!fresh?.session_id
+  }, 10_000)
+
+  const runs = db.listRuns(id)
+  const failedResume = runs.find((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session')))!
+  const fresh = runs.find((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))!
+  expect(failedResume).toMatchObject({ ok: 0, summary: 'Could not resume builder session: No conversation found' })
+  expect(fresh.session_id).toBeTruthy()
+  expect(fresh.session_id).not.toBe(failedResume.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({
+    kind: 'info', text: 'Could not resume builder session: No conversation found. Started a fresh builder instead.'
+  })
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-NOSESSION')
+  expect(turn).toContain('STAT-NOSESSION')
+  expect(turn).not.toContain('Latest review findings')
+  expect(runs.filter((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toHaveLength(1)
+  // The failed resume was not a failure bounce, and the card has not been routed through onFailure.
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'running', failure_bounces: 1 })
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, failure_bounces: 1 })
+  expect(db.listRuns(id)).toHaveLength(runs.length)
+}, 15_000)
+
+test('a fresh builder fallback that also fails follows the normal onFailure and bounce path', async () => {
+  const { db, boardId, backlog, build, review, runner, trigger } = setup({
+    maxFailureBounces: 3, log: 'LOG-SECOND', stat: 'STAT-SECOND'
+  })
+  db.updateColumn(build.id, { trigger: trigger('nosessionfail', 'BUILD-PROMPT', review.id, backlog.id, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'failed', 15_000)
+  const runs = db.listRuns(id)
+  const failedResume = runs.find((r) => r.summary?.startsWith('Could not resume builder session'))
+  const fresh = runs.find((r) => db.runEvents(r.id).some((e) =>
+    e.kind === 'info' && e.text.startsWith('Could not resume builder session')))!
+  expect(failedResume).toMatchObject({ ok: 0, summary: 'Could not resume builder session: No conversation found' })
+  expect(fresh.summary).toBe('fresh builder failed')
+  expect(runs).toHaveLength(4) // builder, review, failed resume, fresh fallback
+  expect(runs.filter((r) => db.runEvents(r.id).some((e) =>
+    e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toHaveLength(1)
+  expect(db.getTask(id)).toMatchObject({ column_id: backlog.id, status: 'failed', failure_bounces: 2 })
+}, 20_000)
+
+test('stop, move or delete during a missing-session resume starts no fallback builder', async () => {
+  for (const action of ['stop', 'move', 'delete'] as const) {
+    const { db, boardId, backlog, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+    db.updateColumn(build.id, { trigger: trigger('nosessionhang', 'BUILD-PROMPT', review.id, null, 'full') })
+    db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+    const id = db.createTask(boardId, build.id, `interrupt-${action}`)
+    runner.onEnter(id)
+    await until(() => db.listRuns(id).some((r) => r.column_id === build.id && db.runEvents(r.id).some((e) =>
+      e.kind === 'info' && e.text.startsWith('Resumed Fake session'))), 10_000)
+    const runsBefore = db.listRuns(id).length
+
+    let created = 0
+    const createRun = db.createRun
+    db.createRun = (r) => { created++; return createRun(r) }
+    if (action === 'stop') runner.stop(id)
+    else if (action === 'move') {
+      db.moveTask(id, backlog.id, 0)
+      runner.onEnter(id)
+    } else {
+      runner.forget(id)
+      db.deleteTask(id)
+    }
+    await until(() => !runner.isActive(id), 8_000)
+    await new Promise((r) => setTimeout(r, 150))
+    expect(created).toBe(0)
+    if (action !== 'delete') {
+      expect(db.listRuns(id)).toHaveLength(runsBefore)
+      expect(db.listRuns(id).some((r) => db.runEvents(r.id).some((e) =>
+        e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toBe(false)
+    }
+    db.createRun = createRun
+  }
+}, 30_000)
