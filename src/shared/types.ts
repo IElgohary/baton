@@ -462,6 +462,10 @@ export interface Run {
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
+  /** The checkout the run finished on; null for runs recorded before this was captured. */
+  worktree: string | null
+  branch: string | null
+  head_sha: string | null
   /** Set when this run is one child of a parallel read-only fan-out. */
   fanout_group_id: number | null
   /** Position in the group's runner list (0-based). */

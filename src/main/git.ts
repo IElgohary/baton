@@ -205,6 +205,16 @@ export function createGit(exec: Exec) {
     /** SHA of local `branch` (the fully qualified ref keeps slashes and option-like names safe); '' if missing. */
     branchSha: async (repo: string, branch: string) =>
       (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).stdout.trim(),
+    /** `git log --oneline base..HEAD`, e.g. a compact handoff for a fresh builder. */
+    async logOneline(dir: string, base: string): Promise<string> {
+      const r = await git(dir, 'log', '--oneline', `${base}..HEAD`)
+      return r.code === 0 ? r.stdout.trim() : ''
+    },
+    /** `git diff --stat base..HEAD`, e.g. a compact handoff for a fresh builder. */
+    async diffStat(dir: string, base: string): Promise<string> {
+      const r = await git(dir, 'diff', '--stat', `${base}..HEAD`)
+      return r.code === 0 ? r.stdout.trim() : ''
+    },
     async resetHard(dir: string, sha: string): Promise<void> {
       await git(dir, 'reset', '--hard', sha)
       await git(dir, 'clean', '-fd')

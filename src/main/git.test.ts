@@ -128,6 +128,29 @@ test('diff and diffBranch support ignoreWhitespace (-w)', async () => {
   expect(await git.diffBranch(dir, 'main', 'baton/1-ws', { ignoreWhitespace: true })).toBe('(no changes)')
 })
 
+test('logOneline and diffStat compactly summarize committed work since base', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const wt = join(dir, '..', `${dir.split('/').pop()}-handoff`)
+  await git.ensureWorktree(dir, 'main', 'baton/1-handoff', wt)
+  writeFileSync(join(wt, 'a.txt'), 'changed\n')
+  await git.commitAll(wt, 'change a')
+  writeFileSync(join(wt, 'b.txt'), 'new\n')
+  await git.commitAll(wt, 'add b')
+
+  const log = (await git.logOneline(wt, 'main')).split('\n')
+  expect(log).toHaveLength(2)
+  expect(log[0]).toMatch(/ add b$/)
+  expect(log[1]).toMatch(/ change a$/)
+  const stat = await git.diffStat(wt, 'main')
+  expect(stat).toContain('a.txt')
+  expect(stat).toContain('b.txt')
+  expect(stat).toMatch(/2 files changed/)
+
+  expect(await git.logOneline(wt, 'not-a-base')).toBe('')
+  expect(await git.diffStat(wt, 'not-a-base')).toBe('')
+})
+
 test('hasOwnCommits: clean blocker merges are not own work; a conflict resolution or a commit is; a missing branch throws', async () => {
   const dir = repo(), git = createGit(exec)
   const commit = (branch: string, from: string, file: string, text: string) => {
