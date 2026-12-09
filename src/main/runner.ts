@@ -441,7 +441,6 @@ export function createRunner(d: RunnerDeps) {
   }
 
   async function finish(taskId: number, a: Active, o: Marker) {
-    if (active.get(taskId) === a) active.delete(taskId)
     try {
       const current = (() => {
         try { return d.db.getTask(taskId) } catch { return undefined } // deleted mid-run
@@ -453,9 +452,10 @@ export function createRunner(d: RunnerDeps) {
         d.db.setTaskState(taskId, { attention: 'question' })
         d.notify?.('question', `Question: ${current.title}`, o.text)
       } else {
-        const ok = o.type === 'done'
-        let summary = o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text
+        // Keep the active slot while reading Git so Stop, a move, or a new session can cancel routing.
         const identity = await checkoutIdentity(taskId)
+        const ok = o.type === 'done' && !a.killReason
+        let summary = a.killReason ?? (o.type === 'question' ? 'Stopped' : o.text)
         // Re-read after the await: the card may have moved or been deleted while we were finishing. Never write a
         // status or route for a task that is gone or no longer sits in the session's column.
         const task = (() => {
@@ -491,6 +491,7 @@ export function createRunner(d: RunnerDeps) {
             // Enter the correction path even without a session id: the compatibility check then starts a fresh builder.
             const correction = Boolean(builder && builder.id < a.runId)
             d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
+            if (active.get(taskId) === a) active.delete(taskId)
             enter(taskId, false, correction)
           }
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
@@ -505,6 +506,8 @@ export function createRunner(d: RunnerDeps) {
       }
     } catch (e) {
       console.error('session finish failed', e) // e.g. task deleted mid-run
+    } finally {
+      if (active.get(taskId) === a) active.delete(taskId)
     }
     changed()
     pump()

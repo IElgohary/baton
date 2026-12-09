@@ -1280,6 +1280,30 @@ test('moving a resumed build into another trigger column starts a distinct manua
   expect(db.getTask(id)).toMatchObject({ column_id: plan.id, status: 'succeeded' })
 })
 
+test('a new session supersedes automatic correction while the review records its checkout', async () => {
+  let finishReview!: (head: string) => void
+  const reviewCheckout = new Promise<string>((resolve) => { finishReview = resolve })
+  let headLookups = 0
+  const { db, boardId, build, review, runner, trigger } = setup({
+    headSha: async () => ++headLookups === 2 ? reviewCheckout : 'fake-head-sha'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'replace-review')
+  runner.onEnter(id)
+  await until(() => headLookups === 2)
+
+  db.updateColumn(review.id, { trigger: trigger('echo', 'REVIEW', null, build.id) })
+  runner.newSession(id, 'Recheck this change manually')
+  const statusWhileFinishing = db.getTask(id).status
+  finishReview('fake-head-sha')
+  await until(() => !runner.isActive(id))
+
+  expect(statusWhileFinishing).toBe('queued')
+  expect(db.getTask(id)).toMatchObject({ column_id: review.id, status: 'succeeded', failure_bounces: 0 })
+  expect(db.listRuns(id).map((run) => run.column_id)).toEqual([review.id, review.id, build.id])
+})
+
 test('deleting a card during a resumed builder creates no fallback run and frees the slot', async () => {
   const { db, boardId, plan, build, review, runner, trigger } = setup({ maxConcurrency: 1, maxFailureBounces: 2 })
   db.updateColumn(plan.id, { trigger: trigger('echo', 'FOLLOW-UP') })
