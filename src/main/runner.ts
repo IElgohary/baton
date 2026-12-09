@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { NotifyKind, PushEvent, Run, SessionEvent, Task } from '../shared/types'
+import type { NotifyKind, PushEvent, Run, SessionEvent, Task, Trigger } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
@@ -123,8 +123,12 @@ export function createRunner(d: RunnerDeps) {
 
   async function start({ taskId, resume, message, correction }: Queued) {
     let a: Active | undefined // set once the session's run exists
+    // Whether a turn completed successfully since this session started. A correction resume that dies before any
+    // such turn (harness error, early process exit) has no session left to continue.
+    let resumeTurnCompleted = false
     const record = (event: SessionEvent) => {
       if (!a) return
+      if (event.kind === 'turn_end' && event.ok) resumeTurnCompleted = true
       d.db.appendEvent(a.runId, event)
       d.push({ type: 'session', runId: a.runId, taskId, event })
     }
@@ -168,6 +172,8 @@ export function createRunner(d: RunnerDeps) {
       let trigger = col.trigger && !fresh
         ? { ...col.trigger, harness: harnessId, model: correctionStart ? effectiveModel : task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
         : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : harnessId === col.trigger?.harness ? col.trigger.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
+      // The fallback builder uses what the card would use from scratch, not the builder's saved session settings.
+      const fallbackTrigger = { ...trigger }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
@@ -206,14 +212,13 @@ export function createRunner(d: RunnerDeps) {
           // A new run row in Build (so it is runs[0] in the UI) carrying the builder's session id.
           d.db.setRunSession(runId, builder!.session_id!)
         }
-        if (!resumingCorrection) {
-          // Also before mergeBlockers: the handoff describes the previous builder's state, not blocker commits.
-          const [log, stat] = await Promise.all([
-            d.git.logOneline(worktree, board.base_branch).catch(() => ''),
-            d.git.diffStat(worktree, board.base_branch).catch(() => '')
-          ])
-          handoff = renderHandoff(builder?.summary ?? '', log, stat)
-        }
+        // Before mergeBlockers: the handoff describes the previous builder's state, not blocker commits. It is ready
+        // for a compatibility fallback, and also for a fallback when the stored session turns out to be gone.
+        const [log, stat] = await Promise.all([
+          d.git.logOneline(worktree, board.base_branch).catch(() => ''),
+          d.git.diffStat(worktree, board.base_branch).catch(() => '')
+        ])
+        handoff = renderHandoff(builder?.summary ?? '', log, stat)
       }
 
       const notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
@@ -221,7 +226,7 @@ export function createRunner(d: RunnerDeps) {
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
-      const prompt = resumingCorrection ? '' : render(trigger.prompt, {
+      const renderPrompt = async (t: Trigger) => render(t.prompt, {
         'task.title': task.title,
         'task.description': task.description,
         'epic.title': epic?.title ?? '',
@@ -232,11 +237,17 @@ export function createRunner(d: RunnerDeps) {
         branch,
         base: board.base_branch,
         worktree,
-        diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch) : '',
+        diff: t.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch) : '',
         artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
-      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
+      const sessionRules = (t: Trigger, h: Harness, turnNotes: string[]) =>
+        (turnNotes.length ? `\n\n${turnNotes.join('\n')}` : '') + (h.promptNote?.(t.permission) ?? '') + protocol({ questions: true })
+      // The same first turn for any fresh builder started as a fallback: normal Build prompt, rules, then the handoff.
+      const buildFreshBuilderTurn = async (t: Trigger, h: Harness, turnNotes: string[], turnHandoff: string) =>
+        `${await renderPrompt(t)}${sessionRules(t, h, turnNotes)}${turnHandoff}`
+      const prompt = resumingCorrection || correctionStart ? '' : await renderPrompt(trigger)
+      const rules = sessionRules(trigger, harness, notes)
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const context = `Task: ${task.title}\n\n${task.description}`
@@ -260,6 +271,8 @@ export function createRunner(d: RunnerDeps) {
           'Fix the findings listed above. Commit your changes with a clear message, then summarize what you changed.'
         ]
         firstTurn = sections.join('\n\n')
+      } else if (correctionStart) {
+        firstTurn = await buildFreshBuilderTurn(trigger, harness, notes, handoff)
       } else {
         firstTurn = fresh
           ? `${context}\n\nInstruction from the user:\n${message}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
@@ -271,7 +284,6 @@ export function createRunner(d: RunnerDeps) {
                   : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
             : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       }
-      firstTurn += handoff
 
       if (resumingCorrection) record({ kind: 'info', text: `Resumed builder session from run #${builder!.id}` })
       else if (correctionStart) record({ kind: 'info', text: `Started a fresh builder: ${correctionReason}` })
@@ -297,7 +309,65 @@ export function createRunner(d: RunnerDeps) {
       a.stop = session.kill
       a.forceStop = session.forceKill
       if (a.killReason) session.kill(a.killReason) // killed while starting
-      await finish(taskId, a, await session.result)
+      const result = await session.result
+
+      // A correction resumes the builder's stored harness session. If that session is gone, the harness can fail
+      // before completing a single turn. Finish that attempt quietly and try exactly one fresh builder instead.
+      const missingSession = resumingCorrection && !resumeTurnCompleted && result.type === 'failed' && !a.killReason
+      if (!missingSession) {
+        await finish(taskId, a, result)
+        return
+      }
+      const resumeError = result.text.trim() || 'the harness session is no longer available'
+      const resumeSummary = `Could not resume builder session: ${resumeError}`
+      let fallbackTurn: string
+      try {
+        fallbackTurn = await buildFreshBuilderTurn(fallbackTrigger, harness, notes, handoff)
+      } catch (e) {
+        // Keep the original resume failure as the outcome; a prompt-building error must not create another run.
+        record({ kind: 'info', text: e instanceof Error ? e.message : String(e) })
+        await finish(taskId, a, result)
+        return
+      }
+      // Stop/move/delete while the fallback prompt was prepared must win over the retry.
+      const resumeActive = a
+      const inColumn = () => {
+        try { return d.db.getTask(taskId).column_id === resumeActive.columnId } catch { return false } // deleted
+      }
+      const identity = !resumeActive.killReason && inColumn() ? await checkoutIdentity(taskId) : null
+      if (resumeActive.killReason || !inColumn()) {
+        await finish(taskId, resumeActive, result)
+        return
+      }
+      // The failed resume belongs to the same step: record it without routing the card or counting a bounce.
+      d.db.finishRun(resumeActive.runId, false, resumeSummary, identity ?? undefined)
+      // One fresh builder, never a resume, so it cannot trigger this fallback again. Its own failure routes normally.
+      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: fallbackTrigger.harness, model: fallbackTrigger.model })
+      a = { stop: null, forceStop: null, runId: freshRunId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
+      active.set(taskId, a)
+      record({ kind: 'info', text: `${resumeSummary}. Started a fresh builder instead.` })
+      record({ kind: 'info', text: `Started ${harness.name} session · ${fallbackTrigger.model || 'default model'} · ${fallbackTrigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
+      const fallbackSession = startSession({
+        harness, bin, cwd: worktree, model: fallbackTrigger.model, permission: fallbackTrigger.permission,
+        firstTurn: fallbackTurn,
+        maxTurns: settings.maxTurns,
+        idleTimeoutMin: settings.idleTimeoutMin,
+        spawn: d.spawn,
+        onEvent: record,
+        onSessionId: (id) => d.db.setRunSession(freshRunId, id),
+        onArtifact: (x) => {
+          d.db.saveArtifact({ task_id: taskId, run_id: freshRunId, column_id: col.id, ...x })
+          if (x.name === PR_COMMENTS_ARTIFACT) {
+            const parsed = parsePrCommentDrafts(x.content, { forceDraftStatus: true })
+            if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
+          }
+          changed()
+        }
+      })
+      a.stop = fallbackSession.kill
+      a.forceStop = fallbackSession.forceKill
+      if (a.killReason) fallbackSession.kill(a.killReason)
+      await finish(taskId, a, await fallbackSession.result)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       if (!a) { // failed before the session existed: don't leave the card 'running' with nothing behind it

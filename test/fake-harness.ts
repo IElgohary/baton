@@ -39,6 +39,22 @@ process.stdin.on('data', (c) => {
     if (scenario === 'fail') out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
     if (scenario === 'failslow') setTimeout(() => out({ t: 'end', v: 'boom\\n[FAILED] cannot' }), 300)
     if (scenario === 'error') out({ t: 'end', v: '', error: 'model not found' })
+    // A stored session that is gone: resuming fails, a fresh session works. The fallback-only failure also fails
+    // once the prompt carries a handoff, i.e. on the fresh builder after a resume failed.
+    if (scenario === 'nosession') out(resume
+      ? { t: 'end', v: '', error: 'No conversation found' }
+      : { t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionfail') out(resume
+      ? { t: 'end', v: '', error: 'No conversation found' }
+      : msg.includes('Handoff from the previous builder')
+        ? { t: 'end', v: '', error: 'fresh builder failed' }
+        : { t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionhang' && !resume) out({ t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionfallbackhang') {
+      if (resume) out({ t: 'end', v: '', error: 'No conversation found' })
+      else if (!msg.includes('Handoff from the previous builder')) out({ t: 'end', v: 'fresh builder\\n[DONE]' })
+      // the fallback builder (it carries the handoff) hangs
+    }
     if (scenario === 'slow') setTimeout(() => out({ t: 'end', v: 'ok [DONE]' }), 300)
     if (scenario === 'helper') {
       require('child_process').spawn('sleep', ['8'], { stdio: ['ignore', 'inherit', 'ignore'] }) // holds stdout open
