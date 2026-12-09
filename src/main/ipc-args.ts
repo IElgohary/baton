@@ -189,6 +189,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],
+  getRemoteAccess: [],
   listHarnesses: [opt(bool)],
   loginHarness: [str],
   // prs

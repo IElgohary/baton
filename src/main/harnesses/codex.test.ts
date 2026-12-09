@@ -42,12 +42,22 @@ test('after the thread exists, turns go straight out; startup resumes with the s
   const [init, initialized, thread] = p.startup!.map((l) => JSON.parse(l))
   expect(init.method).toBe('initialize')
   expect(initialized).toEqual({ method: 'initialized' })
-  expect(thread).toEqual({ id: 'thread', method: 'thread/resume', params: { threadId: 't1', approvalPolicy: 'never', sandbox: 'danger-full-access', model: 'gpt-x' } })
+  expect(thread).toEqual({ id: 'thread', method: 'thread/resume', params: { threadId: 't1', approvalPolicy: 'on-request', sandbox: 'danger-full-access', model: 'gpt-x' } })
   expect(p.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't1' } } }))).toEqual([{ kind: 'session', id: 't1' }])
   expect(JSON.parse(p.turn!('hi')[0])).toMatchObject({ method: 'turn/start', params: { threadId: 't1' } })
   // fail closed: an unknown permission gets the read-only sandbox and no MCP/plugins
   const ro = JSON.parse(codex.parser({ model: '', permission: 'bogus' as never }).startup![2])
-  expect(ro.params).toMatchObject({ sandbox: 'read-only', config: { mcp_servers: {} } })
+  expect(ro.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: {} } })
+})
+
+test('full access: command and file approvals (e.g. Codex flagging `rm -f` as dangerous) are accepted, other requests declined', () => {
+  const p = codex.parser({ model: '', permission: 'full' })
+  const reply = (method: string) => JSON.parse((p.line(JSON.stringify({ id: 9, method, params: {} }))[0] as { line: string }).line)
+  expect(reply('item/commandExecution/requestApproval')).toEqual({ id: 9, result: { decision: 'accept' } })
+  expect(reply('item/fileChange/requestApproval')).toEqual({ id: 9, result: { decision: 'accept' } })
+  expect(reply('execCommandApproval')).toEqual({ id: 9, result: { decision: 'approved' } })
+  expect(reply('applyPatchApproval')).toEqual({ id: 9, result: { decision: 'approved' } })
+  expect(reply('item/tool/requestUserInput')).toMatchObject({ id: 9, error: {} })
 })
 
 test('errors: failed turn, failed thread start; server requests are declined', () => {

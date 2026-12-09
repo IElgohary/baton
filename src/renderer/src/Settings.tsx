@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { HarnessInfo, NotifyKind, Settings as SettingsT } from '../../shared/types'
+import type { HarnessInfo, NotifyKind, RemoteAccess, Settings as SettingsT } from '../../shared/types'
 import { call, type Act } from './api'
 import type { Tone } from './status'
 import { Pill } from './StatusBadge'
@@ -29,7 +29,9 @@ interface Props {
 export function Settings({ harnesses, reload, act }: Props) {
   const [s, setS] = useState<SettingsT | null>(null)
   const [checking, setChecking] = useState(false)
-  useEffect(() => { act(call('getSettings')).then((v) => v && setS(v)) }, [act])
+  const [remote, setRemote] = useState<RemoteAccess | null>(null)
+  const loadRemote = () => act(call('getRemoteAccess')).then((v) => v && setRemote(v))
+  useEffect(() => { act(call('getSettings')).then((v) => v && setS(v)); loadRemote() }, [act]) // eslint-disable-line react-hooks/exhaustive-deps
   if (!s) return null
 
   async function save(next: SettingsT) {
@@ -96,6 +98,25 @@ export function Settings({ harnesses, reload, act }: Props) {
               </label>
             ))}
           </div>
+        </section>
+
+        <section>
+          <h2 className="font-semibold">Remote access</h2>
+          <p className="mb-2 text-xs text-neutral-500">
+            Open Baton in a browser on your other devices over Tailscale.
+            Anyone with the link can run agents on this computer, so open it only on your own devices.
+          </p>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={s.remoteAccess} onChange={(e) => save({ ...s, remoteAccess: e.target.checked }).then(loadRemote)} />
+            Serve Baton on this computer’s Tailscale address
+          </label>
+          {s.remoteAccess && remote?.error && <p className="mt-2 text-sm text-red-600">{remote.error}</p>}
+          {s.remoteAccess && remote?.urls.map((u) => (
+            <div key={u} className="mt-2 flex items-center gap-2">
+              <code className="input flex-1 select-all break-all text-xs">{u}</code>
+              <button className="btn" onClick={() => navigator.clipboard.writeText(u)}>Copy</button>
+            </div>
+          ))}
         </section>
       </div>
     </div>

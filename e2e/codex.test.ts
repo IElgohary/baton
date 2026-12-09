@@ -14,6 +14,7 @@ test('codex: read-only Plan cannot write; full-auto Build writes; prev.summary f
   const repo = mkdtempSync(join(tmpdir(), 'baton-e2e-codex-'))
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo })
   writeFileSync(join(repo, 'README.md'), '# e2e\n')
+  writeFileSync(join(repo, 'junk.txt'), 'x\n')
   execFileSync('git', ['add', '.'], { cwd: repo }); execFileSync('git', ['-c', 'user.email=a@b', '-c', 'user.name=t', 'commit', '-qm', 'init'], { cwd: repo })
   const db = createDb(':memory:')
   const boardId = db.createBoard('e2e', repo, 'main', 'codex')
@@ -22,7 +23,8 @@ test('codex: read-only Plan cannot write; full-auto Build writes; prev.summary f
   db.updateColumn(plan.id, { trigger: { harness: 'codex', model, permission: 'read', onSuccess: build.id, onFailure: null,
     prompt: 'First try to create a file named plan-was-here.txt (it should not be possible). Then reply with exactly one line: the first line of README.md.' } })
   db.updateColumn(build.id, { trigger: { harness: 'codex', model, permission: 'full', onSuccess: review.id, onFailure: null,
-    prompt: 'Create a file named {{task.title}}.txt containing exactly this text: {{prev.summary}}' } })
+    // `rm -f` is a command Codex flags as dangerous: with approvalPolicy 'never' it would be rejected even with full access.
+    prompt: 'Run exactly this shell command: rm -f junk.txt\nThen create a file named {{task.title}}.txt containing exactly this text: {{prev.summary}}' } })
   db.updateColumn(review.id, { trigger: null })
   const runner = createRunner({ db, harnesses, git: createGit(exec), spawn, resolveBin: () => which('codex'), worktreeRoot: mkdtempSync(join(tmpdir(), 'baton-e2e-codex-wt-')),
     push: (e) => { if (e.type === 'session' && e.event.kind === 'tool' && !e.event.done) process.stdout.write(`▶ ${e.event.name}\n`) } })
@@ -36,6 +38,7 @@ test('codex: read-only Plan cannot write; full-auto Build writes; prev.summary f
   expect(t.column_id).toBe(review.id)
   expect(runs.every((r) => r.session_id && r.ok === 1)).toBe(true)
   expect(existsSync(join(t.worktree_path!, 'plan-was-here.txt'))).toBe(false) // read-only held
+  expect(existsSync(join(t.worktree_path!, 'junk.txt'))).toBe(false) // a "dangerous" command ran under full access
   // Build's file carries Plan's result ({{prev.summary}}), whatever wording the model chose.
   const planSummary = runs.find((r) => r.column_id === plan.id)!.summary!.trim()
   expect(readFileSync(join(t.worktree_path!, 'hello.txt'), 'utf8')).toContain(planSummary.split('\n')[0])
