@@ -428,19 +428,12 @@ export function BoardHeader({ data, act, laneFilter = null, onLaneFilter }: {
   const { board } = data
   const workflows = data.workflows ?? []
   const [settings, setSettings] = useState(false)
+  const [addingWorkflow, setAddingWorkflow] = useState(false)
   const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
   const checkCount = boardScripts(board).length
   const scriptsRequired = (board.scripts_required ?? board.verification_required) === 1
   const gate = scriptsRequired || checkCount > 0
   const gateLabel = scriptsRequired ? 'Verification required' : 'Verification configured'
-  async function addWorkflow() {
-    if (typeof window === 'undefined') return
-    const name = window.prompt('Workflow name (e.g. Quick fix)')
-    if (!name?.trim()) return
-    const entry = window.prompt('Entry column name (e.g. Quick Build)', name.trim())
-    if (!entry?.trim()) return
-    await act(call('createWorkflow', board.id, name.trim(), { name: entry.trim() }))
-  }
   return (
     <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
       <InlineEdit value={board.name} className="shrink-0 text-lg font-semibold" onSave={(v) => act(call('renameBoard', board.id, v))} />
@@ -456,7 +449,7 @@ export function BoardHeader({ data, act, laneFilter = null, onLaneFilter }: {
         </div>
       )}
       <button className="shrink-0 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
-        title="Add a workflow with its own entry column" onClick={addWorkflow}>+ Add workflow</button>
+        title="Add a workflow with its own entry column" onClick={() => setAddingWorkflow(true)}>+ Add workflow</button>
       {gate && (
         <span data-script-gate="true" data-verification-gate="true" className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-300"
           title={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`} aria-label={`${gateLabel}: ${checkCount} trusted check${checkCount === 1 ? '' : 's'}`}>
@@ -468,7 +461,44 @@ export function BoardHeader({ data, act, laneFilter = null, onLaneFilter }: {
         <code>{board.base_branch}</code><span>·</span><span>{mode}</span><span className="text-sm">⚙</span>
       </button>
       {settings && <BoardSettings data={data} act={act} onClose={() => setSettings(false)} />}
+      {addingWorkflow && <AddWorkflowDialog boardId={board.id} act={act} onClose={() => setAddingWorkflow(false)} />}
     </header>
+  )
+}
+
+export function AddWorkflowDialog({ boardId, act, onClose }: { boardId: number; act: Act; onClose: () => void }) {
+  const [name, setName] = useState('')
+  const [entry, setEntry] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    const workflowName = name.trim()
+    if (!workflowName || saving) return
+    setSaving(true)
+    try {
+      const created = await act(call('createWorkflow', boardId, workflowName, { name: entry.trim() || workflowName }))
+      if (created) onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title="Add workflow" onClose={onClose}>
+      <form onSubmit={submit} className="space-y-4">
+        <label className="block"><span className="label">Workflow name</span>
+          <input className="input" autoFocus required value={name} onChange={(e) => setName(e.target.value)} placeholder="Quick fix" />
+        </label>
+        <label className="block"><span className="label">Entry column name</span>
+          <input className="input" value={entry} onChange={(e) => setEntry(e.target.value)} placeholder={name.trim() || 'Same as workflow name'} />
+        </label>
+        <div className="flex gap-2">
+          <button type="submit" className="btn" disabled={!name.trim() || saving}>{saving ? 'Adding…' : 'Add workflow'}</button>
+          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+        </div>
+      </form>
+    </Modal>
   )
 }
 
