@@ -40,6 +40,7 @@ function makeEpic(id: number, title: string): Epic {
     title,
     description: '',
     color: '#6366f1',
+    worktree_path: null,
     draft: null,
     attention: null,
   }
@@ -48,6 +49,7 @@ function makeEpic(id: number, title: string): Epic {
 function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id' | 'epic_id'>): Task {
   return {
     board_id: 1,
+    number: overrides.id,
     title: `Task ${overrides.id}`,
     description: '',
     position: overrides.id,
@@ -69,6 +71,7 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id' | 'ep
     archived_at: null,
     attention: null,
     failure_bounces: 0,
+    blocker: null,
     harness: null,
     model: null,
     pr_comment_drafts: null,
@@ -136,8 +139,8 @@ describe('toggleEpicStatus', () => {
 
 describe('filterEpicsByStatus', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
   const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
     columns,
@@ -188,8 +191,8 @@ describe('EpicStatusFilter', () => {
 
 describe('groupEpicsByStatus', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
   const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
     columns,
@@ -274,8 +277,8 @@ describe('epicSubsections collapse-state persistence', () => {
 
 describe('EpicSubsections', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
   const data: Pick<BoardData, 'epics' | 'columns' | 'tasks'> = {
     columns,
@@ -312,6 +315,9 @@ describe('EpicSubsections', () => {
     expect(html).toContain('background:#ef4444')
     // Counts all tasks for the epic including archived tasks (1 done / 2 total)
     expect(html).toContain('1/2')
+    // The epic row's task list keeps each card's board-local number
+    expect(html).toContain('#10 Task 10')
+    expect(html).toContain('#11 Task 11')
     // Selected highlight and edit button
     expect(html).toContain('bg-neutral-200 dark:bg-neutral-800')
     expect(html).toContain('title="Edit epic"')
@@ -339,8 +345,8 @@ describe('EpicSubsections', () => {
 
 describe('epic attention & unread UI', () => {
   const columns: Column[] = [
-    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null },
-    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null },
+    { id: 1, board_id: 1, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null, verify: null },
+    { id: 2, board_id: 1, name: 'Done', position: 1, is_done: 1, finish_on_enter: 0, trigger: null, verify: null },
   ]
 
   it('derives getEpicAttention priority across epic and task questions, failures, and updates', () => {
@@ -363,6 +369,18 @@ describe('epic attention & unread UI', () => {
     })
     const archivedQuestionTask = { ...openQuestionTask, archived_at: '2026-01-01T00:00:00Z' }
     expect(getEpicAttention(base, [archivedQuestionTask])).toBeNull()
+
+    // Environment-blocked task, and an epic-level blocked mark
+    expect(getEpicAttention(base, [makeTask({ id: 11, column_id: 1, epic_id: 1, attention: 'blocked' })])).toEqual({
+      kind: 'blocked',
+      dot: 'bg-amber-500',
+      label: 'A task in this epic is environment-blocked',
+    })
+    expect(getEpicAttention({ ...base, attention: 'blocked' }, [])).toEqual({
+      kind: 'blocked',
+      dot: 'bg-amber-500',
+      label: 'A task in this epic is environment-blocked',
+    })
 
     // Failed session
     expect(getEpicAttention({ ...base, attention: 'failed' }, [])).toEqual({
@@ -395,6 +413,7 @@ describe('epic attention & unread UI', () => {
     expect(epicSelectAction(base, true)).toBe('none')
     expect(epicSelectAction({ ...base, attention: 'question' }, true)).toBe('open_dialog')
     expect(epicSelectAction({ ...base, attention: 'failed' }, true)).toBe('open_dialog')
+    expect(epicSelectAction({ ...base, attention: 'blocked' }, true)).toBe('open_dialog')
     expect(
       epicSelectAction(
         { ...base, attention: 'done', draft: [{ title: 'T', description: '', blockedBy: [] }] },

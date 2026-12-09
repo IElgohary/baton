@@ -33,12 +33,40 @@ process.stdin.on('data', (c) => {
     if (scenario === 'brainstorm') out({ t: 'end', v: resume
       ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
       : 'I need a detail first.\\n[QUESTION] Which login providers?' })
+    if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })
+    if (scenario === 'guidelate') out({ t: 'end', v: msg.includes('review-guide.json artifact') ? '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' : 'I looked at the diff.\\n[DONE]' })
     if (scenario === 'chatty') out({ t: 'end', v: 'All set!\\n[DONE]' })
+    // A resumed builder keeps working; a fresh builder finishes immediately.
+    if (scenario === 'resumehang' && !resume) out({ t: 'end', v: 'builder done\\n[DONE]' })
+    // A resumed builder asks a question before doing the correction; the answer finishes the same session.
+    if (scenario === 'resumeask') out(resume
+      ? msg.includes('Fix the findings listed above')
+        ? { t: 'end', v: 'Need a decision.\\n[QUESTION] Keep the old plan?' }
+        : { t: 'end', v: 'answered: ' + first + '\\n[DONE]' }
+      : { t: 'end', v: 'builder done\\n[DONE]' })
     if (scenario === 'continue') out({ t: 'end', v: turn < 2 ? 'Launched a subagent, waiting.' : 'Finished.\\n[DONE]' })
     if (scenario === 'never') out({ t: 'end', v: 'still going' })
     if (scenario === 'fail') out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
+    if (scenario === 'failslow') setTimeout(() => out({ t: 'end', v: 'boom\\n[FAILED] cannot' }), 300)
     if (scenario === 'error') out({ t: 'end', v: '', error: 'model not found' })
+    // A stored session that is gone: resuming fails, a fresh session works. The fallback-only failure also fails
+    // once the prompt carries a handoff, i.e. on the fresh builder after a resume failed.
+    if (scenario === 'nosession') out(resume
+      ? { t: 'end', v: '', error: 'No conversation found' }
+      : { t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionfail') out(resume
+      ? { t: 'end', v: '', error: 'No conversation found' }
+      : msg.includes('Handoff from the previous builder')
+        ? { t: 'end', v: '', error: 'fresh builder failed' }
+        : { t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionhang' && !resume) out({ t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionfallbackhang') {
+      if (resume) out({ t: 'end', v: '', error: 'No conversation found' })
+      else if (!msg.includes('Handoff from the previous builder')) out({ t: 'end', v: 'fresh builder\\n[DONE]' })
+      // the fallback builder (it carries the handoff) hangs
+    }
     if (scenario === 'slow') setTimeout(() => out({ t: 'end', v: 'ok [DONE]' }), 300)
+    if (scenario === 'slowfail') setTimeout(() => out({ t: 'end', v: 'slow boom\\n[FAILED] slow cannot' }), 300)
     if (scenario === 'helper') {
       require('child_process').spawn('sleep', ['8'], { stdio: ['ignore', 'inherit', 'ignore'] }) // holds stdout open
       out({ t: 'end', v: 'ok\\n[DONE]' })

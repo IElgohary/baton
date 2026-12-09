@@ -4,10 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
   PrCheckStatus,
+  PrComment,
   PrCommentDraft,
   PrCommentDraftKind,
   PrCommentDraftSide,
   PrCommentDraftStatus,
+  PrDetails,
+  PrDetailsComment,
+  PrDetailsReview,
+  PrInlineComment,
+  PrReview,
   PrReviewDecision,
   PrReviewEvent,
   PrState,
@@ -119,15 +125,108 @@ const PR_VIEW_FIELDS = [
   'isCrossRepository'
 ].join(',')
 
-export interface PrComment {
-  author: string
-  body: string
+/** Only the fields the read-only details view needs. */
+const PR_DETAILS_FIELDS = ['title', 'body', 'comments', 'reviews'].join(',')
+
+interface RawPrDetailsView {
+  title?: string | null
+  body?: string | null
+  comments?: Array<{
+    id?: string | number
+    author?: { login?: string } | null
+    body?: string | null
+    createdAt?: string | null
+    url?: string | null
+  }> | null
+  reviews?: Array<{
+    id?: string | number
+    author?: { login?: string } | null
+    state?: string | null
+    body?: string | null
+    submittedAt?: string | null
+  }> | null
 }
 
-export interface PrReview {
-  author: string
-  state: string
-  body: string
+interface RawInlineComment {
+  id?: number | null
+  path?: string | null
+  line?: number | null
+  original_line?: number | null
+  side?: string | null
+  user?: { login?: string } | null
+  body?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  html_url?: string | null
+  diff_hunk?: string | null
+  commit_id?: string | null
+  start_line?: number | null
+  original_start_line?: number | null
+  in_reply_to_id?: number | null
+}
+
+const optionalText = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
+const optionalId = (v: unknown): string | undefined =>
+  typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined
+const optionalNumber = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
+const nullableNumber = (v: unknown): number | null => (typeof v === 'number' ? v : null)
+
+/** Drop undefined values so optional metadata is absent rather than present-but-undefined. */
+function omitUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
+}
+
+/** Normalize one `gh pr view --json comments` entry, tolerating missing optional fields. */
+function mapDetailsComment(raw: NonNullable<RawPrDetailsView['comments']>[number]): PrDetailsComment {
+  return omitUndefined({
+    author: raw.author?.login ?? '',
+    body: raw.body ?? '',
+    id: optionalId(raw.id),
+    createdAt: optionalText(raw.createdAt),
+    url: optionalText(raw.url)
+  })
+}
+
+/** Normalize one `gh pr view --json reviews` entry, tolerating missing optional fields. */
+function mapDetailsReview(raw: NonNullable<RawPrDetailsView['reviews']>[number]): PrDetailsReview {
+  return omitUndefined({
+    author: raw.author?.login ?? '',
+    state: raw.state ?? '',
+    body: raw.body ?? '',
+    id: optionalId(raw.id),
+    submittedAt: optionalText(raw.submittedAt)
+  })
+}
+
+/** Normalize one inline comment from the REST pull comments endpoint, keeping both current and original lines. */
+function mapInlineComment(raw: RawInlineComment): PrInlineComment {
+  return omitUndefined({
+    id: typeof raw.id === 'number' ? raw.id : 0,
+    path: raw.path ?? '',
+    line: nullableNumber(raw.line),
+    original_line: nullableNumber(raw.original_line),
+    side: raw.side === 'LEFT' ? 'LEFT' : 'RIGHT',
+    author: raw.user?.login ?? '',
+    body: raw.body ?? '',
+    created_at: optionalText(raw.created_at),
+    updated_at: optionalText(raw.updated_at),
+    html_url: optionalText(raw.html_url),
+    diff_hunk: optionalText(raw.diff_hunk),
+    commit_id: optionalText(raw.commit_id),
+    start_line: optionalNumber(raw.start_line),
+    original_start_line: optionalNumber(raw.original_start_line),
+    in_reply_to_id: optionalNumber(raw.in_reply_to_id)
+  })
+}
+
+/** Parse a JSON array response, tolerating malformed/empty output instead of crashing the view. */
+function parseJsonArray<T>(text: string): T[] {
+  try {
+    const parsed = JSON.parse(text) as unknown
+    return Array.isArray(parsed) ? (parsed as T[]) : []
+  } catch {
+    return []
+  }
 }
 
 export interface PrContext {
@@ -302,7 +401,7 @@ export function applyPrCommentDraftPatch(
 
 export function createPrs(d: {
   gh: GhRunner
-  db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'createTask' | 'setTaskState' | 'getTask'> &
+  db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'findTaskByBranch' | 'createTask' | 'setTaskState' | 'getTask'> &
     Partial<Pick<Db, 'setPrCommentDrafts'>>
   git?: Pick<Git, 'fetchPrHead' | 'ensureWorktree'> & Partial<Pick<Git, 'hasRef' | 'fetchBranch'>>
   worktreeRoot?: string
@@ -327,6 +426,57 @@ export function createPrs(d: {
     }
   }
 
+  /** The PR as gh reports it now: title, body, files, reviews, comments, checks and diff. */
+  async function loadContext(repoPath: string, number: number) {
+    const viewRes = await d.gh(['pr', 'view', String(number), '--json', PR_VIEW_FIELDS], repoPath)
+    if (viewRes.code !== 0) throw mapGhError(viewRes)
+
+    const raw = JSON.parse(viewRes.stdout) as {
+      title: string
+      body?: string | null
+      url?: string
+      headRefName: string
+      baseRefName: string
+      files?: Array<{ path?: string }> | null
+      comments?: Array<{ author?: { login?: string } | null; body?: string | null }> | null
+      reviews?: Array<{ author?: { login?: string } | null; state?: string | null; body?: string | null }> | null
+      statusCheckRollup?: RawCheckItem[] | null
+      isCrossRepository?: boolean
+    }
+
+    if (raw.isCrossRepository) {
+      throw new Error("Fork PRs aren't supported yet")
+    }
+
+    const diffRes = await d.gh(['pr', 'diff', String(number)], repoPath)
+    if (diffRes.code !== 0) throw mapGhError(diffRes)
+
+    const rawDiff = diffRes.stdout
+    const diffTruncated = rawDiff.length > MAX_DIFF_CHARS
+    const diff = diffTruncated
+      ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} of ${rawDiff.length} characters]`
+      : rawDiff
+
+    const context: PrContext = {
+      number,
+      title: raw.title,
+      body: raw.body ?? '',
+      headRefName: raw.headRefName,
+      baseRefName: raw.baseRefName,
+      files: (raw.files ?? []).map((f) => f.path ?? '').filter(Boolean),
+      comments: (raw.comments ?? []).map((c) => ({ author: c.author?.login ?? '', body: c.body ?? '' })),
+      reviews: (raw.reviews ?? []).map((r) => ({
+        author: r.author?.login ?? '',
+        state: r.state ?? '',
+        body: r.body ?? ''
+      })),
+      checks: summarizeChecks(raw.statusCheckRollup),
+      diff,
+      diffTruncated
+    }
+    return { raw, context }
+  }
+
   return {
     async list(repoPath: string, opts: { includeClosed?: boolean } = {}): Promise<PrSummary[]> {
       const state = opts.includeClosed ? 'all' : 'open'
@@ -349,6 +499,12 @@ export function createPrs(d: {
       }))
     },
 
+    /** Fresh context for a PR (e.g. a review guide on a card that already exists). */
+    async prContext(boardId: number, number: number): Promise<PrContext> {
+      if (!d.db) throw new Error('DB is required for prContext')
+      return (await loadContext(d.db.getBoard(boardId).board.repo_path, number)).context
+    },
+
     async getPrContext(boardId: number, number: number): Promise<PrContextResult> {
       if (!d.db || !d.git) throw new Error('DB and Git helpers are required for getPrContext')
 
@@ -361,51 +517,16 @@ export function createPrs(d: {
       const repoPath = board.repo_path
       if (columns.length === 0) throw new Error('Board has no columns')
 
-      const viewRes = await d.gh(['pr', 'view', String(number), '--json', PR_VIEW_FIELDS], repoPath)
-      if (viewRes.code !== 0) throw mapGhError(viewRes)
+      const { raw, context } = await loadContext(repoPath, number)
 
-      const raw = JSON.parse(viewRes.stdout) as {
-        title: string
-        body?: string | null
-        url?: string
-        headRefName: string
-        baseRefName: string
-        files?: Array<{ path?: string }> | null
-        comments?: Array<{ author?: { login?: string } | null; body?: string | null }> | null
-        reviews?: Array<{ author?: { login?: string } | null; state?: string | null; body?: string | null }> | null
-        statusCheckRollup?: RawCheckItem[] | null
-        isCrossRepository?: boolean
-      }
-
-      if (raw.isCrossRepository) {
-        throw new Error("Fork PRs aren't supported yet")
-      }
-
-      const diffRes = await d.gh(['pr', 'diff', String(number)], repoPath)
-      if (diffRes.code !== 0) throw mapGhError(diffRes)
-
-      const rawDiff = diffRes.stdout
-      const diffTruncated = rawDiff.length > MAX_DIFF_CHARS
-      const diff = diffTruncated
-        ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} of ${rawDiff.length} characters]`
-        : rawDiff
-
-      const context: PrContext = {
-        number,
-        title: raw.title,
-        body: raw.body ?? '',
-        headRefName: raw.headRefName,
-        baseRefName: raw.baseRefName,
-        files: (raw.files ?? []).map((f) => f.path ?? '').filter(Boolean),
-        comments: (raw.comments ?? []).map((c) => ({ author: c.author?.login ?? '', body: c.body ?? '' })),
-        reviews: (raw.reviews ?? []).map((r) => ({
-          author: r.author?.login ?? '',
-          state: r.state ?? '',
-          body: r.body ?? ''
-        })),
-        checks: summarizeChecks(raw.statusCheckRollup),
-        diff,
-        diffTruncated
+      // The card may predate the PR link (e.g. an opened PR the card never recorded), so a branch match
+      // is the same card. Reuse it rather than fetching into a branch that is still checked out in its worktree.
+      const byBranch = d.db.findTaskByBranch(boardId, raw.headRefName)
+      if (byBranch) {
+        if (byBranch.pr_number !== number || byBranch.pr_url !== (raw.url || null)) {
+          d.db.setTaskState(byBranch.id, { pr_number: number, pr_url: raw.url || null })
+        }
+        return { task: d.db.getTask(byBranch.id), reused: true }
       }
 
       const seedPrompt = buildPrSeedPrompt(context)
@@ -422,9 +543,10 @@ export function createPrs(d: {
       await d.git.fetchPrHead(repoPath, number, raw.headRefName)
 
       const taskId = d.db.createTask(boardId, columns[0].id, raw.title, seedPrompt)
+      const taskNumber = String(d.db.getTask(taskId).number)
       const worktreePath = d.worktreeRoot
-        ? join(d.worktreeRoot, String(taskId))
-        : join(repoPath, '.baton', 'worktrees', String(taskId))
+        ? join(d.worktreeRoot, String(boardId), taskNumber)
+        : join(repoPath, '.baton', 'worktrees', String(boardId), taskNumber)
 
       await d.git.ensureWorktree(repoPath, raw.baseRefName, raw.headRefName, worktreePath)
       d.db.setTaskState(taskId, {
@@ -439,6 +561,46 @@ export function createPrs(d: {
         context,
         seedPrompt,
         reused: false
+      }
+    },
+
+    /**
+     * Read-only PR metadata, reviews and inline comments for a card already linked to a PR. Unlike getPrContext it
+     * never creates a task, touches a worktree, or changes anything on GitHub.
+     */
+    async getPrDetails(taskId: number): Promise<PrDetails> {
+      if (!d.db) throw new Error('db is required for getPrDetails')
+      const task = d.db.getTask(taskId)
+      if (!task) throw new Error(`Task ${taskId} not found`)
+      if (task.pr_number == null) throw new Error(`Task ${taskId} is not linked to a PR`)
+      const board = d.db.getBoard(task.board_id)
+      if (!board) throw new Error(`Board ${task.board_id} not found`)
+
+      const repoPath = board.board.repo_path
+      const number = task.pr_number
+
+      const viewRes = await d.gh(['pr', 'view', String(number), '--json', PR_DETAILS_FIELDS], repoPath)
+      if (viewRes.code !== 0) throw mapGhError(viewRes)
+
+      let view: RawPrDetailsView = {}
+      try {
+        view = JSON.parse(viewRes.stdout) as RawPrDetailsView
+      } catch {
+        view = {}
+      }
+
+      const inlineRes = await d.gh(
+        ['api', `repos/{owner}/{repo}/pulls/${number}/comments`],
+        repoPath
+      )
+      if (inlineRes.code !== 0) throw mapGhError(inlineRes)
+
+      return {
+        title: view.title ?? '',
+        body: view.body ?? '',
+        comments: (view.comments ?? []).map(mapDetailsComment),
+        reviews: (view.reviews ?? []).map(mapDetailsReview),
+        inlineComments: parseJsonArray<RawInlineComment>(inlineRes.stdout).map(mapInlineComment)
       }
     },
 
@@ -527,10 +689,10 @@ export function createPrs(d: {
       return null
     },
 
-    /** Fetch the PR's unified diff directly via `gh pr diff` (fallback when local base ref is unavailable or PR is merged). */
-    async getPrDiff(repoPath: string, prNumber: number, maxChars = 1_000_000): Promise<string | null> {
+    /** Fetch the PR's unified diff directly via `gh pr diff`; GitHub errors surface to the caller. */
+    async getPrDiff(repoPath: string, prNumber: number, maxChars = 1_000_000): Promise<string> {
       const r = await d.gh(['pr', 'diff', String(prNumber)], repoPath)
-      if (r.code !== 0) return null
+      if (r.code !== 0) throw mapGhError(r)
       return r.stdout.length > maxChars ? r.stdout.slice(0, maxChars) + '\n… (diff truncated)' : r.stdout || '(no changes)'
     },
 
