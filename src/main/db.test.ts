@@ -109,7 +109,7 @@ test('queued correction mode survives closing and reopening a file-backed databa
   db2.close()
 })
 
-test('migrating from PRAGMA user_version = 12 adds queued_correction with default 0', () => {
+test('migrating from PRAGMA user_version = 13 adds queued_correction with default 0', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
   const db1 = createDb(file)
   const boardId = db1.createBoard('b', '/repo', 'main', 'h')
@@ -117,7 +117,7 @@ test('migrating from PRAGMA user_version = 12 adds queued_correction with defaul
   db1.close()
 
   const raw = new DatabaseSync(file)
-  raw.exec('ALTER TABLE tasks DROP COLUMN queued_correction; PRAGMA user_version = 12;')
+  raw.exec('ALTER TABLE tasks DROP COLUMN queued_correction; PRAGMA user_version = 13;')
   raw.close()
 
   const db2 = createDb(file)
