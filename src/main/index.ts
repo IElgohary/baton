@@ -194,10 +194,8 @@ app.whenReady().then(async () => {
   await syncRemote()
 
   runner.pump() // tasks still queued from the last run
-  // Worktrees nothing needs any more (archived, or work merged / PR closed): at startup, then hourly.
-  const sweep = () => finisher.sweep(true).catch((e) => console.error('worktree sweep failed', e))
-  setTimeout(sweep, 60_000)
-  setInterval(sweep, 60 * 60_000)
+  // Cards in Done or archived keep no worktree (catches ones from older versions or a crash mid-finish).
+  finisher.removeDone().catch((e) => console.error('worktree cleanup failed', e))
   // Quit: SIGTERM all agent sessions and verification commands, give them a moment, then SIGKILL what's left (they
   // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false

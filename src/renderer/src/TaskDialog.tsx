@@ -522,11 +522,9 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const gate = verificationGate(board, verification)
   const blocked = task.status === 'blocked'
-  const finishCandidate = !busy && !blocked && task.branch && task.pr_number == null && canFinishAgain(board, task)
-  // Notify mode: finishing normally keeps the worktree, so offer a second action that removes it.
-  const canFinishAndRemove = !busy && !blocked && board.finish_mode === 'notify' && !!task.branch && task.pr_number == null && !!task.worktree_path
+  const finishCandidate = !busy && !blocked && task.branch && canFinishAgain(board, task)
   const canRun = !busy && !blocked && column?.trigger
-  if (!busy && !finishCandidate && !canFinishAndRemove && !canRun && !guide && !task.finish_error && !blocked) return null
+  if (!busy && !finishCandidate && !canRun && !guide && !task.finish_error && !blocked) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -549,12 +547,6 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
             onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
-          </button>
-        )}
-        {canFinishAndRemove && (
-          <button className="btn" disabled={working} title="Mark finished and delete the worktree folder; leftover work is committed to the branch first"
-            onClick={async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }}>
-            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>
@@ -946,13 +938,17 @@ export function Composer({ task, question, questionLabel, hasSession, agent, act
 
 const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
-/** Finished cards don't offer finishing again, except a PR, which can be updated with new commits. */
-export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url'>): boolean {
-  if (board.finish_mode === 'pr') return true
+/**
+ * Finished cards don't offer finishing again, except a PR (updated with new commits) and a card worked on since
+ * (it has a worktree again: finishing saves that work and removes it).
+ */
+export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url' | 'worktree_path'>): boolean {
+  if (board.finish_mode === 'pr' || task.worktree_path) return true
   return !(task.merged_at || task.published_at || task.finished_at)
 }
 
-export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'>): string {
+export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'> & { pr_number?: number | null }): string {
+  if (task.pr_number != null) return '✓ Finish' // following someone's PR: pushing is a Changes-tab action
   switch (board.finish_mode) {
     case 'pr':
       return task.pr_url ? '⇡ Update PR' : '⇡ Open PR'
@@ -961,7 +957,7 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
     case 'publish':
       return '⇡ Publish branch'
     case 'notify':
-      return '✓ Mark finished'
+      return '✓ Finish'
   }
 }
 
@@ -1155,14 +1151,13 @@ export function ChangesTab({
   )
 }
 
-/** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
+/** Finishing: deliver per the board (merge / PR / publish / notify), remove the worktree, move to Done. */
 export function FinishPanel({ task, board, busy, act, verification }: {
   task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
 }) {
   const [working, setWorking] = useState(false)
   const gate = verificationGate(board, verification)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
-  const finishAndRemove = async () => { setWorking(true); await act(call('finishTaskAndRemoveWorktree', task.id)); setWorking(false) }
   if (task.status === 'blocked') return (
     <div className="rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
       This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
@@ -1180,21 +1175,10 @@ export function FinishPanel({ task, board, busy, act, verification }: {
         {task.published_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ pushed to origin/{task.branch}</span>}
         {task.finished_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ finished</span>}
         <div className="flex-1" />
-        {task.worktree_path && (
-          <button className="btn" disabled={busy} onClick={() => {
-            if (confirm('Remove this task\'s worktree folder? Uncommitted work is committed to its branch first; the branch is kept.')) act(call('removeWorktree', task.id))
-          }}>Remove worktree</button>
-        )}
         {canFinishAgain(board, task) && (
           <button className="btn-primary" disabled={busy || working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
-          </button>
-        )}
-        {board.finish_mode === 'notify' && task.worktree_path && (
-          <button className="btn" disabled={busy || working} onClick={finishAndRemove}
-            title="Mark finished and delete the worktree folder; leftover work is committed to the branch first">
-            {working ? 'Finishing…' : '✓ Finish & remove worktree'}
           </button>
         )}
       </div>

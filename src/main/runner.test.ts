@@ -537,7 +537,7 @@ test('a baseline that is gone or no longer in the card history is re-established
   expect(diffs).toEqual([{ dir: db.getTask(id).worktree_path, base: 'main', from: 'FRESH-HEAD' }])
 })
 
-test('a card entering a finish column calls the finish hook (not for ⚡ columns)', async () => {
+test('a card entering Done calls the finish hook (not for ⚡ columns)', async () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const cols = db.getBoard(boardId).columns
@@ -553,6 +553,15 @@ test('a card entering a finish column calls the finish hook (not for ⚡ columns
   db.moveTask(id, done.id, 0)
   runner.onEnter(id)
   expect(finished).toEqual([id])
+
+  // Done finishes even when the legacy finish flag is off; another column with the flag no longer does.
+  db.updateColumn(done.id, { finish_on_enter: 0 })
+  const other = db.addColumn(boardId, 'Ship')
+  db.updateColumn(other, { finish_on_enter: 1 })
+  const y = db.createTask(boardId, cols[0].id, 'y'), z = db.createTask(boardId, cols[0].id, 'z')
+  db.moveTask(y, done.id, 0); runner.onEnter(y)
+  db.moveTask(z, other, 0); runner.onEnter(z)
+  expect(finished).toEqual([id, y])
 })
 
 test('a dependent whose blocker resolved earlier (e.g. before a restart) is advanced on the next pump', async () => {

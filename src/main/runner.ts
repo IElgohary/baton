@@ -303,7 +303,7 @@ export function createRunner(d: RunnerDeps) {
       d.db.setStatus(taskId, 'idle')
     }
     changed()
-    if (col?.finish_on_enter && !col.trigger && !columnScript(col)) d.onFinishColumn?.(taskId)
+    if (col?.is_done && !col.trigger && !columnScript(col)) d.onFinishColumn?.(taskId) // entering Done finishes the card
     pump() // also advances/starts dependents this card may have just unblocked
   }
 
@@ -1003,7 +1003,7 @@ export function createRunner(d: RunnerDeps) {
         d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
         enter(taskId, false)
       }
-      if (!to?.trigger && !columnScript(to) && !to?.finish_on_enter) {
+      if (!to?.trigger && !columnScript(to) && !to?.is_done) {
         d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
         d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`,
           `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
@@ -1201,7 +1201,7 @@ export function createRunner(d: RunnerDeps) {
           d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
           enter(taskId, false)
         }
-        if (!to || (!to.trigger && !columnScript(to) && !to.finish_on_enter)) {
+        if (!to || (!to.trigger && !columnScript(to) && !to.is_done)) {
           d.db.setTaskState(taskId, { attention: 'done' })
           d.notify?.('done', `Done: ${task.title}`, `${col.name}: all selected scripts passed.`)
         }
@@ -1223,7 +1223,7 @@ export function createRunner(d: RunnerDeps) {
           d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
           enter(taskId, false)
         }
-        if (!to || (!to.trigger && !columnScript(to) && !to.finish_on_enter)) {
+        if (!to || (!to.trigger && !columnScript(to) && !to.is_done)) {
           d.db.setTaskState(taskId, { attention: 'failed' })
           d.notify?.('failed', `Failed: ${task.title}`, `${col.name}: scripts failed.`)
         }
@@ -1287,7 +1287,7 @@ export function createRunner(d: RunnerDeps) {
           }
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
-          if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.finish_on_enter) {
+          if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.is_done) {
             d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }

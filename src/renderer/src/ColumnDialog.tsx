@@ -87,7 +87,7 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
   const initial = column.trigger ?? fallback
   const [name, setName] = useState(column.name)
   const [isDone, setIsDone] = useState(!!column.is_done)
-  const [finish, setFinish] = useState(!!column.finish_on_enter)
+  const [finish] = useState(!!column.finish_on_enter) // legacy flag, kept as is: Done is what finishes cards now
   const [enabled, setEnabled] = useState(!!column.trigger)
   const [verifyEnabled, setVerifyEnabled] = useState(!!(column.script ?? column.verify))
   const [t, setT] = useState<Trigger>(initial)
@@ -184,7 +184,7 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
         </label>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={isDone} onChange={(e) => setIsDone(e.target.checked)} />
-          Done column <span className="text-xs text-neutral-500">(tasks here count as finished)</span>
+          Done column <span className="text-xs text-neutral-500">(cards that enter are finished and their worktrees removed)</span>
         </label>
         <div data-step-type className="flex flex-wrap items-center gap-4 rounded-md border border-neutral-200 p-3 text-sm dark:border-neutral-800">
           <span className="font-medium">Step type</span>
@@ -199,11 +199,6 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
           </label>
         </div>
 
-        <label className={`flex items-center gap-2 text-sm ${enabled || verifyEnabled ? 'opacity-50' : ''}`}>
-          <input type="checkbox" disabled={enabled || verifyEnabled} checked={finish && !enabled && !verifyEnabled} onChange={(e) => setFinish(e.target.checked)} />
-          ⇡ Finish cards that enter this column
-          <span className="text-xs text-neutral-500">(uses the board's finish mode{enabled || verifyEnabled ? '; not available on ⚡ or verification columns' : ''})</span>
-        </label>
 
         <label className="flex items-center gap-2 text-sm font-medium">
           <input type="checkbox" checked={enabled} onChange={(e) => setAgentMode(e.target.checked)} />

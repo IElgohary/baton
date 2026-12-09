@@ -644,3 +644,13 @@ export interface ReviewGuideData {
   diff: string
   comments: ReviewComment[]
 }
+
+/** A worktree folder of a board: whose it is (a card, an epic, a planning/review session), or nobody's. */
+export interface BoardWorktree {
+  path: string
+  taskId?: number
+  epicId?: number
+  title?: string
+  /** A planning or review-guide checkout whose session is still going. */
+  session?: boolean
+}

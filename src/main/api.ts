@@ -574,10 +574,10 @@ export function createApi(d: ApiDeps) {
     seenTask(id: number) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
-    /** Archive a done column's cards; their worktrees are removed in the background (leftover work committed, branches kept). */
+    /** Archive a done column's cards; any worktree they still have is removed in the background. */
     archiveDone(columnId: number) {
       const n = d.db.archiveDone(columnId)
-      d.finisher.sweep().catch((e) => console.error('worktree sweep failed', e))
+      d.finisher.removeDone().catch((e) => console.error('worktree cleanup failed', e))
       return n
     },
     answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
@@ -660,17 +660,10 @@ export function createApi(d: ApiDeps) {
       }
       return d.finisher.finish(id)
     },
-    /** Notify mode only: mark the task finished and delete its worktree (leftover work is committed to the branch). */
-    finishTaskAndRemoveWorktree(id: number) {
-      if (d.db.getTask(id).status === 'blocked') {
-        throw new Error('This card is environment-blocked. Resume it first; finishing cannot bypass the paused step.')
-      }
-      return d.finisher.finishAndCleanup(id)
-    },
-    removeWorktree: (id: number) => d.finisher.cleanup(id),
-    /** Worktree folders no card or epic uses (Settings lists them for removal). */
-    listUnusedWorktrees: () => d.finisher.orphanWorktrees(sessionDirInUse),
-    removeUnusedWorktree: (dir: string) => d.finisher.removeOrphanWorktree(dir, sessionDirInUse),
+    /** The board's worktree folders and whose each is (board settings lists them). */
+    listWorktrees: (boardId: number) => d.finisher.worktrees(boardId, sessionDirInUse),
+    /** Delete one of the board's folders that nothing uses. */
+    removeUnusedWorktree: (boardId: number, dir: string) => d.finisher.removeUnusedWorktree(boardId, dir, sessionDirInUse),
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
       const opts = { ignoreWhitespace, maxChars: 1_000_000 }
