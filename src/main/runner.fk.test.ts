@@ -57,7 +57,7 @@ test('deleting a task while a PR session is still streaming does not throw FOREI
     spawn: (() => child) as unknown as RunnerDeps['spawn'],
     git: {
       ensureWorktree: async () => {},
-      freeBranch: async (_r, n) => n,
+      branchTaken: async () => false,
       diff: async () => '',
       isDirty: async () => false,
       commitAll: async () => {},

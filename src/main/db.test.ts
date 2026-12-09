@@ -179,6 +179,7 @@ test('createTasksFromDraft: first column, in order, only backward dependencies, 
   const tasks = ids.map((t) => db.getTask(t))
   expect(tasks.map((t) => [t.title, t.column_id, t.epic_id, t.position])).toEqual([
     ['one', cols[0].id, e, 0], ['two', cols[0].id, e, 1], ['three', cols[0].id, e, 2]])
+  expect(tasks.map((t) => t.number)).toEqual([1, 2, 3])
   expect(tasks.map((t) => t.blocked_by.sort())).toEqual([[], [ids[0]], [ids[0], ids[1]].sort()])
   expect(db.getEpic(e)?.draft).toBeNull()
 })
@@ -488,12 +489,12 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
   })
   db.setEpicState(epic, { attention: 'done' })
 
-  expect(db.inbox().map((i) => [i.kind, i.title, i.attention, i.board_name, i.column_name, i.detail])).toEqual([
-    ['task', 'asking card', 'question', 'beta', 'Backlog', 'Which color?'],
-    ['task', 'blocked card', 'blocked', 'alpha', 'Backlog', 'Docker: environment_blocked (exit 7) at rev-1\nconnection refused\nStart Docker, then Resume.'],
-    ['task', 'failed card', 'failed', 'alpha', 'Backlog', 'tests failed'],
-    ['task', 'done card', 'done', 'alpha', 'Backlog', null],
-    ['epic', 'epic', 'done', 'beta', null, null]
+  expect(db.inbox().map((i) => [i.kind, i.title, i.attention, i.board_name, i.number, i.column_name, i.detail])).toEqual([
+    ['task', 'asking card', 'question', 'beta', 1, 'Backlog', 'Which color?'],
+    ['task', 'blocked card', 'blocked', 'alpha', 3, 'Backlog', 'Docker: environment_blocked (exit 7) at rev-1\nconnection refused\nStart Docker, then Resume.'],
+    ['task', 'failed card', 'failed', 'alpha', 2, 'Backlog', 'tests failed'],
+    ['task', 'done card', 'done', 'alpha', 1, 'Backlog', null],
+    ['epic', 'epic', 'done', 'beta', null, null, null]
   ])
 })
 
@@ -973,5 +974,46 @@ test('script migration copies checks and verify columns without scriptIds, prese
   expect(migrated.script).toEqual({ onSuccess: done.id, onFailure: null })
   expect(migrated.script).not.toHaveProperty('scriptIds')
   expect(migrated.verify).toEqual({ onSuccess: done.id, onFailure: null })
+  db.close()
+})
+
+test('task numbers are per board, start at 1 and never reuse a deleted number', () => {
+  const db = createDb(':memory:')
+  const alpha = db.createBoard('alpha', '/r', 'main', 'h'), beta = db.createBoard('beta', '/r', 'main', 'h')
+  const a = db.getBoard(alpha).columns[0], b = db.getBoard(beta).columns[0]
+  const a1 = db.createTask(alpha, a.id, 'a1'), a2 = db.createTask(alpha, a.id, 'a2'), a3 = db.createTask(alpha, a.id, 'a3')
+  const b1 = db.createTask(beta, b.id, 'b1'), b2 = db.createTask(beta, b.id, 'b2'), b3 = db.createTask(beta, b.id, 'b3')
+  expect([a1, a2, a3].map((id) => db.getTask(id).number)).toEqual([1, 2, 3])
+  expect([b1, b2, b3].map((id) => db.getTask(id).number)).toEqual([1, 2, 3])
+  db.deleteTask(a3)
+  expect(db.createTask(alpha, a.id, 'a4')).toBeGreaterThan(0)
+  expect(db.getBoard(alpha).tasks.filter((t) => t.board_id === alpha).map((t) => t.number).sort()).toEqual([1, 2, 4])
+})
+
+test('upgrade backfills board-local numbers in id order, keeps branches, and sets each counter past its highest number', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
+  let db = createDb(file)
+  const alpha = db.createBoard('alpha', '/r', 'main', 'h'), beta = db.createBoard('beta', '/r', 'main', 'h')
+  const a = db.getBoard(alpha).columns[0], b = db.getBoard(beta).columns[0]
+  const a1 = db.createTask(alpha, a.id, 'a1'), a2 = db.createTask(alpha, a.id, 'a2'), a3 = db.createTask(alpha, a.id, 'a3')
+  const b1 = db.createTask(beta, b.id, 'b1'), b2 = db.createTask(beta, b.id, 'b2')
+  db.setTaskState(a2, { branch: 'baton/2-old-name' })
+  db.close()
+
+  const raw = new DatabaseSync(file) // a DB from before step 24
+  raw.exec('DROP INDEX tasks_board_number; ALTER TABLE tasks DROP COLUMN number; ALTER TABLE boards DROP COLUMN next_task_number; PRAGMA user_version = 23')
+  raw.close()
+
+  db = createDb(file)
+  expect([a1, a2, a3].map((id) => db.getTask(id).number)).toEqual([1, 2, 3])
+  expect([b1, b2].map((id) => db.getTask(id).number)).toEqual([1, 2])
+  expect(db.getTask(a2).branch).toBe('baton/2-old-name') // existing branches are untouched
+  const next = db.createTask(alpha, a.id, 'a4')
+  expect(db.getTask(next).number).toBe(4)
+  db.close()
+
+  db = createDb(file) // running the migration again changes nothing
+  expect([a1, a2, a3, next].map((id) => db.getTask(id).number)).toEqual([1, 2, 3, 4])
+  expect(db.getTask(db.createTask(alpha, a.id, 'a5')).number).toBe(5)
   db.close()
 })

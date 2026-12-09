@@ -290,6 +290,17 @@ const STEPS: Step[] = [
       run('UPDATE columns SET trigger_json = ? WHERE id = ?',
         JSON.stringify({ ...trigger, prompt: STOCK_BUILD_PROMPT }), Number(row.id))
     }
+  },
+  // 24: board-local task numbers (the global id stays the internal handle) and a per-board counter
+  ({ exec, addColumn }) => {
+    const added = addColumn('tasks', 'number', 'INTEGER')
+    addColumn('boards', 'next_task_number', 'INTEGER NOT NULL DEFAULT 1')
+    if (added) {
+      // Existing cards are numbered 1..n per board, in creation (id) order. Never rewrite existing numbers.
+      exec(`UPDATE tasks SET number = (SELECT count(*) FROM tasks t2 WHERE t2.board_id = tasks.board_id AND t2.id <= tasks.id)`)
+      exec(`UPDATE boards SET next_task_number = COALESCE((SELECT max(number) FROM tasks WHERE tasks.board_id = boards.id), 0) + 1`)
+    }
+    exec('CREATE UNIQUE INDEX IF NOT EXISTS tasks_board_number ON tasks (board_id, number)')
   }
 ]
 
@@ -507,6 +518,13 @@ export function createDb(file: string) {
   }) as FanoutGroup
   const renumber = (table: 'columns' | 'tasks', ids: number[]) =>
     ids.forEach((id, i) => run(`UPDATE ${table} SET position = ? WHERE id = ?`, i, id))
+  /** Take the board's next task number; the counter only moves forward, so a deleted number is never reused. */
+  const takeNumber = (boardId: number) => {
+    const row = get<{ next_task_number: number }>('SELECT next_task_number FROM boards WHERE id = ?', boardId)
+    if (!row) throw new Error(`Board ${boardId} not found`)
+    run('UPDATE boards SET next_task_number = ? WHERE id = ?', row.next_task_number + 1, boardId)
+    return row.next_task_number
+  }
   /** The column's cards in order. Archived cards aren't in the ordering (the board hides them). */
   const taskIds = (columnId: number) =>
     all<{ id: number }>('SELECT id FROM tasks WHERE column_id = ? AND archived_at IS NULL ORDER BY position', columnId).map((r) => r.id)
@@ -572,7 +590,7 @@ export function createDb(file: string) {
       FROM boards b ORDER BY b.id`).map((r) => toBoard(r) as BoardSummary),
     /** Cards and epics wanting the user's attention, across boards: questions, then failures, then the rest. */
     inbox: () => all<InboxItem>(`SELECT * FROM (
-        SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name,
+        SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name, t.number,
           CASE t.attention
             WHEN 'question' THEN (SELECT r.question FROM runs r WHERE r.task_id = t.id AND r.question IS NOT NULL ORDER BY r.id DESC LIMIT 1)
             WHEN 'failed' THEN (SELECT r.summary FROM runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1)
@@ -581,7 +599,7 @@ export function createDb(file: string) {
         FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
         WHERE t.attention IS NOT NULL AND t.archived_at IS NULL
         UNION ALL
-        SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL, NULL
+        SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL, NULL, NULL
         FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
       ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'blocked' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, board_id, kind DESC, id DESC`)
       .map(({ blocker_json, ...item }: InboxItem & { blocker_json?: string | null }): InboxItem => {
@@ -829,12 +847,16 @@ export function createDb(file: string) {
         const workflow = mustWorkflow(owner)
         if (workflow.board_id !== boardId) throw new Error('Workflow is on another board')
       } else owner = null
-      return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id) VALUES (?, ?, ?, ?, ?, ?)',
-        boardId, columnId, taskIds(columnId).length, title, description, owner).lastInsertRowid)
+      return tx(() => {
+        const number = takeNumber(boardId)
+        return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          boardId, columnId, taskIds(columnId).length, title, description, owner, number).lastInsertRowid)
+      })
     },
-    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null }) {
+    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
       if (patch.title !== undefined) run('UPDATE tasks SET title = ? WHERE id = ?', patch.title, id)
       if (patch.description !== undefined) run('UPDATE tasks SET description = ? WHERE id = ?', patch.description, id)
+      if (patch.branch !== undefined) run('UPDATE tasks SET branch = ? WHERE id = ?', patch.branch, id)
       if (patch.harness !== undefined) run('UPDATE tasks SET harness = ? WHERE id = ?', patch.harness, id)
       if (patch.model !== undefined) run('UPDATE tasks SET model = ? WHERE id = ?', patch.model, id)
       if (patch.epic_id !== undefined) {
@@ -939,10 +961,12 @@ export function createDb(file: string) {
           const col = get<Row>('SELECT workflow_id FROM columns WHERE id = ?', first)
           chosen = col?.workflow_id == null ? this.getDefaultWorkflow(epic.board_id)?.id ?? null : Number(col.workflow_id)
         }
+        const firstNumber = draft.length ? takeNumber(epic.board_id) : 0
         const ids = draft.map((t, i) => Number(run(
-          'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
           epic.board_id, epicId, first, taskIds(first).length, t.title, t.description,
-          t.blockedBy.some((b) => earlier(b, i)) ? 1 : 0, chosen).lastInsertRowid))
+          t.blockedBy.some((b) => earlier(b, i)) ? 1 : 0, chosen, firstNumber + i).lastInsertRowid))
+        if (draft.length > 0) run('UPDATE boards SET next_task_number = ? WHERE id = ?', firstNumber + draft.length, epic.board_id)
         draft.forEach((t, i) => {
           for (const b of new Set(t.blockedBy)) {
             if (earlier(b, i)) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], ids[b])

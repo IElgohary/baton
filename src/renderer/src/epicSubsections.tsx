@@ -210,6 +210,7 @@ export function EpicSubsections({
                     <button
                       type="button"
                       className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-sm"
+                      title={epicTasks.length > 0 ? epicTasks.map((t) => `#${t.number} ${t.title}`).join('\n') : undefined}
                       onClick={() => onSelectEpic(e.id)}
                     >
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: e.color }} />

@@ -57,7 +57,7 @@ function setup() {
     spawn: (() => { spawns++; return child }) as unknown as RunnerDeps['spawn'],
     git: {
       ensureWorktree: async () => {},
-      freeBranch: async (_r, n) => n,
+      branchTaken: async () => false,
       diff: async () => '',
       isDirty: async () => false,
       commitAll: async () => {},

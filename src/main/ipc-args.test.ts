@@ -13,6 +13,7 @@ test('valid calls pass', () => {
   expect(() => checkArgs('updateColumn', [1, { trigger: null, verify: { onSuccess: 2, onFailure: null } }])).not.toThrow()
   expect(() => checkArgs('updateColumn', [1, { verify: null }])).not.toThrow()
   expect(() => checkArgs('updateColumn', [1, { trigger: fanout }])).not.toThrow()
+  expect(() => checkArgs('updateTask', [1, { branch: 'feat/login' }])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [] }, { title: 'b', description: 'd', blockedBy: [0] }]])).not.toThrow()
   expect(() => checkArgs('setFinishMode', [1, 'pr'])).not.toThrow()
   for (const mode of ['merge', 'pr', 'publish', 'notify']) expect(() => checkArgs('setFinishMode', [1, mode])).not.toThrow()
@@ -86,6 +87,7 @@ test('malformed calls are rejected before reaching the method', () => {
     ['clearTaskVerificationOverride', ['1']], ['clearTaskVerificationOverride', [1, 'extra']],
     ['resumeBlockedTask', [0]], ['resumeBlockedTask', ['1']], ['resumeBlockedTask', []], ['resumeBlockedTask', [1, 'extra']],
     ['updateTask', [1, { epic_id: 'x' }]], ['updateTask', [1, { __proto__: 1, toString: 'x' }]],
+    ['updateTask', [1, { branch: 42 }]], ['updateTask', [1, { branch: null }]],
     ['createEpic', [1, 'E', '', 'red']], ['setBlockers', [1, [2, 'x']]],
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],
     ['renameBoard', [1, 'x'.repeat(300_000)]],

@@ -28,6 +28,7 @@ const column: Column = {
 const task: Task = {
   id: 66,
   board_id: 1,
+  number: 66,
   epic_id: null,
   column_id: 4,
   position: 0,

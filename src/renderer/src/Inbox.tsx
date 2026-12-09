@@ -53,7 +53,10 @@ export function Inbox({ items, act, onOpen }: { items: InboxItem[]; act: Act; on
                           </button>
                           <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
                             {i.kind === 'epic' && <Pill tone="neutral" label="Epic" />}
-                            <span className="truncate">{i.board_name}{i.column_name ? ` · ${i.column_name}` : ''}</span>
+                            <span className="truncate">
+                              {[i.board_name, i.kind === 'task' && i.number != null ? `#${i.number}` : null, i.column_name]
+                                .filter(Boolean).join(' · ')}
+                            </span>
                           </div>
                           {i.detail && answering !== key(i) && (
                             <p className="mt-1.5 line-clamp-2 text-sm whitespace-pre-line text-neutral-600 dark:text-neutral-400">{plain(i.detail)}</p>
