@@ -4,9 +4,9 @@ import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
 import type { BoardData, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
 import {
-  addVerificationCheck, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, moveLocal, moveVerificationCheck,
+  addVerificationCheck, Board, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, MOUSE_SENSOR_OPTIONS, moveLocal, moveVerificationCheck,
   newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
-  visibleTasks, VerificationColumnIndicator, type Meta
+  TOUCH_SENSOR_OPTIONS, visibleTasks, VerificationColumnIndicator, type Meta
 } from './Board'
 import { ColumnDialog, columnDialogPatch, triggerFromRunners } from './ColumnDialog'
 import { EpicDialog } from './EpicDialog'
@@ -290,6 +290,7 @@ test('cards are marked, so pressing one switches the side panel instead of closi
   const task = { id: 1, title: 't', status: 'idle', attention: null } as unknown as Task
   expect(renderToStaticMarkup(createElement(CardView, { task, meta: new Map() }))).toContain('data-card="true"')
 })
+
 const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData => ({
   board: {
     id: 1,
@@ -711,4 +712,34 @@ test('EpicDialog offers a workflow selector for multi-workflow boards and defaul
   expect(html).toContain('aria-label="Workflow"')
   expect(html).toContain(`<option value="${data.workflows![0].id}" selected="">Default</option>`)
   expect(html).toContain(`<option value="${quick.id}">Quick fix</option>`)
+})
+
+test('touch drag starts on movement (not a hold) and draggable surfaces keep vertical scrolling', () => {
+  // A press-and-hold is unusable on a phone: the app is laid out at desktop width and scaled down, so the first
+  // bit of finger drift exceeds any sane hold tolerance and cancels the drag. Movement is zoom-independent.
+  expect(MOUSE_SENSOR_OPTIONS.activationConstraint).toEqual({ distance: 5 })
+  expect(TOUCH_SENSOR_OPTIONS.activationConstraint).toEqual({ distance: 8 })
+  expect(TOUCH_SENSOR_OPTIONS.activationConstraint).not.toHaveProperty('delay')
+
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/r', 'main', 'h')
+  const col = db.getBoard(boardId).columns[0]
+  db.createTask(boardId, col.id, 'Mobile card')
+  const data = db.getBoard(boardId)
+
+  const html = renderToStaticMarkup(
+    createElement(Board, {
+      data,
+      setData: () => {},
+      harnesses: [],
+      act: vi.fn().mockResolvedValue([]),
+      epicFilter: null,
+      enabledStatuses: ['created', 'ready', 'in_progress', 'done']
+    })
+  )
+
+  // Cards and column headers drag sideways; `touch-pan-y` leaves vertical swipes to the browser so columns still scroll.
+  expect(html).toContain('touch-pan-y select-none [-webkit-touch-callout:none]')
+  expect(html).toContain('group cursor-grab touch-pan-y select-none')
+  expect(html).toContain('Mobile card')
 })
