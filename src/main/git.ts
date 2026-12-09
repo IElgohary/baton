@@ -56,8 +56,16 @@ export function createGit(exec: Exec) {
     return git(cwd, '-c', 'user.name=Baton', '-c', 'user.email=baton@localhost', ...args)
   }
 
+  // One fetch per repo at a time: cards started together would otherwise race on the ref lock
+  // ("cannot lock ref 'refs/remotes/origin/main'") and all but one fail.
+  const fetchQueue = new Map<string, Promise<unknown>>()
   /** Fetch `branch` from `origin` into `refs/remotes/origin/<branch>`. */
-  const fetchRef = (repo: string, branch: string) => git(repo, 'fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
+  const fetchRef = (repo: string, branch: string) => {
+    const run = (fetchQueue.get(repo) ?? Promise.resolve()).then(() =>
+      git(repo, 'fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`))
+    fetchQueue.set(repo, run.catch(() => {}))
+    return run
+  }
   /** fetchRef, best-effort. */
   const fetchBranch = async (repo: string, branch: string): Promise<boolean> => (await fetchRef(repo, branch)).code === 0
   /**
