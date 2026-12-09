@@ -301,7 +301,15 @@ const STEPS: Step[] = [
       exec(`UPDATE boards SET next_task_number = COALESCE((SELECT max(number) FROM tasks WHERE tasks.board_id = boards.id), 0) + 1`)
     }
     exec('CREATE UNIQUE INDEX IF NOT EXISTS tasks_board_number ON tasks (board_id, number)')
-  }
+  },
+  // 25: the checkout a run finished on (worktree, branch, HEAD)
+  ({ addColumn }) => {
+    addColumn('runs', 'worktree', 'TEXT')
+    addColumn('runs', 'branch', 'TEXT')
+    addColumn('runs', 'head_sha', 'TEXT')
+  },
+  // 26: an automatic Review -> Build bounce resumes the original builder instead of starting fresh
+  ({ addColumn }) => { addColumn('tasks', 'queued_correction', 'INTEGER NOT NULL DEFAULT 0') }
 ]
 
 /**
@@ -1127,8 +1135,13 @@ export function createDb(file: string) {
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
-    finishRun(id: number, ok: boolean, summary: string) {
-      run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>) {
+      if (identity) {
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
+          ok ? 1 : 0, summary, identity.worktree, identity.branch, identity.head_sha, id)
+      } else {
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+      }
     },
     listRuns: (taskId: number): Run[] =>
       all<Row>('SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC', taskId).map(toRun),
@@ -1399,21 +1412,28 @@ export function createDb(file: string) {
     },
 
     // queue: tasks with status 'queued', first in first out
-    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). */
-    enqueue(taskId: number, resume: boolean, message: string | null = null, attachmentIds: number[] = []) {
+    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer); `correction`: an automatic builder retry. */
+    enqueue(taskId: number, resume: boolean, message: string | null = null, attachmentIds: number[] = [], correction = false) {
       mustTask(taskId) // every status may be queued (see NEXT_STATUS)
       run(`UPDATE tasks SET status = 'queued', attention = NULL, queued_at = (SELECT COALESCE(MAX(queued_at), 0) + 1 FROM tasks),
-           queued_resume = ?, queued_message = ?, queued_attachments_json = ? WHERE id = ?`,
-        resume ? 1 : 0, message, attachmentIds.length ? JSON.stringify(attachmentIds) : null, taskId)
+           queued_resume = ?, queued_message = ?, queued_attachments_json = ?, queued_correction = ? WHERE id = ?`,
+        resume ? 1 : 0, message, attachmentIds.length ? JSON.stringify(attachmentIds) : null, correction ? 1 : 0, taskId)
     },
-    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null; queued_attachments_json: string | null }>(
-      "SELECT id, queued_resume, queued_message, queued_attachments_json FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
+    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null; queued_attachments_json: string | null; queued_correction: number }>(
+      "SELECT id, queued_resume, queued_message, queued_attachments_json, queued_correction FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
     ).map((r) => ({
       taskId: r.id,
       resume: r.queued_resume === 1,
       message: r.queued_message ?? undefined,
+      ...(r.queued_correction ? { correction: true } : {}),
       ...(r.queued_attachments_json ? { attachmentIds: JSON.parse(r.queued_attachments_json) as number[] } : {})
-    }))
+    })),
+    /** Stop waiting queued work for good: back to idle and drop the cancelled intent (answer/correction). */
+    cancelQueued(taskId: number) {
+      mustTask(taskId)
+      run(`UPDATE tasks SET status = 'idle', queued_at = NULL, queued_resume = 0, queued_message = NULL, queued_correction = 0, queued_attachments_json = NULL
+           WHERE id = ? AND status = 'queued'`, taskId)
+    }
   }
 }
 

@@ -6,12 +6,15 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
+import type { Harness } from './harnesses/types'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, slug, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
+
+const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
 
 test('render fills known vars and blanks unknown ones', () => {
   expect(render('{{task.title}} on {{ branch }} {{nope}}!', { 'task.title': 'T', branch: 'b' })).toBe('T on b !')
@@ -58,7 +61,20 @@ function manualChild() {
   return child
 }
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; verifier?: RunnerDeps['verifier']; git?: Partial<RunnerDeps['git']>; spawn?: RunnerDeps['spawn'] } = {}) {
+function setup(o: {
+  maxConcurrency?: number
+  maxTurns?: number
+  maxFailureBounces?: number
+  verifier?: RunnerDeps['verifier']
+  git?: Partial<RunnerDeps['git']>
+  spawn?: RunnerDeps['spawn']
+  diffs?: string[]
+  merge?: RunnerDeps['git']['merge']
+  headSha?: (dir: string) => Promise<string>
+  log?: string
+  stat?: string
+  harnesses?: Harness[]
+} = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -78,16 +94,18 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const branches = new Set<string>() // local branches the fake repo already has
   const deps: RunnerDeps = {
-    db, harnesses: [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
+    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async (_r, name) => branches.has(name),
-      diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return 'DIFF' },
+      diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return o.diffs?.[diffs.length - 1] ?? 'DIFF' },
       isDirty: async () => false,
       commitAll: async () => {},
-      merge: async (dir, branch) => { merges.push([dir, branch]); return { ok: true, changed: true, conflicts: [], error: '' } },
+      merge: async (dir, branch) => { merges.push([dir, branch]); return o.merge ? o.merge(dir, branch) : { ok: true, changed: true, conflicts: [], error: '' } },
       abortMerge: async () => {},
-      headSha: async (dir) => heads.get(dir) ?? `sha:${dir}`,
+      headSha: o.headSha ?? (async (dir) => heads.get(dir) ?? `sha:${dir}`),
+      logOneline: async () => o.log ?? 'abc123 Build the widget',
+      diffStat: async () => o.stat ?? ' src/x.ts | 2 +-',
       isAncestor: async (_repo, a, b) => a === b,
       ...o.git
     },
@@ -97,9 +115,15 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
     notify: (_kind, title) => notes.push(title)
   }
   const runner = createRunner(deps)
-  const trigger = (model: string, prompt = 'go', onSuccess: number | null = null, onFailure: number | null = null): Trigger =>
-    ({ harness: 'fake', model, permission: 'read', prompt, onSuccess, onFailure })
-  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, branches, restart: () => createRunner(deps) }
+  const trigger = (
+    model: string, prompt = 'go', onSuccess: number | null = null, onFailure: number | null = null,
+    permission: 'read' | 'full' = 'read'
+  ): Trigger => ({ harness: 'fake', model, permission, prompt, onSuccess, onFailure })
+  return {
+    db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, branches,
+    diffCalls: () => diffs.length,
+    restart: () => createRunner(deps)
+  }
 }
 
 const until = async (cond: () => boolean, ms = 5000) => {
@@ -111,6 +135,10 @@ const until = async (cond: () => boolean, ms = 5000) => {
 }
 const userTurns = (db: ReturnType<typeof createDb>, taskId: number) =>
   db.runEvents(db.listRuns(taskId)[0].id).filter((e) => e.kind === 'user').map((e) => (e as { text: string }).text)
+const firstUserTurn = (db: ReturnType<typeof createDb>, runId: number) =>
+  (db.runEvents(runId).find((e) => e.kind === 'user') as { text: string } | undefined)?.text ?? ''
+const runWithInfo = (db: ReturnType<typeof createDb>, taskId: number, prefix: string) =>
+  db.listRuns(taskId).find((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith(prefix)))
 
 test('[DONE] routes the card; next column gets a new session with prev.summary', async () => {
   const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
@@ -175,6 +203,35 @@ test('both names taken blocks the card in place with a message instead of invent
   runner.retry(id)
   await until(() => db.getTask(id).status === 'succeeded')
   expect(db.getTask(id).branch).toBe('feat/login')
+})
+
+test('a finished run records the worktree, branch and HEAD it finished on', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ headSha: async () => 'abc123' })
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const task = db.getTask(id)
+  expect(task.worktree_path).toBeTruthy()
+  expect(db.listRuns(id)[0]).toMatchObject({ worktree: task.worktree_path, branch: task.branch, head_sha: 'abc123' })
+})
+
+test('a HEAD lookup failure still finishes the run', async () => {
+  let initialHeadRead = false
+  const { db, boardId, plan, runner, trigger } = setup({ headSha: async () => {
+    if (initialHeadRead) throw new Error('no HEAD')
+    initialHeadRead = true
+    return 'baseline'
+  } })
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const task = db.getTask(id)
+  const [run] = db.listRuns(id)
+  expect(run).toMatchObject({ ok: 1, worktree: task.worktree_path, branch: task.branch, head_sha: null })
+  expect(run.ended_at).not.toBeNull()
+  expect(run.summary).toBe('go')
 })
 
 test('a turn without a marker gets a continue turn in the same session', async () => {
@@ -517,7 +574,7 @@ test('the diff baseline is recorded after blockers are merged, before the agent 
   await until(() => db.getTask(dep).status === 'succeeded')
 
   // Merge happens first; the baseline is HEAD right after it; only then is the diff shown to the agent.
-  expect(order).toEqual(['merge:baton/1-blocker', 'head', 'diff'])
+  expect(order).toEqual(['merge:baton/1-blocker', 'head', 'diff', 'head'])
   expect(db.getTask(dep).merge_base).toBe('MERGED-HEAD')
   expect(diffs).toEqual([{ dir: db.getTask(dep).worktree_path, base: 'main', from: 'MERGED-HEAD' }])
   const sent = db.runEvents(db.listRuns(dep)[0].id).find((e) => e.kind === 'user')
@@ -598,7 +655,7 @@ test('a card entering Done calls the finish hook (not for ⚡ columns)', async (
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true },
+    git: { ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true, logOneline: async () => '', diffStat: async () => '' },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -692,6 +749,8 @@ test('maxFailureBounces: 0 stops on the first failure without routing', async ()
   expect(task.failure_bounces).toBe(0)
   expect(db.listRuns(id)).toHaveLength(1)
   expect(db.listRuns(id)[0].summary).toContain('failure-bounce limit (0)')
+  expect(db.queued()).toEqual([])
+  expect(db.runEvents(db.listRuns(id)[0].id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(false)
   expect(notes).toContain('Failed: no-bounce')
 })
 
@@ -1325,7 +1384,8 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
       merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
-      headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true
+      headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true,
+      logOneline: async () => '', diffStat: async () => ''
     },
     resolveBin: () => process.execPath,
     worktreeRoot: join(root, 'wt'),
@@ -1879,4 +1939,778 @@ test('script.output and its verification.output alias reach the next Build promp
   expect(prompt).toContain('SCRIPT[Check: Unit tests (unit)')
   expect(prompt).toContain('FAIL src/a.test.ts')
   expect(prompt).toContain('ALIAS[Check: Unit tests (unit)')
+})
+
+test('an automatic failed Review resumes the original builder session, not the reviewer', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1 })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const reviewRun = db.listRuns(id)[0]
+  const builderRun = db.listRuns(id).find((r) => r.column_id === build.id)!
+
+  await until(() => db.listRuns(id).some((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))))
+  const correction = db.listRuns(id).find((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session')))!
+  expect(correction.session_id).toBe(builderRun.session_id)
+  expect(correction.session_id).not.toBe(reviewRun.session_id)
+  expect(db.runEvents(correction.id)).toContainEqual({ kind: 'info', text: `Resumed builder session from run #${builderRun.id}` })
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+  expect(firstUserTurn(db, correction.id)).not.toContain('BUILD')
+  expect(firstUserTurn(db, correction.id)).not.toContain('Handoff from the previous builder')
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('a failed parallel Review sends the combined findings to the original builder', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1 })
+  db.updateColumn(build.id, { trigger: trigger('resumehang', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: fanoutTrigger([
+    { model: 'fail', prompt: 'Reject the work' },
+    { model: 'echo', prompt: 'Other reviewer findings' }
+  ], null, build.id) })
+  const id = db.createTask(boardId, build.id, 'parallel-review-correction')
+  runner.onEnter(id)
+  await until(() => runWithInfo(db, id, 'Resumed builder session') !== undefined, 10_000)
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  const initial = db.listRuns(id).find((run) => run.column_id === build.id && run.id < correction.id)!
+  expect(correction.session_id).toBe(initial.session_id)
+  const prompt = firstUserTurn(db, correction.id)
+  expect(prompt).toContain('boom')
+  expect(prompt).toContain('Other reviewer findings')
+  runner.stop(id)
+  await until(() => !runner.isActive(id))
+})
+
+test('a correction starts a fresh builder when the harness changed, with the reason and handoff', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1, harnesses: [fake, fakeOther], log: 'LOG-HARNESS', stat: 'STAT-HARNESS'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  db.updateTask(id, { harness: 'fake-other' })
+
+  await until(() => db.listRuns(id).some((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))))
+  const fresh = db.listRuns(id).find((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder')))!
+  expect(fresh.session_id).toBeTruthy()
+  expect(fresh.session_id).not.toBe(builder.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({ kind: 'info', text: 'Started a fresh builder: harness changed from fake to fake-other' })
+  expect(db.runEvents(fresh.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(false)
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('Previous builder summary')
+  expect(turn).toContain('LOG-HARNESS')
+  expect(turn).toContain('STAT-HARNESS')
+
+  runner.stop(id)
+})
+
+test('a correction starts a fresh builder when the model changed, without replaying the old transcript', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1, log: 'LOG-MODEL', stat: 'STAT-MODEL'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  db.appendEvent(builder.id, { kind: 'text', text: 'OLD-TRANSCRIPT-UNIQUE' })
+  db.updateTask(id, { model: 'other-model' })
+
+  await until(() => db.listRuns(id).some((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))))
+  const fresh = db.listRuns(id).find((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder')))!
+  expect(fresh.session_id).toBeTruthy()
+  expect(fresh.session_id).not.toBe(builder.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({ kind: 'info', text: 'Started a fresh builder: model changed from ok to other-model' })
+  expect(fresh.model).toBe('other-model')
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-MODEL')
+  expect(turn).toContain('STAT-MODEL')
+  expect(turn).not.toContain('OLD-TRANSCRIPT-UNIQUE')
+
+  runner.stop(id)
+})
+
+test('a correction starts a fresh builder when the previous builder has no session id', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1, log: 'LOG-SESSION', stat: 'STAT-SESSION'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  db.setRunSession(builder.id, '')
+
+  await until(() => db.listRuns(id).some((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))))
+  const fresh = db.listRuns(id).find((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder')))!
+  expect(fresh.session_id).toBeTruthy()
+  expect(fresh.session_id).not.toBe(builder.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({ kind: 'info', text: 'Started a fresh builder: previous builder has no session id' })
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-SESSION')
+  expect(turn).toContain('STAT-SESSION')
+
+  runner.stop(id)
+})
+
+test('a correction starts a fresh builder when the worktree changed', async () => {
+  const { db, boardId, build, review, runner, trigger, root } = setup({
+    maxFailureBounces: 1, log: 'LOG-WORKTREE', stat: 'STAT-WORKTREE'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  const moved = join(root, 'moved-worktree')
+  db.setTaskState(id, { worktree_path: moved })
+
+  await until(() => db.listRuns(id).some((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))))
+  const fresh = db.listRuns(id).find((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder')))!
+  expect(fresh.session_id).not.toBe(builder.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({ kind: 'info', text: `Started a fresh builder: worktree changed from ${builder.worktree} to ${moved}` })
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-WORKTREE')
+  expect(turn).toContain('STAT-WORKTREE')
+
+  runner.stop(id)
+})
+
+test('a correction starts a fresh builder when the branch changed', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1, log: 'LOG-BRANCH', stat: 'STAT-BRANCH'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  db.setTaskState(id, { branch: 'another-branch' })
+
+  await until(() => db.listRuns(id).some((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))))
+  const fresh = db.listRuns(id).find((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder')))!
+  expect(fresh.session_id).not.toBe(builder.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({ kind: 'info', text: `Started a fresh builder: branch changed from ${builder.branch} to another-branch` })
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-BRANCH')
+  expect(turn).toContain('STAT-BRANCH')
+
+  runner.stop(id)
+})
+
+test('a correction starts a fresh builder when HEAD moved since the builder finished', async () => {
+  const heads = ['base-head', 'builder-head']
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1, log: 'LOG-HEAD', stat: 'STAT-HEAD',
+    headSha: async () => heads.shift() ?? 'moved-head'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+
+  await until(() => db.listRuns(id).some((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))))
+  const fresh = db.listRuns(id).find((r) => !!r.session_id && db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder')))!
+  expect(fresh.session_id).not.toBe(builder.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({ kind: 'info', text: 'Started a fresh builder: HEAD changed from builder-head to moved-head' })
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-HEAD')
+  expect(turn).toContain('STAT-HEAD')
+
+  runner.stop(id)
+})
+
+test('a New session in Build becomes the latest builder for the next automatic bounce', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', null, null, 'full') }) // stays in Build
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 1 && db.getTask(id).status === 'succeeded')
+  const firstBuilder = db.listRuns(id)[0]
+
+  runner.newSession(id, 'NEW BUILD INSTRUCTION')
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'succeeded')
+  const newBuilder = db.listRuns(id)[0]
+  expect(newBuilder.session_id).not.toBe(firstBuilder.session_id)
+
+  db.moveTask(id, review.id, 0)
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 4 && db.listRuns(id)[0].column_id === build.id && !!db.listRuns(id)[0].session_id)
+  const correction = db.listRuns(id)[0]
+  expect(correction.session_id).toBe(newBuilder.session_id)
+  expect(correction.session_id).not.toBe(firstBuilder.session_id)
+  expect(db.runEvents(correction.id)).toContainEqual({ kind: 'info', text: `Resumed builder session from run #${newBuilder.id}` })
+
+  runner.stop(id)
+})
+
+test('the correction turn carries the task, findings, new plan, blocker notes, and fix/commit instructions', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 1,
+    merge: async (_dir, branch) => branch === 'blocker-branch'
+      ? { ok: false, changed: false, conflicts: ['src/x.ts'], error: '' }
+      : { ok: true, changed: true, conflicts: [], error: '' }
+  })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'blocker')
+  db.setTaskState(blocker, { branch: 'blocker-branch' })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-ORIGINAL-INSTRUCTIONS', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW-PROMPT', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'Fix the widget', 'The widget is broken')
+  db.setBlockers(id, [blocker])
+  db.saveArtifact({ task_id: id, run_id: 0, column_id: build.id, name: 'plan.md', content: 'OLD PLAN' })
+
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const reviewRun = db.listRuns(id)[0]
+  db.saveArtifact({ task_id: id, run_id: reviewRun.id, column_id: review.id, name: 'review.md', content: 'FINDING: widget still broken' })
+  db.saveArtifact({ task_id: id, run_id: reviewRun.id, column_id: build.id, name: 'plan.md', content: 'NEW PLAN' })
+
+  await until(() => db.listRuns(id).some((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))))
+  const correction = db.listRuns(id).find((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session')))!
+  const turn = firstUserTurn(db, correction.id)
+  expect(turn).toContain('Fix the widget')
+  expect(turn).toContain('The widget is broken')
+  expect(turn).toContain('FINDING: widget still broken')
+  expect(turn).toContain('boom\ncannot') // the failed Review run's summary
+  expect(turn).toContain('NEW PLAN')
+  expect(turn).not.toContain('OLD PLAN')
+  expect(turn).toContain('Merging the branch blocker-branch')
+  expect(turn).toContain('Fix the findings listed above')
+  expect(turn).toMatch(/commit/i)
+  expect(turn).not.toContain('BUILD-ORIGINAL-INSTRUCTIONS')
+  expect(turn).not.toContain('How this session works')
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('the Review after a correction starts fresh and recomputes {{diff}}', async () => {
+  const { db, boardId, build, review, runner, trigger, diffCalls } = setup({ maxFailureBounces: 1, diffs: ['DIFF-ONE', 'DIFF-TWO'] })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW {{diff}}', done.id, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const firstReview = db.listRuns(id)[0]
+  db.updateColumn(review.id, { trigger: trigger('ok', 'REVIEW {{diff}}', done.id, build.id) })
+
+  await until(() => db.getTask(id).column_id === done.id, 10000)
+  const runs = db.listRuns(id)
+  expect(runs).toHaveLength(4) // Build, Review, correction Build, fresh Review
+  const secondReview = runs[0]
+  expect(secondReview.column_id).toBe(review.id)
+  expect(secondReview.session_id).not.toBe(firstReview.session_id)
+  expect(db.runEvents(secondReview.id).some((e) => e.kind === 'text' && e.text.startsWith('resumed:'))).toBe(false)
+  expect(diffCalls()).toBe(2)
+  expect(userTurns(db, id)[0]).toContain('DIFF-TWO')
+  expect(db.runEvents(firstReview.id)).toContainEqual({ kind: 'user', text: expect.stringContaining('DIFF-ONE') })
+})
+
+test('a read-only onFailure target starts fresh even when the task has an earlier builder session', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1 })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id) }) // read-only
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builderRun = db.listRuns(id).find((r) => r.column_id === build.id)!
+  // Keep the fresh Build start open so it stays runs[0] while we inspect it.
+  db.updateColumn(build.id, { trigger: trigger('hang', 'BUILD-PROMPT', review.id) })
+  await until(() => db.listRuns(id).length === 3 && db.listRuns(id)[0].column_id === build.id && !!db.listRuns(id)[0].session_id, 10000)
+  const fresh = db.listRuns(id)[0]
+  expect(fresh.session_id).not.toBe(builderRun.session_id)
+  expect(userTurns(db, id)[0]).toContain('BUILD-PROMPT')
+  expect(db.runEvents(fresh.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(false)
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('a full-permission onFailure target with no earlier session starts fresh', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1 })
+  db.updateColumn(build.id, { trigger: trigger('hang', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, review.id, 'x')
+  runner.onEnter(id)
+
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id)[0].column_id === build.id && !!db.listRuns(id)[0].session_id, 10000)
+  const [fresh] = db.listRuns(id)
+  expect(userTurns(db, id)[0]).toContain('BUILD-PROMPT')
+  expect(db.runEvents(fresh.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(false)
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('a manual Review -> Build move starts fresh even when the task has an earlier builder session', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup()
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD-PROMPT', review.id, null, 'full') })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === review.id && db.getTask(id).status === 'succeeded')
+  const builderRun = db.listRuns(id).find((r) => r.column_id === build.id)!
+
+  db.updateColumn(build.id, { trigger: trigger('hang', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.moveTask(id, build.id, 0)
+  runner.onEnter(id) // a manual move is always a fresh start
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id)[0].column_id === build.id && !!db.listRuns(id)[0].session_id)
+  const fresh = db.listRuns(id)[0]
+  expect(fresh.session_id).not.toBe(builderRun.session_id)
+  expect(userTurns(db, id)[0]).toContain('BUILD-PROMPT')
+  expect(db.runEvents(fresh.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(false)
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('a missing harness session starts one fresh builder from the handoff, without a bounce', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({
+    maxFailureBounces: 2, log: 'LOG-NOSESSION', stat: 'STAT-NOSESSION'
+  })
+  db.updateColumn(build.id, { trigger: trigger('nosessionfallbackhang', 'BUILD-PROMPT', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  // The fresh fallback stays in Build, so the test can inspect it while it is still running.
+  db.updateColumn(build.id, { trigger: trigger('nosessionfallbackhang', 'BUILD-PROMPT', null, null, 'full') })
+
+  const hasFallback = () => db.listRuns(id).some((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))
+  await until(hasFallback, 10_000)
+  await until(() => {
+    const fresh = db.listRuns(id).find((r) =>
+      db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))
+    return !!fresh?.session_id
+  }, 10_000)
+
+  const runs = db.listRuns(id)
+  const failedResume = runs.find((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session')))!
+  const fresh = runs.find((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))!
+  expect(failedResume).toMatchObject({ ok: 0, summary: 'Could not resume builder session: No conversation found' })
+  expect(fresh.session_id).toBeTruthy()
+  expect(fresh.session_id).not.toBe(failedResume.session_id)
+  expect(db.runEvents(fresh.id)).toContainEqual({
+    kind: 'info', text: 'Could not resume builder session: No conversation found. Started a fresh builder instead.'
+  })
+  const turn = firstUserTurn(db, fresh.id)
+  expect(turn).toContain('BUILD-PROMPT')
+  expect(turn).toContain('Handoff from the previous builder')
+  expect(turn).toContain('LOG-NOSESSION')
+  expect(turn).toContain('STAT-NOSESSION')
+  expect(turn).not.toContain('Latest review findings')
+  expect(runs.filter((r) =>
+    db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toHaveLength(1)
+  // The failed resume was not a failure bounce, and the card has not been routed through onFailure.
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'running', failure_bounces: 1 })
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id)).toMatchObject({ column_id: build.id, failure_bounces: 1 })
+  expect(db.listRuns(id)).toHaveLength(runs.length)
+}, 15_000)
+
+test('a fresh builder fallback that also fails follows the normal onFailure and bounce path', async () => {
+  const { db, boardId, backlog, build, review, runner, trigger } = setup({
+    maxFailureBounces: 3, log: 'LOG-SECOND', stat: 'STAT-SECOND'
+  })
+  db.updateColumn(build.id, { trigger: trigger('nosessionfail', 'BUILD-PROMPT', review.id, backlog.id, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'failed', 15_000)
+  const runs = db.listRuns(id)
+  const failedResume = runs.find((r) => r.summary?.startsWith('Could not resume builder session'))
+  const fresh = runs.find((r) => db.runEvents(r.id).some((e) =>
+    e.kind === 'info' && e.text.startsWith('Could not resume builder session')))!
+  expect(failedResume).toMatchObject({ ok: 0, summary: 'Could not resume builder session: No conversation found' })
+  expect(fresh.summary).toBe('fresh builder failed')
+  expect(runs).toHaveLength(4) // builder, review, failed resume, fresh fallback
+  expect(runs.filter((r) => db.runEvents(r.id).some((e) =>
+    e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toHaveLength(1)
+  expect(db.getTask(id)).toMatchObject({ column_id: backlog.id, status: 'failed', failure_bounces: 2 })
+}, 20_000)
+
+test('stop, move or delete during a missing-session resume starts no fallback builder', async () => {
+  for (const action of ['stop', 'move', 'delete'] as const) {
+    const { db, boardId, backlog, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+    db.updateColumn(build.id, { trigger: trigger('nosessionhang', 'BUILD-PROMPT', review.id, null, 'full') })
+    db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+    const id = db.createTask(boardId, build.id, `interrupt-${action}`)
+    runner.onEnter(id)
+    await until(() => db.listRuns(id).some((r) => r.column_id === build.id && db.runEvents(r.id).some((e) =>
+      e.kind === 'info' && e.text.startsWith('Resumed Fake session'))), 10_000)
+    const runsBefore = db.listRuns(id).length
+
+    let created = 0
+    const createRun = db.createRun
+    db.createRun = (r) => { created++; return createRun(r) }
+    if (action === 'stop') runner.stop(id)
+    else if (action === 'move') {
+      db.moveTask(id, backlog.id, 0)
+      runner.onEnter(id)
+    } else {
+      runner.forget(id)
+      db.deleteTask(id)
+    }
+    await until(() => !runner.isActive(id), 8_000)
+    await new Promise((r) => setTimeout(r, 150))
+    expect(created).toBe(0)
+    if (action !== 'delete') {
+      expect(db.listRuns(id)).toHaveLength(runsBefore)
+      expect(db.listRuns(id).some((r) => db.runEvents(r.id).some((e) =>
+        e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toBe(false)
+    }
+    if (action === 'stop') expect(db.getTask(id)).toMatchObject({ column_id: build.id, status: 'failed' })
+    if (action === 'move') expect(db.getTask(id)).toMatchObject({ column_id: backlog.id, status: 'idle' })
+    if (action === 'delete') expect(() => db.getTask(id)).toThrow()
+    db.createRun = createRun
+  }
+}, 30_000)
+
+test('restart with a correction still queued resumes the original builder on the next launch', async () => {
+  const { db, boardId, plan, build, review, runner, trigger, restart } = setup({ maxConcurrency: 1, maxFailureBounces: 2 })
+  db.updateColumn(plan.id, { trigger: trigger('hang', 'BUSY') })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'restart-queued')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', null, null, 'full') }) // correction finishes in Build
+
+  const busy = db.createTask(boardId, plan.id, 'busy')
+  runner.onEnter(busy) // queued behind Review; starts when Review ends, so the correction waits
+  await until(() => db.queued().some((q) => q.taskId === id && q.correction))
+  const runsBefore = db.listRuns(id).length
+
+  runner.killAll()
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+  const runner2 = restart()
+  runner2.pump()
+  await until(() => db.listRuns(id).length === runsBefore + 1 && db.listRuns(id)[0].column_id === build.id && !!db.listRuns(id)[0].session_id)
+  const correction = db.listRuns(id)[0]
+  expect(correction.session_id).toBe(builder.session_id)
+  expect(db.runEvents(correction.id)).toContainEqual({ kind: 'info', text: `Resumed builder session from run #${builder.id}` })
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+  expect(db.listRuns(id).filter((r) => r.column_id === build.id)).toHaveLength(2) // original builder + resumed one
+  await until(() => db.getTask(id).status === 'succeeded')
+})
+
+test('restart during a resumed builder marks it failed; Run again continues that session', async () => {
+  const { db, boardId, build, review, runner, trigger, restart } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(build.id, { trigger: trigger('resumehang', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'restart-running')
+  runner.onEnter(id)
+  await until(() => runWithInfo(db, id, 'Resumed builder session') !== undefined, 10_000)
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id && r.id !== correction.id)!
+  await until(() => {
+    const run = db.listRuns(id).find((x) => x.id === correction.id)!
+    return db.getTask(id).status === 'running' && !!run.session_id
+  })
+  expect(db.listRuns(id)[0].id).toBe(correction.id)
+  expect(correction.session_id).toBe(builder.session_id)
+
+  runner.killAll()
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+  expect(db.getTask(id).status).toBe('failed')
+  const interrupted = db.listRuns(id).find((r) => r.id === correction.id)!
+  expect(interrupted).toMatchObject({ ok: 0, session_id: builder.session_id })
+  expect(interrupted.ended_at).not.toBeNull()
+
+  const runner2 = restart()
+  const runCount = db.listRuns(id).length
+  runner2.retry(id) // Run again
+  await until(() => db.runEvents(correction.id).filter((e) => e.kind === 'user').length >= 2, 10_000)
+  expect(db.listRuns(id)).toHaveLength(runCount)
+  expect(db.listRuns(id).find((r) => r.id === correction.id)).toMatchObject({ session_id: builder.session_id })
+  const retryTurn = db.runEvents(correction.id).filter((e) => e.kind === 'user').at(-1) as { text: string }
+  expect(retryTurn.text).toMatch(/Run this step again/)
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(true)
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+
+  runner2.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('stopping a queued correction leaves it idle and nothing resumes it later', async () => {
+  const { db, boardId, plan, build, review, runner, trigger, restart } = setup({ maxConcurrency: 1, maxFailureBounces: 2 })
+  db.updateColumn(plan.id, { trigger: trigger('hang', 'BUSY') })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'stop-queued-correction')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+
+  const busy = db.createTask(boardId, plan.id, 'busy')
+  runner.onEnter(busy) // queued behind Review; starts when Review ends, so the correction waits
+  await until(() => db.queued().some((q) => q.taskId === id && q.correction))
+  const runsBefore = db.listRuns(id).length
+
+  runner.stop(id)
+  expect(db.getTask(id).status).toBe('idle')
+  expect(db.queued().some((q) => q.taskId === id)).toBe(false)
+  runner.pump()
+  await new Promise((r) => setTimeout(r, 150))
+  expect(db.getTask(id).status).toBe('idle')
+  expect(db.listRuns(id)).toHaveLength(runsBefore)
+
+  runner.killAll()
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+  const runner2 = restart()
+  runner2.pump()
+  await new Promise((r) => setTimeout(r, 300))
+  expect(db.getTask(id)).toMatchObject({ status: 'idle', column_id: build.id })
+  expect(db.listRuns(id)).toHaveLength(runsBefore)
+  expect(db.queued()).toEqual([])
+})
+
+test('moving a card during a resumed builder stops it without routing or overwriting its status', async () => {
+  const { db, boardId, backlog, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(build.id, { trigger: trigger('resumehang', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'move-during-correction')
+  runner.onEnter(id)
+  await until(() => runWithInfo(db, id, 'Resumed builder session') !== undefined, 10_000)
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  await until(() => db.getTask(id).status === 'running' && !!db.listRuns(id)[0].session_id)
+  const runsBefore = db.listRuns(id).length
+
+  db.moveTask(id, backlog.id, 0)
+  runner.onEnter(id)
+  expect(db.getTask(id)).toMatchObject({ column_id: backlog.id, status: 'idle' })
+  await until(() => !runner.isActive(id))
+  await new Promise((r) => setTimeout(r, 150))
+
+  expect(db.getTask(id)).toMatchObject({ column_id: backlog.id, status: 'idle' })
+  expect(db.listRuns(id)).toHaveLength(runsBefore)
+  expect(db.listRuns(id).find((r) => r.id === correction.id)?.session_id).toBe(correction.session_id)
+})
+
+test('moving a resumed build into another trigger column starts a distinct manual session', async () => {
+  const { db, boardId, plan, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'PLAN') })
+  db.updateColumn(build.id, { trigger: trigger('resumehang', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'move-to-trigger')
+  runner.onEnter(id)
+  await until(() => runWithInfo(db, id, 'Resumed builder session') !== undefined, 10_000)
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  await until(() => db.getTask(id).status === 'running' && !!db.listRuns(id)[0].session_id)
+
+  db.moveTask(id, plan.id, 0)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === plan.id && db.getTask(id).status === 'succeeded', 10_000)
+  const manual = db.listRuns(id).find((r) => r.column_id === plan.id)!
+  expect(manual.session_id).not.toBe(correction.session_id)
+  expect(db.runEvents(manual.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session'))).toBe(false)
+  expect(db.listRuns(id).find((r) => r.id === correction.id)).toMatchObject({ ok: 0, summary: 'Card moved while running' })
+  expect(db.getTask(id)).toMatchObject({ column_id: plan.id, status: 'succeeded' })
+})
+
+test('a new session supersedes automatic correction while the review records its checkout', async () => {
+  let finishReview!: (head: string) => void
+  const reviewCheckout = new Promise<string>((resolve) => { finishReview = resolve })
+  let headLookups = 0
+  const { db, boardId, build, review, runner, trigger } = setup({
+    headSha: async () => ++headLookups === 4 ? reviewCheckout : 'fake-head-sha'
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('fail', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'replace-review')
+  runner.onEnter(id)
+  await until(() => headLookups === 4)
+
+  db.updateColumn(review.id, { trigger: trigger('echo', 'REVIEW', null, build.id) })
+  runner.newSession(id, 'Recheck this change manually')
+  const statusWhileFinishing = db.getTask(id).status
+  finishReview('fake-head-sha')
+  await until(() => !runner.isActive(id))
+
+  expect(statusWhileFinishing).toBe('queued')
+  expect(db.getTask(id)).toMatchObject({ column_id: review.id, status: 'succeeded', failure_bounces: 0 })
+  expect(db.listRuns(id).map((run) => run.column_id)).toEqual([review.id, review.id, build.id])
+})
+
+test('deleting a card during a resumed builder creates no fallback run and frees the slot', async () => {
+  const { db, boardId, plan, build, review, runner, trigger } = setup({ maxConcurrency: 1, maxFailureBounces: 2 })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'FOLLOW-UP') })
+  db.updateColumn(build.id, { trigger: trigger('resumehang', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'delete-during-correction')
+  runner.onEnter(id)
+  await until(() => runWithInfo(db, id, 'Resumed builder session') !== undefined, 10_000)
+  await until(() => db.getTask(id).status === 'running' && !!db.listRuns(id)[0].session_id)
+
+  const next = db.createTask(boardId, plan.id, 'next')
+  runner.onEnter(next)
+  expect(db.getTask(next).status).toBe('queued')
+
+  let created = 0
+  const createRun = db.createRun
+  db.createRun = (r) => { created++; return createRun(r) }
+  runner.forget(id)
+  db.deleteTask(id)
+  await until(() => db.getTask(next).status === 'succeeded', 10_000)
+  await until(() => runner.activeCount() === 0)
+  expect(created).toBe(1) // only the follower's fresh session; no fallback for the deleted card
+  expect(() => db.getTask(id)).toThrow()
+  db.createRun = createRun
+})
+
+test('maxConcurrency admits one correction at a time and starts the next when a slot frees', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxConcurrency: 1, maxFailureBounces: 3 })
+  db.updateColumn(build.id, { trigger: trigger('resumehang', 'BUILD', null, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const ids = [0, 1, 2].map((i) => db.createTask(boardId, build.id, `bounce-${i}`))
+  for (const id of ids) runner.onEnter(id) // builders finish without resuming and stay in Build
+  await until(() => ids.every((id) => db.getTask(id).status === 'succeeded' && db.listRuns(id).length === 1), 10_000)
+  const builders = new Map(ids.map((id) => [id, db.listRuns(id)[0]]))
+
+  // Queue all reviews first: their failures then queue all corrections behind them.
+  for (const id of ids) {
+    db.moveTask(id, review.id, Number.MAX_SAFE_INTEGER)
+    runner.onEnter(id)
+  }
+
+  let remaining = ids.slice()
+  while (remaining.length) {
+    const queuedCorrections = () => db.queued().filter((q) => q.correction && remaining.includes(q.taskId))
+    const activeCorrection = () => remaining.find((id) =>
+      db.getTask(id).status === 'running' && runWithInfo(db, id, 'Resumed builder session') !== undefined)
+    await until(() => runner.activeCount() === 1 && !!activeCorrection() && queuedCorrections().length === remaining.length - 1, 10_000)
+    const runningId = activeCorrection()!
+    expect(runningId).toBeTruthy()
+    expect(queuedCorrections().map((q) => q.taskId).sort()).toEqual(remaining.filter((id) => id !== runningId).sort())
+    const run = db.listRuns(runningId)[0]
+    expect(run.session_id).toBe(builders.get(runningId)!.session_id)
+    expect(db.runEvents(run.id)).toContainEqual({
+      kind: 'info', text: `Resumed builder session from run #${builders.get(runningId)!.id}`
+    })
+    expect(remaining.filter((id) => db.getTask(id).status === 'running')).toEqual([runningId])
+
+    runner.stop(runningId)
+    await until(() => db.getTask(runningId).status === 'failed')
+    remaining = remaining.filter((id) => id !== runningId)
+  }
+  await until(() => runner.activeCount() === 0)
+  expect(db.queued()).toEqual([])
+}, 30_000)
+
+test('the failure-bounce limit stops before resuming or queueing another builder session', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1 })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'limit-with-builder')
+  runner.onEnter(id)
+  await until(() => {
+    const t = db.getTask(id)
+    return t.column_id === review.id && t.status === 'failed' && t.attention === 'failed'
+  }, 10_000)
+
+  const task = db.getTask(id)
+  expect(task.failure_bounces).toBe(1)
+  const runs = db.listRuns(id)
+  expect(runs).toHaveLength(4) // build, failed review, permitted correction, review that hit the limit
+  expect(runs.filter((r) => r.column_id === build.id)).toHaveLength(2) // no extra Build correction
+  const resumed = runs.filter((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Resumed builder session')))
+  expect(resumed).toHaveLength(1) // only the bounce allowed before the limit
+  expect(runs[0].column_id).toBe(review.id)
+  expect(runs[0].summary).toContain('failure-bounce limit (1)')
+  expect(db.runEvents(runs[0].id)).toContainEqual({ kind: 'info', text: 'Stopped: reached failure-bounce limit (1).' })
+  expect(db.queued()).toEqual([])
+  expect(runner.activeCount()).toBe(0)
+})
+
+test('a question from the resumed builder is answered in the same session', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 2 })
+  db.updateColumn(build.id, { trigger: trigger('resumeask', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'resumed-question')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting' && db.getTask(id).column_id === build.id, 10_000)
+  const correction = db.listRuns(id)[0]
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id && r.id !== correction.id)!
+  expect(correction.session_id).toBe(builder.session_id)
+  expect(correction.question).toBe('Keep the old plan?')
+  expect(db.pendingRun(id)?.id).toBe(correction.id)
+
+  db.updateColumn(build.id, { trigger: trigger('resumeask', 'BUILD', null, null, 'full') }) // answer finishes in Build
+  runner.answer(id, 'yes')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id)
+  expect(runs).toHaveLength(3) // initial builder, review, resumed builder
+  expect(runs[0].id).toBe(correction.id)
+  expect(runs[0].session_id).toBe(builder.session_id)
+  expect(db.runEvents(correction.id)).toContainEqual({ kind: 'user', text: 'yes' })
+  expect(db.runEvents(correction.id)).toContainEqual({ kind: 'text', text: `resumed:${builder.session_id}` })
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+})
+
+test('an answer to the resumed builder queued at shutdown replays in the same session after restart', async () => {
+  const { db, boardId, plan, build, review, runner, trigger, restart } = setup({ maxConcurrency: 1, maxFailureBounces: 2 })
+  db.updateColumn(plan.id, { trigger: trigger('hang', 'BUSY') })
+  db.updateColumn(build.id, { trigger: trigger('resumeask', 'BUILD', review.id, null, 'full') })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'queued-resumed-answer')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting' && db.getTask(id).column_id === build.id, 10_000)
+  const correction = db.listRuns(id)[0]
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id && r.id !== correction.id)!
+  db.updateColumn(build.id, { trigger: trigger('resumeask', 'BUILD', null, null, 'full') }) // answer finishes in Build
+
+  const busy = db.createTask(boardId, plan.id, 'busy')
+  runner.onEnter(busy) // takes the only slot so the answer waits
+  runner.answer(id, 'yes')
+  expect(db.getTask(id).status).toBe('queued')
+
+  runner.killAll()
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+  const runner2 = restart()
+  runner2.pump()
+  await until(() => db.getTask(id).status === 'succeeded', 10_000)
+  const runs = db.listRuns(id)
+  expect(runs).toHaveLength(3)
+  expect(runs[0].id).toBe(correction.id)
+  expect(runs[0].session_id).toBe(builder.session_id)
+  expect(db.runEvents(correction.id)).toContainEqual({ kind: 'user', text: 'yes' })
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
 })
