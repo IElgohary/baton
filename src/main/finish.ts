@@ -1,5 +1,6 @@
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readdirSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { isVerifyColumn } from '../shared/columns'
 import type { Board, PushEvent, Task, TaskVerification } from '../shared/types'
 import { requiredChecksPass, requiredRegularChecks } from '../shared/verification'
@@ -166,6 +167,53 @@ export function createFinisher(d: FinisherDeps) {
     }
   }
 
+  /**
+   * Is a card's work done with? Its branch has commits since it started and all of them are in the base (local or
+   * origin), or every pull request whose head is exactly this branch's tip was merged or closed (a same-named branch
+   * from another fork or install has a different tip, so it can't count).
+   */
+  async function landed(board: Board, branch: string, start: string | null): Promise<boolean> {
+    let tip: string
+    try {
+      tip = await d.git.branchSha(board.repo_path, branch)
+      if (start && await d.git.hasOwnCommits(board.repo_path, branch, [start])) {
+        for (const base of [`origin/${board.base_branch}`, board.base_branch]) {
+          if (await d.git.isAncestor(board.repo_path, branch, base)) return true
+        }
+      }
+    } catch { return false } // branch gone: nothing to tell by
+    const r = await d.gh(['pr', 'list', '--head', branch, '--state', 'all', '--json', 'state,headRefOid'], board.repo_path)
+    if (r.code !== 0) return false
+    const states = (JSON.parse(r.stdout || '[]') as { state: string; headRefOid: string }[]).filter((p) => p.headRefOid === tip).map((p) => p.state)
+    return states.length > 0 && !states.includes('OPEN')
+  }
+
+  let sweeps: Promise<unknown> = Promise.resolve()
+  async function sweepOnce(checkLanded: boolean): Promise<number> {
+    let n = 0
+    for (const { id } of d.db.listBoards()) {
+      const { board, columns, tasks, epics } = d.db.getBoard(id)
+      const done = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
+      for (const t of tasks) {
+        if (!t.worktree_path || d.isActive(t.id) || BUSY.includes(t.status)) continue
+        const archived = !!t.archived_at
+        if (!archived && !(checkLanded && done.has(t.column_id) && t.branch && await landed(board, t.branch, t.merge_base))) continue
+        // Re-check after the slow PR lookup: a session may have started on the card meanwhile.
+        const now = d.db.getTask(t.id)
+        if (!now.worktree_path || d.isActive(t.id) || BUSY.includes(now.status) || inflight.has(t.id)) continue
+        // Landed but edited since (someone kept working in it): leave it for the user.
+        if (!archived && existsSync(now.worktree_path) && await d.git.isDirty(now.worktree_path)) continue
+        try { await finisher.cleanup(t.id); n++ } catch (e) { console.error(`worktree sweep: card ${t.id}`, e) }
+      }
+      for (const e of epics) {
+        const own = tasks.filter((t) => t.epic_id === e.id)
+        if (!e.worktree_path || !own.length || !own.every((t) => t.archived_at)) continue
+        try { await finisher.removeEpicWorktree(e.id); n++ } catch (err) { console.error(`worktree sweep: epic ${e.id}`, err) }
+      }
+    }
+    return n
+  }
+
   /** Returns what happened, for the notification; null if there was nothing to finish. */
   async function run(taskId: number, auto: boolean, cleanup: boolean): Promise<string | null> {
     // Auto-finish (card entered a finish column): a session killed by that move may still be exiting.
@@ -253,7 +301,7 @@ export function createFinisher(d: FinisherDeps) {
     return board.finish_mode === 'merge' ? `Merged into ${board.base_branch}` : board.finish_mode === 'publish' ? `Pushed to origin/${t.branch}` : `Pull request: ${d.db.getTask(taskId).pr_url}`
   }
 
-  return {
+  const finisher = {
     /**
      * Finish a task; throws with a readable reason (also stored on the task). `auto` = triggered by a finish
      * column: waits for a just-killed session and quietly skips tasks that never ran. `cleanup` = notify mode's
@@ -311,8 +359,42 @@ export function createFinisher(d: FinisherDeps) {
       await d.git.removeWorktree(d.db.getBoard(epic.board_id).board.repo_path, epic.worktree_path)
       d.db.setEpicState(epicId, { worktree_path: null })
       changed()
+    },
+
+    /**
+     * Remove the worktrees nothing needs any more, each via cleanup (leftover work is committed, the branch stays):
+     * archived cards; with `checkLanded`, finished cards whose work is in base or whose PR was merged or closed;
+     * and an epic's combined worktree once all its cards are archived. Returns how many were removed.
+     */
+    sweep(checkLanded = false): Promise<number> {
+      const run = sweeps.then(() => sweepOnce(checkLanded)) // one sweep at a time: two would clean the same card at once
+      sweeps = run.catch(() => 0)
+      return run
+    },
+
+    /** Folders under the worktree root that no card or epic points to (left by crashes, older versions or agents). */
+    orphanWorktrees(inUse: (dir: string) => boolean = () => false): string[] {
+      const used = new Set<string>()
+      for (const { id } of d.db.listBoards()) {
+        const { tasks, epics } = d.db.getBoard(id)
+        for (const x of [...tasks, ...epics]) if (x.worktree_path) used.add(resolve(x.worktree_path))
+      }
+      const dirs = (p: string) => existsSync(p) ? readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(p, e.name)) : []
+      return dirs(d.worktreeRoot).flatMap(dirs).filter((p) => !used.has(resolve(p)) && !inUse(p))
+    },
+
+    /** Delete one folder from orphanWorktrees, through git when its board still exists. */
+    async removeOrphanWorktree(dir: string, inUse?: (dir: string) => boolean) {
+      if (!this.orphanWorktrees(inUse).includes(dir)) throw new Error('That folder is not an unused worktree.')
+      const boardId = Number(basename(dirname(dir)))
+      const repo = d.db.listBoards().find((b) => b.id === boardId)?.repo_path
+      if (repo) await d.git.removeWorktree(repo, dir)
+      else await rm(dir, { recursive: true, force: true })
     }
   }
+  return finisher
 }
+
+const BUSY: string[] = ['queued', 'running', 'waiting', 'blocked']
 
 export type Finisher = ReturnType<typeof createFinisher>

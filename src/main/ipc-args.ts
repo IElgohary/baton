@@ -165,6 +165,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   finishTask: [id],
   finishTaskAndRemoveWorktree: [id],
   removeWorktree: [id],
+  listUnusedWorktrees: [],
+  removeUnusedWorktree: [str],
   getChanges: [id, opt(bool)],
   openPr: [id],
   openExternal: [str],

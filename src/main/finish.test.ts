@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
@@ -31,6 +31,7 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
   const gh: string[][] = []
   let active = new Set<number>()
   const prs = new Map<string, object>() // `gh pr view <key>` answers
+  const prLists = new Map<string, { state: string; headRefOid?: string }[]>() // `gh pr list --head <branch>` answers
   const notes: string[] = [] // notifications: "title | body"
   const worktreeRoot = join(root, 'worktrees')
   const ghFn = async (args: string[]) => {
@@ -38,6 +39,10 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
     if (args[0] === 'pr' && args[1] === 'view') {
       const pr = prs.get(args[2])
       return pr ? { code: 0, stdout: JSON.stringify(pr), stderr: '' } : { code: 1, stdout: '', stderr: 'no pull requests found' }
+    }
+    if (args[0] === 'pr' && args[1] === 'list') { // head defaults to the branch's current tip
+      const list = (prLists.get(args[3]) ?? []).map((p) => ({ headRefOid: sh(repo, 'rev-parse', args[3]), ...p }))
+      return { code: 0, stdout: JSON.stringify(list), stderr: '' }
     }
     if (args[0] === 'pr' && args[1] === 'create') return { code: 0, stdout: `https://github.com/o/r/pull/${gh.length}\n`, stderr: '' }
     return { code: 1, stdout: '', stderr: 'unexpected' }
@@ -88,7 +93,7 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
     harnesses: [], exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
-  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, task, git, notes, worktreeRoot, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
+  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, prLists, task, git, notes, worktreeRoot, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
 }
 
 test('merge mode: commits leftover work, merges into main, removes the worktree, keeps the branch', async () => {
@@ -707,4 +712,90 @@ test('a task verification override persists across restart and authorizes only i
   } finally {
     reopened.close()
   }
+})
+
+/** Move a card into the board's done column. */
+const toDone = (db: Db, boardId: number, id: number) => db.moveTask(id, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+
+test('archiving a done column removes the archived cards\' worktrees, committing leftover work; the branch stays', async () => {
+  const { db, boardId, repo, api, task } = setup('notify')
+  const a = await task('a', { uncommitted: true }), b = await task('b')
+  toDone(db, boardId, a)
+  const { worktree_path: wt, branch } = db.getTask(a)
+  api.archiveDone(db.getTask(a).column_id)
+  await vi.waitFor(() => expect(db.getTask(a).worktree_path).toBeNull())
+  expect(existsSync(wt!)).toBe(false)
+  expect(sh(repo, 'show', `${branch}:a.txt`)).toBe('a') // leftover work saved to the branch
+  expect(existsSync(db.getTask(b).worktree_path!)).toBe(true) // not archived: kept
+})
+
+test('sweep removes finished cards whose work landed (merged into origin, or PR merged/closed) and keeps the rest', async () => {
+  const { db, boardId, repo, finisher, prLists, task, git } = setup('notify')
+  const ids = {
+    merged: await task('merged', { baseline: true }), pr: await task('pr'), closed: await task('closed'), open: await task('open'),
+    unmerged: await task('unmerged', { baseline: true }), notDone: await task('notdone', { baseline: true }),
+    otherFork: await task('otherfork'), edited: await task('edited')
+  }
+  for (const k of ['merged', 'pr', 'closed', 'open', 'unmerged', 'otherFork', 'edited'] as const) toDone(db, boardId, ids[k])
+  sh(repo, 'merge', '-q', '--no-ff', '-m', 'm', db.getTask(ids.merged).branch!); sh(repo, 'push', '-q', 'origin', 'main'); sh(repo, 'fetch', '-q', 'origin')
+  sh(repo, 'merge', '-q', '--no-ff', '-m', 'm', db.getTask(ids.notDone).branch!) // merged, but the card isn't in Done
+  prLists.set(db.getTask(ids.pr).branch!, [{ state: 'MERGED' }])
+  prLists.set(db.getTask(ids.closed).branch!, [{ state: 'CLOSED' }])
+  prLists.set(db.getTask(ids.open).branch!, [{ state: 'CLOSED' }, { state: 'OPEN' }])
+  prLists.set(db.getTask(ids.otherFork).branch!, [{ state: 'MERGED', headRefOid: 'f'.repeat(40) }]) // same name, someone else's branch
+  prLists.set(db.getTask(ids.edited).branch!, [{ state: 'MERGED' }])
+  writeFileSync(join(db.getTask(ids.edited).worktree_path!, 'more.txt'), 'still working\n') // landed, but edited since
+  const paths = Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, db.getTask(id).worktree_path!]))
+
+  expect(await finisher.sweep()).toBe(0) // without checkLanded only archived cards go
+  expect(await finisher.sweep(true)).toBe(3)
+  for (const k of ['merged', 'pr', 'closed']) expect(existsSync(paths[k])).toBe(false)
+  for (const k of ['open', 'unmerged', 'notDone', 'otherFork', 'edited']) expect(existsSync(paths[k])).toBe(true)
+  expect(await git.hasRef(repo, `refs/heads/${db.getTask(ids.merged).branch}`)).toBe(true)
+})
+
+test('sweep skips a card with a session running', async () => {
+  const { db, boardId, finisher, task, setActive } = setup('notify')
+  const a = await task('a')
+  toDone(db, boardId, a)
+  db.archiveDone(db.getTask(a).column_id)
+  setActive(new Set([a]))
+  expect(await finisher.sweep()).toBe(0)
+  expect(existsSync(db.getTask(a).worktree_path!)).toBe(true)
+})
+
+test('sweep removes an epic\'s combined worktree once all its cards are archived', async () => {
+  const { db, boardId, finisher, task } = setup('notify')
+  const epic = db.createEpic(boardId, 'E', 'd', '#000')
+  const a = await task('a', { epic })
+  await finisher.finishAndCleanup(a)
+  const combined = db.getEpic(epic)!.worktree_path!
+  await finisher.sweep()
+  expect(existsSync(combined)).toBe(true) // card not archived yet
+  toDone(db, boardId, a)
+  db.archiveDone(db.getTask(a).column_id)
+  await finisher.sweep()
+  expect(existsSync(combined)).toBe(false)
+  expect(db.getEpic(epic)!.worktree_path).toBeNull()
+})
+
+test('unused worktrees: lists folders no card or epic points to, removes only those', async () => {
+  const { db, boardId, finisher, worktreeRoot, git, repo } = setup('notify')
+  const orphan = join(worktreeRoot, String(boardId), 'leftover')
+  await git.ensureWorktree(repo, 'main', 'baton/leftover', orphan)
+  const goneBoard = join(worktreeRoot, '999', '7')
+  mkdirSync(goneBoard, { recursive: true })
+  const used = join(worktreeRoot, String(boardId), 'used')
+  mkdirSync(used, { recursive: true })
+  const t = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'u')
+  db.setTaskState(t, { worktree_path: used })
+  const planning = join(worktreeRoot, String(boardId), 'epic-5')
+  mkdirSync(planning)
+
+  expect(finisher.orphanWorktrees((d) => d === planning).sort()).toEqual([goneBoard, orphan].sort())
+  await expect(finisher.removeOrphanWorktree(used)).rejects.toThrow(/not an unused worktree/)
+  await finisher.removeOrphanWorktree(orphan)
+  await finisher.removeOrphanWorktree(goneBoard)
+  expect(existsSync(orphan) || existsSync(goneBoard)).toBe(false)
+  expect(existsSync(used)).toBe(true)
 })
