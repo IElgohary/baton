@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -371,7 +371,7 @@ test('fetchPrRef + checkoutRef work while the PR branch is checked out in a card
   await git.removeWorktree(dir, guide)
 })
 
-test('removeWorktree: falls back to removing leftover directories and prunes worktree metadata', async () => {
+test('removeWorktree: falls back to removing leftover directories and clears their registration', async () => {
   const dir = repo()
   const wt = join(dir, '..', `${dir.split('/').pop()}-leftover`)
   const git = createGit(exec)
@@ -379,7 +379,7 @@ test('removeWorktree: falls back to removing leftover directories and prunes wor
 
   // Simulate `git worktree remove` failing mid-way with "Directory not empty" (e.g. a concurrent tool recreating files).
   const flakyGit = createGit(async (bin, args, opts) => {
-    if (args.includes('worktree') && args.includes('remove')) {
+    if (args.includes('worktree') && args.includes('remove') && existsSync(wt)) {
       return { code: 128, stdout: '', stderr: `error: failed to delete '${wt}': Directory not empty\n` }
     }
     return exec(bin, args, opts)
@@ -408,6 +408,23 @@ test('removeWorktree: removes an orphaned directory that is no longer a register
   // Never fall back to deleting the main repo itself.
   await expect(git.removeWorktree(dir, dir)).rejects.toThrow(/git worktree remove failed/)
   expect(existsSync(dir)).toBe(true)
+})
+
+test('a manually removed worktree can be re-created without pruning unrelated registrations', async () => {
+  const dir = repo()
+  const git = createGit(exec)
+  const root = mkdtempSync(join(tmpdir(), 'baton-stale-'))
+  const wt = join(root, 'card')
+  const other = join(root, 'other')
+  await git.ensureWorktree(dir, 'main', 'card', wt)
+  await git.ensureWorktree(dir, 'main', 'other', other)
+  renameSync(wt, wt + '-moved')
+  renameSync(other, other + '-moved')
+
+  await git.ensureWorktree(dir, 'main', 'card', wt)
+  expect(await git.worktreeInfo(wt)).toMatchObject({ branch: 'card' })
+  expect(sh(dir, 'worktree', 'list', '--porcelain')).toContain('branch refs/heads/other')
+  expect(sh(dir, 'branch', '--list', 'card')).toContain('card')
 })
 
 test('removeWorktree: stops processes still running from the worktree (an agent\'s dev server), leaves others alone', async () => {

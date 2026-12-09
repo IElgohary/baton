@@ -327,7 +327,10 @@ export function createApi(d: ApiDeps) {
   const api = {
     // boards
     listBoards: () => d.db.listBoards(),
-    getBoard: (id: number) => d.db.getBoard(id),
+    async getBoard(id: number) {
+      await d.finisher.reconcileWorktrees(id)
+      return d.db.getBoard(id)
+    },
     listPrs: (boardId: number, opts?: { includeClosed?: boolean }) =>
       d.prs.list(d.db.getBoard(boardId).board.repo_path, opts),
     getPrContext: (boardId: number, number: number) => d.prs.getPrContext(boardId, number),
@@ -453,16 +456,17 @@ export function createApi(d: ApiDeps) {
       try {
         epics.forEach((e) => d.breakdowns.stop(e.id))
         tasks.forEach((t) => { d.runner.forget(t.id); d.reviewGuides?.forget(t.id) }) // detach + kill every session before any row is deleted
-        await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id))) // bounded: a stuck harness can't hang the delete
-        await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id).catch(() => {}))) // best-effort; refuses fast if still active
-        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // notify-mode combined epic worktrees
+        const stopped = await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id)))
+        if (stopped.some((idle) => !idle)) throw new Error('An agent session is still running on this board. Try deleting the board again when it stops.')
+        for (const task of tasks) await d.finisher.cleanup(task.id)
+        for (const epic of epics) await d.finisher.removeEpicWorktree(epic.id)
         tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
         epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
         d.db.deleteBoard(id)
       } finally {
         d.runner.resume()
+        d.runner.pump()
       }
-      d.runner.pump()
     },
 
     // workflows
@@ -569,8 +573,8 @@ export function createApi(d: ApiDeps) {
     async deleteTask(id: number) {
       d.runner.forget(id) // detach + kill before anything is cascade-deleted
       d.reviewGuides?.forget(id)
-      await d.runner.waitForIdle(id) // wait for the process to actually exit (bounded), not just activeWaitMs
-      await d.finisher.cleanup(id).catch(() => {}) // best-effort; a missing/broken worktree mustn't block deleting
+      if (!await d.runner.waitForIdle(id)) throw new Error('An agent session is still running for this task. Try deleting it again when the session stops.')
+      await d.finisher.cleanup(id)
       d.attachments?.removeTaskFiles(id)
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
@@ -677,7 +681,10 @@ export function createApi(d: ApiDeps) {
       return d.finisher.finish(id)
     },
     /** The board's worktree folders and whose each is (board settings lists them). */
-    listWorktrees: (boardId: number) => d.finisher.worktrees(boardId, sessionDirInUse),
+    async listWorktrees(boardId: number) {
+      await d.finisher.reconcileWorktrees(boardId)
+      return d.finisher.worktrees(boardId, sessionDirInUse)
+    },
     /** Delete one of the board's folders that nothing uses. */
     removeUnusedWorktree: (boardId: number, dir: string) => d.finisher.removeUnusedWorktree(boardId, dir, sessionDirInUse),
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
@@ -737,8 +744,8 @@ export function createApi(d: ApiDeps) {
     removeEpicWorktree: (epicId: number) => d.finisher.removeEpicWorktree(epicId),
     async deleteEpic(id: number) {
       d.breakdowns.stop(id)
+      await d.finisher.removeEpicWorktree(id)
       d.attachments?.removeEpicFiles(id)
-      await d.finisher.removeEpicWorktree(id).catch(() => {}) // a missing/broken worktree mustn't block deleting
       d.db.deleteEpic(id)
     },
     /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */

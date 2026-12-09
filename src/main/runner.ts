@@ -1639,8 +1639,12 @@ export function createRunner(d: RunnerDeps) {
       const a = active.get(taskId)
       if (a) a.detached = true // stop every DB write before any row is cascade-deleted
       // A queued follow-up would otherwise start a fresh, undetached session as soon as this one exits.
-      if (d.db.getTask(taskId).status === 'queued') d.db.setStatus(taskId, 'idle')
+      const { status } = d.db.getTask(taskId)
+      if (status === 'queued') d.db.setStatus(taskId, 'idle')
+      if (status === 'running' || status === 'waiting') d.db.setStatus(taskId, 'failed')
       kill(taskId, 'Task deleted', false)
+      d.db.closeOpenRuns(taskId, 'Stopped for task deletion')
+      changed()
     },
     /** App quitting: SIGTERM every session; `force` = SIGKILL whatever is still alive. */
     killAll({ force = false } = {}) {

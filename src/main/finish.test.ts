@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
@@ -84,7 +84,8 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
   }
   const api = createApi({
     db, git, verification: (taskId) => evaluateTaskVerification({ db, git }, taskId),
-    runner: { pump: () => {}, onEnter: () => {} } as never, breakdowns: {} as never, finisher, prs: {} as never,
+    runner: { pump: () => {}, onEnter: () => {}, forget: () => {}, waitForIdle: async () => true, pause: () => {}, resume: () => {} } as never,
+    breakdowns: {} as never, finisher, prs: {} as never,
     harnesses: [], exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
@@ -670,12 +671,55 @@ test('archiving a done column removes the archived cards\' worktrees, committing
   const { db, boardId, repo, api, task } = setup('notify')
   const a = await task('a', { uncommitted: true }), b = await task('b')
   toDone(db, boardId, a)
+  db.setTaskState(a, { finish_error: 'Could not create PR' })
   const { worktree_path: wt, branch } = db.getTask(a)
   api.archiveDone(db.getTask(a).column_id)
   await vi.waitFor(() => expect(db.getTask(a).worktree_path).toBeNull())
   expect(existsSync(wt!)).toBe(false)
+  expect(db.getTask(a)).toMatchObject({ finish_error: 'Could not create PR', archived_at: expect.any(String) })
   expect(sh(repo, 'show', `${branch}:a.txt`)).toBe('a') // leftover work saved to the branch
   expect(existsSync(db.getTask(b).worktree_path!)).toBe(true) // not archived: kept
+})
+
+test('board reads reconcile manually removed checkouts even after a failed finish', async () => {
+  const { db, boardId, repo, api, task } = setup('notify')
+  const id = await task('archived'), open = await task('open')
+  const { worktree_path: path, branch } = db.getTask(id)
+  const { worktree_path: openPath } = db.getTask(open)
+  toDone(db, boardId, id)
+  db.archiveDone(db.getTask(id).column_id)
+  db.setTaskState(id, { finish_error: 'Could not create PR' })
+  renameSync(path!, path + '-moved')
+
+  expect(await api.listWorktrees(boardId)).toEqual([{ path: openPath, taskId: open, title: 'open' }])
+  renameSync(openPath!, openPath + '-moved')
+
+  expect((await api.getBoard(boardId)).tasks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id, branch, worktree_path: null, finish_error: 'Could not create PR', archived_at: expect.any(String) }),
+    expect.objectContaining({ id: open, worktree_path: null })
+  ]))
+  expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(`branch refs/heads/${branch}`)
+  expect(sh(repo, 'show', `${branch}:archived.txt`)).toBe('archived')
+})
+
+test.each(['task', 'board'] as const)('deleting a %s preserves its record when worktree cleanup fails, and can retry', async (kind) => {
+  const { db, boardId, git, repo, api, task } = setup('notify')
+  const id = await task('cleanup', { uncommitted: true })
+  const { worktree_path: path, branch } = db.getTask(id)
+  const remove = vi.spyOn(git, 'removeWorktree').mockRejectedValueOnce(new Error('Git cleanup failed'))
+  const deleteRecord = () => kind === 'task' ? api.deleteTask(id) : api.deleteBoard(boardId)
+
+  try {
+    await expect(deleteRecord()).rejects.toThrow('Git cleanup failed')
+    expect(db.getTask(id).worktree_path).toBe(path)
+    expect(existsSync(path!)).toBe(true)
+    await deleteRecord()
+    expect(() => db.getTask(id)).toThrow()
+    expect(existsSync(path!)).toBe(false)
+    expect(sh(repo, 'show', `${branch}:cleanup.txt`)).toBe('cleanup')
+  } finally {
+    remove.mockRestore()
+  }
 })
 
 test('removeDone: a card sitting in Done (from an older version) loses its worktree; others and running ones keep theirs', async () => {

@@ -71,7 +71,7 @@ function setup() {
     resolveBin: () => process.execPath,
     worktreeRoot: mkdtempSync(join(tmpdir(), 'baton-prs-fk-')),
     push: () => {},
-    // A hand-driven child never exits, so bound deleteTask/deleteBoard's waitForIdle to keep the test fast.
+    // Bound the wait when a test intentionally leaves the child running.
     stopWaitMs: 50
   }
   const runner = createRunner(deps)
@@ -133,7 +133,10 @@ test('PRs screen: start a session on a PR, then delete the task while it streams
 
   const logs = captureLogs()
   try {
-    await api.deleteTask(task.id)
+    const deleting = api.deleteTask(task.id)
+    child.stdout.emit('data', textLine('while stopping'))
+    child.emit('exit', 0); child.emit('close', 0)
+    await deleting
     expect(db.listRuns(task.id)).toHaveLength(0)
 
     // The run row is gone; the still-open session's next line must be dropped, never trip the FK.
@@ -157,7 +160,10 @@ test('PRs screen: start a session on a PR, then delete the board while it stream
 
   const logs = captureLogs()
   try {
-    await api.deleteBoard(boardId)
+    const deleting = api.deleteBoard(boardId)
+    child.stdout.emit('data', textLine('while stopping'))
+    child.emit('exit', 0); child.emit('close', 0)
+    await deleting
     expect(db.listRuns(task.id)).toHaveLength(0)
 
     expect(() => child.stdout.emit('data', textLine('late'))).not.toThrow()
@@ -181,6 +187,17 @@ test('PRs screen: stop a running session, then a late line is still safe', async
   // Stop only requests the kill; the run still exists, so a late line is persisted (no FK issue).
   expect(() => child.stdout.emit('data', textLine('after stop'))).not.toThrow()
   expect(db.runEvents(run!.id).some((e) => e.kind === 'text' && e.text === 'after stop')).toBe(true)
+})
+
+test('deletion keeps the card and checkout when its agent does not exit in time', async () => {
+  const { api, db, child, boardId, spawns } = setup()
+  const { task } = await api.openPrSession(boardId, 1, 'fake', 'ok')
+  await vi.waitFor(() => expect(spawns()).toBe(1))
+  await expect(api.deleteTask(task.id)).rejects.toThrow(/still running/)
+  expect(db.getTask(task.id)).toMatchObject({ worktree_path: task.worktree_path, status: 'failed' })
+  child.emit('exit', 0); child.emit('close', 0)
+  await api.deleteTask(task.id)
+  expect(() => db.getTask(task.id)).toThrow()
 })
 
 test('PRs screen: a follow-up queued behind the running session does not start once the card is deleted', async () => {

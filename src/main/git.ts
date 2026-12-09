@@ -1,6 +1,6 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { isAbsolute, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { ExecResult } from './harnesses/types'
 
 type Exec = (bin: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<ExecResult>
@@ -16,6 +16,24 @@ export interface DiffOpts {
 }
 
 const DEFAULT_MAX_DIFF_CHARS = 100_000
+
+const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT'
+
+export function worktreeExists(dir: string): boolean {
+  try { lstatSync(dir); return true } catch (e) {
+    if (missing(e)) return false
+    throw e
+  }
+}
+
+/** Resolve aliases such as macOS /var for paths whose final components may already be gone. */
+function canonicalPath(path: string): string {
+  try { return realpathSync(path) } catch (e) {
+    const parent = dirname(path)
+    if (!missing(e) || parent === path) throw e
+    return join(canonicalPath(parent), basename(path))
+  }
+}
 
 /** Ambient Git variables that would redirect a command into another repository or index. */
 const AMBIENT_GIT_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']
@@ -109,30 +127,54 @@ export function createGit(exec: Exec) {
       try { process.kill(p, 'SIGTERM') } catch { /* already gone */ }
     }
   }
-  /** Delete a worktree folder (the branch is kept), stopping processes still running from it first. Falls back to `rm` if git leaves files behind. */
-  const removeWorktree = async (repo: string, dir: string): Promise<void> => {
-    if (existsSync(dir) && resolve(dir) !== resolve(repo)) await stopProcessesIn(dir)
-    if (existsSync(dir)) {
-      const r = await git(repo, 'worktree', 'remove', '--force', '--force', dir)
-      if (existsSync(dir)) {
-        if (resolve(dir) === resolve(repo)) throw new Error(`git worktree remove failed: ${r.stderr.trim()}`)
-        try {
-          await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-        } catch (e) {
-          const detail = e instanceof Error ? e.message : String(e)
-          throw new Error(`git worktree remove failed: ${r.stderr.trim() || detail}`)
-        }
-      }
+  // A task can start while the board is reconciling a missing checkout. Queue changes to the same path.
+  const worktreeOperations = new Map<string, Promise<unknown>>()
+  const withWorktree = async <T>(dir: string, operation: () => Promise<T>): Promise<T> => {
+    const key = canonicalPath(resolve(dir))
+    const run = (worktreeOperations.get(key) ?? Promise.resolve()).catch(() => {}).then(operation)
+    worktreeOperations.set(key, run)
+    try { return await run } finally {
+      if (worktreeOperations.get(key) === run) worktreeOperations.delete(key)
     }
-    await git(repo, 'worktree', 'prune')
   }
 
+  /** Remove just this checkout, including a registration whose folder was manually deleted. */
+  const removeCheckout = async (repo: string, dir: string, { onlyMissing = false, assertIdle = () => {} } = {}): Promise<void> => {
+    const list = await git(repo, 'worktree', 'list', '--porcelain', '-z')
+    if (list.code !== 0) throw new Error(`git worktree list failed: ${list.stderr.trim()}`)
+    const path = canonicalPath(resolve(dir))
+    const paths = list.stdout.split('\0').filter((s) => s.startsWith('worktree ')).map((s) => resolve(s.slice(9)))
+    const index = paths.indexOf(path)
+    if (index === 0 || path === canonicalPath(resolve(repo))) throw new Error('git worktree remove failed: refusing to remove the repository checkout')
+    if (onlyMissing && worktreeExists(dir)) return
+    assertIdle()
+    if (worktreeExists(dir)) await stopProcessesIn(dir)
+    assertIdle()
+    const remove = () => git(repo, 'worktree', 'remove', '--force', '--force', '--', path)
+    if (index !== -1) {
+      const r = await remove()
+      if (r.code === 0) return
+      // A tool can leave files behind after Git has started removing the checkout.
+      if (onlyMissing || !/Directory not empty/i.test(r.stderr) || !worktreeExists(dir)) {
+        throw new Error(`git worktree remove failed: ${r.stderr.trim()}`)
+      }
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      const retry = await remove()
+      if (retry.code !== 0) throw new Error(`git worktree remove failed: ${retry.stderr.trim()}`)
+    } else if (!onlyMissing && worktreeExists(dir)) {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }
+
+  const removeWorktree = (repo: string, dir: string, options?: { onlyMissing?: boolean; assertIdle?: () => void }) =>
+    withWorktree(dir, () => removeCheckout(repo, dir, options))
+
   /** A fresh detached checkout of `ref` at `dir` (for read-only sessions), replacing whatever was there. */
-  const checkoutRef = async (repo: string, ref: string, dir: string): Promise<void> => {
-    await removeWorktree(repo, dir)
+  const checkoutRef = (repo: string, ref: string, dir: string): Promise<void> => withWorktree(dir, async () => {
+    await removeCheckout(repo, dir)
     const r = await git(repo, 'worktree', 'add', '--detach', dir, ref)
     if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
-  }
+  })
 
   /**
    * Resolve an explicit, immutable baseline to a commit that is an ancestor of `tip`. Anything else fails closed: a
@@ -200,7 +242,11 @@ export function createGit(exec: Exec) {
       const flags = ['--no-ext-diff', ...(opts?.ignoreWhitespace ? ['-w'] : [])]
       return capDiff((await git(repo, 'diff', ...flags, `${base}...${branch}`)).stdout, opts?.maxChars)
     },
-    isDirty: async (dir: string) => (await git(dir, 'status', '--porcelain')).stdout.trim() !== '',
+    async isDirty(dir: string): Promise<boolean> {
+      const r = await git(dir, 'status', '--porcelain')
+      if (r.code !== 0) throw new Error(`git status failed: ${r.stderr.trim()}`)
+      return !!r.stdout.trim()
+    },
     headSha: async (dir: string) => (await git(dir, 'rev-parse', 'HEAD')).stdout.trim(),
     /** SHA of local `branch` (the fully qualified ref keeps slashes and option-like names safe); '' if missing. */
     branchSha: async (repo: string, branch: string) =>
@@ -221,7 +267,8 @@ export function createGit(exec: Exec) {
     },
     /** Commit everything in `dir` (used for a finished blocker's leftover uncommitted work). */
     async commitAll(dir: string, message: string): Promise<void> {
-      await git(dir, 'add', '-A')
+      const staged = await git(dir, 'add', '-A')
+      if (staged.code !== 0) throw new Error(`git add failed: ${staged.stderr.trim()}`)
       const r = await withIdentity(dir, 'commit', '-m', message)
       if (r.code !== 0) throw new Error(`git commit failed: ${(r.stderr || r.stdout).trim()}`)
     },
@@ -334,13 +381,16 @@ export function createGit(exec: Exec) {
      * Create the worktree at `dir` on `branch` unless it already exists. A new branch starts from the latest
      * `origin/<base>` (see startPoint); throws if that fetch fails.
      */
-    async ensureWorktree(repo: string, base: string, branch: string, dir: string): Promise<void> {
-      if (existsSync(dir)) return
-      const branchExists = (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).code === 0
-      const r = branchExists
-        ? await git(repo, 'worktree', 'add', dir, branch)
-        : await git(repo, 'worktree', 'add', '-b', branch, dir, await startPoint(repo, base))
-      if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
+    ensureWorktree(repo: string, base: string, branch: string, dir: string): Promise<void> {
+      return withWorktree(dir, async () => {
+        if (worktreeExists(dir)) return
+        const branchExists = (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).code === 0
+        if (branchExists) await removeCheckout(repo, dir, { onlyMissing: true })
+        const r = branchExists
+          ? await git(repo, 'worktree', 'add', dir, branch)
+          : await git(repo, 'worktree', 'add', '-b', branch, dir, await startPoint(repo, base))
+        if (r.code !== 0) throw new Error(`git worktree add failed: ${r.stderr.trim()}`)
+      })
     }
   }
 }

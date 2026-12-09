@@ -4,7 +4,7 @@ import { isVerifyColumn } from '../shared/columns'
 import type { Board, BoardWorktree, PushEvent, Task, TaskVerification } from '../shared/types'
 import { requiredChecksPass, requiredRegularChecks } from '../shared/verification'
 import type { Db } from './db'
-import type { Git } from './git'
+import { worktreeExists, type Git } from './git'
 import type { ExecResult } from './harnesses/types'
 import { evaluateTaskVerification } from './verify'
 
@@ -37,6 +37,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
  */
 export function createFinisher(d: FinisherDeps) {
   const inflight = new Map<number, Promise<void>>() // taskId → running finish (a second call joins it)
+  const taskCleanups = new Map<number, Promise<void>>()
   const repoLocks = new Map<string, Promise<unknown>>() // one finish at a time per repo (shared main checkout)
   const changed = () => d.push({ type: 'changed' })
   const verificationSnapshot = (taskId: number) =>
@@ -180,25 +181,41 @@ export function createFinisher(d: FinisherDeps) {
   }
 
   let cleanups: Promise<unknown> = Promise.resolve()
-  async function removeDoneOnce(): Promise<number> {
+  async function sweepWorktrees(boardIds: number[], onlyMissing: boolean): Promise<number> {
     let n = 0
-    for (const { id } of d.db.listBoards()) {
+    for (const { id } of d.db.listBoards().filter((board) => boardIds.includes(board.id))) {
       const { columns, tasks, epics } = d.db.getBoard(id)
       const done = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
-      for (const { id: taskId } of tasks) {
-        const t = d.db.getTask(taskId) // fresh: earlier cleanups awaited git, a session may have started since
-        if (!t.worktree_path || !(t.archived_at || done.has(t.column_id))) continue
-        if (d.isActive(t.id) || BUSY.includes(t.status) || inflight.has(t.id)) continue
-        if (t.finish_error) continue // its finish failed: the work isn't delivered yet, keep it for the retry
-        try { await finisher.cleanup(t.id); n++ } catch (e) { console.error(`worktree cleanup: card ${t.id}`, e) }
+      for (const task of tasks) {
+        if (!task.worktree_path) continue
+        try {
+          const t = d.db.getTask(task.id)
+          if (!t.worktree_path || d.isActive(t.id) || SESSION_BUSY.includes(t.status) || inflight.has(t.id)) continue
+          const gone = !worktreeExists(t.worktree_path)
+          // A failed finish keeps its checkout for retry until the user archives the card.
+          if (!gone && (onlyMissing || !(t.archived_at || (done.has(t.column_id) && !t.finish_error && t.status !== 'blocked')))) continue
+          await finisher.cleanup(t.id, { onlyMissing: gone })
+          if (!d.db.getTask(t.id).worktree_path) n++
+        } catch (e) { console.error(`worktree cleanup: card ${task.id}`, e) }
       }
       for (const e of epics) {
-        const own = tasks.filter((t) => t.epic_id === e.id)
-        if (!e.worktree_path || !own.length || !own.every((t) => t.archived_at)) continue
-        try { await finisher.removeEpicWorktree(e.id); n++ } catch (err) { console.error(`worktree cleanup: epic ${e.id}`, err) }
+        if (!e.worktree_path) continue
+        try {
+          const gone = !worktreeExists(e.worktree_path)
+          const own = tasks.filter((t) => t.epic_id === e.id)
+          if (!gone && (onlyMissing || !own.length || !own.every((t) => t.archived_at))) continue
+          await finisher.removeEpicWorktree(e.id, { onlyMissing: gone })
+          if (!d.db.getEpic(e.id)?.worktree_path) n++
+        } catch (err) { console.error(`worktree cleanup: epic ${e.id}`, err) }
       }
     }
     return n
+  }
+
+  function queueSweep(boardIds: number[], onlyMissing: boolean): Promise<number> {
+    const run = cleanups.then(() => sweepWorktrees(boardIds, onlyMissing))
+    cleanups = run.catch(() => 0)
+    return run
   }
 
   /** Returns what happened, for the notification; null if there was nothing to finish. */
@@ -320,25 +337,48 @@ export function createFinisher(d: FinisherDeps) {
     },
 
     /** Delete the task's worktree folder, committing leftover work to its branch first. Refused while a session runs. */
-    async cleanup(taskId: number) {
-      const t = d.db.getTask(taskId)
-      if (d.isActive(taskId)) throw new Error('An agent session is still running for this task.')
-      if (!t.worktree_path) return
-      if (existsSync(t.worktree_path) && await d.git.isDirty(t.worktree_path)) {
-        await d.git.commitAll(t.worktree_path, `${t.title} (uncommitted work saved before removing the worktree)`)
+    async cleanup(taskId: number, { onlyMissing = false } = {}) {
+      const pending = taskCleanups.get(taskId)
+      if (pending) {
+        await pending
+        if (onlyMissing || !d.db.getTask(taskId).worktree_path) return
       }
-      // A session may have started on the card while committing: it needs the folder.
-      if (d.isActive(taskId) || BUSY.includes(d.db.getTask(taskId).status)) throw new Error('An agent session started on this task.')
-      await d.git.removeWorktree(d.db.getBoard(t.board_id).board.repo_path, t.worktree_path)
-      d.db.setTaskState(taskId, { worktree_path: null })
-      changed()
+      const t = d.db.getTask(taskId)
+      if (!t.worktree_path) return
+      const path = t.worktree_path
+      const assertIdle = () => {
+        if (d.isActive(taskId) || SESSION_BUSY.includes(d.db.getTask(taskId).status)) {
+          throw new Error(`An agent session is still running or queued for "${t.title}".`)
+        }
+        if (inflight.has(taskId)) throw new Error(`Finishing "${t.title}" is still in progress.`)
+      }
+      const run = (async () => {
+        assertIdle()
+        if (!onlyMissing && worktreeExists(path) && await d.git.isDirty(path)) {
+          await d.git.commitAll(path, `${t.title} (uncommitted work saved before removing the worktree)`)
+        }
+        await d.git.removeWorktree(d.db.getBoard(t.board_id).board.repo_path, path, { onlyMissing, assertIdle })
+        if (d.db.getTask(taskId).worktree_path !== path || worktreeExists(path)) {
+          if (!onlyMissing) throw new Error(`The worktree for "${t.title}" changed during cleanup. Try again.`)
+          return
+        }
+        d.db.setTaskState(taskId, { worktree_path: null })
+        changed()
+      })()
+      taskCleanups.set(taskId, run)
+      try { await run } finally { taskCleanups.delete(taskId) }
     },
 
     /** Delete a notify-mode epic's combined worktree (the task branches are kept). */
-    async removeEpicWorktree(epicId: number) {
+    async removeEpicWorktree(epicId: number, { onlyMissing = false } = {}) {
       const epic = d.db.getEpic(epicId)
       if (!epic?.worktree_path) return
-      await d.git.removeWorktree(d.db.getBoard(epic.board_id).board.repo_path, epic.worktree_path)
+      const path = epic.worktree_path
+      await d.git.removeWorktree(d.db.getBoard(epic.board_id).board.repo_path, path, { onlyMissing })
+      if (d.db.getEpic(epicId)?.worktree_path !== path || worktreeExists(path)) {
+        if (!onlyMissing) throw new Error(`The worktree for "${epic.title}" changed during cleanup. Try again.`)
+        return
+      }
       d.db.setEpicState(epicId, { worktree_path: null })
       changed()
     },
@@ -348,9 +388,10 @@ export function createFinisher(d: FinisherDeps) {
      * Run after archiving and at startup; a card with a session going is left alone. Returns how many were removed.
      */
     removeDone(): Promise<number> {
-      const run = cleanups.then(removeDoneOnce) // one at a time: two would clean the same card at once
-      cleanups = run.catch(() => 0)
-      return run
+      return queueSweep(d.db.listBoards().map((board) => board.id), false)
+    },
+    reconcileWorktrees(boardId: number): Promise<number> {
+      return queueSweep([boardId], true)
     },
     /**
      * A board's worktree folders: each card's and epic's, plus folders under `<worktreeRoot>/<board>` nothing points
@@ -382,6 +423,7 @@ export function createFinisher(d: FinisherDeps) {
   return finisher
 }
 
-const BUSY: string[] = ['queued', 'running', 'waiting', 'blocked']
+const SESSION_BUSY: string[] = ['queued', 'running', 'waiting']
+const BUSY = [...SESSION_BUSY, 'blocked']
 
 export type Finisher = ReturnType<typeof createFinisher>
