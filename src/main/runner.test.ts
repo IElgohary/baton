@@ -37,7 +37,7 @@ test('render supports artifact names with dots and dashes', () => {
   expect(render('{{artifact.plan-v2.md}}', { 'artifact.plan-v2.md': 'P' })).toBe('P')
 })
 
-function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number } = {}) {
+function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounces?: number; headSha?: (dir: string) => Promise<string> } = {}) {
   const db = createDb(':memory:')
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -62,7 +62,8 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
       isDirty: async () => false,
       commitAll: async () => {},
       merge: async (dir, branch) => { merges.push([dir, branch]); return { ok: true, changed: true, conflicts: [], error: '' } },
-      abortMerge: async () => {}
+      abortMerge: async () => {},
+      headSha: o.headSha ?? (async () => 'fake-head-sha')
     },
     resolveBin: () => process.execPath,
     worktreeRoot: root,
@@ -97,6 +98,30 @@ test('[DONE] routes the card; next column gets a new session with prev.summary',
   expect(runs.map((r) => [r.ok, r.summary])).toEqual([[1, 'got:planned-x DIFF'], [1, 'planned-x']])
   expect(new Set(runs.map((r) => r.session_id)).size).toBe(2)
   expect(db.getTask(id).branch).toBe(`baton/${id}-x`)
+})
+
+test('a finished run records the worktree, branch and HEAD it finished on', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ headSha: async () => 'abc123' })
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const task = db.getTask(id)
+  expect(task.worktree_path).toBeTruthy()
+  expect(db.listRuns(id)[0]).toMatchObject({ worktree: task.worktree_path, branch: task.branch, head_sha: 'abc123' })
+})
+
+test('a HEAD lookup failure still finishes the run', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ headSha: async () => { throw new Error('no HEAD') } })
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const task = db.getTask(id)
+  const [run] = db.listRuns(id)
+  expect(run).toMatchObject({ ok: 1, worktree: task.worktree_path, branch: task.branch, head_sha: null })
+  expect(run.ended_at).not.toBeNull()
+  expect(run.summary).toBe('go')
 })
 
 test('a turn without a marker gets a continue turn in the same session', async () => {
@@ -349,7 +374,7 @@ test('a card entering a finish column calls the finish hook (not for ⚡ columns
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {} },
+    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'fake-head-sha' },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
