@@ -106,7 +106,9 @@ const STEPS: Step[] = [
     addColumn('runs', 'worktree', 'TEXT')
     addColumn('runs', 'branch', 'TEXT')
     addColumn('runs', 'head_sha', 'TEXT')
-  }
+  },
+  // 14: an automatic Review -> Build bounce resumes the original builder instead of starting fresh
+  ({ addColumn }) => { addColumn('tasks', 'queued_correction', 'INTEGER NOT NULL DEFAULT 0') }
 ]
 
 /**
@@ -629,15 +631,24 @@ export function createDb(file: string) {
     },
 
     // queue: tasks with status 'queued', first in first out
-    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). */
-    enqueue(taskId: number, resume: boolean, message: string | null = null) {
+    /**
+     * `resume`: continue the column's last session; `message`: its first turn (the user's answer);
+     * `correction`: resume the original builder after an automatic Review -> Build bounce.
+     */
+    enqueue(taskId: number, resume: boolean, message: string | null = null, correction = false) {
       mustTask(taskId) // every status may be queued (see NEXT_STATUS)
       run(`UPDATE tasks SET status = 'queued', attention = NULL, queued_at = (SELECT COALESCE(MAX(queued_at), 0) + 1 FROM tasks),
-           queued_resume = ?, queued_message = ? WHERE id = ?`, resume ? 1 : 0, message, taskId)
+           queued_resume = ?, queued_message = ?, queued_correction = ? WHERE id = ?`,
+        resume ? 1 : 0, message, correction ? 1 : 0, taskId)
     },
-    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null }>(
-      "SELECT id, queued_resume, queued_message FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
-    ).map((r) => ({ taskId: r.id, resume: r.queued_resume === 1, message: r.queued_message ?? undefined }))
+    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null; queued_correction: number }>(
+      "SELECT id, queued_resume, queued_message, queued_correction FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
+    ).map((r) => ({
+      taskId: r.id,
+      resume: r.queued_resume === 1,
+      message: r.queued_message ?? undefined,
+      correction: r.queued_correction === 1
+    }))
   }
 }
 

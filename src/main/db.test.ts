@@ -73,9 +73,59 @@ test('recover closes cut-off runs; the queue survives, first in first out', () =
   db.recover()
   expect(db.getTask(t1).status).toBe('failed')
   expect(db.listRuns(t1)[0]).toMatchObject({ id: r, ok: 0 })
-  expect(db.queued()).toEqual([{ taskId: t3, resume: true, message: 'blue' }, { taskId: t2, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t3, resume: true, message: 'blue', correction: false },
+    { taskId: t2, resume: false, message: undefined, correction: false }
+  ])
   db.enqueue(t3, false) // re-queued: goes to the back, old answer dropped
-  expect(db.queued()).toEqual([{ taskId: t2, resume: false, message: undefined }, { taskId: t3, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t2, resume: false, message: undefined, correction: false },
+    { taskId: t3, resume: false, message: undefined, correction: false }
+  ])
+})
+
+test('queued correction mode is returned by the queue and cleared by the next enqueue', () => {
+  const { db, id, cols } = setup()
+  const t = db.createTask(id, cols[1].id, 't')
+  db.enqueue(t, false, null, true)
+  expect(db.queued()).toEqual([{ taskId: t, resume: false, message: undefined, correction: true }])
+  db.enqueue(t, false)
+  expect(db.queued()).toEqual([{ taskId: t, resume: false, message: undefined, correction: false }])
+  db.close()
+})
+
+test('queued correction mode survives closing and reopening a file-backed database', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'h')
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[1].id, 't')
+  db1.enqueue(task, false, null, true)
+  db1.close()
+
+  const db2 = createDb(file)
+  expect(db2.queued()).toEqual([{ taskId: task, resume: false, message: undefined, correction: true }])
+  db2.enqueue(task, false)
+  expect(db2.queued()).toEqual([{ taskId: task, resume: false, message: undefined, correction: false }])
+  db2.close()
+})
+
+test('migrating from PRAGMA user_version = 12 adds queued_correction with default 0', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'h')
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[1].id, 't')
+  db1.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE tasks DROP COLUMN queued_correction; PRAGMA user_version = 12;')
+  raw.close()
+
+  const db2 = createDb(file)
+  db2.enqueue(task, false)
+  expect(db2.queued()[0].correction).toBe(false)
+  db2.enqueue(task, false, null, true)
+  expect(db2.queued()[0].correction).toBe(true)
+  db2.close()
 })
 
 test('task status only changes along the allowed transitions', () => {
