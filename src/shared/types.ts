@@ -209,6 +209,10 @@ export interface Run {
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
+  /** The checkout the run finished on; null for runs recorded before this was captured. */
+  worktree: string | null
+  branch: string | null
+  head_sha: string | null
 }
 
 export interface BoardData {

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { NotifyKind, PushEvent, SessionEvent } from '../shared/types'
+import type { NotifyKind, PushEvent, Run, SessionEvent, Task } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
@@ -10,7 +10,7 @@ import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from '.
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
-  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll'>
+  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'logOneline' | 'diffStat'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
@@ -28,6 +28,16 @@ export function render(template: string, vars: Record<string, string>): string {
 }
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task'
+
+/** A compact handoff for a fresh builder: what the previous one did, not its transcript. */
+function renderHandoff(summary: string, log: string, stat: string): string {
+  return [
+    '## Handoff from the previous builder',
+    `### Previous builder summary\n\n${summary.trim() || '(no summary)'}`,
+    `### Commits since the base branch\n\n${log.trim() || '(no commits)'}`,
+    `### Changes since the base branch\n\n${stat.trim() || '(no changes)'}`
+  ].join('\n\n')
+}
 
 interface Active {
   /** Kills the session process; null until it has started. */
@@ -134,20 +144,29 @@ export function createRunner(d: RunnerDeps) {
       // capture it before creating the correction's run row so its summary can be part of the first turn.
       const correctionStart = correction && !fromUser
       const failedReview = correctionStart ? d.db.listRuns(taskId)[0] : undefined
-      const builder = correctionStart ? d.db.lastRun(taskId, col.id) : undefined
-      const resumingCorrection = Boolean(builder?.session_id && (!failedReview || builder.id < failedReview.id))
+      const builder = correctionStart
+        ? d.db.listRuns(taskId).find((r) => r.column_id === col.id && (!failedReview || r.id < failedReview.id))
+        : undefined
+      // What the card would use if this correction had to start from scratch. Computed independently of the
+      // candidate builder so a user's harness/model change is never silently overridden by the old session.
+      const effectiveHarness = task.harness || col.trigger?.harness ||
+        (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
+      const effectiveModel = task.model ?? (effectiveHarness === col.trigger?.harness ? col.trigger?.model ?? '' : '')
+      // A correction only resumes after every compatibility check passes (see checkCorrectionCompatibility).
+      let resumingCorrection = false
+      let correctionReason = ''
+      let handoff = ''
       // A new column = a new session. Answers, "Run again", and PR follow-ups continue the last session.
-      const last = resumingCorrection ? undefined
-        : resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession || fromUser ? d.db.listRuns(taskId)[0] : undefined)) : undefined
+      const last = resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession || fromUser ? d.db.listRuns(taskId)[0] : undefined)) : undefined
       // The card's own harness/model wins; a model only carries over from the column (or last run) if the harness does
       // too. `||`, not `??`: a run saved without a session (a PR review guide) has harness ''. Default: the first
       // installed harness, like the pickers in the UI. A correction resumes the builder's session, so it must use the
-      // builder's harness/model too.
-      const harnessId = resumingCorrection ? builder!.harness
+      // builder's harness/model too; a fresh fallback uses the card's current effective harness/model.
+      const harnessId = correctionStart ? effectiveHarness
         : task.harness || col.trigger?.harness || last?.harness ||
           (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
-      const trigger = col.trigger && !fresh
-        ? { ...col.trigger, harness: harnessId, model: resumingCorrection ? builder!.model : task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
+      let trigger = col.trigger && !fresh
+        ? { ...col.trigger, harness: harnessId, model: correctionStart ? effectiveModel : task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
         : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : harnessId === col.trigger?.harness ? col.trigger.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
@@ -157,10 +176,8 @@ export function createRunner(d: RunnerDeps) {
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh }
-      active.set(taskId, a)
+      active.set(taskId, a) // before any await, so the concurrency limit sees this task immediately
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
-      // The correction is a new run row in Build (so it is runs[0] in the UI) carrying the builder's session id.
-      else if (resumingCorrection) d.db.setRunSession(runId, builder!.session_id!)
       // New work isn't merged yet; auto-start has done its job once a session runs.
       d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, merge_base: null, auto_start: 0 })
       changed()
@@ -177,6 +194,28 @@ export function createRunner(d: RunnerDeps) {
       for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
       await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
+
+      if (correctionStart) {
+        // Strictly before mergeBlockers: merging a blocker moves HEAD and would look like someone else changed the
+        // checkout. A reviewer is read-only, so any HEAD movement means the builder's session is no longer safe.
+        const reason = await checkCorrectionCompatibility(task, builder, worktree, effectiveHarness, effectiveModel)
+        if (reason) correctionReason = reason
+        else {
+          resumingCorrection = true
+          trigger = { ...trigger, harness: builder!.harness, model: builder!.model }
+          // A new run row in Build (so it is runs[0] in the UI) carrying the builder's session id.
+          d.db.setRunSession(runId, builder!.session_id!)
+        }
+        if (!resumingCorrection) {
+          // Also before mergeBlockers: the handoff describes the previous builder's state, not blocker commits.
+          const [log, stat] = await Promise.all([
+            d.git.logOneline(worktree, board.base_branch).catch(() => ''),
+            d.git.diffStat(worktree, board.base_branch).catch(() => '')
+          ])
+          handoff = renderHandoff(builder?.summary ?? '', log, stat)
+        }
+      }
+
       const notes = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
       if (a.killReason) throw new Error(a.killReason)
 
@@ -232,8 +271,10 @@ export function createRunner(d: RunnerDeps) {
                   : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
             : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       }
+      firstTurn += handoff
 
       if (resumingCorrection) record({ kind: 'info', text: `Resumed builder session from run #${builder!.id}` })
+      else if (correctionStart) record({ kind: 'info', text: `Started a fresh builder: ${correctionReason}` })
       record({ kind: 'info', text: `${reuse || resumingCorrection ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
@@ -256,7 +297,7 @@ export function createRunner(d: RunnerDeps) {
       a.stop = session.kill
       a.forceStop = session.forceKill
       if (a.killReason) session.kill(a.killReason) // killed while starting
-      finish(taskId, a, await session.result)
+      await finish(taskId, a, await session.result)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       if (!a) { // failed before the session existed: don't leave the card 'running' with nothing behind it
@@ -265,7 +306,7 @@ export function createRunner(d: RunnerDeps) {
         return changed()
       }
       record({ kind: 'info', text: msg })
-      finish(taskId, a, { type: 'failed', text: msg })
+      await finish(taskId, a, { type: 'failed', text: msg })
     }
   }
 
@@ -297,7 +338,39 @@ export function createRunner(d: RunnerDeps) {
     return notes
   }
 
-  function finish(taskId: number, a: Active, o: Marker) {
+  /** The task's checkout at finish time. A missing task or unreadable HEAD becomes null; it must not block finishing. */
+  async function checkoutIdentity(taskId: number): Promise<Pick<Run, 'worktree' | 'branch' | 'head_sha'>> {
+    const identity = { worktree: null as string | null, branch: null as string | null, head_sha: null as string | null }
+    try {
+      const task = d.db.getTask(taskId)
+      identity.worktree = task.worktree_path
+      identity.branch = task.branch
+      if (task.worktree_path) {
+        try { identity.head_sha = (await d.git.headSha(task.worktree_path)) || null } catch { /* HEAD lookup is best effort */ }
+      }
+    } catch { /* task deleted mid-run */ }
+    return identity
+  }
+
+  async function checkCorrectionCompatibility(
+    task: Task, builder: Run | undefined, worktree: string, harness: string, model: string
+  ): Promise<string> {
+    const shown = (v: string | null) => v || '(default)'
+    if (!builder) return 'no previous builder run found'
+    if (builder.harness !== harness) return `harness changed from ${shown(builder.harness)} to ${shown(harness)}`
+    if (builder.model !== model) return `model changed from ${shown(builder.model)} to ${shown(model)}`
+    if (!builder.session_id) return 'previous builder has no session id'
+    if (builder.worktree !== task.worktree_path) return `worktree changed from ${builder.worktree ?? '(none)'} to ${task.worktree_path ?? '(none)'}`
+    if (builder.branch !== task.branch) return `branch changed from ${builder.branch ?? '(none)'} to ${task.branch ?? '(none)'}`
+    if (!builder.head_sha) return 'previous builder has no recorded HEAD'
+    let head: string
+    try { head = await d.git.headSha(worktree) } catch { return 'could not read the current HEAD' }
+    if (!head) return 'could not read the current HEAD'
+    if (head !== builder.head_sha) return `HEAD changed from ${builder.head_sha} to ${head}`
+    return ''
+  }
+
+  async function finish(taskId: number, a: Active, o: Marker) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
       if (o.type === 'question' && a.updateStatus && !a.killReason) {
@@ -309,6 +382,7 @@ export function createRunner(d: RunnerDeps) {
       } else {
         const ok = o.type === 'done'
         let summary = o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text
+        const identity = await checkoutIdentity(taskId)
         if (a.updateStatus) {
           const task = d.db.getTask(taskId)
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
@@ -332,12 +406,13 @@ export function createRunner(d: RunnerDeps) {
           if (ok && (!to || !to.trigger || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
-          d.db.finishRun(a.runId, ok, summary)
+          d.db.finishRun(a.runId, ok, summary, identity)
           if (to) {
             // An automatic failed step bouncing into a full-auto column resumes that column's earlier session
             // (the builder), never the failing step's own session.
             const builder = !ok && to.trigger?.permission === 'full' ? d.db.lastRun(taskId, to.id) : undefined
-            const correction = Boolean(builder?.session_id && builder.id < a.runId)
+            // Enter the correction path even without a session id: the compatibility check then starts a fresh builder.
+            const correction = Boolean(builder && builder.id < a.runId)
             d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
             enter(taskId, false, correction)
           }
@@ -348,7 +423,7 @@ export function createRunner(d: RunnerDeps) {
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
         } else {
-          d.db.finishRun(a.runId, ok, summary)
+          d.db.finishRun(a.runId, ok, summary, identity)
         }
       }
     } catch (e) {
@@ -405,7 +480,7 @@ export function createRunner(d: RunnerDeps) {
       a.stop = session.kill
       a.forceStop = session.forceKill
       if (a.killReason) session.kill(a.killReason)
-      void session.result.then((res) => finish(taskId, a, res))
+      void session.result.then((res) => finish(taskId, a, res)).catch((e) => console.error('session finish failed', e))
     },
     /** "Run again": continue the task's last session in its current column. */
     retry: (taskId: number) => {
