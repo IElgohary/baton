@@ -100,6 +100,12 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+  },
+  // 13: the checkout a run finished on (worktree, branch, HEAD)
+  ({ addColumn }) => {
+    addColumn('runs', 'worktree', 'TEXT')
+    addColumn('runs', 'branch', 'TEXT')
+    addColumn('runs', 'head_sha', 'TEXT')
   }
 ]
 
@@ -516,8 +522,13 @@ export function createDb(file: string) {
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
-    finishRun(id: number, ok: boolean, summary: string) {
-      run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>) {
+      if (identity) {
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
+          ok ? 1 : 0, summary, identity.worktree, identity.branch, identity.head_sha, id)
+      } else {
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+      }
     },
     listRuns: (taskId: number): Run[] =>
       all<Row>('SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC', taskId).map(toRun),

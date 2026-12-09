@@ -356,6 +356,37 @@ test('migrating from PRAGMA user_version = 6 adds failure_bounces with default 0
   db2.close()
 })
 
+test('migrating from PRAGMA user_version = 12 adds nullable checkout identity to runs', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'antigravity')
+  const col = db1.getBoard(boardId).columns[1]
+  const task = db1.createTask(boardId, col.id, 't')
+  const run = db1.createRun({ task_id: task, column_id: col.id, harness: 'h', model: '' })
+  db1.finishRun(run, true, 'done')
+  db1.close()
+
+  const raw = new DatabaseSync(file) // simulate a DB from before step 13 ran
+  raw.exec('ALTER TABLE runs DROP COLUMN worktree; ALTER TABLE runs DROP COLUMN branch; ALTER TABLE runs DROP COLUMN head_sha; PRAGMA user_version = 12;')
+  raw.close()
+
+  const db2 = createDb(file)
+  const raw2 = new DatabaseSync(file)
+  const columns = (raw2.prepare('PRAGMA table_info(runs)').all() as { name: string; type: string; notnull: number }[])
+    .filter((c) => ['worktree', 'branch', 'head_sha'].includes(c.name))
+  raw2.close()
+  expect(columns.map((c) => [c.name, c.type, c.notnull])).toEqual([
+    ['worktree', 'TEXT', 0],
+    ['branch', 'TEXT', 0],
+    ['head_sha', 'TEXT', 0]
+  ])
+  // Existing runs still load, with no identity recorded.
+  expect(db2.listRuns(task)[0]).toMatchObject({ id: run, ok: 1, ended_at: expect.any(String), worktree: null, branch: null, head_sha: null })
+  db2.finishRun(run, true, 'done again', { worktree: '/w', branch: 'baton/t', head_sha: 'abc123' })
+  expect(db2.listRuns(task)[0]).toMatchObject({ worktree: '/w', branch: 'baton/t', head_sha: 'abc123' })
+  db2.close()
+})
+
 test('a task stores its own harness/model; null means use the column', () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'h')

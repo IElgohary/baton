@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { NotifyKind, PushEvent, SessionEvent } from '../shared/types'
+import type { NotifyKind, PushEvent, Run, SessionEvent } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
@@ -10,7 +10,7 @@ import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from '.
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
-  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll'>
+  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
@@ -222,7 +222,7 @@ export function createRunner(d: RunnerDeps) {
       a.stop = session.kill
       a.forceStop = session.forceKill
       if (a.killReason) session.kill(a.killReason) // killed while starting
-      finish(taskId, a, await session.result)
+      await finish(taskId, a, await session.result)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       if (!a) { // failed before the session existed: don't leave the card 'running' with nothing behind it
@@ -231,7 +231,7 @@ export function createRunner(d: RunnerDeps) {
         return changed()
       }
       record({ kind: 'info', text: msg })
-      finish(taskId, a, { type: 'failed', text: msg })
+      await finish(taskId, a, { type: 'failed', text: msg })
     }
   }
 
@@ -263,7 +263,21 @@ export function createRunner(d: RunnerDeps) {
     return notes
   }
 
-  function finish(taskId: number, a: Active, o: Marker) {
+  /** The task's checkout at finish time. A missing task or unreadable HEAD becomes null; it must not block finishing. */
+  async function checkoutIdentity(taskId: number): Promise<Pick<Run, 'worktree' | 'branch' | 'head_sha'>> {
+    const identity = { worktree: null as string | null, branch: null as string | null, head_sha: null as string | null }
+    try {
+      const task = d.db.getTask(taskId)
+      identity.worktree = task.worktree_path
+      identity.branch = task.branch
+      if (task.worktree_path) {
+        try { identity.head_sha = (await d.git.headSha(task.worktree_path)) || null } catch { /* HEAD lookup is best effort */ }
+      }
+    } catch { /* task deleted mid-run */ }
+    return identity
+  }
+
+  async function finish(taskId: number, a: Active, o: Marker) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
       if (o.type === 'question' && a.updateStatus && !a.killReason) {
@@ -275,6 +289,7 @@ export function createRunner(d: RunnerDeps) {
       } else {
         const ok = o.type === 'done'
         let summary = o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text
+        const identity = await checkoutIdentity(taskId)
         if (a.updateStatus) {
           const task = d.db.getTask(taskId)
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
@@ -298,7 +313,7 @@ export function createRunner(d: RunnerDeps) {
           if (ok && (!to || !to.trigger || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
-          d.db.finishRun(a.runId, ok, summary)
+          d.db.finishRun(a.runId, ok, summary, identity)
           if (to) {
             d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
             enter(taskId, false)
@@ -310,7 +325,7 @@ export function createRunner(d: RunnerDeps) {
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
         } else {
-          d.db.finishRun(a.runId, ok, summary)
+          d.db.finishRun(a.runId, ok, summary, identity)
         }
       }
     } catch (e) {
@@ -367,7 +382,7 @@ export function createRunner(d: RunnerDeps) {
       a.stop = session.kill
       a.forceStop = session.forceKill
       if (a.killReason) session.kill(a.killReason)
-      void session.result.then((res) => finish(taskId, a, res))
+      void session.result.then((res) => finish(taskId, a, res)).catch((e) => console.error('session finish failed', e))
     },
     /** "Run again": continue the task's last session in its current column. */
     retry: (taskId: number) => {
