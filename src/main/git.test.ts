@@ -165,6 +165,15 @@ test('ensureWorktree: a new branch starts from the freshly fetched origin base, 
   expect(readFileSync(join(wt, 'new.txt'), 'utf8')).toBe('x\n')
 })
 
+test('ensureWorktree: cards started together queue their repo fetches instead of racing on the ref lock', async () => {
+  const git = createGit(exec)
+  const { root, dir, pushNew } = withRemote()
+  pushNew('new.txt')
+  const ids = [1, 2, 3, 4, 5, 6, 7, 8]
+  await Promise.all(ids.map(i => git.ensureWorktree(dir, 'main', `baton/${i}-a`, join(root, `wt${i}`))))
+  for (const i of ids) expect(readFileSync(join(root, `wt${i}`, 'new.txt'), 'utf8')).toBe('x\n')
+})
+
 test('ensureWorktree: local base commits that were never pushed are kept', async () => {
   const git = createGit(exec)
   const { root, dir, pushNew } = withRemote()

@@ -8,6 +8,16 @@ const MAX_TOOL_OUTPUT = 20_000
 const READ_ONLY_CONFIG = { mcp_servers: {}, features: { apps: false, plugins: false, computer_use: false, browser_use: false } }
 /** By its header bytes, not its name. */
 const isImage = (a: HarnessAttachment) => readInlineMedia(a.path, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES) !== null
+/**
+ * Full access still has Codex's own "dangerous command" check (e.g. `rm -f`): with approvalPolicy 'never' those are
+ * rejected outright, so full sessions ask ('on-request') and these approval requests are accepted here.
+ */
+const AUTO_ACCEPT: Record<string, string> = {
+  'item/commandExecution/requestApproval': 'accept',
+  'item/fileChange/requestApproval': 'accept',
+  execCommandApproval: 'approved',
+  applyPatchApproval: 'approved'
+}
 /** Items that are the model talking, not doing; everything else shows as a tool call. */
 const NOT_TOOLS = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'hookPrompt', 'contextCompaction'])
 
@@ -65,15 +75,16 @@ export const codex: Harness = {
   sessionArgs: () => ['app-server'],
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read.)'
+    ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read. Don\'t work around it: describe the changes needed instead of making them.)'
     : '',
 
   parser({ model, permission, resume }) {
-    // Fail closed: anything but an explicit 'full' gets the read-only sandbox. Nobody can answer approvals.
+    // Fail closed: anything but an explicit 'full' gets the read-only sandbox, and never asks: nobody can answer.
+    const full = permission === 'full'
     const settings = {
-      approvalPolicy: 'never',
-      sandbox: permission === 'full' ? 'danger-full-access' : 'read-only',
-      ...(permission === 'full' ? {} : { config: READ_ONLY_CONFIG }),
+      approvalPolicy: full ? 'on-request' : 'never',
+      sandbox: full ? 'danger-full-access' : 'read-only',
+      ...(full ? {} : { config: READ_ONLY_CONFIG }),
       ...(model ? { model } : {})
     }
     let thread: string | undefined
@@ -105,6 +116,7 @@ export const codex: Harness = {
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }
         // A request from the server (an approval, a question): nobody can answer in a headless session.
         if (e.id != null && e.method) {
+          if (full && AUTO_ACCEPT[e.method]) return [{ kind: 'reply', line: JSON.stringify({ id: e.id, result: { decision: AUTO_ACCEPT[e.method] } }) }]
           return [
             { kind: 'reply', line: JSON.stringify({ id: e.id, error: { code: -32000, message: 'Headless session: no one can answer' } }) },
             { kind: 'info', text: `Codex asked for ${e.method}: declined (no one can answer in a headless session)` }
