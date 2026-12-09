@@ -648,7 +648,13 @@ export function createDb(file: string) {
       resume: r.queued_resume === 1,
       message: r.queued_message ?? undefined,
       correction: r.queued_correction === 1
-    }))
+    })),
+    /** Stop waiting queued work for good: back to idle and drop the cancelled intent (answer/correction). */
+    cancelQueued(taskId: number) {
+      mustTask(taskId)
+      run(`UPDATE tasks SET status = 'idle', queued_at = NULL, queued_resume = 0, queued_message = NULL, queued_correction = 0
+           WHERE id = ? AND status = 'queued'`, taskId)
+    }
   }
 }
 

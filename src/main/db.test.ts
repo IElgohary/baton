@@ -109,6 +109,51 @@ test('queued correction mode survives closing and reopening a file-backed databa
   db2.close()
 })
 
+test('recover keeps a queued correction queued while closing the interrupted run', () => {
+  const { db, id, cols } = setup()
+  const correction = db.createTask(id, cols[1].id, 'correction')
+  db.enqueue(correction, false, null, true)
+  const running = db.createTask(id, cols[1].id, 'running')
+  db.enqueue(running, false)
+  db.setStatus(running, 'running')
+  const run = db.createRun({ task_id: running, column_id: cols[1].id, harness: 'h', model: '' })
+
+  db.recover()
+
+  expect(db.getTask(correction).status).toBe('queued')
+  expect(db.queued()).toEqual([{ taskId: correction, resume: false, message: undefined, correction: true }])
+  expect(db.getTask(running).status).toBe('failed')
+  expect(db.listRuns(running)[0]).toMatchObject({ id: run, ok: 0, ended_at: expect.any(String) })
+})
+
+test('recover closes an interrupted run but keeps its session id for a later resume', () => {
+  const { db, id, cols } = setup()
+  const task = db.createTask(id, cols[1].id, 't')
+  db.enqueue(task, false)
+  db.setStatus(task, 'running')
+  const run = db.createRun({ task_id: task, column_id: cols[1].id, harness: 'h', model: '' })
+  db.setRunSession(run, 'builder-session-1')
+
+  db.recover()
+
+  const recovered = db.listRuns(task)[0]
+  expect(recovered).toMatchObject({ id: run, ok: 0, session_id: 'builder-session-1' })
+  expect(recovered.ended_at).toEqual(expect.any(String))
+})
+
+test('cancelling queued work clears its intent so it cannot run or leak into a later enqueue', () => {
+  const { db, id, cols } = setup()
+  const task = db.createTask(id, cols[1].id, 't')
+  db.enqueue(task, true, 'old answer', true)
+
+  db.cancelQueued(task)
+
+  expect(db.getTask(task).status).toBe('idle')
+  expect(db.queued()).toEqual([])
+  db.enqueue(task, false)
+  expect(db.queued()).toEqual([{ taskId: task, resume: false, message: undefined, correction: false }])
+})
+
 test('migrating from PRAGMA user_version = 13 adds queued_correction with default 0', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
   const db1 = createDb(file)

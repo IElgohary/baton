@@ -443,18 +443,25 @@ export function createRunner(d: RunnerDeps) {
   async function finish(taskId: number, a: Active, o: Marker) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
-      if (o.type === 'question' && a.updateStatus && !a.killReason) {
+      const current = (() => {
+        try { return d.db.getTask(taskId) } catch { return undefined } // deleted mid-run
+      })()
+      if (o.type === 'question' && a.updateStatus && !a.killReason && current && current.column_id === a.columnId) {
         // Session stays open (ended_at NULL) until the user answers; it doesn't hold a concurrency slot.
         d.db.setRunQuestion(a.runId, o.text)
         d.db.setStatus(taskId, 'waiting')
         d.db.setTaskState(taskId, { attention: 'question' })
-        d.notify?.('question', `Question: ${d.db.getTask(taskId).title}`, o.text)
+        d.notify?.('question', `Question: ${current.title}`, o.text)
       } else {
         const ok = o.type === 'done'
         let summary = o.type === 'question' ? (a.killReason ?? 'Stopped') : o.text
         const identity = await checkoutIdentity(taskId)
-        if (a.updateStatus) {
-          const task = d.db.getTask(taskId)
+        // Re-read after the await: the card may have moved or been deleted while we were finishing. Never write a
+        // status or route for a task that is gone or no longer sits in the session's column.
+        const task = (() => {
+          try { return d.db.getTask(taskId) } catch { return undefined }
+        })()
+        if (a.updateStatus && task && task.column_id === a.columnId) {
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
           const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
           const next = ok ? trigger?.onSuccess : trigger?.onFailure
@@ -598,7 +605,7 @@ export function createRunner(d: RunnerDeps) {
       }
       // Queued (maybe behind its previous session, which was already told to exit and won't route it) or waiting.
       d.db.closeOpenRuns(taskId, 'Stopped by user')
-      if (status === 'queued') d.db.setStatus(taskId, 'idle')
+      if (status === 'queued') d.db.cancelQueued(taskId)
       else if (status === 'waiting' || status === 'running') d.db.setStatus(taskId, 'failed') // running: start() died early
       changed()
     },
