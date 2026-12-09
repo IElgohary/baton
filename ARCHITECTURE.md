@@ -65,6 +65,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.
+   - An automatic failure bouncing into a full-auto Build column resumes the builder only when it is still safe: harness, model, session id, worktree, branch and HEAD all match the task's current state. HEAD is checked before blocker branches are merged, and a reviewer is read-only, so any HEAD movement means someone else changed the checkout. A changed card harness/model, a New session, or any other mismatch starts a fresh builder with the normal Build prompt plus a compact handoff (previous summary, commit log, diff stat), never the old transcript. The run records why it started fresh.
    - A question pauses the card instead (status `waiting`).
 4. **Dependencies resolve.** A blocker is resolved once its latest session succeeded or it sits in a done column.
    - Queued dependents start.

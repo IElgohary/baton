@@ -79,6 +79,16 @@ export function createGit(exec: Exec) {
     },
     isDirty: async (dir: string) => (await git(dir, 'status', '--porcelain')).stdout.trim() !== '',
     headSha: async (dir: string) => (await git(dir, 'rev-parse', 'HEAD')).stdout.trim(),
+    /** `git log --oneline base..HEAD`, e.g. a compact handoff for a fresh builder. */
+    async logOneline(dir: string, base: string): Promise<string> {
+      const r = await git(dir, 'log', '--oneline', `${base}..HEAD`)
+      return r.code === 0 ? r.stdout.trim() : ''
+    },
+    /** `git diff --stat base..HEAD`, e.g. a compact handoff for a fresh builder. */
+    async diffStat(dir: string, base: string): Promise<string> {
+      const r = await git(dir, 'diff', '--stat', `${base}..HEAD`)
+      return r.code === 0 ? r.stdout.trim() : ''
+    },
     async resetHard(dir: string, sha: string): Promise<void> {
       await git(dir, 'reset', '--hard', sha)
       await git(dir, 'clean', '-fd')
