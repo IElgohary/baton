@@ -37,6 +37,7 @@ process.stdin.on('data', (c) => {
     if (scenario === 'continue') out({ t: 'end', v: turn < 2 ? 'Launched a subagent, waiting.' : 'Finished.\\n[DONE]' })
     if (scenario === 'never') out({ t: 'end', v: 'still going' })
     if (scenario === 'fail') out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
+    if (scenario === 'failslow') setTimeout(() => out({ t: 'end', v: 'boom\\n[FAILED] cannot' }), 300)
     if (scenario === 'error') out({ t: 'end', v: '', error: 'model not found' })
     if (scenario === 'slow') setTimeout(() => out({ t: 'end', v: 'ok [DONE]' }), 300)
     if (scenario === 'helper') {
