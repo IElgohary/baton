@@ -5,7 +5,7 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
+import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
@@ -628,6 +628,8 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
           </div>
         </section>
 
+        <BoardWorktrees boardId={board.id} act={act} />
+
         <div className="flex items-center gap-3 rounded-md border border-red-200 p-3 dark:border-red-900/60">
           <div className="flex-1 text-sm">
             <div className="font-medium">Delete this board</div>
@@ -640,6 +642,37 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
         </div>
       </div>
     </Modal>
+  )
+}
+
+/**
+ * The board's worktree folders and whose each is. A card keeps one until it is finished, archived or deleted;
+ * a folder nothing uses (left by a crash, an older version or an agent) can be removed here.
+ */
+function BoardWorktrees({ boardId, act }: { boardId: number; act: Act }) {
+  const [list, setList] = useState<BoardWorktree[] | null>(null)
+  const load = () => act(call('listWorktrees', boardId)).then((v) => v && setList(v))
+  useEffect(() => { load() }, [boardId]) // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <section className="flex flex-col gap-2">
+      <h3 className="font-semibold">Worktrees</h3>
+      <p className="text-xs text-neutral-500">
+        A card keeps its worktree until it is finished, archived or deleted. Removing an unused folder stops whatever
+        runs from it and deletes it, uncommitted changes included.
+      </p>
+      {list?.length === 0 && <p className="text-sm text-neutral-500">None.</p>}
+      {list?.map((w) => (
+        <div key={w.path} className="flex items-center gap-2 text-sm">
+          <span className="min-w-0 flex-1">
+            <span className="block truncate">{w.taskId ? `#${w.taskId} ${w.title}` : w.epicId ? `Epic: ${w.title}` : w.session ? 'Session in progress' : 'Not used by any card'}</span>
+            <code className="block truncate text-xs text-neutral-500" title={w.path}>{w.path}</code>
+          </span>
+          {!w.taskId && !w.epicId && !w.session && (
+            <button type="button" className="btn shrink-0" onClick={() => act(call('removeUnusedWorktree', boardId, w.path)).then(load)}>Remove</button>
+          )}
+        </div>
+      ))}
+    </section>
   )
 }
 
@@ -691,8 +724,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         <div className="flex items-center gap-2">
           <InlineEdit value={column.name} className="text-sm font-semibold" onSave={(v) => act(call('updateColumn', column.id, { name: v }))} />
           <span className="text-xs text-neutral-500">{tasks.length}</span>
-          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done column: cards here count as finished">✓</span> : null}
-          {column.finish_on_enter ? <span className="text-xs text-neutral-500" title="Finishes cards that enter (per the board's finish mode)">⇡</span> : null}
+          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done: cards that enter are finished (per the board's finish mode) and their worktrees removed">✓</span> : null}
           {entry ? <span className="text-xs text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸ entry</span> : null}
           {script ? <VerificationColumnIndicator /> : null}
           <div className="flex-1" />

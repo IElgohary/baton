@@ -31,7 +31,6 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
   const gh: string[][] = []
   let active = new Set<number>()
   const prs = new Map<string, object>() // `gh pr view <key>` answers
-  const prLists = new Map<string, { state: string; headRefOid?: string }[]>() // `gh pr list --head <branch>` answers
   const notes: string[] = [] // notifications: "title | body"
   const worktreeRoot = join(root, 'worktrees')
   const ghFn = async (args: string[]) => {
@@ -39,10 +38,6 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
     if (args[0] === 'pr' && args[1] === 'view') {
       const pr = prs.get(args[2])
       return pr ? { code: 0, stdout: JSON.stringify(pr), stderr: '' } : { code: 1, stdout: '', stderr: 'no pull requests found' }
-    }
-    if (args[0] === 'pr' && args[1] === 'list') { // head defaults to the branch's current tip
-      const list = (prLists.get(args[3]) ?? []).map((p) => ({ headRefOid: sh(repo, 'rev-parse', args[3]), ...p }))
-      return { code: 0, stdout: JSON.stringify(list), stderr: '' }
     }
     if (args[0] === 'pr' && args[1] === 'create') return { code: 0, stdout: `https://github.com/o/r/pull/${gh.length}\n`, stderr: '' }
     return { code: 1, stdout: '', stderr: 'unexpected' }
@@ -93,7 +88,7 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
     harnesses: [], exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
-  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, prLists, task, git, notes, worktreeRoot, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
+  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, task, git, notes, worktreeRoot, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
 }
 
 test('merge mode: commits leftover work, merges into main, removes the worktree, keeps the branch', async () => {
@@ -273,8 +268,8 @@ test('auto-finish notifies its result; a finish the user started does not', asyn
   await expect(finisher.finish(await task('broken'), { auto: true })).rejects.toThrow()
   expect(notes).toHaveLength(2)
   expect(notes[0]).toBe('Finished: feat | Merged into main')
-  expect(db.getBoard(boardId).tasks.map((t) => [t.title, t.attention]))
-    .toEqual([['manual', null], ['feat', 'done'], ['never-ran', null], ['broken', 'failed']])
+  expect(Object.fromEntries(db.getBoard(boardId).tasks.map((t) => [t.title, t.attention])))
+    .toEqual({ manual: null, feat: 'done', 'never-ran': null, broken: 'failed' })
   expect(notes[1]).toMatch(/^Couldn't finish: broken \| /)
 })
 
@@ -338,11 +333,12 @@ test('publish mode without origin remote: records finish_error and leaves worktr
   expect(readFileSync(join(wt, 'feat.txt'), 'utf8')).toBe('feat\n')
 })
 
-test('notify mode: manual finish sets finished_at, clears finish_error, leaves attention null, sends no notification', async () => {
-  const { db, finisher, notes, task } = setup('notify')
+test('notify mode: finish commits leftover work, removes the worktree, keeps the branch, moves the card to Done; no gh, push or merge', async () => {
+  const { db, boardId, repo, git, finisher, gh, notes, task } = setup('notify')
   const id = await task('feat', { uncommitted: true })
   const wt = db.getTask(id).worktree_path!
   db.setTaskState(id, { finish_error: 'prev error' })
+  const pushSpy = vi.spyOn(git, 'push'), mergeSpy = vi.spyOn(git, 'mergeIntoBase')
 
   await finisher.finish(id)
   const t = db.getTask(id)
@@ -350,30 +346,24 @@ test('notify mode: manual finish sets finished_at, clears finish_error, leaves a
   expect(t.finish_error).toBeNull()
   expect(t.attention).toBeNull()
   expect(notes).toHaveLength(0) // manual finish sends no system notification
-  expect(t.worktree_path).toBe(wt)
-  expect(existsSync(wt)).toBe(true)
+  expect(t.worktree_path).toBeNull()
+  expect(existsSync(wt)).toBe(false)
+  expect(sh(repo, 'show', `${t.branch}:feat.txt`)).toBe('feat') // leftover work committed to the branch first
+  expect(sh(repo, 'branch', '--list', t.branch!)).toContain(t.branch!)
+  expect(t.column_id).toBe(db.getBoard(boardId).columns.find((c) => c.is_done)!.id)
+  expect(pushSpy).not.toHaveBeenCalled()
+  expect(mergeSpy).not.toHaveBeenCalled()
+  expect(gh).toHaveLength(0)
 })
 
-test('notify mode: auto-finish sets attention: done, finished_at, and notifies with worktree_path (or branch fallback)', async () => {
+test('notify mode: auto-finish sets attention: done, finished_at, and notifies', async () => {
   const { db, finisher, notes, task } = setup('notify')
-  const id1 = await task('task-wt')
-  const wt1 = db.getTask(id1).worktree_path!
-  await finisher.finish(id1, { auto: true })
-
-  const t1 = db.getTask(id1)
-  expect(t1.attention).toBe('done')
-  expect(t1.finished_at).not.toBeNull()
-  expect(notes).toContain(`Finished: task-wt | Worktree ready at ${wt1}`)
-
-  // Fallback to t.branch if worktree_path is null
-  const id2 = await task('task-nobranch-wt')
-  db.setTaskState(id2, { worktree_path: null })
-  await finisher.finish(id2, { auto: true })
-
-  const t2 = db.getTask(id2)
-  expect(t2.attention).toBe('done')
-  expect(t2.finished_at).not.toBeNull()
-  expect(notes).toContain(`Finished: task-nobranch-wt | Branch ready: ${t2.branch}`)
+  const id = await task('task-wt')
+  await finisher.finish(id, { auto: true })
+  const t = db.getTask(id)
+  expect(t.attention).toBe('done')
+  expect(t.finished_at).not.toBeNull()
+  expect(notes).toContain(`Finished: task-wt | Finished: ${t.branch} kept`)
 })
 
 test('notify mode: never-ran task quietly skips on auto-finish and throws on manual finish', async () => {
@@ -387,62 +377,30 @@ test('notify mode: never-ran task quietly skips on auto-finish and throws on man
   await expect(finisher.finish(id)).rejects.toThrow(/no branch/)
 })
 
-test('notify mode: makes zero git and gh calls, leaves uncommitted changes and worktree intact', async () => {
-  const { db, git, finisher, gh, task } = setup('notify')
-  const id = await task('feat', { uncommitted: true })
-  const wt = db.getTask(id).worktree_path!
-
-  const isDirtySpy = vi.spyOn(git, 'isDirty')
-  const commitAllSpy = vi.spyOn(git, 'commitAll')
+test('a card following someone\'s PR finishes without pushing: marked finished, worktree removed, moved to Done', async () => {
+  const { db, boardId, git, finisher, gh, task } = setup('pr')
+  const id = await task('review', { uncommitted: true })
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://github.com/o/r/pull/7' })
   const pushSpy = vi.spyOn(git, 'push')
-  const mergeIntoBaseSpy = vi.spyOn(git, 'mergeIntoBase')
-  const removeWorktreeSpy = vi.spyOn(git, 'removeWorktree')
-  const hasRemoteSpy = vi.spyOn(git, 'hasRemote')
-
   await finisher.finish(id)
-
-  expect(isDirtySpy).not.toHaveBeenCalled()
-  expect(commitAllSpy).not.toHaveBeenCalled()
-  expect(pushSpy).not.toHaveBeenCalled()
-  expect(mergeIntoBaseSpy).not.toHaveBeenCalled()
-  expect(removeWorktreeSpy).not.toHaveBeenCalled()
-  expect(hasRemoteSpy).not.toHaveBeenCalled()
-  expect(gh).toHaveLength(0)
-
-  // Uncommitted changes and worktree still on disk
-  expect(existsSync(wt)).toBe(true)
-  expect(existsSync(join(wt, 'feat.txt'))).toBe(true)
-  expect(sh(wt, 'status', '--porcelain')).toContain('?? feat.txt')
-})
-
-test('notify mode: finishAndCleanup commits leftover work, sets finished_at, removes the worktree, keeps the branch', async () => {
-  const { db, repo, finisher, task } = setup('notify')
-  const id = await task('feat', { uncommitted: true })
-  const wt = db.getTask(id).worktree_path!
-  await finisher.finishAndCleanup(id)
   const t = db.getTask(id)
   expect(t.finished_at).not.toBeNull()
   expect(t.worktree_path).toBeNull()
-  expect(existsSync(wt)).toBe(false)
-  expect(sh(repo, 'show', `${t.branch}:feat.txt`)).toBe('feat') // leftover work committed to the branch first
-  expect(sh(repo, 'branch', '--list', t.branch!)).toContain(t.branch!)
+  expect(t.column_id).toBe(db.getBoard(boardId).columns.find((c) => c.is_done)!.id)
+  expect(pushSpy).not.toHaveBeenCalled()
+  expect(gh).toHaveLength(0)
 })
 
-test('notify mode: finishAndCleanup refuses while a session is running and leaves the worktree', async () => {
-  const { db, finisher, task, setActive } = setup('notify')
+test('a failed finish leaves the card where it was, with the reason', async () => {
+  const { db, boardId, finisher, task, repo } = setup('merge')
   const id = await task('feat')
-  const wt = db.getTask(id).worktree_path
-  setActive(new Set([id]))
-  await expect(finisher.finishAndCleanup(id)).rejects.toThrow(/still running/)
-  expect(db.getTask(id).worktree_path).toBe(wt)
-})
-
-test('finishAndCleanup on a non-notify board finishes the task normally', async () => {
-  const { db, finisher, task } = setup('merge')
-  const id = await task('feat')
-  await finisher.finishAndCleanup(id)
-  expect(db.getTask(id).merged_at).not.toBeNull()
-  expect(db.getTask(id).worktree_path).toBeNull()
+  writeFileSync(join(repo, 'a.txt'), 'dirty main\n')
+  const column = db.getTask(id).column_id
+  await expect(finisher.finish(id)).rejects.toThrow()
+  expect(db.getTask(id).column_id).toBe(column)
+  expect(db.getTask(id).finish_error).toBeTruthy()
+  expect(db.getTask(id).worktree_path).not.toBeNull()
+  void boardId
 })
 
 test('notify mode: finishing the last epic task creates one combined worktree with every branch merged', async () => {
@@ -450,22 +408,13 @@ test('notify mode: finishing the last epic task creates one combined worktree wi
   const epic = db.createEpic(boardId, 'E', 'd', '#000')
   const a = await task('a', { epic })
   const b = await task('b', { epic, blockers: [a] })
-  await finisher.finishAndCleanup(a)
+  await finisher.finish(a)
   expect(db.getEpic(epic)!.worktree_path).toBeNull() // b is still open
-  await finisher.finishAndCleanup(b)
+  await finisher.finish(b)
   const combined = db.getEpic(epic)!.worktree_path!
   expect(combined).toBe(join(worktreeRoot, String(boardId), `epic-${epic}-combined`))
   expect(existsSync(join(combined, 'a.txt'))).toBe(true)
   expect(existsSync(join(combined, 'b.txt'))).toBe(true)
-})
-
-test('notify mode: finishing the last epic task normally (worktree kept) still creates the combined worktree', async () => {
-  const { db, boardId, finisher, task } = setup('notify')
-  const epic = db.createEpic(boardId, 'E', 'd', '#000')
-  const a = await task('a', { epic })
-  await finisher.finish(a) // keeps a's own worktree; the epic is complete either way
-  expect(db.getEpic(epic)!.worktree_path).not.toBeNull()
-  expect(db.getTask(a).worktree_path).not.toBeNull()
 })
 
 test('notify mode: a verify card does not block the combined epic worktree', async () => {
@@ -477,7 +426,7 @@ test('notify mode: a verify card does not block the combined epic worktree', asy
   const verify = db.createTask(boardId, adhoc, 'Verify: E')
   db.updateTask(verify, { epic_id: epic })
   db.setBlockers(verify, [a])
-  await finisher.finishAndCleanup(a)
+  await finisher.finish(a)
   expect(db.getEpic(epic)!.worktree_path).not.toBeNull()
 })
 
@@ -493,7 +442,7 @@ test('removeEpicWorktree deletes the combined folder and clears the epic path', 
   const { db, boardId, finisher, task } = setup('notify')
   const epic = db.createEpic(boardId, 'E', 'd', '#000')
   const a = await task('a', { epic })
-  await finisher.finishAndCleanup(a)
+  await finisher.finish(a)
   const combined = db.getEpic(epic)!.worktree_path!
   expect(existsSync(combined)).toBe(true)
   await finisher.removeEpicWorktree(epic)
@@ -729,73 +678,72 @@ test('archiving a done column removes the archived cards\' worktrees, committing
   expect(existsSync(db.getTask(b).worktree_path!)).toBe(true) // not archived: kept
 })
 
-test('sweep removes finished cards whose work landed (merged into origin, or PR merged/closed) and keeps the rest', async () => {
-  const { db, boardId, repo, finisher, prLists, task, git } = setup('notify')
-  const ids = {
-    merged: await task('merged', { baseline: true }), pr: await task('pr'), closed: await task('closed'), open: await task('open'),
-    unmerged: await task('unmerged', { baseline: true }), notDone: await task('notdone', { baseline: true }),
-    otherFork: await task('otherfork'), edited: await task('edited')
-  }
-  for (const k of ['merged', 'pr', 'closed', 'open', 'unmerged', 'otherFork', 'edited'] as const) toDone(db, boardId, ids[k])
-  sh(repo, 'merge', '-q', '--no-ff', '-m', 'm', db.getTask(ids.merged).branch!); sh(repo, 'push', '-q', 'origin', 'main'); sh(repo, 'fetch', '-q', 'origin')
-  sh(repo, 'merge', '-q', '--no-ff', '-m', 'm', db.getTask(ids.notDone).branch!) // merged, but the card isn't in Done
-  prLists.set(db.getTask(ids.pr).branch!, [{ state: 'MERGED' }])
-  prLists.set(db.getTask(ids.closed).branch!, [{ state: 'CLOSED' }])
-  prLists.set(db.getTask(ids.open).branch!, [{ state: 'CLOSED' }, { state: 'OPEN' }])
-  prLists.set(db.getTask(ids.otherFork).branch!, [{ state: 'MERGED', headRefOid: 'f'.repeat(40) }]) // same name, someone else's branch
-  prLists.set(db.getTask(ids.edited).branch!, [{ state: 'MERGED' }])
-  writeFileSync(join(db.getTask(ids.edited).worktree_path!, 'more.txt'), 'still working\n') // landed, but edited since
-  const paths = Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, db.getTask(id).worktree_path!]))
-
-  expect(await finisher.sweep()).toBe(0) // without checkLanded only archived cards go
-  expect(await finisher.sweep(true)).toBe(3)
-  for (const k of ['merged', 'pr', 'closed']) expect(existsSync(paths[k])).toBe(false)
-  for (const k of ['open', 'unmerged', 'notDone', 'otherFork', 'edited']) expect(existsSync(paths[k])).toBe(true)
-  expect(await git.hasRef(repo, `refs/heads/${db.getTask(ids.merged).branch}`)).toBe(true)
-})
-
-test('sweep skips a card with a session running', async () => {
+test('removeDone: a card sitting in Done (from an older version) loses its worktree; others and running ones keep theirs', async () => {
   const { db, boardId, finisher, task, setActive } = setup('notify')
-  const a = await task('a')
-  toDone(db, boardId, a)
-  db.archiveDone(db.getTask(a).column_id)
-  setActive(new Set([a]))
-  expect(await finisher.sweep()).toBe(0)
-  expect(existsSync(db.getTask(a).worktree_path!)).toBe(true)
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!.id
+  const old = await task('old'), busy = await task('busy'), open = await task('open')
+  db.moveTask(old, done, 0); db.moveTask(busy, done, 0)
+  setActive(new Set([busy]))
+  expect(await finisher.removeDone()).toBe(1)
+  expect(db.getTask(old).worktree_path).toBeNull()
+  expect(existsSync(db.getTask(busy).worktree_path!)).toBe(true)
+  expect(existsSync(db.getTask(open).worktree_path!)).toBe(true)
 })
 
-test('sweep removes an epic\'s combined worktree once all its cards are archived', async () => {
+test('removeDone removes an epic\'s combined worktree once all its cards are archived', async () => {
   const { db, boardId, finisher, task } = setup('notify')
   const epic = db.createEpic(boardId, 'E', 'd', '#000')
   const a = await task('a', { epic })
-  await finisher.finishAndCleanup(a)
+  await finisher.finish(a)
   const combined = db.getEpic(epic)!.worktree_path!
-  await finisher.sweep()
+  await finisher.removeDone()
   expect(existsSync(combined)).toBe(true) // card not archived yet
-  toDone(db, boardId, a)
   db.archiveDone(db.getTask(a).column_id)
-  await finisher.sweep()
+  await finisher.removeDone()
   expect(existsSync(combined)).toBe(false)
   expect(db.getEpic(epic)!.worktree_path).toBeNull()
 })
 
-test('unused worktrees: lists folders no card or epic points to, removes only those', async () => {
-  const { db, boardId, finisher, worktreeRoot, git, repo } = setup('notify')
+test('a board lists its worktrees with their owners; only an unused folder can be removed', async () => {
+  const { db, boardId, finisher, worktreeRoot, git, repo, task } = setup('notify')
+  const card = await task('card')
   const orphan = join(worktreeRoot, String(boardId), 'leftover')
   await git.ensureWorktree(repo, 'main', 'baton/leftover', orphan)
-  const goneBoard = join(worktreeRoot, '999', '7')
-  mkdirSync(goneBoard, { recursive: true })
-  const used = join(worktreeRoot, String(boardId), 'used')
-  mkdirSync(used, { recursive: true })
-  const t = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'u')
-  db.setTaskState(t, { worktree_path: used })
   const planning = join(worktreeRoot, String(boardId), 'epic-5')
   mkdirSync(planning)
+  const inUse = (d: string) => d === planning
 
-  expect(finisher.orphanWorktrees((d) => d === planning).sort()).toEqual([goneBoard, orphan].sort())
-  await expect(finisher.removeOrphanWorktree(used)).rejects.toThrow(/not an unused worktree/)
-  await finisher.removeOrphanWorktree(orphan)
-  await finisher.removeOrphanWorktree(goneBoard)
-  expect(existsSync(orphan) || existsSync(goneBoard)).toBe(false)
-  expect(existsSync(used)).toBe(true)
+  const list = finisher.worktrees(boardId, inUse)
+  expect(list).toContainEqual({ path: db.getTask(card).worktree_path, taskId: card, title: 'card' })
+  expect(list).toContainEqual({ path: orphan })
+  expect(list).toContainEqual({ path: planning, session: true })
+  await expect(finisher.removeUnusedWorktree(boardId, db.getTask(card).worktree_path!, inUse)).rejects.toThrow(/in use/)
+  await expect(finisher.removeUnusedWorktree(boardId, planning, inUse)).rejects.toThrow(/in use/)
+  await expect(finisher.removeUnusedWorktree(boardId, '/etc', inUse)).rejects.toThrow(/not one of this board/)
+  await finisher.removeUnusedWorktree(boardId, orphan, inUse)
+  expect(existsSync(orphan)).toBe(false)
+})
+
+test('removeDone keeps the worktree of a Done card whose finish failed (its work is not delivered yet)', async () => {
+  const { db, boardId, finisher, task } = setup('notify')
+  const id = await task('x')
+  db.moveTask(id, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+  db.setTaskState(id, { finish_error: 'verification required' })
+  expect(await finisher.removeDone()).toBe(0)
+  expect(existsSync(db.getTask(id).worktree_path!)).toBe(true)
+})
+
+test('finish does not pull a card into Done that the user moved, or that started a session, while finishing', async () => {
+  const { db, boardId, finisher, task, setActive } = setup('pr')
+  const cols = db.getBoard(boardId).columns
+  const id = await task('x')
+  const p = finisher.finish(id)
+  db.moveTask(id, cols[1].id, 0) // the user drags it elsewhere meanwhile
+  await p
+  expect(db.getTask(id).column_id).toBe(cols[1].id)
+
+  const y = await task('y')
+  setActive(new Set([y])) // a session is running: the finish refuses, nothing moves
+  await expect(finisher.finish(y)).rejects.toThrow(/still running/)
+  expect(db.getTask(y).column_id).toBe(cols[0].id)
 })

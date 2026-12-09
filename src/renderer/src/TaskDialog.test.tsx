@@ -55,7 +55,7 @@ describe('finishButtonLabel', () => {
   })
 
   it('returns appropriate labels for notify mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'notify', base_branch: 'main' }, { pr_url: null })).toBe('✓ Mark finished')
+    expect(finishButtonLabel({ finish_mode: 'notify', base_branch: 'main' }, { pr_url: null })).toBe('✓ Finish')
   })
 })
 
@@ -129,7 +129,7 @@ describe('FinishPanel', () => {
     const notifyHtml = renderToStaticMarkup(
       <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
     )
-    expect(notifyHtml).toContain('✓ Mark finished')
+    expect(notifyHtml).toContain('✓ Finish')
   })
 
   it('renders completion status indicators for all modes', () => {
@@ -154,22 +154,16 @@ describe('FinishPanel', () => {
     expect(finishedHtml).toContain('✓ finished')
   })
 
-  it('notify mode offers a finish-and-remove-worktree action only when there is a worktree', () => {
-    const notifyHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
-    )
-    expect(notifyHtml).toContain('✓ Mark finished')
-    expect(notifyHtml).toContain('Finish &amp; remove worktree')
+  it('offers no separate worktree actions: Finish removes the worktree itself', () => {
+    for (const mode of ['notify', 'merge', 'pr', 'publish'] as const) {
+      const html = renderToStaticMarkup(<FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: mode }} busy={false} act={dummyAct} />)
+      expect(html).not.toContain('Finish &amp; remove worktree')
+      expect(html).not.toContain('Remove worktree')
+    }
+  })
 
-    const noWorktreeHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, worktree_path: null }} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
-    )
-    expect(noWorktreeHtml).not.toContain('Finish &amp; remove worktree')
-
-    const mergeHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'merge' }} busy={false} act={dummyAct} />
-    )
-    expect(mergeHtml).not.toContain('Finish &amp; remove worktree')
+  it('a PR-review card finishes with a plain Finish (pushing is a Changes-tab action)', () => {
+    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: 'u', pr_number: 3 })).toBe('✓ Finish')
   })
 })
 
@@ -396,7 +390,7 @@ describe('TaskDialog side panel', () => {
   it('does not offer finishing a card again once it is merged, published or finished', () => {
     for (const mode of ['merge', 'publish', 'notify'] as const) {
       for (const done of [{ merged_at: 't' }, { published_at: 't' }, { finished_at: 't' }]) {
-        const html = renderToStaticMarkup(<TaskDialog task={{ ...base, ...done }} tasks={[base]} columns={[build]} board={{ ...board, finish_mode: mode }} epics={[]} act={(p) => p} onClose={() => {}} />)
+        const html = renderToStaticMarkup(<TaskDialog task={{ ...base, ...done, worktree_path: null }} tasks={[base]} columns={[build]} board={{ ...board, finish_mode: mode }} epics={[]} act={(p) => p} onClose={() => {}} />)
         expect(html).not.toContain(finishButtonLabel({ ...board, finish_mode: mode }, base))
       }
     }
