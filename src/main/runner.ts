@@ -62,13 +62,13 @@ export function createRunner(d: RunnerDeps) {
 
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
 
-  function enter(taskId: number, resume: boolean) {
+  function enter(taskId: number, resume: boolean, correction = false) {
     kill(taskId, 'Card moved while running', false)
     const task = d.db.getTask(taskId)
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger) d.db.enqueue(taskId, resume)
+    if (col?.trigger) d.db.enqueue(taskId, resume, null, correction)
     else if (['queued', 'running', 'waiting'].includes(task.status)) d.db.setStatus(taskId, 'idle')
     changed()
     if (col?.finish_on_enter && !col.trigger) d.onFinishColumn?.(taskId)
@@ -111,7 +111,7 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
-  async function start({ taskId, resume, message }: Queued) {
+  async function start({ taskId, resume, message, correction }: Queued) {
     let a: Active | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a) return
@@ -130,26 +130,37 @@ export function createRunner(d: RunnerDeps) {
         d.db.setStatus(taskId, 'idle')
         return changed()
       }
+      // An automatic Review -> Build bounce resumes the original builder. The failed reviewer is the newest run;
+      // capture it before creating the correction's run row so its summary can be part of the first turn.
+      const correctionStart = correction && !fromUser
+      const failedReview = correctionStart ? d.db.listRuns(taskId)[0] : undefined
+      const builder = correctionStart ? d.db.lastRun(taskId, col.id) : undefined
+      const resumingCorrection = Boolean(builder?.session_id && (!failedReview || builder.id < failedReview.id))
       // A new column = a new session. Answers, "Run again", and PR follow-ups continue the last session.
-      const last = resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession || fromUser ? d.db.listRuns(taskId)[0] : undefined)) : undefined
+      const last = resumingCorrection ? undefined
+        : resume ? (d.db.lastRun(taskId, col.id) ?? (isPrSession || fromUser ? d.db.listRuns(taskId)[0] : undefined)) : undefined
       // The card's own harness/model wins; a model only carries over from the column (or last run) if the harness does
       // too. `||`, not `??`: a run saved without a session (a PR review guide) has harness ''. Default: the first
-      // installed harness, like the pickers in the UI.
-      const harnessId = task.harness || col.trigger?.harness || last?.harness ||
-        (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
+      // installed harness, like the pickers in the UI. A correction resumes the builder's session, so it must use the
+      // builder's harness/model too.
+      const harnessId = resumingCorrection ? builder!.harness
+        : task.harness || col.trigger?.harness || last?.harness ||
+          (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
       const trigger = col.trigger && !fresh
-        ? { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
+        ? { ...col.trigger, harness: harnessId, model: resumingCorrection ? builder!.model : task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
         : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : harnessId === col.trigger?.harness ? col.trigger.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
-      const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
+      const reuse = !resumingCorrection && last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = { stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
+      // The correction is a new run row in Build (so it is runs[0] in the UI) carrying the builder's session id.
+      else if (resumingCorrection) d.db.setRunSession(runId, builder!.session_id!)
       // New work isn't merged yet; auto-start has done its job once a session runs.
       d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, merge_base: null, auto_start: 0 })
       changed()
@@ -171,7 +182,7 @@ export function createRunner(d: RunnerDeps) {
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
-      const prompt = render(trigger.prompt, {
+      const prompt = resumingCorrection ? '' : render(trigger.prompt, {
         'task.title': task.title,
         'task.description': task.description,
         'epic.title': epic?.title ?? '',
@@ -190,20 +201,43 @@ export function createRunner(d: RunnerDeps) {
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const context = `Task: ${task.title}\n\n${task.description}`
-      const firstTurn = fresh
-        ? `${context}\n\nInstruction from the user:\n${message}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
-        : message !== undefined
-          ? (isPrSession
-            ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
-            : reuse ? message
-              : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${message}${rules}`
-                : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
-          : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
+      let firstTurn: string
+      if (resumingCorrection) {
+        // The builder already knows the task and its instructions: send only the new findings and what changed.
+        const review = artifacts.find((x) => x.name === 'review.md')
+        const plan = artifacts.find((x) => x.name === 'plan.md')
+        // SQLite timestamps have second precision: an equal `updated_at` is the builder's own plan unless the
+        // artifact was written by a later run.
+        const planIsNewer = plan && (!builder!.ended_at || plan.updated_at > builder!.ended_at ||
+          (plan.updated_at === builder!.ended_at && plan.run_id > builder!.id))
+        const findings: string[] = []
+        if (review?.content.trim()) findings.push(`### review.md\n\n${review.content.trim()}`)
+        if (failedReview?.summary) findings.push(`### Failed review summary\n\n${failedReview.summary}`)
+        const sections = [
+          context,
+          findings.length ? `Latest review findings:\n\n${findings.join('\n\n')}` : 'Latest review findings:\n\nNo findings were recorded.',
+          ...(planIsNewer ? [`Plan (updated since the previous build):\n\n${plan!.content}`] : []),
+          ...(notes.length ? [`Notes:\n\n${notes.join('\n')}`] : []),
+          'Fix the findings listed above. Commit your changes with a clear message, then summarize what you changed.'
+        ]
+        firstTurn = sections.join('\n\n')
+      } else {
+        firstTurn = fresh
+          ? `${context}\n\nInstruction from the user:\n${message}${isPrSession ? `\n\n${PR_RULES_REMINDER}` : ''}${rules}`
+          : message !== undefined
+            ? (isPrSession
+              ? (reuse ? `${message}\n\n${PR_RULES_REMINDER}` : `${prompt}\n\n${PR_RULES_REMINDER}${rules}\n\nFollow-up from user:\n${message}`)
+              : reuse ? message
+                : last?.question ? `${prompt}\n\nYou asked the user: ${last.question}\nTheir answer: ${message}${rules}`
+                  : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
+            : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
+      }
 
-      record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
+      if (resumingCorrection) record({ kind: 'info', text: `Resumed builder session from run #${builder!.id}` })
+      record({ kind: 'info', text: `${reuse || resumingCorrection ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
-        resume: reuse?.session_id ?? undefined,
+        resume: reuse?.session_id ?? (resumingCorrection ? builder!.session_id ?? undefined : undefined),
         firstTurn,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
@@ -315,8 +349,12 @@ export function createRunner(d: RunnerDeps) {
           }
           d.db.finishRun(a.runId, ok, summary, identity)
           if (to) {
+            // An automatic failed step bouncing into a full-auto column resumes that column's earlier session
+            // (the builder), never the failing step's own session.
+            const builder = !ok && to.trigger?.permission === 'full' ? d.db.lastRun(taskId, to.id) : undefined
+            const correction = Boolean(builder?.session_id && builder.id < a.runId)
             d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
-            enter(taskId, false)
+            enter(taskId, false, correction)
           }
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
