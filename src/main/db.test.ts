@@ -73,9 +73,59 @@ test('recover closes cut-off runs; the queue survives, first in first out', () =
   db.recover()
   expect(db.getTask(t1).status).toBe('failed')
   expect(db.listRuns(t1)[0]).toMatchObject({ id: r, ok: 0 })
-  expect(db.queued()).toEqual([{ taskId: t3, resume: true, message: 'blue' }, { taskId: t2, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t3, resume: true, message: 'blue', correction: false },
+    { taskId: t2, resume: false, message: undefined, correction: false }
+  ])
   db.enqueue(t3, false) // re-queued: goes to the back, old answer dropped
-  expect(db.queued()).toEqual([{ taskId: t2, resume: false, message: undefined }, { taskId: t3, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t2, resume: false, message: undefined, correction: false },
+    { taskId: t3, resume: false, message: undefined, correction: false }
+  ])
+})
+
+test('queued correction mode is returned by the queue and cleared by the next enqueue', () => {
+  const { db, id, cols } = setup()
+  const t = db.createTask(id, cols[1].id, 't')
+  db.enqueue(t, false, null, true)
+  expect(db.queued()).toEqual([{ taskId: t, resume: false, message: undefined, correction: true }])
+  db.enqueue(t, false)
+  expect(db.queued()).toEqual([{ taskId: t, resume: false, message: undefined, correction: false }])
+  db.close()
+})
+
+test('queued correction mode survives closing and reopening a file-backed database', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'h')
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[1].id, 't')
+  db1.enqueue(task, false, null, true)
+  db1.close()
+
+  const db2 = createDb(file)
+  expect(db2.queued()).toEqual([{ taskId: task, resume: false, message: undefined, correction: true }])
+  db2.enqueue(task, false)
+  expect(db2.queued()).toEqual([{ taskId: task, resume: false, message: undefined, correction: false }])
+  db2.close()
+})
+
+test('migrating from PRAGMA user_version = 13 adds queued_correction with default 0', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'h')
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[1].id, 't')
+  db1.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE tasks DROP COLUMN queued_correction; PRAGMA user_version = 13;')
+  raw.close()
+
+  const db2 = createDb(file)
+  db2.enqueue(task, false)
+  expect(db2.queued()[0].correction).toBe(false)
+  db2.enqueue(task, false, null, true)
+  expect(db2.queued()[0].correction).toBe(true)
+  db2.close()
 })
 
 test('task status only changes along the allowed transitions', () => {
@@ -353,6 +403,37 @@ test('migrating from PRAGMA user_version = 6 adds failure_bounces with default 0
   expect(db2.getTask(task).failure_bounces).toBe(0)
   db2.setTaskState(task, { failure_bounces: 1 })
   expect(db2.getTask(task).failure_bounces).toBe(1)
+  db2.close()
+})
+
+test('migrating from PRAGMA user_version = 12 adds nullable checkout identity to runs', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'antigravity')
+  const col = db1.getBoard(boardId).columns[1]
+  const task = db1.createTask(boardId, col.id, 't')
+  const run = db1.createRun({ task_id: task, column_id: col.id, harness: 'h', model: '' })
+  db1.finishRun(run, true, 'done')
+  db1.close()
+
+  const raw = new DatabaseSync(file) // simulate a DB from before step 13 ran
+  raw.exec('ALTER TABLE runs DROP COLUMN worktree; ALTER TABLE runs DROP COLUMN branch; ALTER TABLE runs DROP COLUMN head_sha; PRAGMA user_version = 12;')
+  raw.close()
+
+  const db2 = createDb(file)
+  const raw2 = new DatabaseSync(file)
+  const columns = (raw2.prepare('PRAGMA table_info(runs)').all() as { name: string; type: string; notnull: number }[])
+    .filter((c) => ['worktree', 'branch', 'head_sha'].includes(c.name))
+  raw2.close()
+  expect(columns.map((c) => [c.name, c.type, c.notnull])).toEqual([
+    ['worktree', 'TEXT', 0],
+    ['branch', 'TEXT', 0],
+    ['head_sha', 'TEXT', 0]
+  ])
+  // Existing runs still load, with no identity recorded.
+  expect(db2.listRuns(task)[0]).toMatchObject({ id: run, ok: 1, ended_at: expect.any(String), worktree: null, branch: null, head_sha: null })
+  db2.finishRun(run, true, 'done again', { worktree: '/w', branch: 'baton/t', head_sha: 'abc123' })
+  expect(db2.listRuns(task)[0]).toMatchObject({ worktree: '/w', branch: 'baton/t', head_sha: 'abc123' })
   db2.close()
 })
 
