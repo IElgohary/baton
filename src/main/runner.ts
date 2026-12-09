@@ -17,7 +17,7 @@ export interface RunnerDeps {
   harnesses: Harness[]
   /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
-  git: Pick<Git, 'ensureWorktree' | 'freeBranch' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor'>
+  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor'>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
@@ -38,7 +38,7 @@ export function render(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (_, k: string) => vars[k] ?? '')
 }
 
-const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task'
+export const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task'
 
 interface BaseActive {
   columnId: number
@@ -379,6 +379,27 @@ export function createRunner(d: RunnerDeps) {
     return startSingle(q)
   }
 
+  /** The bare title slug, or <slug>-<board number> once; both taken is a user-visible block, not another suffix. */
+  async function pickBranch(repo: string, task: { title: string; number: number }): Promise<string> {
+    const base = slug(task.title)
+    if (!(await d.git.branchTaken(repo, base))) return base
+    const numbered = `${base}-${task.number}`
+    if (!(await d.git.branchTaken(repo, numbered))) return numbered
+    throw new Error(
+      `Cannot start this card: the branches "${base}" and "${numbered}" already exist. ` +
+      `Rename the branch or delete the colliding one, then Run again.`
+    )
+  }
+
+  /** The branch and board-local folder for a first session; later sessions reuse the recorded path. */
+  async function prepareNames(task: Task, board: Board): Promise<{ branch: string; worktree: string }> {
+    const branch = task.branch ?? await pickBranch(board.repo_path, task)
+    const folder = String(task.number)
+    let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), folder)
+    for (let n = 2; !task.worktree_path && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${folder}-${n}`)
+    return { branch, worktree }
+  }
+
   async function startSingle({ taskId, resume, message, attachmentIds = [] }: Queued) {
     let a: AgentActive | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
@@ -423,9 +444,14 @@ export function createRunner(d: RunnerDeps) {
         }
         active.set(taskId, preflight) // holds a concurrency slot and is cancellable before any run exists
         changed()
-        const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-        let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        let branch: string
+        let worktree: string
+        try {
+          ;({ branch, worktree } = await prepareNames(task, board))
+        } catch (e) {
+          preflight.route = false // a collision is not a step failure: don't bounce the card to onFailure
+          throw e
+        }
         await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
         d.db.setTaskState(taskId, { branch, worktree_path: worktree })
         const events: SessionEvent[] = []
@@ -495,8 +521,8 @@ export function createRunner(d: RunnerDeps) {
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
 
-      // First session: pick a branch and folder nobody else uses (task ids restart with a fresh database, and a
-      // leftover baton/1-… branch or folder must not hand its old work to a new task). Later sessions reuse them.
+      // First session: the title's bare slug, or once as <slug>-<board number> if that branch is taken. If both are
+      // taken, stop and tell the user: a third invented name would hide the collision. Later sessions reuse the branch.
       let branch: string
       let worktree: string
       let notes: string[]
@@ -508,9 +534,13 @@ export function createRunner(d: RunnerDeps) {
         conflicted = prepared.conflicted
         for (const event of prepared.events) record(event) // merge notes happened before the run existed
       } else {
-        branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-        worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-        for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+        try {
+          ;({ branch, worktree } = await prepareNames(task, board))
+        } catch (e) {
+          a.route = false // a collision is not a step failure: don't bounce the card to onFailure
+          a.move = false
+          throw e
+        }
         await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
         d.db.setTaskState(taskId, { branch, worktree_path: worktree })
         const merged = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
@@ -735,9 +765,15 @@ export function createRunner(d: RunnerDeps) {
 
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
-      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+      let branch: string
+      let worktree: string
+      try {
+        ;({ branch, worktree } = await prepareNames(task, board))
+      } catch (e) {
+        a!.route = false // a collision is not a step failure: don't bounce the card to onFailure
+        a!.move = false
+        throw e
+      }
       await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
@@ -1101,9 +1137,7 @@ export function createRunner(d: RunnerDeps) {
     try {
       const { board } = d.db.getBoard(task.board_id)
       // Same collision-safe branch/folder naming as an agent session: this task's first run may be a script column.
-      const branch = task.branch ?? await d.git.freeBranch(board.repo_path, `baton/${task.id}-${slug(task.title)}`)
-      let worktree = task.worktree_path ?? join(d.worktreeRoot, String(board.id), String(task.id))
-      for (let n = 2; !task.worktree_path && !task.branch && existsSync(worktree); n++) worktree = join(d.worktreeRoot, String(board.id), `${task.id}-${n}`)
+      const { branch, worktree } = await prepareNames(task, board)
       await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
       if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })

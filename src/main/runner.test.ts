@@ -10,7 +10,7 @@ import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
-import { createRunner, render, type RunnerDeps } from './runner'
+import { createRunner, render, slug, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
 
 test('render fills known vars and blanks unknown ones', () => {
@@ -76,11 +76,12 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const notes: string[] = [] // notification titles
   const diffs: { dir: string; base: string; from?: string }[] = []
   const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
+  const branches = new Set<string>() // local branches the fake repo already has
   const deps: RunnerDeps = {
     db, harnesses: [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
-      freeBranch: async (_r, name) => name,
+      branchTaken: async (_r, name) => branches.has(name),
       diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return 'DIFF' },
       isDirty: async () => false,
       commitAll: async () => {},
@@ -98,7 +99,7 @@ function setup(o: { maxConcurrency?: number; maxTurns?: number; maxFailureBounce
   const runner = createRunner(deps)
   const trigger = (model: string, prompt = 'go', onSuccess: number | null = null, onFailure: number | null = null): Trigger =>
     ({ harness: 'fake', model, permission: 'read', prompt, onSuccess, onFailure })
-  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, restart: () => createRunner(deps) }
+  return { db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, branches, restart: () => createRunner(deps) }
 }
 
 const until = async (cond: () => boolean, ms = 5000) => {
@@ -122,7 +123,58 @@ test('[DONE] routes the card; next column gets a new session with prev.summary',
   const runs = db.listRuns(id)
   expect(runs.map((r) => [r.ok, r.summary])).toEqual([[1, 'got:planned-x DIFF'], [1, 'planned-x']])
   expect(new Set(runs.map((r) => r.session_id)).size).toBe(2)
-  expect(db.getTask(id).branch).toBe(`baton/${id}-x`)
+  expect(db.getTask(id).branch).toBe('x')
+})
+
+test('slug: lowercase words joined by dashes, 40 chars max, "task" when nothing is left', () => {
+  expect(slug('Fix login bug!')).toBe('fix-login-bug')
+  expect(slug('  Already--normalised  ')).toBe('already-normalised')
+  expect(slug('!!!')).toBe('task')
+  expect(slug('a'.repeat(60))).toBe('a'.repeat(40))
+})
+
+test('a new card gets its bare title slug as the branch (no app prefix, no id)', async () => {
+  const { db, boardId, plan, runner, trigger, root } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  const id = db.createTask(boardId, plan.id, 'Fix login bug!')
+  const number = db.getTask(id).number
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).branch).toBe('fix-login-bug')
+  expect(db.getTask(id).worktree_path).toBe(join(root, String(boardId), String(number)))
+})
+
+test('a taken slug is retried once as <slug>-<board number>', async () => {
+  const { db, boardId, plan, runner, trigger, branches } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  branches.add('fix-login-bug')
+  const id = db.createTask(boardId, plan.id, 'Fix login bug!')
+  const number = db.getTask(id).number
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).branch).toBe(`fix-login-bug-${number}`)
+})
+
+test('both names taken blocks the card in place with a message instead of inventing a third branch', async () => {
+  const { db, boardId, plan, build, runner, trigger, branches } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'go', null, build.id) }) // an onFailure route must not move it
+  const id = db.createTask(boardId, plan.id, 'Fix login bug!')
+  const number = db.getTask(id).number
+  branches.add('fix-login-bug'); branches.add(`fix-login-bug-${number}`)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed')
+  const task = db.getTask(id)
+  expect(task).toMatchObject({ branch: null, worktree_path: null, column_id: plan.id, attention: 'failed' })
+  const summary = db.listRuns(id)[0].summary ?? ''
+  expect(summary).toContain('fix-login-bug')
+  expect(summary).toContain(`fix-login-bug-${number}`)
+  expect(summary).toMatch(/Rename the branch or delete the colliding one/)
+
+  // A branch the user picks clears the block and the next run uses exactly that name.
+  db.updateTask(id, { branch: 'feat/login' })
+  runner.retry(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).branch).toBe('feat/login')
 })
 
 test('a turn without a marker gets a continue turn in the same session', async () => {
@@ -546,7 +598,7 @@ test('a card entering Done calls the finish hook (not for ⚡ columns)', async (
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, freeBranch: async (_r, n) => n, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true },
+    git: { ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -596,10 +648,11 @@ test("a task's first session never reuses a leftover worktree folder", async () 
   const { db, boardId, plan, runner, trigger, root } = setup()
   db.updateColumn(plan.id, { trigger: trigger('echo') })
   const id = db.createTask(boardId, plan.id, 'x')
-  mkdirSync(join(root, String(boardId), String(id)), { recursive: true }) // e.g. from an old database
+  const number = db.getTask(id).number
+  mkdirSync(join(root, String(boardId), String(number)), { recursive: true }) // e.g. from an old database
   runner.onEnter(id)
   await until(() => db.getTask(id).status === 'succeeded')
-  expect(db.getTask(id).worktree_path).toBe(join(root, String(boardId), `${id}-2`))
+  expect(db.getTask(id).worktree_path).toBe(join(root, String(boardId), `${number}-2`))
 })
 
 test('failure-bounce limit breaks Build -> Review -> Build loop after default 3 bounces', async () => {
@@ -1270,7 +1323,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
     db, harnesses: [spy], attachments, spawn,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
-      freeBranch: async (_r, name) => name, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
+      branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
       merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
       headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true
     },

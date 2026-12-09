@@ -83,6 +83,26 @@ test('updateBaseBranch refuses names that are not real branches', async () => {
   expect(db.getBoard(boardId).board.base_branch).toBe('main')
 })
 
+test('updateTask accepts a valid free branch only while the card has none', async () => {
+  const taken = new Set(['main', 'taken'])
+  const git = {
+    isValidBranchName: async (_repo: string, name: string) => name !== 'a..b',
+    branchTaken: async (_repo: string, name: string) => taken.has(name)
+  } as never
+  const { api, db, col, boardId } = setup({ git })
+  const id = db.createTask(boardId, col.id, 't')
+
+  await expect(api.updateTask(id, { branch: '   ' })).rejects.toThrow(/cannot be empty/)
+  await expect(api.updateTask(id, { branch: '--output=/tmp/x' })).rejects.toThrow(/cannot start with "-"/)
+  await expect(api.updateTask(id, { branch: 'a..b' })).rejects.toThrow(/not a valid branch/)
+  await expect(api.updateTask(id, { branch: 'taken' })).rejects.toThrow(/already exists/)
+
+  await api.updateTask(id, { branch: ' feat/login ' })
+  expect(db.getTask(id).branch).toBe('feat/login')
+  await expect(api.updateTask(id, { branch: 'free-branch' })).rejects.toThrow(/already has a branch/)
+  expect(db.getTask(id).branch).toBe('feat/login')
+})
+
 test('createTask refuses a column from another board', () => {
   const { api, db, col } = setup()
   const other = db.createBoard('o', '/other', 'main', 'fake')

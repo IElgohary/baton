@@ -9,6 +9,9 @@ import { harnesses } from '../src/main/harnesses'
 import { exec, which } from '../src/main/proc'
 import { createRunner } from '../src/main/runner'
 
+// Uses the model available to your agy install, or AGY_E2E_MODEL. Model names change between releases.
+const model = process.env.AGY_E2E_MODEL ?? 'gemini-4-neon-medium'
+
 test('agy: Plan (read-only) → Build (full-auto) in a real worktree', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'baton-e2e-repo-'))
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo })
@@ -17,7 +20,6 @@ test('agy: Plan (read-only) → Build (full-auto) in a real worktree', async () 
   const db = createDb(':memory:')
   const boardId = db.createBoard('e2e', repo, 'main', 'antigravity')
   const [backlog, plan, build, review] = db.getBoard(boardId).columns
-  const model = 'gemini-3.8-flash-medium'
   db.updateColumn(plan.id, { trigger: { harness: 'antigravity', model, permission: 'read', onSuccess: build.id, onFailure: null,
     prompt: 'Explore the project and output a short repo summary. Your final reply must start with the exact first line of README.md.' } })
   db.updateColumn(build.id, { trigger: { harness: 'antigravity', model, permission: 'full', onSuccess: review.id, onFailure: null,
@@ -48,7 +50,7 @@ test('agy: asks a question, resumes the same session with the answer, saves an a
   const db = createDb(':memory:')
   const boardId = db.createBoard('e2e', repo, 'main', 'antigravity')
   const [, plan] = db.getBoard(boardId).columns
-  db.updateColumn(plan.id, { trigger: { harness: 'antigravity', model: 'gemini-3.8-flash-medium', permission: 'read', onSuccess: null, onFailure: null,
+  db.updateColumn(plan.id, { trigger: { harness: 'antigravity', model, permission: 'read', onSuccess: null, onFailure: null,
     prompt: 'Do not read any files. First ask the user which language the greeting should be in (English or French) — use the [QUESTION] marker and stop. After the answer, save an artifact named greeting.md containing a one-line greeting in that language, then finish.' } })
   const runner = createRunner({ db, harnesses, git: createGit(exec), spawn, resolveBin: () => which('agy'), worktreeRoot: mkdtempSync(join(tmpdir(), 'baton-e2e-wt-')), push: () => {} })
   const id = db.createTask(boardId, plan.id, 'greet')

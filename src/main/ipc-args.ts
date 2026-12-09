@@ -131,7 +131,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   moveColumn: [id, index],
   // tasks
   createTask: [id, createTaskArgs, opt(str), opt((v) => str(v) || nullable(id)(v)), opt(nullable(id))],
-  updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str) })],
+  updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), branch: str })],
   setBlockers: [id, arrayOf(id)],
   deleteTask: [id],
   moveTask: [id, id, index, opt(nullable(id))],

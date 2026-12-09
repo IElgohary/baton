@@ -543,9 +543,10 @@ export function createPrs(d: {
       await d.git.fetchPrHead(repoPath, number, raw.headRefName)
 
       const taskId = d.db.createTask(boardId, columns[0].id, raw.title, seedPrompt)
+      const taskNumber = String(d.db.getTask(taskId).number)
       const worktreePath = d.worktreeRoot
-        ? join(d.worktreeRoot, String(taskId))
-        : join(repoPath, '.baton', 'worktrees', String(taskId))
+        ? join(d.worktreeRoot, String(boardId), taskNumber)
+        : join(repoPath, '.baton', 'worktrees', String(boardId), taskNumber)
 
       await d.git.ensureWorktree(repoPath, raw.baseRefName, raw.headRefName, worktreePath)
       d.db.setTaskState(taskId, {

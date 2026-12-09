@@ -73,6 +73,7 @@ describe('FinishPanel', () => {
   const baseTask: Task = {
     id: 10,
     board_id: 1,
+    number: 10,
     epic_id: null,
     column_id: 2,
     position: 0,
@@ -192,6 +193,7 @@ describe('TaskDialog Copy path button', () => {
   const taskWithPath: Task = {
     id: 10,
     board_id: 1,
+    number: 10,
     epic_id: null,
     column_id: 2,
     position: 0,
@@ -342,7 +344,7 @@ describe('TaskDialog side panel', () => {
   const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
     trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null }
   const base: Task = {
-    id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
+    id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
     merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
   }
@@ -394,6 +396,19 @@ describe('TaskDialog side panel', () => {
         expect(html).not.toContain(finishButtonLabel({ ...board, finish_mode: mode }, base))
       }
     }
+  })
+
+  it('shows its board-local number in the header and edits the branch only before one exists', () => {
+    const withBranch = header({})
+    expect(withBranch).toContain('#10')
+    expect(withBranch).toContain('title="B #10"')
+    expect(withBranch).toContain('<code')
+    expect(render({})).not.toContain('aria-label="Branch"')
+
+    const noBranch = render({ branch: null })
+    expect(noBranch).toContain('aria-label="Branch"')
+    expect(noBranch).toContain('Named from the title if empty')
+    expect(header({ branch: null })).not.toContain('<code>baton/10-x</code>')
   })
 
   it('has tabs and no Save button (fields save on blur); a running card opens on Activity', () => {

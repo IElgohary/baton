@@ -49,6 +49,7 @@ function makeEpic(id: number, title: string): Epic {
 function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id' | 'epic_id'>): Task {
   return {
     board_id: 1,
+    number: overrides.id,
     title: `Task ${overrides.id}`,
     description: '',
     position: overrides.id,
@@ -314,6 +315,9 @@ describe('EpicSubsections', () => {
     expect(html).toContain('background:#ef4444')
     // Counts all tasks for the epic including archived tasks (1 done / 2 total)
     expect(html).toContain('1/2')
+    // The epic row's task list keeps each card's board-local number
+    expect(html).toContain('#10 Task 10')
+    expect(html).toContain('#11 Task 11')
     // Selected highlight and edit button
     expect(html).toContain('bg-neutral-200 dark:bg-neutral-800')
     expect(html).toContain('title="Edit epic"')

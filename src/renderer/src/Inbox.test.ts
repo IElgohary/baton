@@ -5,13 +5,13 @@ import type { InboxItem } from '../../shared/types'
 import { Inbox, resumeBlockedInboxItem } from './Inbox'
 
 const item = (o: Partial<InboxItem>): InboxItem => ({
-  kind: 'task', id: 1, board_id: 1, board_name: 'alpha', title: 't', attention: 'done', column_name: 'Build', detail: null, ...o
+  kind: 'task', id: 1, board_id: 1, board_name: 'alpha', number: 1, title: 't', attention: 'done', column_name: 'Build', detail: null, ...o
 })
 const render = (items: InboxItem[]) => renderToStaticMarkup(createElement(Inbox, { items, act: async (p) => p, onOpen: () => {} }))
 
 test('groups by what is needed, in order, with the matching actions', () => {
   const html = render([
-    item({ id: 1, title: 'Shipped', attention: 'done' }),
+    item({ id: 1, number: 4, title: 'Shipped', attention: 'done' }),
     item({ id: 2, title: 'Broke', attention: 'failed', detail: 'tests failed' }),
     item({ id: 3, title: 'Asks', attention: 'question', detail: 'Which color?' }),
     item({ id: 5, title: 'Paused', attention: 'blocked', detail: 'Docker: environment_blocked\nconnection refused\nStart Docker, then Resume.' }),
@@ -21,7 +21,8 @@ test('groups by what is needed, in order, with the matching actions', () => {
   expect(order.every((i, n) => i >= 0 && (n === 0 || i > order[n - 1]))).toBe(true)
   expect(html).toContain('Which color?')
   expect(html).toContain('tests failed')
-  expect(html).toContain('alpha · Build')
+  expect(html).toContain('alpha · #1 · Build')
+  expect(html).toContain('alpha · #4 · Build')
   expect(html.match(/>Answer</g)).toHaveLength(1) // the epic question was lost with its session: Open only
   expect(html.match(/>Run again</g)).toHaveLength(1)
   expect(html.match(/>Resume</g)).toHaveLength(1)

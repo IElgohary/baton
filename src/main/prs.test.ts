@@ -219,6 +219,7 @@ function fakeDb(existingTask?: Task) {
   const tasks = new Map<number, Task>()
   if (existingTask) tasks.set(existingTask.id, existingTask)
   let nextId = 100
+  let nextNumber = 1
   return {
     getBoard: (boardId: number) => ({
       board: { id: boardId, name: 'App', repo_path: '/repos/my-app', base_branch: 'main', finish_mode: 'pr' as const, verification_required: 0, verification_checks: [] },
@@ -235,6 +236,7 @@ function fakeDb(existingTask?: Task) {
       tasks.set(id, {
         id,
         board_id: boardId,
+        number: nextNumber++,
         epic_id: null,
         column_id: columnId,
         position: 0,
@@ -319,9 +321,9 @@ describe('getPrContext', () => {
     expect(res.reused).toBe(false)
     expect(res.task.pr_number).toBe(42)
     expect(res.task.branch).toBe('fix/login')
-    expect(res.task.worktree_path).toBe('/tmp/wt/100')
+    expect(res.task.worktree_path).toBe('/tmp/wt/1/1')
     expect(git.fetched).toEqual([{ repo: '/repos/my-app', prNumber: 42, branch: 'fix/login' }])
-    expect(git.worktrees).toEqual([{ repo: '/repos/my-app', base: 'main', branch: 'fix/login', dir: '/tmp/wt/100' }])
+    expect(git.worktrees).toEqual([{ repo: '/repos/my-app', base: 'main', branch: 'fix/login', dir: '/tmp/wt/1/1' }])
     expect(calls.map((c) => c.args[1])).toEqual(['view', 'diff'])
     expect(res.context?.files).toEqual(['src/auth.ts', 'src/auth.test.ts'])
     expect(res.context?.checks).toBe('passing')
@@ -361,6 +363,7 @@ describe('getPrContext', () => {
     const db = fakeDb({
       id: existing,
       board_id: 1,
+      number: 1,
       epic_id: null,
       column_id: 1,
       position: 0,
@@ -403,6 +406,7 @@ describe('getPrContext', () => {
     const db = fakeDb({
       id: existing,
       board_id: 1,
+      number: 1,
       epic_id: null,
       column_id: 1,
       position: 0,

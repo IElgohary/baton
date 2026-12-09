@@ -314,6 +314,16 @@ export function createApi(d: ApiDeps) {
     return { onSuccess: v.onSuccess as number | null, onFailure: v.onFailure as number | null }
   }
 
+  /** A branch the user may pick for a card that has none yet: a valid, free local branch name. */
+  const validateNewBranch = async (repo: string, raw: string) => {
+    const name = raw.trim()
+    if (!name) throw new Error('Branch name cannot be empty')
+    if (name.startsWith('-')) throw new Error('Branch name cannot start with "-"')
+    if (!(await d.git.isValidBranchName(repo, name))) throw new Error(`"${name}" is not a valid branch name`)
+    if (await d.git.branchTaken(repo, name)) throw new Error(`Branch "${name}" already exists. Pick another name.`)
+    return name
+  }
+
   const api = {
     // boards
     listBoards: () => d.db.listBoards(),
@@ -541,8 +551,14 @@ export function createApi(d: ApiDeps) {
       d.runner.onEnter(id)
       return id
     },
-    updateTask: (id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null }) => {
+    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
       if (patch.harness != null && !d.harnesses.some((h) => h.id === patch.harness)) throw new Error(`Unknown harness "${patch.harness}"`)
+      if (patch.branch !== undefined) {
+        const task = d.db.getTask(id)
+        if (task.branch !== null) throw new Error('This card already has a branch; existing branches are never renamed.')
+        const { board } = d.db.getBoard(task.board_id)
+        patch = { ...patch, branch: await validateNewBranch(board.repo_path, patch.branch) }
+      }
       d.db.updateTask(id, patch)
     },
     setBlockers(id: number, blockerIds: number[]) {

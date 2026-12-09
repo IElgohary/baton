@@ -145,6 +145,7 @@ export function TaskDialog({
 }: Props) {
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
+  const [branch, setBranch] = useState(task.branch ?? '')
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
   const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
@@ -309,7 +310,12 @@ export function TaskDialog({
     if (t !== task.title) act(call('updateTask', task.id, { title: t }))
   }
   const saveDescription = () => { if (description !== task.description) act(call('updateTask', task.id, { description })) }
-  const close = () => { saveTitle(); saveDescription(); onClose() }
+  const saveBranch = () => {
+    const b = branch.trim()
+    if (task.branch !== null || !b || b === task.branch) return
+    act(call('updateTask', task.id, { branch: b }))
+  }
+  const close = () => { saveTitle(); saveDescription(); saveBranch(); onClose() }
 
   // Escape leaves a field first (which saves it), and closes the panel from anywhere else.
   const panel = useRef<HTMLElement>(null)
@@ -359,6 +365,7 @@ export function TaskDialog({
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-neutral-500">
           <StatusBadge status={task.status} />
+          {task.number != null && <span className="font-medium text-neutral-600 dark:text-neutral-300" title={`${board.name} #${task.number}`}>#{task.number}</span>}
           <span>{column?.name ?? 'Deleted column'}</span>
           {task.branch && <><span>·</span><code className="truncate">{task.branch}</code></>}
           {task.pr_number != null && <>
@@ -396,6 +403,15 @@ export function TaskDialog({
                 onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription}
                 onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadTaskFiles(files) }} />
             </label>
+            {task.branch === null && (
+              <label>
+                <span className="label">Branch</span>
+                <input aria-label="Branch" className="input" value={branch} placeholder="Named from the title if empty (e.g. fix-login-bug)"
+                  onChange={(e) => setBranch(e.target.value)} onBlur={saveBranch}
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+                <span className="mt-1 block text-xs text-neutral-500">Must be a free local branch name. It can contain “/”.</span>
+              </label>
+            )}
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
@@ -826,7 +842,7 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
           if (!b) return null
           return (
             <span key={id} className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${b.resolved ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300' : 'bg-neutral-200 dark:bg-neutral-800'}`}>
-              {b.resolved ? '✓' : '🔒'} {b.title}
+              {b.resolved ? '✓' : '🔒'} #{b.number} {b.title}
               <button className="ml-0.5 opacity-60 hover:opacity-100" onClick={() => set(task.blocked_by.filter((x) => x !== id))}>✕</button>
             </span>
           )
@@ -834,7 +850,7 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
         {candidates.length > 0 && (
           <select className="input w-auto text-xs" value="" onChange={(e) => e.target.value && set([...task.blocked_by, Number(e.target.value)])}>
             <option value="">+ Add blocker…</option>
-            {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+            {candidates.map((t) => <option key={t.id} value={t.id}>#{t.number} {t.title}</option>)}
           </select>
         )}
       </div>

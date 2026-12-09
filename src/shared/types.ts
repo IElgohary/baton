@@ -228,6 +228,8 @@ export interface Column {
 export interface Task {
   id: number
   board_id: number
+  /** Board-local, user-facing number (#1, #2…): assigned on creation and never reused. */
+  number: number
   epic_id: number | null
   column_id: number
   /** The workflow this card belongs to (metadata; routing still follows the column chain). */
@@ -361,6 +363,8 @@ export interface InboxItem {
   board_name: string
   title: string
   attention: Attention
+  /** The card's board-local number; null for epics. */
+  number: number | null
   /** The card's column; null for epics. */
   column_name: string | null
   /** The pending question, or the failure summary; null when there is nothing to show. */

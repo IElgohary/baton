@@ -227,12 +227,12 @@ export function createGit(exec: Exec) {
       return { ok: false, changed: false, conflicts, error: (r.stderr || r.stdout).trim().slice(0, 500) }
     },
     abortMerge: async (dir: string) => void (await git(dir, 'merge', '--abort')),
-    /** `name`, or `name-2`, `name-3`… — the first that isn't an existing branch (never reuse someone else's work). */
-    async freeBranch(repo: string, name: string): Promise<string> {
-      let candidate = name
-      for (let n = 2; (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${candidate}`)).code === 0; n++) candidate = `${name}-${n}`
-      return candidate
-    },
+    /** True if a local branch with exactly this name exists (checked as a full ref, so options can't be injected). */
+    branchTaken: async (repo: string, name: string): Promise<boolean> =>
+      (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`)).code === 0,
+    /** False for empty or option-like names and anything `git check-ref-format --branch` rejects. */
+    isValidBranchName: async (repo: string, name: string): Promise<boolean> =>
+      !!name && !name.startsWith('-') && (await git(repo, 'check-ref-format', '--branch', name)).code === 0,
     /** Throws unless `name` is a valid, existing local branch (never an option-like value such as `--output=x`). */
     async assertBranch(repo: string, name: string): Promise<void> {
       if (!name || name.startsWith('-') || (await git(repo, 'check-ref-format', '--branch', name)).code !== 0) {

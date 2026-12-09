@@ -24,6 +24,7 @@ function makeColumn(overrides: Partial<Column> & Pick<Column, 'id' | 'position'>
 function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id'>): Task {
   return {
     board_id: 1,
+    number: overrides.id,
     epic_id: null,
     title: `Task ${overrides.id}`,
     description: '',

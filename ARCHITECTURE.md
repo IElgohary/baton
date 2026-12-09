@@ -33,10 +33,10 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 
 | Table | Holds |
 |---|---|
-| `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
+| `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`), next task number |
 | `workflows` | one lane per board: name and entry column |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
-| `tasks` | column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
+| `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
@@ -65,7 +65,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**
-   - The task's worktree is created on first use. The branch and folder names are picked so they never collide with leftovers.
+   - The task's worktree is created on first use at `<worktreeRoot>/<boardId>/<board-local number>`. A new branch is the title's bare slug (`fix-login-bug`); if that local branch exists, it is tried once more as `<slug>-<board number>`. If both are taken, the card stops with an error naming them instead of inventing a third name. Existing branches are kept verbatim. Old worktree folders keep working because their path is recorded on the card.
    - The blockers' branches are merged into the worktree.
    - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
    - The prompt is rendered.

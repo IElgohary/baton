@@ -90,6 +90,7 @@ test('CardView renders finish status badges appropriately', () => {
   const baseTask: Task = {
     id: 1,
     board_id: 1,
+    number: 12,
     epic_id: null,
     column_id: 1,
     position: 0,
@@ -120,9 +121,14 @@ test('CardView renders finish status badges appropriately', () => {
   }
   const meta: Meta = new Map()
 
-  // No badges rendered initially
+  // No badges rendered initially; the card number is its own neutral pill in the status line
   const noBadgesHtml = renderToStaticMarkup(createElement(CardView, { task: baseTask, meta }))
   for (const label of ['Merged', 'PR', 'Published', 'Finished']) expect(noBadgesHtml).not.toContain(label)
+  expect(noBadgesHtml).toContain('#12')
+  expect(noBadgesHtml).toContain('Task title')
+  const named = renderToStaticMarkup(createElement(CardView, { task: baseTask, meta: new Map([[1, { boardName: 'alpha' }]]) }))
+  expect(named).toContain('#12')
+  expect(named).toContain('title="alpha #12"')
 
   // Each badge rendered when field is set
   const mergedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, merged_at: '2026-01-01' }, meta }))
@@ -507,7 +513,7 @@ test('ColumnDialog blocks adding runners in a full-auto column', () => {
 })
 
 const cardTask: Task = {
-  id: 7, board_id: 1, epic_id: null, column_id: 1, position: 0, title: 'Verification card', description: '',
+  id: 7, board_id: 1, number: 7, epic_id: null, column_id: 1, position: 0, title: 'Verification card', description: '',
   branch: 'baton/7-verification', worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [],
   blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null,
   published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,

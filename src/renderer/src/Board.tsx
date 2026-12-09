@@ -94,8 +94,8 @@ interface Props {
   onInitialOpenTaskHandled?: () => void
 }
 
-/** Per-card extras: its epic. */
-export type Meta = Map<number, { epic?: Epic }>
+/** Per-card extras: its epic and its board's name (for the number's tooltip). */
+export type Meta = Map<number, { epic?: Epic; boardName?: string }>
 
 export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
   const { board, columns, tasks } = data
@@ -103,7 +103,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const multi = workflows.length > 1
   const [laneFilter, setLaneFilter] = useState<number | null>(null)
   const activeLane = laneFilter !== null && workflows.some((w) => w.id === laneFilter) ? laneFilter : null
-  const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id) }]))
+  const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id), boardName: board.name }]))
   const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
   const [editColumn, setEditColumn] = useState<Column | null>(null)
@@ -833,10 +833,11 @@ function finishState(task: Task): string | null {
 }
 
 /** A card: its title and one status line. The epic is the colored left edge. */
-export function CardView({ task, meta, verification, workflowName, act }: {
-  task: Task; meta: Meta; verification?: TaskVerification | null; workflowName?: string | null; act?: Act
+export function CardView({ task, meta, verification, workflowName, act, boardName }: {
+  task: Task; meta: Meta; verification?: TaskVerification | null; workflowName?: string | null; act?: Act; boardName?: string
 }) {
   const epic = meta.get(task.id)?.epic
+  const name = boardName ?? meta.get(task.id)?.boardName
   const finish = finishState(task)
   const a = task.attention ? ATTENTION[task.attention] : null
   const pr = task.pr_url
@@ -849,6 +850,7 @@ export function CardView({ task, meta, verification, workflowName, act }: {
       <div className="text-sm leading-snug">{task.title}</div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500 empty:hidden">
         {workflowName && <span data-card-workflow={workflowName} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300">{workflowName}</span>}
+        {task.number != null && <Pill tone="neutral" label={`#${task.number}`} title={name ? `${name} #${task.number}` : `#${task.number}`} />}
         {!(finish && task.status === 'succeeded') && <StatusBadge status={task.status} />}
         {finish && (pr
           ? <button type="button" className="hover:underline" title={pr} onClick={(e) => { e.stopPropagation(); void call('openPr', task.id) }}><Pill tone="neutral" label={finish} /></button>

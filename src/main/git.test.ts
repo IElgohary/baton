@@ -57,12 +57,20 @@ test('assertBranch: existing branches pass; option-like, invalid and missing nam
   await expect(git.assertBranch(dir, 'nope')).rejects.toThrow(/doesn't exist/)
 })
 
-test('freeBranch skips names that already exist', async () => {
+test('branchTaken sees exact local branches only; isValidBranchName validates without option injection', async () => {
   const git = createGit(exec)
   const dir = repo()
-  expect(await git.freeBranch(dir, 'baton/1-x')).toBe('baton/1-x')
-  sh(dir, 'branch', 'baton/1-x'); sh(dir, 'branch', 'baton/1-x-2')
-  expect(await git.freeBranch(dir, 'baton/1-x')).toBe('baton/1-x-3')
+  expect(await git.branchTaken(dir, 'x-1')).toBe(false)
+  expect(await git.branchTaken(dir, 'main')).toBe(true)
+  sh(dir, 'branch', 'x-1')
+  expect(await git.branchTaken(dir, 'x-1')).toBe(true)
+  expect(await git.branchTaken(dir, 'x')).toBe(false) // not a prefix/tail match
+
+  expect(await git.isValidBranchName(dir, 'feat/login')).toBe(true)
+  expect(await git.isValidBranchName(dir, 'a b')).toBe(false)
+  expect(await git.isValidBranchName(dir, 'a..b')).toBe(false)
+  expect(await git.isValidBranchName(dir, '')).toBe(false)
+  expect(await git.isValidBranchName(dir, '--output=/tmp/x')).toBe(false)
 })
 
 test('defaultBranch prefers origin/HEAD over the checked-out branch; branches lists local ones', async () => {
