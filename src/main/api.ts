@@ -262,6 +262,13 @@ function assertScriptReferences(boardId: number, db: Db, next: BoardScriptConfig
  * Methods starting with "list" or "get" are reads; every other call tells the renderer to refetch.
  */
 export function createApi(d: ApiDeps) {
+  /** A planning (`epic-<id>`) or review-guide (`guide-<card>`) checkout whose session is still going. */
+  const sessionDirInUse = (dir: string) => {
+    const m = /^(epic|guide)-(\d+)$/.exec(basename(dir))
+    if (!m) return false
+    const b = m[1] === 'epic' && d.breakdowns.get(Number(m[2]))
+    return b ? b.running || !!b.question : m[1] === 'guide' && !!d.reviewGuides?.isRunning(Number(m[2]))
+  }
   let harnessCache: HarnessInfo[] | null = null
   const { resolveBin } = d
   const verificationSnapshot = (taskId: number) =>
@@ -567,7 +574,12 @@ export function createApi(d: ApiDeps) {
     seenTask(id: number) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
-    archiveDone: (columnId: number) => d.db.archiveDone(columnId),
+    /** Archive a done column's cards; their worktrees are removed in the background (leftover work committed, branches kept). */
+    archiveDone(columnId: number) {
+      const n = d.db.archiveDone(columnId)
+      d.finisher.sweep().catch((e) => console.error('worktree sweep failed', e))
+      return n
+    },
     answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.runner.answer(id, text.trim(), attachmentIds)
@@ -656,6 +668,9 @@ export function createApi(d: ApiDeps) {
       return d.finisher.finishAndCleanup(id)
     },
     removeWorktree: (id: number) => d.finisher.cleanup(id),
+    /** Worktree folders no card or epic uses (Settings lists them for removal). */
+    listUnusedWorktrees: () => d.finisher.orphanWorktrees(sessionDirInUse),
+    removeUnusedWorktree: (dir: string) => d.finisher.removeOrphanWorktree(dir, sessionDirInUse),
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
       const opts = { ignoreWhitespace, maxChars: 1_000_000 }

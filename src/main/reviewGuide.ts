@@ -156,6 +156,8 @@ export function createReviewGuides(d: ReviewGuideDeps) {
 
     /** Before deleting the card: stop its guide (its late writes to the gone rows are no-ops or caught). */
     forget: (taskId: number) => running.get(taskId)?.kill('Card deleted'),
+    /** True while a guide is being generated for the card (its `guide-<card>` checkout is in use). */
+    isRunning: (taskId: number) => running.has(taskId),
 
     /** App quitting: stop every guide session (`force` = SIGKILL). */
     killAll({ force = false } = {}) {

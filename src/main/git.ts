@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, resolve, sep } from 'node:path'
 import type { ExecResult } from './harnesses/types'
 
 type Exec = (bin: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => Promise<ExecResult>
@@ -83,8 +83,35 @@ export function createGit(exec: Exec) {
     const remote = `origin/${base}`
     return (await git(repo, 'merge-base', '--is-ancestor', base, remote)).code === 0 ? remote : base
   }
-  /** Delete a worktree folder (the branch is kept), falling back to `rm` if git leaves files behind. */
+  /**
+   * Stop processes left running from `dir` (an agent's dev server, a watcher): those whose working directory is inside
+   * it or whose command line names a path inside it. Best-effort; skipped on Windows.
+   */
+  const stopProcessesIn = async (dir: string): Promise<void> => {
+    if (process.platform === 'win32') return
+    let real = resolve(dir)
+    try { real = realpathSync(dir) } catch { /* already gone */ }
+    const roots = [...new Set([resolve(dir), real])] // lsof reports real paths (macOS /var → /private/var)
+    const inside = (p: string) => roots.some((r) => p === r || p.startsWith(r + sep))
+    const pids = new Set<number>()
+    for (const line of (await exec('ps', ['-axo', 'pid=,command='])).stdout.split('\n')) {
+      const m = /^\s*(\d+)\s+(.*)$/.exec(line)
+      if (m && roots.some((r) => m[2].includes(r + sep))) pids.add(Number(m[1])) // a path inside it, not a bare `git -C <dir>`
+    }
+    let pid = 0
+    for (const line of (await exec('lsof', ['-d', 'cwd', '-Fpn'])).stdout.split('\n')) {
+      if (line.startsWith('p')) pid = Number(line.slice(1))
+      else if (line.startsWith('n') && pid && inside(line.slice(1))) pids.add(pid)
+    }
+    pids.delete(process.pid)
+    pids.delete(process.ppid)
+    for (const p of pids) {
+      try { process.kill(p, 'SIGTERM') } catch { /* already gone */ }
+    }
+  }
+  /** Delete a worktree folder (the branch is kept), stopping processes still running from it first. Falls back to `rm` if git leaves files behind. */
   const removeWorktree = async (repo: string, dir: string): Promise<void> => {
+    if (existsSync(dir) && resolve(dir) !== resolve(repo)) await stopProcessesIn(dir)
     if (existsSync(dir)) {
       const r = await git(repo, 'worktree', 'remove', '--force', '--force', dir)
       if (existsSync(dir)) {

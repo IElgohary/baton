@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -377,4 +377,23 @@ test('removeWorktree: removes an orphaned directory that is no longer a register
   // Never fall back to deleting the main repo itself.
   await expect(git.removeWorktree(dir, dir)).rejects.toThrow(/git worktree remove failed/)
   expect(existsSync(dir)).toBe(true)
+})
+
+test('removeWorktree: stops processes still running from the worktree (an agent\'s dev server), leaves others alone', async () => {
+  const git = createGit(exec)
+  const dir = repo()
+  const wt = join(dir, '..', `${dir.split('/').pop()}-srv`)
+  await git.ensureWorktree(dir, 'main', 'baton/1-srv', wt)
+  const inCwd = spawn('sleep', ['60'], { cwd: wt })
+  const outside = spawn('sleep', ['60'], { cwd: dir })
+  const exited = (p: ReturnType<typeof spawn>) => new Promise((r) => p.once('exit', r))
+  const gone = exited(inCwd)
+  try {
+    await git.removeWorktree(dir, wt)
+    await gone
+    expect(existsSync(wt)).toBe(false)
+    expect(outside.exitCode).toBeNull()
+  } finally {
+    inCwd.kill(); outside.kill()
+  }
 })

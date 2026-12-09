@@ -118,8 +118,34 @@ export function Settings({ harnesses, reload, act }: Props) {
             </div>
           ))}
         </section>
+
+        <UnusedWorktrees act={act} />
       </div>
     </div>
+  )
+}
+
+/** Worktree folders no card or epic uses: left by crashes, older versions or agents. Removed only on request. */
+function UnusedWorktrees({ act }: { act: Act }) {
+  const [dirs, setDirs] = useState<string[] | null>(null)
+  const load = () => act(call('listUnusedWorktrees')).then((v) => v && setDirs(v))
+  useEffect(() => { load() }, [act]) // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <section>
+      <h2 className="font-semibold">Unused worktrees</h2>
+      <p className="mb-2 text-xs text-neutral-500">
+        Folders no card or epic uses. Baton removes a card’s worktree itself once the card is archived or its work is merged.
+        These were left behind, or made by an agent: one may still be running something you use, such as a preview server.
+        Removing stops whatever runs from it and deletes the folder, including any uncommitted changes in it.
+      </p>
+      {dirs?.length === 0 && <p className="text-sm text-neutral-500">None.</p>}
+      {dirs?.map((dir) => (
+        <div key={dir} className="mt-2 flex items-center gap-2">
+          <code className="input flex-1 truncate text-xs" title={dir}>{dir}</code>
+          <button className="btn" onClick={() => act(call('removeUnusedWorktree', dir)).then(load)}>Remove</button>
+        </div>
+      ))}
+    </section>
   )
 }
 
