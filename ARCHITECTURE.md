@@ -4,6 +4,7 @@ Baton is an Electron app: a React renderer for the board, and a Node main proces
 
 ```
 src/shared/types.ts                 types shared by both sides
+src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
@@ -112,6 +113,42 @@ The read-only permission must be **enforced by the harness**, not just requested
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user` (full-auto: `--permission-mode bypassPermissions`) |
 | pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
 | Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+
+## Usage observations
+
+`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; persistence, harness
+parsing and renderer surfacing are later steps. One `UsageObservation` records token counts (input, output,
+cache read, cache write, reasoning), provider and requested/resolved model identity, an optional reported charge,
+the billing basis (subscription / metered / unknown), and the activity it belongs to.
+
+**Unknown values.** `null` means the harness did not report the value; a reported `0` stays `0`. Empty strings
+normalize to `null`. Unrecognized payload fields are ignored, never surfaced or treated as errors.
+
+**Attribution.** A discriminated union: `ticket_chat` (column trigger, run again, answer, follow-up, new
+session), `epic_session` (brainstorm or breakdown) and `pr_review` (a card with a PR number and its URL).
+`pr_review` wins over `ticket_chat` for a PR card. Factories throw on missing ids; stored rows are parsed with
+`normalizeActivityAttribution`, which rejects an unknown kind instead of guessing.
+
+**Cumulative vs incremental.** The observation, not the harness, states its semantics. `cumulative` counts are
+the total since the session baseline, so an observation contributes `current − previous` (`deltaTokens`).
+`incremental` counts cover only that step and are summed. A decrease means the harness restarted its counter
+(`countersReset`): rebuild the baseline and mark the observation `coverage: 'partial'`.
+
+**Resume.** A resumed session keeps the same `sessionId` and the same Baton `runId`, but increments `attempt`.
+The cumulative baseline is keyed by `sessionId` and survives the resume; incremental observations are summed
+across attempts. `attempt` never identifies an observation on its own.
+
+**Duplicates.** The dedupe key is `observationDedupeKey` (`sessionId`, `attempt`, semantics, `eventId`). An exact
+replay (same key) is dropped. A repeated cumulative total for the same session contributes a zero delta and no
+second charge, although it may still be stored for its timestamp. `isDuplicateObservation` answers "must this
+add usage again?" for both cases.
+
+**Collection start.** `startedAt` is when collection began. An observation observed before it is
+`pre_collection` (context only). A cumulative observation whose baseline was observed before `startedAt` is
+`partial`: the earlier part of the session was never collected. Once a new baseline is observed after the
+start, coverage is `collected`. A non-active status (not started, disabled, or usage not reported by the
+harness) also classifies as `pre_collection`; disabled collection records nothing at all. `classifyCoverage`
+applies these rules.
 
 ## Security model
 
