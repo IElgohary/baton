@@ -218,6 +218,46 @@ export interface BoardData {
   epics: Epic[]
 }
 
+/** Fields every unified Overview row has. */
+interface OverviewItemBase {
+  kind: 'task' | 'epic'
+  /** The task's id (task items) or the epic's id (epic items). */
+  id: number
+  board: Board
+  title: string
+  /** The card's column; null for an epic. */
+  section: Column | null
+  /** A session is live right now (running, or open and paused on a question). */
+  live: boolean
+}
+
+/** A card in the unified Overview: something needing attention, or a running/queued card. */
+export interface OverviewTaskItem extends OverviewItemBase {
+  kind: 'task'
+  status: TaskStatus
+  task: Task
+  /** The card's sessions, newest first (metadata only: transcripts load on demand). */
+  runs: Run[]
+}
+
+/** An epic in the unified Overview, with the progress its done/total badge shows. */
+export interface OverviewEpicItem extends OverviewItemBase {
+  kind: 'epic'
+  status: EpicStatus
+  /** Tasks in a done column / all tasks assigned to the epic (archived work still counts). */
+  done: number
+  total: number
+  epic: Epic
+}
+
+export type OverviewItem = OverviewTaskItem | OverviewEpicItem
+
+/** The unified Overview: attention items first (inbox order), then running/queued cards, plus every board's data. */
+export interface OverviewResponse {
+  items: OverviewItem[]
+  boards: BoardData[]
+}
+
 export interface HarnessInfo {
   id: string
   name: string
