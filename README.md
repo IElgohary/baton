@@ -10,7 +10,7 @@
 
 Baton is a desktop app for running local coding agents through a workflow you design. Each board points at a git repository. Each column can carry a **trigger**: when a card enters it, Baton starts an agent session (with the harness, model, permissions and prompt you configured for that column) in the card's own **git worktree**. When the agent finishes, the card moves on to the next column, so a typical card goes Plan → Build → Review → Done without you touching it. If the review finds something that must be fixed, the card goes back to Build with the findings.
 
-> **Status: early.** Runs on macOS. Linux support is **experimental**: it builds, passes the tests and starts in CI, but hasn't seen real-world use yet. Windows isn't supported yet. Supported agent harnesses: [Claude Code](https://code.claude.com) (`claude`), [pi](https://pi.dev) and the [Antigravity CLI](https://antigravity.google) (`agy`). Adapters for Codex and OpenCode are planned; see [Adding a harness](#adding-a-harness).
+> **Status: early.** Runs on macOS. Linux support is **experimental**: it builds, passes the tests and starts in CI, but hasn't seen real-world use yet. Windows isn't supported yet. Supported agent harnesses: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [pi](https://pi.dev) and the [Antigravity CLI](https://antigravity.google) (`agy`). An adapter for OpenCode is planned; see [Adding a harness](#adding-a-harness).
 
 ## Features
 
@@ -71,7 +71,7 @@ You still need an agent harness installed and signed in (see below). Baton finds
 
 - macOS, or Linux with a desktop session (experimental)
 - git
-- At least one agent harness, signed in: [Claude Code](https://code.claude.com) (`claude`), [pi](https://pi.dev) (`pi`) or the [Antigravity CLI](https://antigravity.google) (`agy`)
+- At least one agent harness, signed in: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [pi](https://pi.dev) (`pi`) or the [Antigravity CLI](https://antigravity.google) (`agy`)
 - For pull requests: the [GitHub CLI](https://cli.github.com) (`gh`), signed in
 
 ## Getting started
@@ -86,7 +86,7 @@ npm run dev
 ```
 
 1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks and epic verify cards.
-2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
+2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `codex`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
 3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session.
 4. Click **⚙** on a column to change its harness, model, permissions, prompt, or where cards go on success or failure.
 
@@ -111,7 +111,7 @@ Baton appends a short protocol to every session's first message. The agent ends 
 ## Safety
 
 - **Full-auto columns run agents without permission prompts.** They can edit files and run any command. The worktree isolates git state, not your machine. Use full-auto only for repositories and prompts you trust.
-- **Read-only columns are enforced by the harness.** For Claude Code, only the `Read`, `Grep` and `Glob` tools are loaded (no Bash, edits or subagents), with no MCP servers and no settings or hooks from the repository's `.claude/` folder. For pi, only the `read`, `grep`, `find` and `ls` tools are enabled, with no MCP tools and no project extensions. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
+- **Read-only columns are enforced by the harness.** For Claude Code, only the `Read`, `Grep` and `Glob` tools are loaded (no Bash, edits or subagents), with no MCP servers and no settings or hooks from the repository's `.claude/` folder. For Codex, sessions run in its read-only sandbox (shell commands can read but not write or reach the network) with MCP servers, apps, plugins, computer use and browser use turned off. For pi, only the `read`, `grep`, `find` and `ls` tools are enabled, with no MCP tools and no project extensions. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
 - **Local merges** only run when your main checkout is clean and on the base branch, and are aborted on conflict.
 - **PR sessions are comment-only and gated.** Agents in PR sessions never push or post directly to GitHub; proposed comments are saved as drafts and require explicit user approval before posting.
 - **Quitting** stops all agent sessions. Anything still running after a short grace period is killed.
@@ -153,7 +153,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
 
 ### Adding a harness
 
-A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness. Settings, the column dialog and the runner all pick it up from the registry.
+A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts) or [`codex.test.ts`](src/main/harnesses/codex.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness; [`codex.ts`](src/main/harnesses/codex.ts) shows a JSON-RPC one where a turn needs state from an earlier reply. Settings, the column dialog and the runner all pick it up from the registry.
 
 ## License
 
