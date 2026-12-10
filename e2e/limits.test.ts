@@ -10,7 +10,7 @@ import { exec, runRpc, which } from '../src/main/proc'
  * Run with `npm run e2e` on a machine where at least one harness is signed in. Harnesses that are not
  * installed or not signed in are skipped, so this is safe to run without credentials.
  */
-test('live limits: each signed-in harness reports through the normalized contract, or says why not', async () => {
+test('live limits: each signed-in harness reports through the normalized contract, or says why not', async (ctx) => {
   const signedIn: typeof harnesses = []
   for (const harness of harnesses) {
     const bin = which(harness.bin)
@@ -25,7 +25,11 @@ test('live limits: each signed-in harness reports through the normalized contrac
     }
     signedIn.push(harness)
   }
-  expect(signedIn.length).toBeGreaterThan(0)
+  if (signedIn.length === 0) {
+    console.log('no harness is installed and signed in: skipping the live limit smoke test')
+    ctx.skip()
+    return
+  }
 
   const limits = createLimits({
     harnesses: signedIn,
