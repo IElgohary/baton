@@ -44,6 +44,10 @@ test('after the thread exists, turns go straight out; startup resumes with the s
   expect(thread).toEqual({ id: 'thread', method: 'thread/resume', params: { threadId: 't1', approvalPolicy: 'on-request', sandbox: 'danger-full-access', model: 'gpt-x' } })
   expect(p.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't1' } } }))).toEqual([{ kind: 'session', id: 't1' }])
   expect(JSON.parse(p.turn!('hi')[0])).toMatchObject({ method: 'turn/start', params: { threadId: 't1' } })
+  // a new thread carries the selected model too
+  const fresh = JSON.parse(codex.parser({ model: 'gpt-y', permission: 'read' }).startup![2])
+  expect(fresh).toMatchObject({ method: 'thread/start', params: { approvalPolicy: 'never', sandbox: 'read-only', model: 'gpt-y' } })
+  expect(fresh.params.threadId).toBeUndefined() // start, not resume
   // fail closed: an unknown permission gets the read-only sandbox and no MCP/plugins
   const ro = JSON.parse(codex.parser({ model: '', permission: 'bogus' as never }).startup![2])
   expect(ro.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: {} } })
@@ -67,6 +71,10 @@ test('errors: failed turn, failed thread start; server requests are declined', (
     .toEqual([{ kind: 'turn_end', ok: false, response: '', error: 'usage limit' }])
   const out = p.line(JSON.stringify({ id: 7, method: 'item/commandExecution/requestApproval', params: {} }))
   expect(JSON.parse((out[0] as { line: string }).line)).toMatchObject({ id: 7, error: {} })
+  expect(out[1]).toMatchObject({ kind: 'info', text: expect.stringContaining('declined') })
+  // a rejected turn/start fails the turn instead of hanging the session
+  expect(p.line(JSON.stringify({ id: 'turn-1', error: { message: 'thread not found' } })))
+    .toEqual([{ kind: 'turn_end', ok: false, response: '', error: 'thread not found' }])
 })
 
 test('probe: version, login status, listed models only', async () => {
