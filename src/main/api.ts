@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../shared/reviewGuide'
+import type { AnalyticsQuery } from '../shared/analytics'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Column, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type Settings, type SubmitPrReviewInput, type Trigger } from '../shared/types'
 import { ADHOC_PROMPT, isVerifyColumn } from '../shared/columns'
 import { compactDraft, type Breakdowns } from './breakdown'
@@ -73,6 +74,11 @@ export function createApi(d: ApiDeps) {
   }
 
   const api = {
+    // analytics (read-only: the get prefix keeps these from pushing a renderer-wide changed event)
+    getGlobalAnalytics: (query: AnalyticsQuery = {}) => d.db.getAnalytics('global', null, query),
+    getBoardAnalytics: (boardId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('board', boardId, query),
+    getTicketAnalytics: (taskId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('ticket', taskId, query),
+    getChatAnalytics: (taskId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('chat', taskId, query),
     // boards
     listBoards: () => d.db.listBoards(),
     getBoard: (id: number) => d.db.getBoard(id),

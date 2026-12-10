@@ -1,13 +1,27 @@
 import { DatabaseSync } from 'node:sqlite'
 import {
+  ANALYTICS_ACTIVITY_KINDS,
   TOKEN_CATEGORIES,
   classifyCoverage,
   countersReset,
   deltaTokens,
+  emptyAnalyticsRollup,
   emptyTokenCounts,
   modelKey,
   observationDedupeKey,
+  validateAnalyticsQuery,
+  validateAnalyticsScope,
   type ActivityAttribution,
+  type AnalyticsActivityKind,
+  type AnalyticsActivityRollup,
+  type AnalyticsGroup,
+  type AnalyticsGrouping,
+  type AnalyticsMoneyTotal,
+  type AnalyticsPreCollection,
+  type AnalyticsQuery,
+  type AnalyticsResult,
+  type AnalyticsRollup,
+  type AnalyticsScope,
   type BillingBasis,
   type Charge,
   type ChargeSource,
@@ -23,6 +37,7 @@ import {
   type UsageObservation,
   type UsageSemantics
 } from '../shared/analytics'
+import { priceUsage, type PricingCoverage } from '../shared/pricing'
 import { ADHOC_PROMPT } from '../shared/columns'
 import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
@@ -347,6 +362,16 @@ export interface UsageObservationFilter {
   sessionId?: string
   eventId?: string
   attempt?: number
+  /** Restrict one attribution surface (`ticket_chat`, `epic_session` or `pr_review`). */
+  attributionKind?: AnalyticsActivityKind
+  /** Inclusive lower bound on `observed_at` (ISO instant). */
+  observedFrom?: string
+  /** Exclusive upper bound on `observed_at` (ISO instant). */
+  observedUntil?: string
+  /** Exact harness id. */
+  harnessId?: string
+  /** Exact resolved model id; no requested-model fallback. */
+  resolvedModel?: string
 }
 
 export interface UsageCollectionRecord {
@@ -365,6 +390,160 @@ export interface UsageCheckpoint {
   modelKey: string | null
   tokens: TokenCounts
   charge: Charge
+}
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Analytics accumulation
+ *
+ * Money is accumulated in integer nano-units so totals and drill-down groups reconcile exactly, regardless of
+ * the order observations are added. Currencies are never added together.
+ * ------------------------------------------------------------------------------------------------------ */
+
+const MONEY_SCALE = 1_000_000_000
+type MoneySum = Map<string, number>
+
+type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'estimates'> & {
+  reportedCharges: MoneySum
+  estimates: MoneySum
+}
+
+type MutableGroup = Omit<AnalyticsGroup, 'totals'> & { totals: MutableRollup }
+
+interface ObservationContribution {
+  estimate: { amount: number; currency: string } | null
+  pricingCoverage: PricingCoverage | null
+}
+
+function emptyRollup(): MutableRollup {
+  const rollup = emptyAnalyticsRollup()
+  return { ...rollup, reportedCharges: new Map(), estimates: new Map() }
+}
+
+function toNano(amount: number): number {
+  return Number.isFinite(amount) ? Math.round(amount * MONEY_SCALE) : 0
+}
+
+function fromNano(amount: number): number {
+  const value = amount / MONEY_SCALE
+  return Object.is(value, -0) ? 0 : value
+}
+
+function addMoney(sum: MoneySum, currency: string, amount: number): void {
+  sum.set(currency, (sum.get(currency) ?? 0) + toNano(amount))
+}
+
+function moneyTotals(sum: MoneySum): AnalyticsMoneyTotal[] {
+  return [...sum.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, amount]) => ({ currency, amount: fromNano(amount) }))
+}
+
+function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
+  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), estimates: moneyTotals(rollup.estimates) }
+}
+
+/**
+ * Price one observation using its own resolved model and observed date. The counted contribution (never the
+ * cumulative reported total) is priced. Pre-collection rows are context only and are not priced at all.
+ */
+function priceObservation(observation: StoredUsageObservation): ObservationContribution {
+  if (observation.collection.coverage === 'pre_collection') return { estimate: null, pricingCoverage: null }
+  const result = priceUsage({
+    model: observation.model,
+    tokens: observation.countedTokens,
+    billingBasis: observation.billingBasis,
+    observedAt: observation.timestamps.observedAt,
+    reportedCharge: observation.countedCharge
+  })
+  return {
+    estimate: result.estimate === null ? null : { amount: result.estimate.amount, currency: result.estimate.currency },
+    pricingCoverage: result.coverage
+  }
+}
+
+function addObservation(rollup: MutableRollup, observation: StoredUsageObservation, contribution: ObservationContribution): void {
+  rollup.observations++
+  if (observation.collection.coverage === 'pre_collection') {
+    rollup.preCollectionObservations++
+    return // context only: never part of collected totals
+  }
+  if (observation.collection.coverage === 'partial') rollup.partialObservations++
+  else rollup.collectedObservations++
+
+  for (const category of TOKEN_CATEGORIES) {
+    const reported = observation.tokens[category]
+    const coverage = rollup.tokenCoverage[category]
+    if (reported === null) coverage.absent++
+    else {
+      coverage.observations++
+      if (reported === 0) coverage.reportedZeros++
+    }
+    rollup.tokens[category] += observation.countedTokens[category] ?? 0
+  }
+
+  const charge = observation.countedCharge
+  if (charge === null) {
+    rollup.chargeCoverage.absent++
+  } else {
+    rollup.chargeCoverage.reported++
+    if (charge.amount === 0) rollup.chargeCoverage.reportedZeros++
+    addMoney(rollup.reportedCharges, charge.currency, charge.amount)
+  }
+
+  if (contribution.pricingCoverage !== null) rollup.costCoverage[contribution.pricingCoverage]++
+  if (contribution.estimate !== null) {
+    addMoney(rollup.estimates, contribution.estimate.currency, contribution.estimate.amount)
+  }
+}
+
+function groupKey(grouping: AnalyticsGrouping, observation: StoredUsageObservation): string {
+  const a = observation.attribution
+  switch (grouping) {
+    case 'day':
+      return /^\d{4}-\d{2}-\d{2}/.test(observation.timestamps.observedAt)
+        ? observation.timestamps.observedAt.slice(0, 10)
+        : 'unknown'
+    case 'harness':
+      return observation.harness.id === '' ? 'unknown' : observation.harness.id
+    case 'resolved_model':
+      return observation.model.resolvedModel ?? 'unknown'
+    case 'activity_type':
+      return a.kind
+    case 'ticket':
+      return a.kind === 'epic_session' ? 'unknown' : String(a.taskId)
+    case 'epic':
+      return a.kind === 'pr_review' || a.epicId === null ? 'unknown' : String(a.epicId)
+    case 'pr_review':
+      return a.kind === 'pr_review' ? `${a.boardId}:${a.prNumber}` : 'unknown'
+  }
+}
+
+function groupDescriptor(
+  grouping: AnalyticsGrouping,
+  observation: StoredUsageObservation,
+  taskTitles: Map<number, string>,
+  epicTitles: Map<number, string>
+): Omit<AnalyticsGroup, 'totals'> {
+  const a = observation.attribution
+  const taskId = a.kind === 'epic_session' ? null : a.taskId
+  const epicId = a.kind === 'ticket_chat' ? a.epicId : a.kind === 'epic_session' ? a.epicId : null
+  const day = /^\d{4}-\d{2}-\d{2}/.test(observation.timestamps.observedAt)
+    ? observation.timestamps.observedAt.slice(0, 10)
+    : null
+  return {
+    groupBy: grouping,
+    key: groupKey(grouping, observation),
+    day: grouping === 'day' ? day : null,
+    harness: grouping === 'harness' ? (observation.harness.id === '' ? null : observation.harness.id) : null,
+    resolvedModel: grouping === 'resolved_model' ? observation.model.resolvedModel : null,
+    activity: grouping === 'activity_type' ? a.kind : null,
+    ticketId: grouping === 'ticket' || grouping === 'pr_review' ? taskId : null,
+    ticketTitle: taskId === null ? null : (taskTitles.get(taskId) ?? null),
+    epicId: grouping === 'epic' ? epicId : null,
+    epicTitle: epicId === null ? null : (epicTitles.get(epicId) ?? null),
+    prNumber: grouping === 'pr_review' && a.kind === 'pr_review' ? a.prNumber : null,
+    prUrl: grouping === 'pr_review' && a.kind === 'pr_review' ? a.prUrl : null
+  }
 }
 
 export function createDb(file: string) {
@@ -562,6 +741,11 @@ export function createDb(file: string) {
     if (filter.sessionId !== undefined) { where.push('session_id = ?'); params.push(filter.sessionId) }
     if (filter.eventId !== undefined) { where.push('event_id = ?'); params.push(filter.eventId) }
     if (filter.attempt !== undefined) { where.push('attempt = ?'); params.push(filter.attempt) }
+    if (filter.attributionKind !== undefined) { where.push('attribution_kind = ?'); params.push(filter.attributionKind) }
+    if (filter.observedFrom !== undefined) { where.push('observed_at >= ?'); params.push(filter.observedFrom) }
+    if (filter.observedUntil !== undefined) { where.push('observed_at < ?'); params.push(filter.observedUntil) }
+    if (filter.harnessId !== undefined) { where.push('harness_id = ?'); params.push(filter.harnessId) }
+    if (filter.resolvedModel !== undefined) { where.push('resolved_model = ?'); params.push(filter.resolvedModel) }
     const sql = `SELECT * FROM usage_observations${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY observed_at, id`
     return all<Row>(sql, ...params).map(toStoredUsageObservation)
   }
@@ -741,6 +925,114 @@ export function createDb(file: string) {
     usageObservationsForPr: (boardId: number, prNumber: number) => listUsage({ boardId, prNumber }),
     usageObservationsForBoard: (boardId: number) => listUsage({ boardId }),
     usageObservationsForSession: (sessionId: string) => listUsage({ sessionId }),
+    /**
+     * One filtered analytics query shared by every scope. Scope predicates and common filters are applied here
+     * only, so global/board/ticket/chat boundaries cannot drift. Group totals are accumulated from the same
+     * per-observation contributions as the ungrouped totals.
+     */
+    getAnalytics(scope: AnalyticsScope, scopeId: number | null | undefined, query: AnalyticsQuery = {}): AnalyticsResult {
+      const scopeRef = validateAnalyticsScope(scope, scopeId)
+      const canonical = validateAnalyticsQuery(query)
+      const filter: UsageObservationFilter = {}
+      if (scopeRef.kind === 'board') filter.boardId = scopeRef.id!
+      if (scopeRef.kind === 'ticket') filter.taskId = scopeRef.id!
+      if (scopeRef.kind === 'chat') {
+        filter.taskId = scopeRef.id!
+        filter.attributionKind = 'ticket_chat'
+      }
+      if (canonical.dates.startInclusive !== null) filter.observedFrom = canonical.dates.startInclusive
+      if (canonical.dates.endExclusive !== null) filter.observedUntil = canonical.dates.endExclusive
+      if (canonical.harness !== null) filter.harnessId = canonical.harness
+      if (canonical.resolvedModel !== null) filter.resolvedModel = canonical.resolvedModel
+
+      const observations = listUsage(filter)
+      const totals = emptyRollup()
+      const activities = new Map<AnalyticsActivityKind, MutableRollup>(
+        ANALYTICS_ACTIVITY_KINDS.map((kind) => [kind, emptyRollup()])
+      )
+      const groupBuckets = new Map<AnalyticsGrouping, Map<string, MutableGroup>>(
+        canonical.groupBy.map((grouping) => [grouping, new Map<string, MutableGroup>()])
+      )
+
+      const taskIds = new Set<number>()
+      const epicIds = new Set<number>()
+      for (const observation of observations) {
+        const a = observation.attribution
+        if (a.kind !== 'epic_session') taskIds.add(a.taskId)
+        if (a.kind === 'ticket_chat' && a.epicId !== null) epicIds.add(a.epicId)
+        if (a.kind === 'epic_session') epicIds.add(a.epicId)
+      }
+      // Titles are optional labels. Usage history is never filtered through live task/epic rows: archived and
+      // deleted tickets keep their stable id and simply have no title.
+      const titlesFor = (table: 'tasks' | 'epics', ids: Set<number>): Map<number, string> => {
+        const titles = new Map<number, string>()
+        if (ids.size === 0) return titles
+        const placeholders = [...ids].map(() => '?').join(', ')
+        for (const row of all<{ id: number; title: string }>(
+          `SELECT id, title FROM ${table} WHERE id IN (${placeholders})`, ...ids)) {
+          titles.set(row.id, row.title)
+        }
+        return titles
+      }
+      const taskTitles = titlesFor('tasks', taskIds)
+      const epicTitles = titlesFor('epics', epicIds)
+
+      const preCollection: AnalyticsPreCollection = {
+        observations: 0,
+        reportedTokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        reportedCharges: []
+      }
+      const preCollectionCharges: MoneySum = new Map()
+
+      for (const observation of observations) {
+        const contribution = priceObservation(observation)
+        addObservation(totals, observation, contribution)
+        addObservation(activities.get(observation.attribution.kind)!, observation, contribution)
+
+        for (const grouping of canonical.groupBy) {
+          const descriptor = groupDescriptor(grouping, observation, taskTitles, epicTitles)
+          const buckets = groupBuckets.get(grouping)!
+          let bucket = buckets.get(descriptor.key)
+          if (!bucket) {
+            bucket = { ...descriptor, totals: emptyRollup() }
+            buckets.set(descriptor.key, bucket)
+          }
+          addObservation(bucket.totals, observation, contribution)
+        }
+
+        if (observation.collection.coverage === 'pre_collection') {
+          preCollection.observations++
+          for (const category of TOKEN_CATEGORIES) {
+            const reported = observation.tokens[category]
+            if (reported !== null) preCollection.reportedTokens[category] += reported
+          }
+          if (observation.charge !== null) {
+            addMoney(preCollectionCharges, observation.charge.currency, observation.charge.amount)
+          }
+        }
+      }
+
+      const groups: AnalyticsGroup[] = []
+      for (const grouping of canonical.groupBy) {
+        const buckets = [...groupBuckets.get(grouping)!.values()]
+          .sort((a, b) => a.key.localeCompare(b.key, 'en', { numeric: true }))
+        for (const bucket of buckets) groups.push({ ...bucket, totals: finalizeRollup(bucket.totals) })
+      }
+
+      preCollection.reportedCharges = moneyTotals(preCollectionCharges)
+
+      return {
+        scope: scopeRef,
+        query: canonical,
+        totals: finalizeRollup(totals),
+        activity: ANALYTICS_ACTIVITY_KINDS.map((kind) => ({
+          kind,
+          ...finalizeRollup(activities.get(kind)!)
+        })) as AnalyticsActivityRollup[],
+        groups,
+        preCollection
+      }
+    },
     /**
      * The next durable attempt for a harness session. A resume (even after a restart) increments it; a brand-new
      * session starts at 1. Id-less observations use attempt 1 without consuming a session's sequence.

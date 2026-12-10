@@ -73,3 +73,37 @@ test('malformed calls are rejected before reaching the method', () => {
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)
   expect(() => checkArgs('nope', [])).toThrow(/Unknown method/)
 })
+
+test('analytics IPC checks accept canonical filters and groupings', () => {
+  expect(() => checkArgs('getGlobalAnalytics', [])).not.toThrow()
+  expect(() => checkArgs('getGlobalAnalytics', [{}])).not.toThrow()
+  expect(() => checkArgs('getGlobalAnalytics', [{
+    startDate: '2026-01-01', endDate: '2026-01-31', harness: 'claude', resolvedModel: 'claude-opus-4-5',
+    groupBy: ['day', 'harness', 'resolved_model', 'activity_type', 'ticket', 'epic', 'pr_review']
+  }])).not.toThrow()
+  expect(() => checkArgs('getGlobalAnalytics', [{ groupBy: 'model' }])).not.toThrow()
+  expect(() => checkArgs('getBoardAnalytics', [1])).not.toThrow()
+  expect(() => checkArgs('getBoardAnalytics', [1, { groupBy: ['day', 'ticket'] }])).not.toThrow()
+  expect(() => checkArgs('getTicketAnalytics', [2, { resolvedModel: 'claude-sonnet-4-5' }])).not.toThrow()
+  expect(() => checkArgs('getChatAnalytics', [3, { harness: 'pi' }])).not.toThrow()
+})
+
+test('analytics IPC checks reject malformed ids, dates, filters, groupings and extra arguments', () => {
+  const bad: [string, unknown[]][] = [
+    ['getBoardAnalytics', [0]], ['getBoardAnalytics', ['1']], ['getBoardAnalytics', [1.5]], ['getBoardAnalytics', [-1]],
+    ['getTicketAnalytics', [0, {}]], ['getChatAnalytics', [null]], ['getChatAnalytics', []],
+    ['getGlobalAnalytics', [{ startDate: '2026-02-30' }]],
+    ['getGlobalAnalytics', [{ startDate: '2026-01-02', endDate: '2026-01-01' }]],
+    ['getGlobalAnalytics', [{ startDate: '01/02/2026' }]],
+    ['getGlobalAnalytics', [{ harness: '' }]], ['getGlobalAnalytics', [{ resolvedModel: '  ' }]],
+    ['getGlobalAnalytics', [{ harness: 42 }]], ['getGlobalAnalytics', [{ unknown: true }]],
+    ['getGlobalAnalytics', [{ groupBy: 'bogus' }]], ['getGlobalAnalytics', [{ groupBy: [] }]],
+    ['getGlobalAnalytics', [{ groupBy: ['day', 'nope'] }]], ['getGlobalAnalytics', [{ groupBy: [1] }]],
+    ['getGlobalAnalytics', ['not-an-object']], ['getGlobalAnalytics', [null]],
+    ['getGlobalAnalytics', [{}, 'extra']], ['getBoardAnalytics', [1, {}, 'extra']],
+    ['getTicketAnalytics', [1, {}, 'extra']], ['getChatAnalytics', [1, {}, 'extra']]
+  ]
+  for (const [name, args] of bad) {
+    expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 80)}`).toThrow(/Invalid arguments/)
+  }
+})

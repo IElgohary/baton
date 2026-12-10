@@ -8,6 +8,7 @@ import {
   buildPrReviewAttribution,
   buildTicketChatAttribution,
   emptyTokenCounts,
+  type AnalyticsRollup,
   type TokenCounts,
   type UsageObservation
 } from '../shared/analytics'
@@ -806,4 +807,280 @@ test('migrating a version-15 checkpoint adds the model key and rewrites it so th
   expect(checkpoint?.scopeKey).toContain('#model:claude-opus-4-5')
   expect(db.allocateUsageAttempt('old-session')).toBe(1)
   db.close()
+})
+
+const ALL_TOKEN_CATEGORIES = (input: number, output = 0, cache_read = 0, cache_write = 0, reasoning = 0): TokenCounts =>
+  usageTokens({ input, output, cache_read, cache_write, reasoning })
+
+/** Test helper: sum rollups the same way the database does, with per-currency money totals. */
+const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
+  const token = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
+  const report = new Map<string, number>()
+  const estimate = new Map<string, number>()
+  const result: AnalyticsRollup = {
+    observations: 0,
+    collectedObservations: 0,
+    partialObservations: 0,
+    preCollectionObservations: 0,
+    tokens: token,
+    tokenCoverage: {
+      input: { observations: 0, reportedZeros: 0, absent: 0 },
+      output: { observations: 0, reportedZeros: 0, absent: 0 },
+      cache_read: { observations: 0, reportedZeros: 0, absent: 0 },
+      cache_write: { observations: 0, reportedZeros: 0, absent: 0 },
+      reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
+    },
+    reportedCharges: [],
+    estimates: [],
+    chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
+    costCoverage: { priced: 0, partial: 0, unpriced: 0 }
+  }
+  for (const rollup of rollups) {
+    result.observations += rollup.observations
+    result.collectedObservations += rollup.collectedObservations
+    result.partialObservations += rollup.partialObservations
+    result.preCollectionObservations += rollup.preCollectionObservations
+    for (const category of Object.keys(token) as (keyof typeof token)[]) {
+      result.tokens[category] += rollup.tokens[category]
+      const target = result.tokenCoverage[category]
+      const source = rollup.tokenCoverage[category]
+      target.observations += source.observations
+      target.reportedZeros += source.reportedZeros
+      target.absent += source.absent
+    }
+    for (const money of rollup.reportedCharges) report.set(money.currency, (report.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
+    for (const money of rollup.estimates) estimate.set(money.currency, (estimate.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
+    result.chargeCoverage.reported += rollup.chargeCoverage.reported
+    result.chargeCoverage.absent += rollup.chargeCoverage.absent
+    result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros
+    result.costCoverage.priced += rollup.costCoverage.priced
+    result.costCoverage.partial += rollup.costCoverage.partial
+    result.costCoverage.unpriced += rollup.costCoverage.unpriced
+  }
+  result.reportedCharges = [...report.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  result.estimates = [...estimate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  return result
+}
+
+test('analytics rollups reconcile across global, board, ticket and chat scopes', () => {
+  const db = createDb(':memory:')
+  const boardA = db.createBoard('alpha', '/a', 'main', 'claude')
+  const boardB = db.createBoard('beta', '/b', 'main', 'pi')
+  const [backlogA, , , , doneA] = db.getBoard(boardA).columns
+  const [backlogB] = db.getBoard(boardB).columns
+  const taskA = db.createTask(boardA, backlogA.id, 'ticket A')
+  const taskB = db.createTask(boardB, backlogB.id, 'ticket B')
+  const archivedTask = db.createTask(boardA, doneA.id, 'archived card')
+  const deletedTask = db.createTask(boardA, backlogA.id, 'deleted card')
+  const epicA = db.createEpic(boardA, 'Epic A', '', '#000000')
+  db.startUsageCollection('2026-01-02T00:00:00.000Z')
+
+  const record = (overrides: Partial<UsageObservation>) => db.recordUsageObservation(usageObservation(overrides))
+  const ticket = (eventId: string, taskId: number, boardId: number, at: string, overrides: Partial<UsageObservation> = {}) =>
+    record({
+      identity: { eventId, sessionId: `session-${eventId}`, runId: null, attempt: 1 },
+      attribution: buildTicketChatAttribution({ boardId, taskId, trigger: 'column_trigger' }),
+      semantics: 'incremental',
+      ...overrides,
+      timestamps: observedAt(at)
+    })
+
+  // 1/2 share one session and switch resolved model.
+  ticket('ticket-a-opus', taskA, boardA, '2026-01-02T00:00:00.000Z', {
+    identity: { eventId: 'ticket-a-opus', sessionId: 'multi-model', runId: null, attempt: 1 },
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(100, 50, 10, 5),
+    charge: { amount: 0.02, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  ticket('ticket-a-sonnet', taskA, boardA, '2026-01-02T01:00:00.000Z', {
+    identity: { eventId: 'ticket-a-sonnet', sessionId: 'multi-model', runId: null, attempt: 1 },
+    model: { provider: 'anthropic', requestedModel: 'sonnet', resolvedModel: 'claude-sonnet-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(200, 20),
+    charge: { amount: 0.03, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  record({
+    identity: { eventId: 'epic-a', sessionId: null, runId: null, attempt: 1 },
+    attribution: buildEpicSessionAttribution({ boardId: boardA, epicId: epicA, mode: 'brainstorm' }),
+    semantics: 'incremental',
+    model: { provider: 'anthropic', requestedModel: 'fable', resolvedModel: 'fable' },
+    tokens: ALL_TOKEN_CATEGORIES(10),
+    charge: null,
+    billingBasis: 'unknown',
+    timestamps: observedAt('2026-01-02T02:00:00.000Z', null)
+  })
+  record({
+    identity: { eventId: 'pr-review-a', sessionId: 'pr-session', runId: null, attempt: 1 },
+    attribution: buildPrReviewAttribution({ boardId: boardA, taskId: taskA, prNumber: 42, prUrl: 'https://example.test/pr/42' }),
+    semantics: 'incremental',
+    model: { provider: 'anthropic', requestedModel: 'sonnet', resolvedModel: 'claude-sonnet-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(30),
+    charge: { amount: 0.01, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription',
+    timestamps: observedAt('2026-01-02T03:00:00.000Z')
+  })
+  ticket('ticket-b', taskB, boardB, '2026-01-02T04:00:00.000Z', {
+    harness: { id: 'pi', version: '1.0.0' },
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(40),
+    charge: { amount: 0.04, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  // Archived card: reasoning stays absent, so its estimate is partial rather than silently zero.
+  ticket('archived-card', archivedTask, boardA, '2026-01-02T05:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: usageTokens({ input: 7, output: 0, cache_read: 0, cache_write: 0 }),
+    charge: { amount: 0, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  ticket('deleted-card', deletedTask, boardA, '2026-01-02T06:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(9),
+    charge: { amount: 0.005, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  // Unknown resolved model: counted tokens, no estimate, unpriced cost coverage.
+  ticket('mystery-model', taskA, boardA, '2026-01-02T07:00:00.000Z', {
+    model: { provider: 'unknown-provider', requestedModel: 'opus', resolvedModel: 'mystery-model' },
+    tokens: ALL_TOKEN_CATEGORIES(5),
+    charge: null,
+    billingBasis: 'subscription'
+  })
+  // Boundaries: exactly the excluded end midnight, and a pre-collection row before the range.
+  ticket('end-boundary', taskA, boardA, '2026-01-04T00:00:00.000Z', {
+    tokens: ALL_TOKEN_CATEGORIES(999),
+    charge: { amount: 9, currency: 'USD', source: 'harness' }
+  })
+  ticket('pre-collection', taskA, boardA, '2026-01-01T23:00:00.000Z', {
+    tokens: ALL_TOKEN_CATEGORIES(1000),
+    charge: { amount: 5, currency: 'USD', source: 'harness' }
+  })
+
+  expect(db.archiveDone(doneA.id)).toBe(1)
+  db.deleteTask(deletedTask)
+
+  const dates = {
+    startDate: '2026-01-02',
+    endDate: '2026-01-03',
+    groupBy: ['day', 'harness', 'resolved_model', 'activity_type', 'ticket', 'epic', 'pr_review'] as const
+  }
+  const global = db.getAnalytics('global', null, dates)
+  const alpha = db.getAnalytics('board', boardA, dates)
+  const beta = db.getAnalytics('board', boardB, dates)
+  const ticketA = db.getAnalytics('ticket', taskA, dates)
+  const chatA = db.getAnalytics('chat', taskA, dates)
+
+  // Half-open dates: the start midnight is included, the next midnight after endDate is excluded.
+  expect(global.totals.tokens.input).toBe(401)
+  expect(global.totals.observations).toBe(8) // start through the mystery-model row; end boundary excluded
+  expect(alpha.totals.tokens.input + beta.totals.tokens.input).toBe(global.totals.tokens.input)
+  expect(alpha.totals).toEqual(sumRollups(db.getAnalytics('board', boardA, dates).activity))
+  expect(beta.totals).toEqual(sumRollups(beta.activity))
+
+  // Ticket = ticket chat + PR review; chat = ticket chat only.
+  expect(ticketA.totals.tokens.input).toBe(335)
+  expect(chatA.totals.tokens.input).toBe(305)
+  expect(ticketA.activity.map((a) => a.kind)).toEqual(['ticket_chat', 'epic_session', 'pr_review'])
+  expect(ticketA.activity.find((a) => a.kind === 'pr_review')?.tokens.input).toBe(30)
+  expect(ticketA.activity.find((a) => a.kind === 'epic_session')?.observations).toBe(0)
+  expect(chatA.activity.find((a) => a.kind === 'ticket_chat')?.tokens.input).toBe(305)
+
+  // Activity split reconciles with the board and global totals. Epic activity contributes to board/global only.
+  expect(alpha.activity.find((a) => a.kind === 'ticket_chat')?.tokens.input).toBe(321)
+  expect(alpha.activity.find((a) => a.kind === 'epic_session')?.tokens.input).toBe(10)
+  expect(alpha.activity.find((a) => a.kind === 'pr_review')?.tokens.input).toBe(30)
+  expect(alpha.totals).toEqual(sumRollups(alpha.activity))
+  expect(global.totals).toEqual(sumRollups(global.activity))
+
+  // Archived and deleted cards are still queryable by stable ticket id; the deleted title is just absent.
+  const ticketGroups = global.groups.filter((g) => g.groupBy === 'ticket')
+  const archivedGroup = ticketGroups.find((g) => g.ticketId === archivedTask)
+  const deletedGroup = ticketGroups.find((g) => g.ticketId === deletedTask)
+  expect(archivedGroup).toMatchObject({ ticketTitle: 'archived card', totals: { tokens: { input: 7 } } })
+  expect(deletedGroup).toMatchObject({ ticketTitle: null, totals: { tokens: { input: 9 } } })
+  expect(db.getAnalytics('ticket', deletedTask, dates).totals.tokens.input).toBe(9)
+
+  // Multi-model session: both models are included, exact filters select one, and requestedModel is not a fallback.
+  const opus = db.getAnalytics('global', null, { ...dates, resolvedModel: 'claude-opus-4-5' })
+  const sonnet = db.getAnalytics('global', null, { ...dates, resolvedModel: 'claude-sonnet-4-5' })
+  expect(global.totals.tokens.input).toBe(opus.totals.tokens.input + sonnet.totals.tokens.input + 15)
+  expect(opus.totals.tokens.input).toBe(156)
+  expect(sonnet.totals.tokens.input).toBe(230)
+  expect(db.getAnalytics('global', null, { ...dates, resolvedModel: 'opus' }).totals.observations).toBe(0)
+  expect(db.getAnalytics('global', null, { ...dates, harness: 'pi' }).totals.tokens.input).toBe(40)
+  expect(db.getAnalytics('board', boardA, { ...dates, harness: 'pi' }).totals.observations).toBe(0)
+  expect(alpha.totals.tokens.input + beta.totals.tokens.input).toBe(
+    db.getAnalytics('global', null, { ...dates, harness: 'claude' }).totals.tokens.input
+    + db.getAnalytics('global', null, { ...dates, harness: 'pi' }).totals.tokens.input
+  )
+
+  // Charges are counted contributions (a reported zero stays a real zero), estimates are separate.
+  expect(global.totals.reportedCharges).toEqual([{ currency: 'USD', amount: 0.105 }])
+  expect(global.totals.chargeCoverage).toEqual({ reported: 6, absent: 2, reportedZeros: 1 })
+  expect(global.totals.estimates).toHaveLength(1)
+  expect(global.totals.estimates[0].currency).toBe('USD')
+  expect(global.totals.estimates[0].amount).toBeGreaterThan(0)
+  expect(global.totals.costCoverage).toEqual({ priced: 5, partial: 1, unpriced: 2 })
+  expect(global.totals.tokenCoverage.reasoning).toEqual({ observations: 7, reportedZeros: 7, absent: 1 })
+
+  // Drill-down groups are independent and each grouping sums to the ungrouped totals.
+  for (const grouping of ['day', 'harness', 'resolved_model', 'activity_type', 'ticket', 'epic', 'pr_review'] as const) {
+    const groups = global.groups.filter((g) => g.groupBy === grouping)
+    expect(groups.length, grouping).toBeGreaterThan(0)
+    expect(sumRollups(groups.map((g) => g.totals)), grouping).toEqual(global.totals)
+  }
+  const modelGroups = global.groups.filter((g) => g.groupBy === 'resolved_model')
+  expect(modelGroups.find((g) => g.key === 'claude-opus-4-5')?.totals.tokens.input).toBe(156)
+  expect(modelGroups.find((g) => g.key === 'claude-sonnet-4-5')?.totals.tokens.input).toBe(230)
+  expect(global.groups.find((g) => g.groupBy === 'activity_type' && g.key === 'ticket_chat')?.totals.tokens.input).toBe(361)
+  expect(global.groups.find((g) => g.groupBy === 'pr_review' && g.key === `${boardA}:42`))
+    .toMatchObject({ prNumber: 42, prUrl: 'https://example.test/pr/42', totals: { tokens: { input: 30 } } })
+
+  // Pre-collection is context only: counted totals never include it, and it is reported separately.
+  const all = db.getAnalytics('global', null)
+  expect(all.preCollection.observations).toBe(1)
+  expect(all.preCollection.reportedTokens.input).toBe(1000)
+  expect(all.preCollection.reportedCharges).toEqual([{ currency: 'USD', amount: 5 }])
+  expect(all.totals.tokens.input).toBe(1400) // 401 in range + 999 exactly at the excluded end boundary
+  expect(all.totals).toEqual(sumRollups(all.activity))
+  const preActivity = all.activity.find((a) => a.kind === 'ticket_chat')!
+  expect(preActivity.preCollectionObservations).toBe(1)
+  expect(preActivity.tokens.input).toBe(1360)
+
+  // Common filters apply identically at every scope with no observations outside that scope.
+  expect(db.getAnalytics('global', null, { harness: 'pi' }).totals.tokens.input).toBe(40)
+  expect(db.getAnalytics('board', boardB, { harness: 'pi' }).totals.tokens.input).toBe(40)
+  expect(db.getAnalytics('global', null, { startDate: '2026-01-05' }).totals.observations).toBe(0)
+})
+
+test('analytics keeps cumulative model baselines without losing or duplicating usage', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const at = (n: number) => observedAt(`2026-01-01T10:0${n}:00.000Z`)
+  const model = (resolvedModel: string): UsageObservation['model'] => ({
+    provider: 'anthropic', requestedModel: resolvedModel, resolvedModel
+  })
+  const record = (eventId: string, resolvedModel: string, input: number, n: number) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: 'model-session', runId: null, attempt: 1 },
+      model: model(resolvedModel),
+      tokens: ALL_TOKEN_CATEGORIES(input),
+      charge: { amount: 0, currency: 'USD', source: 'harness' },
+      timestamps: at(n)
+    }))
+
+  record('m1', 'claude-opus-4-5', 100, 1)
+  record('m2', 'claude-sonnet-4-5', 200, 2) // first total for this model inside the session counts in full
+  record('m3', 'claude-opus-4-5', 300, 3) // delta against the earlier opus baseline
+
+  const all = db.getAnalytics('global', null, { groupBy: 'resolved_model' })
+  expect(all.totals.tokens.input).toBe(500)
+  const models = all.groups.filter((g) => g.groupBy === 'resolved_model')
+  expect(models.map((g) => [g.key, g.totals.tokens.input])).toEqual([
+    ['claude-opus-4-5', 300],
+    ['claude-sonnet-4-5', 200]
+  ])
+  expect(db.getAnalytics('global', null, { resolvedModel: 'claude-opus-4-5' }).totals.tokens.input).toBe(300)
+  expect(db.getAnalytics('global', null, { resolvedModel: 'claude-sonnet-4-5' }).totals.tokens.input).toBe(200)
 })

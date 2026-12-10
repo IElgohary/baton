@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest'
 import { createApi } from './api'
 import { createDb } from './db'
+import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatAttribution } from '../shared/analytics'
 import { fake } from '../../test/fake-harness'
 
 /** API with real DB and stubbed side effects: enough to test input validation. */
@@ -373,4 +374,84 @@ test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing c
   expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
   expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
   expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
+})
+
+test('analytics API delegates to the shared query path and validates at the API boundary', () => {
+  const { db, api, boardId, col } = setup()
+  const task = db.createTask(boardId, col.id, 'ticket')
+  const epic = db.createEpic(boardId, 'epic', '', '#000000')
+  db.startUsageCollection('2026-01-01T00:00:00.000Z')
+  const at = (hour: number) => ({
+    observedAt: `2026-01-01T0${hour}:00:00.000Z`,
+    sessionStartedAt: '2026-01-01T00:00:00.000Z',
+    collectedAt: `2026-01-01T0${hour}:00:01.000Z`,
+    durationMs: null
+  })
+  const tokens = (input: number) => ({
+    input, output: 0, cache_read: 0, cache_write: 0, reasoning: 0
+  })
+  const base = {
+    schemaVersion: 1 as const,
+    event: 'usage_observation' as const,
+    semantics: 'incremental' as const,
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    charge: null,
+    billingBasis: 'subscription' as const,
+    collection: { status: 'active' as const, coverage: 'collected' as const },
+    harness: { id: 'fake', version: '1.0.0' }
+  }
+  db.recordUsageObservation({
+    ...base,
+    identity: { eventId: 'chat', sessionId: 'chat-session', runId: null, attempt: 1 },
+    attribution: buildTicketChatAttribution({ boardId, taskId: task, trigger: 'column_trigger' }),
+    tokens: tokens(10),
+    timestamps: at(1)
+  })
+  db.recordUsageObservation({
+    ...base,
+    identity: { eventId: 'epic', sessionId: null, runId: null, attempt: 1 },
+    attribution: buildEpicSessionAttribution({ boardId, epicId: epic, mode: 'brainstorm' }),
+    tokens: tokens(20),
+    timestamps: at(2)
+  })
+  db.recordUsageObservation({
+    ...base,
+    identity: { eventId: 'review', sessionId: 'review-session', runId: null, attempt: 1 },
+    attribution: buildPrReviewAttribution({ boardId, taskId: task, prNumber: 9, prUrl: null }),
+    tokens: tokens(30),
+    timestamps: at(3)
+  })
+
+  const global = api.getGlobalAnalytics()
+  expect(global.scope).toEqual({ kind: 'global', id: null })
+  expect(global.totals.tokens.input).toBe(60)
+  expect(global.activity.map((a) => a.kind)).toEqual(['ticket_chat', 'epic_session', 'pr_review'])
+
+  expect(api.getBoardAnalytics(boardId).scope).toEqual({ kind: 'board', id: boardId })
+  expect(api.getBoardAnalytics(boardId).totals.tokens.input).toBe(60)
+  expect(api.getTicketAnalytics(task).scope).toEqual({ kind: 'ticket', id: task })
+  expect(api.getTicketAnalytics(task).totals.tokens.input).toBe(40)
+  expect(api.getChatAnalytics(task).scope).toEqual({ kind: 'chat', id: task })
+  expect(api.getChatAnalytics(task).totals.tokens.input).toBe(10)
+  expect(api.getChatAnalytics(task).activity.find((a) => a.kind === 'pr_review')?.observations).toBe(0)
+
+  const grouped = api.getGlobalAnalytics({ startDate: '2026-01-01', groupBy: ['day', 'resolved_model'] })
+  expect(grouped.query.dates.startInclusive).toBe('2026-01-01T00:00:00.000Z')
+  expect(grouped.query.dates.endExclusive).toBeNull()
+  expect(grouped.groups.map((g) => [g.groupBy, g.key])).toEqual([
+    ['day', '2026-01-01'],
+    ['resolved_model', 'claude-opus-4-5']
+  ])
+  expect(grouped.groups.every((g) => g.totals.tokens.input === 60)).toBe(true)
+  expect(api.getGlobalAnalytics({ startDate: '2026-01-02' }).totals.observations).toBe(0)
+
+  expect(() => api.getBoardAnalytics(0)).toThrow(/positive integer id/)
+  expect(() => api.getTicketAnalytics(-1 as never)).toThrow(/positive integer id/)
+  expect(() => api.getGlobalAnalytics({ startDate: '2026-02-30' })).toThrow(/valid UTC calendar date/)
+  expect(() => api.getGlobalAnalytics({ startDate: '2026-01-02', endDate: '2026-01-01' }))
+    .toThrow(/startDate must not be after endDate/)
+  expect(() => api.getGlobalAnalytics({ unknown: true } as never)).toThrow(/unknown field/)
+  expect(() => api.getGlobalAnalytics({ groupBy: 'bogus' as never })).toThrow(/unknown grouping/)
+  expect(() => api.getGlobalAnalytics('nope' as never)).toThrow(/must be an object/)
+  expect(() => api.getGlobalAnalytics(null as never)).toThrow(/must be an object/)
 })
