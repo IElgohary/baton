@@ -4,7 +4,7 @@ import {
   normalizeHarnessUsage,
   usageTimestamp
 } from './usage'
-import { normalizeTokenCounts } from '../../shared/analytics'
+import { normalizeCharge, normalizeTokenCounts } from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
 
 /** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
@@ -14,7 +14,29 @@ const MAX_TOOL_OUTPUT = 20_000
 const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
 
 type Content = { type: string; text?: string }
-type AssistantMessage = { role: string; content?: Content[] | string; stopReason?: string; errorMessage?: string }
+type AssistantUsage = {
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
+  cost?: { total?: number }
+}
+type AssistantMessage = {
+  role: string
+  content?: Content[] | string
+  stopReason?: string
+  errorMessage?: string
+  provider?: string
+  model?: string
+  responseModel?: string
+  responseId?: string
+  id?: string
+  sessionId?: string
+  timestamp?: number | string
+  durationMs?: number
+  usage?: AssistantUsage
+}
 
 const textOf = (content: Content[] | string | undefined) =>
   typeof content === 'string' ? content : (content ?? []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('')
@@ -84,22 +106,32 @@ export const pi: Harness = {
           }
           case 'message_end':
             if (e.message?.role === 'assistant') {
-              last = e.message
-              // pi reports one usage block per assistant message (this step only): incremental semantics.
-              const tokens = normalizeTokenCounts(e.message)
-              if (!hasReportedTokens(tokens) && e.message.usage?.cost === undefined) return []
-              const responseId = e.message.responseId ?? e.message.id
+              const message: AssistantMessage = e.message
+              last = message
+              // pi reports one usage block per assistant message; message_update.usage is a cumulative snapshot of
+              // the same response, so only the completed message is an observation (incremental semantics).
+              const tokens = normalizeTokenCounts(message)
+              const charge = normalizeCharge(message)
+              if (!hasReportedTokens(tokens) && charge === null) return []
+              const responseId = message.responseId ?? message.id
               const eventId = responseId
                 ? `pi:${responseId}`
-                : derivedUsageEventId('pi', [sessionId, e.message.provider, e.message.model, e.message.timestamp, tokens, e.message.usage?.cost])
+                : derivedUsageEventId('pi', [sessionId, message.provider, message.model, message.timestamp, tokens, message.usage?.cost])
               return [{
                 kind: 'usage',
-                usage: normalizeHarnessUsage(e.message, {
+                usage: normalizeHarnessUsage(message, {
                   eventId,
                   semantics: 'incremental',
-                  sessionId: e.message.sessionId ?? sessionId ?? null,
-                  observedAt: usageTimestamp(e.message.timestamp),
-                  durationMs: typeof e.message.durationMs === 'number' ? e.message.durationMs : null
+                  sessionId: message.sessionId ?? sessionId ?? null,
+                  observedAt: usageTimestamp(message.timestamp),
+                  durationMs: typeof message.durationMs === 'number' ? message.durationMs : null,
+                  tokens,
+                  charge,
+                  // Prefer the provider's concrete model: a routing provider may answer with a different build.
+                  model: {
+                    provider: message.provider ?? null,
+                    resolvedModel: message.responseModel ?? message.model ?? null
+                  }
                 })
               }]
             }

@@ -284,6 +284,12 @@ export function normalizeModelIdentity(raw: unknown): ModelIdentity {
     nonEmptyString(data?.provider) ??
     null
   const modelId =
+    nonEmptyString(record.responseModel) ??
+    nonEmptyString(record.response_model) ??
+    nonEmptyString(message?.responseModel) ??
+    nonEmptyString(message?.response_model) ??
+    nonEmptyString(data?.responseModel) ??
+    nonEmptyString(data?.response_model) ??
     nonEmptyString(model?.id) ??
     nonEmptyString(model?.modelId) ??
     nonEmptyString(model?.model_id) ??
