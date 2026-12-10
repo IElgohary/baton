@@ -73,6 +73,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   deleteEpic: [id],
   seenEpic: [id],
   listInbox: [],
+  listOverview: [],
   getBreakdown: [id],
   startBreakdown: [id, str, str],
   startBrainstorm: [id, str, str],
