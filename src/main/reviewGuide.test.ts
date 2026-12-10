@@ -19,14 +19,15 @@ function makeFakeHarness(): Harness {
       line: (line) => {
         const msg = JSON.parse(line)
         if (msg.type === 'text') return [{ kind: 'text', text: msg.text }]
-        if (msg.type === 'turn_end') return [{ kind: 'turn_end', ok: true, response: msg.text }]
+        if (msg.type === 'usage') return [{ kind: 'usage', usage: msg.usage }]
+        if (msg.type === 'turn_end') return [{ kind: 'turn_end', ok: !msg.error, response: msg.text, error: msg.error }]
         return []
       }
     })
   }
 }
 
-function makeFakeSpawn(outputText: string) {
+function makeFakeSpawn(outputText: string, opts: { usage?: unknown; error?: string } = {}) {
   return vi.fn(() => {
     const child = new EventEmitter() as EventEmitter & {
       stdout: PassThrough
@@ -39,8 +40,9 @@ function makeFakeSpawn(outputText: string) {
     child.stdin = new PassThrough()
     child.kill = vi.fn()
     queueMicrotask(() => {
+      if (opts.usage) child.stdout.write(JSON.stringify({ type: 'usage', usage: opts.usage }) + '\n')
       child.stdout.write(JSON.stringify({ type: 'text', text: outputText }) + '\n')
-      child.stdout.write(JSON.stringify({ type: 'turn_end', text: outputText }) + '\n')
+      child.stdout.write(JSON.stringify({ type: 'turn_end', text: outputText, error: opts.error }) + '\n')
       child.stdout.end()
       child.emit('close', 0, null)
     })
@@ -106,7 +108,9 @@ describe('createReviewGuides', () => {
         getBoard: () => ({ board: { id: 1, repo_path: '/repo', base_branch: 'main' } }),
         upsertArtifact: (_taskId: number, name: string, content: string) => {
           artifacts.set(name, content)
-        }
+        },
+        allocateUsageAttempt: () => 1,
+        recordUsageObservation: () => {}
       } as never,
       git: {
         headSha: vi.fn().mockResolvedValue('abc123'),
@@ -142,7 +146,9 @@ describe('createReviewGuides', () => {
     const guides = createReviewGuides({
       db: {
         getBoard: () => ({ board: { id: 1, repo_path: '/repo', base_branch: 'main' } }),
-        upsertArtifact: vi.fn()
+        upsertArtifact: vi.fn(),
+        allocateUsageAttempt: () => 1,
+        recordUsageObservation: () => {}
       } as never,
       git: {
         headSha: vi.fn().mockResolvedValueOnce('abc123').mockResolvedValueOnce('def456'),
@@ -181,7 +187,9 @@ describe('createReviewGuides', () => {
         getBoard: () => ({ board: { id: 1, repo_path: '/repo', base_branch: 'main' } }),
         upsertArtifact: (_taskId: number, name: string, content: string) => {
           artifacts.set(name, content)
-        }
+        },
+        allocateUsageAttempt: () => 1,
+        recordUsageObservation: () => {}
       } as never,
       git: {
         headSha: vi.fn().mockResolvedValue('newsha'),
@@ -202,4 +210,127 @@ describe('createReviewGuides', () => {
     expect(resetHard).toHaveBeenCalledWith('/tmp/wt/1', 'feat/review-guide')
     expect(artifacts.get('review-guide.json')).toBe('new guide')
   })
+})
+
+const reviewUsage = {
+  eventId: 'rg-usage-1',
+  sessionId: 'rg-session',
+  observedAt: '2026-01-01T10:00:01.000Z',
+  durationMs: 123,
+  tokens: { input: 20, output: 10, cache_read: 0, cache_write: null, reasoning: null },
+  charge: { amount: 0.004, currency: 'USD' as const, source: 'harness' as const },
+  model: { provider: 'anthropic', requestedModel: null, resolvedModel: 'claude-opus-4-5' },
+  semantics: 'incremental' as const,
+  billingBasis: 'metered' as const
+}
+
+const reviewTask = (overrides: Record<string, unknown> = {}) => ({
+  id: 1,
+  board_id: 1,
+  column_id: 1,
+  title: 'Add review guide',
+  branch: 'feat/review-guide',
+  worktree_path: '/tmp/wt/1',
+  pr_number: 42,
+  pr_url: 'https://github.com/o/r/pull/42',
+  ...overrides
+}) as Task
+
+test('persists PR-review usage with the PR identity and no run row', async () => {
+  const observations: import('../shared/analytics').UsageObservation[] = []
+  const allocated: (string | null)[] = []
+  const guides = createReviewGuides({
+    db: {
+      getBoard: () => ({ board: { id: 1, repo_path: '/repo', base_branch: 'main' } }),
+      upsertArtifact: () => {},
+      allocateUsageAttempt: (id: string | null) => { allocated.push(id); return 3 },
+      recordUsageObservation: (o: import('../shared/analytics').UsageObservation) => { observations.push(o) }
+    } as never,
+    git: {
+      headSha: vi.fn().mockResolvedValue('abc123'),
+      isDirty: vi.fn().mockResolvedValue(false),
+      resetHard: vi.fn(),
+      fetchPrHead: vi.fn()
+    } as never,
+    prs: {
+      getPrContext: vi.fn().mockResolvedValue({ task: reviewTask(), context: sampleContext, reused: false })
+    } as never,
+    harnesses: [makeFakeHarness()],
+    resolveBin: () => '/usr/bin/fake',
+    spawn: makeFakeSpawn(`<artifact name="review-guide.json">{"summary":"ok","steps":[]}</artifact>\n[DONE]`, { usage: reviewUsage })
+  })
+
+  await guides.start(1, 42, { harness: 'fake', model: 'm1' })
+  expect(observations).toHaveLength(1)
+  expect(observations[0]).toMatchObject({
+    attribution: {
+      kind: 'pr_review', boardId: 1, taskId: 1, prNumber: 42, prUrl: 'https://github.com/o/r/pull/42'
+    },
+    identity: { eventId: 'rg-usage-1', sessionId: 'rg-session', runId: null, attempt: 3 },
+    model: { provider: 'anthropic', requestedModel: 'm1', resolvedModel: 'claude-opus-4-5' },
+    tokens: reviewUsage.tokens,
+    charge: reviewUsage.charge,
+    harness: { id: 'fake', version: null },
+    timestamps: { observedAt: reviewUsage.observedAt, durationMs: 123 }
+  })
+  expect(allocated).toEqual(['rg-session'])
+})
+
+test('persists usage when the review guide session fails or never produces a guide', async () => {
+  const observations: import('../shared/analytics').UsageObservation[] = []
+  const make = (spawn: ReturnType<typeof makeFakeSpawn>) => createReviewGuides({
+    db: {
+      getBoard: () => ({ board: { id: 1, repo_path: '/repo', base_branch: 'main' } }),
+      upsertArtifact: () => {},
+      allocateUsageAttempt: () => 1,
+      recordUsageObservation: (o: import('../shared/analytics').UsageObservation) => { observations.push(o) }
+    } as never,
+    git: {
+      headSha: vi.fn().mockResolvedValue('abc123'),
+      isDirty: vi.fn().mockResolvedValue(false),
+      resetHard: vi.fn(),
+      fetchPrHead: vi.fn()
+    } as never,
+    prs: {
+      getPrContext: vi.fn().mockResolvedValue({ task: reviewTask(), context: sampleContext, reused: false })
+    } as never,
+    harnesses: [makeFakeHarness()],
+    resolveBin: () => '/usr/bin/fake',
+    spawn
+  })
+
+  await expect(make(makeFakeSpawn('partial', { usage: reviewUsage, error: 'model exploded' }))
+    .start(1, 42, { harness: 'fake', model: 'm1' })).rejects.toThrow(/model exploded/)
+  expect(observations).toHaveLength(1)
+
+  await expect(make(makeFakeSpawn('no artifact here\n[DONE]', { usage: reviewUsage }))
+    .start(1, 42, { harness: 'fake', model: 'm1' })).rejects.toThrow(/without producing/)
+  expect(observations).toHaveLength(2)
+})
+
+test('persists usage even when the read-only safety check rejects the session', async () => {
+  const observations: import('../shared/analytics').UsageObservation[] = []
+  const guides = createReviewGuides({
+    db: {
+      getBoard: () => ({ board: { id: 1, repo_path: '/repo', base_branch: 'main' } }),
+      upsertArtifact: () => {},
+      allocateUsageAttempt: () => 1,
+      recordUsageObservation: (o: import('../shared/analytics').UsageObservation) => { observations.push(o) }
+    } as never,
+    git: {
+      headSha: vi.fn().mockResolvedValueOnce('abc123').mockResolvedValueOnce('def456'),
+      isDirty: vi.fn().mockResolvedValue(true),
+      resetHard: vi.fn(),
+      fetchPrHead: vi.fn()
+    } as never,
+    prs: {
+      getPrContext: vi.fn().mockResolvedValue({ task: reviewTask(), context: sampleContext, reused: false })
+    } as never,
+    harnesses: [makeFakeHarness()],
+    resolveBin: () => '/usr/bin/fake',
+    spawn: makeFakeSpawn('<artifact name="review-guide.json">ok</artifact>\n[DONE]', { usage: reviewUsage })
+  })
+
+  await expect(guides.start(1, 42, { harness: 'fake', model: 'm1' })).rejects.toThrow(/Read-only violation/)
+  expect(observations).toHaveLength(1)
 })
