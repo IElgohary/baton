@@ -5,7 +5,14 @@ import {
   sumTokenCounts,
   usageTimestamp
 } from './usage'
-import { normalizeCharge, normalizeTokenCounts, type Charge, type TokenCounts } from '../../shared/analytics'
+import {
+  TOKEN_CATEGORIES,
+  emptyTokenCounts,
+  normalizeCharge,
+  normalizeTokenCounts,
+  type Charge,
+  type TokenCounts
+} from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
 
 /**
@@ -19,9 +26,79 @@ const MAX_TOOL_OUTPUT = 20_000
 const MODELS = ['opus', 'sonnet', 'haiku', 'fable']
 
 type Block = { type: string; text?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; content?: string | Block[]; is_error?: boolean }
+type JsonRecord = Record<string, unknown>
 
 const textOf = (c: string | Block[] | undefined) =>
   typeof c === 'string' ? c : (c ?? []).filter((b) => b.type === 'text').map((b) => b.text ?? '').join('')
+
+const recordOf = (value: unknown): JsonRecord | null =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : null
+
+const nonNegative = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+
+/** Claude tags an API-error reply with this synthetic model: it is not a resolved identity. */
+const usableModel = (value: unknown): string | null => {
+  const model = typeof value === 'string' ? value.trim() : ''
+  return model === '' || model === '<synthetic>' ? null : model
+}
+
+/** Claude nests reasoning under `output_tokens_details.thinking_tokens` (or the camel-case variant). */
+function claudeTokenCounts(raw: unknown): TokenCounts {
+  const counts = normalizeTokenCounts(raw)
+  if (counts.reasoning !== null) return counts
+
+  const record = recordOf(raw)
+  const sources = [
+    record,
+    recordOf(record?.usage),
+    recordOf(record?.tokens),
+    recordOf(recordOf(record?.message)?.usage)
+  ]
+  for (const source of sources) {
+    const details = recordOf(source?.output_tokens_details) ?? recordOf(source?.outputTokensDetails)
+    const reasoning = nonNegative(details?.thinking_tokens) ?? nonNegative(details?.thinkingTokens)
+    if (reasoning !== null) return { ...counts, reasoning }
+  }
+  return counts
+}
+
+interface ModelUsageEntry {
+  model: string | null
+  tokens: TokenCounts
+  /** The provider-reported cost for this model, when present and usable. */
+  cost: number | null
+}
+
+function modelUsageEntries(raw: unknown): ModelUsageEntry[] {
+  const usage = recordOf(recordOf(raw)?.modelUsage)
+  if (!usage) return []
+  return Object.entries(usage).flatMap(([key, value]) => {
+    const entry = recordOf(value)
+    if (!entry) return []
+    return [{
+      model: usableModel(key),
+      tokens: claudeTokenCounts(entry),
+      cost: nonNegative(entry.costUSD) ?? nonNegative(entry.costUsd) ?? nonNegative(entry.cost_usd)
+    }]
+  })
+}
+
+/** Result usage is authoritative; modelUsage only fills categories the result omitted. */
+function fillMissingTokens(primary: TokenCounts, fallback: TokenCounts): TokenCounts {
+  const merged = emptyTokenCounts()
+  for (const category of TOKEN_CATEGORIES) merged[category] = primary[category] ?? fallback[category]
+  return merged
+}
+
+/** `total_cost_usd` wins; when only per-model costs exist, their reported values are summed. */
+function resultCharge(raw: unknown, modelEntries: ModelUsageEntry[]): Charge {
+  const reported = normalizeCharge(raw)
+  if (reported !== null) return reported
+  const costs = modelEntries.flatMap((entry) => entry.cost === null ? [] : [entry.cost])
+  if (costs.length === 0) return null
+  return { amount: costs.reduce((sum, cost) => sum + cost, 0), currency: 'USD', source: 'harness' }
+}
 
 /**
  * Claude Code (`claude -p --input-format stream-json`): one process, a stream-json user message per turn on
@@ -74,7 +151,8 @@ export const claude: Harness = {
 
   parser() {
     let sessionId: string | undefined
-    let model: string | undefined
+    let initModel: string | undefined
+    let latestModel: string | undefined
     let lastTimestamp: string | null = null
     let lastResultCharge: Charge = null // the previous result's cumulative cost, for the incremental fallback
     // Usage arrives mirrored on stream records: one entry per API message, final usage winning over partials.
@@ -87,7 +165,7 @@ export const claude: Harness = {
         switch (e.type) {
           case 'system':
             // `init` repeats at the start of every turn.
-            if (e.subtype === 'init' && e.model) model = e.model
+            if (e.subtype === 'init') initModel = usableModel(e.model) ?? initModel
             if (e.subtype === 'init' && e.session_id && e.session_id !== sessionId) {
               sessionId = e.session_id
               return [{ kind: 'session', id: e.session_id }]
@@ -100,14 +178,14 @@ export const claude: Harness = {
               if (id) {
                 // Do not take the initial (partial) usage: `message_delta` carries the final counts.
                 if (!messages.has(id)) messages.set(id, { usage: null, final: false, timestamp: null })
-                if (ev.message.model) model = ev.message.model
+                latestModel = usableModel(ev.message.model) ?? latestModel
               }
             }
             if (ev?.type === 'message_delta' && ev.usage) {
               const id = e.api_message_id ?? ev.message?.id ?? e.uuid
               if (id) {
                 const record = messages.get(id) ?? { usage: null, final: false, timestamp: null }
-                record.usage = normalizeTokenCounts(ev)
+                record.usage = claudeTokenCounts(ev)
                 record.final = true
                 messages.set(id, record)
               }
@@ -118,13 +196,13 @@ export const claude: Harness = {
             return []
           }
           case 'assistant': { // complete messages: text already streamed above, so only tool calls
-            if (e.message?.model) model = e.message.model
+            latestModel = usableModel(e.message?.model) ?? latestModel
             const timestamp = usageTimestamp(e.timestamp)
             if (timestamp) lastTimestamp = timestamp
             const id = e.message?.id
             if (id) {
               const record = messages.get(id) ?? { usage: null, final: false, timestamp: null }
-              if (!record.final && record.usage === null) record.usage = normalizeTokenCounts(e.message)
+              if (!record.final && record.usage === null) record.usage = claudeTokenCounts(e.message)
               record.timestamp ??= timestamp
               messages.set(id, record)
             }
@@ -148,13 +226,21 @@ export const claude: Harness = {
             const ok = e.subtype === 'success' && !e.is_error
             const response = typeof e.result === 'string' ? e.result : ''
             const events: ParsedEvent[] = []
-            const resultHasUsage = e.usage !== undefined && hasReportedTokens(normalizeTokenCounts(e))
+            const resultTokens = claudeTokenCounts(e)
+            const modelEntries = modelUsageEntries(e)
+            const modelTokens = sumTokenCounts(modelEntries.map((entry) => entry.tokens))
+            const resultHasUsage = hasReportedTokens(resultTokens)
+            const modelHasUsage = hasReportedTokens(modelTokens)
+            // Result totals are cumulative; modelUsage is a complete, equally cumulative source.
+            const cumulative = resultHasUsage || modelHasUsage || modelEntries.some((entry) => entry.cost !== null)
             const tokens = resultHasUsage
-              ? normalizeTokenCounts(e)
-              : sumTokenCounts([...messages.values()].flatMap((m) => (m.usage ? [m.usage] : [])))
-            const reported = normalizeCharge(e)
+              ? fillMissingTokens(resultTokens, modelTokens)
+              : modelHasUsage
+                ? modelTokens
+                : sumTokenCounts([...messages.values()].flatMap((m) => (m.usage ? [m.usage] : [])))
+            const reported = resultCharge(e, modelEntries)
             // Without a conversation total, the result cost is a per-process running total: count only the step.
-            const charge = resultHasUsage || reported === null || lastResultCharge === null
+            const charge = cumulative || reported === null || lastResultCharge === null
               ? reported
               : reported.currency === lastResultCharge.currency && reported.amount >= lastResultCharge.amount
                 ? { ...reported, amount: reported.amount - lastResultCharge.amount }
@@ -162,19 +248,30 @@ export const claude: Harness = {
             if (reported !== null) lastResultCharge = reported
             if (hasReportedTokens(tokens) || charge !== null) {
               const observedAt = usageTimestamp(e.timestamp) ?? lastTimestamp
-              const resolvedModel = model ?? (e.modelUsage ? Object.keys(e.modelUsage)[0] : undefined)
-              const eventId = typeof e.uuid === 'string' && e.uuid
-                ? `claude:result:${e.uuid}`
-                : derivedUsageEventId('claude', [e.session_id ?? sessionId, resolvedModel, observedAt, tokens, reported])
+              const resolvedModel = (modelEntries.length === 1 ? modelEntries[0].model : null)
+                ?? usableModel(latestModel)
+                ?? usableModel(initModel)
+              const resultId = usableModel(e.uuid)
+              const eventId = resultId
+                ? `claude:result:${resultId}`
+                : derivedUsageEventId('claude', [
+                    e.session_id ?? sessionId ?? null,
+                    e.timestamp ?? null,
+                    e.num_turns ?? null,
+                    e.duration_ms ?? null,
+                    e.result ?? null,
+                    tokens,
+                    reported
+                  ])
               events.push({
                 kind: 'usage',
                 usage: normalizeHarnessUsage(e, {
                   eventId,
-                  semantics: resultHasUsage ? 'cumulative' : 'incremental',
+                  semantics: cumulative ? 'cumulative' : 'incremental',
                   sessionId: e.session_id ?? sessionId ?? null,
                   observedAt,
-                  durationMs: typeof e.duration_ms === 'number' ? e.duration_ms : null,
-                  model: { resolvedModel: resolvedModel ?? null },
+                  durationMs: nonNegative(e.duration_ms),
+                  model: { resolvedModel },
                   tokens,
                   charge
                 })
