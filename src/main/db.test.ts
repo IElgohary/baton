@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test } from 'vitest'
+import { deriveEpicStatus } from '../shared/epicStatus'
 import { createDb } from './db'
 
 const setup = () => {
@@ -399,4 +400,136 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
     ['task', 'done card', 'done', 'alpha', 'Backlog', null],
     ['epic', 'epic', 'done', 'beta', null, null]
   ])
+})
+
+test('overview lists running and queued cards across boards with board, column, task and session history', () => {
+  const db = createDb(':memory:')
+  const alpha = db.createBoard('alpha', '/a', 'main', 'h')
+  const beta = db.createBoard('beta', '/b', 'main', 'h')
+  const alphaPlan = db.getBoard(alpha).columns[1]
+  const betaBacklog = db.getBoard(beta).columns[0]
+  const running = db.createTask(alpha, alphaPlan.id, 'running card')
+  const queued = db.createTask(beta, betaBacklog.id, 'queued card')
+  db.enqueue(running, false)
+  db.setStatus(running, 'running')
+  const run = db.createRun({ task_id: running, column_id: alphaPlan.id, harness: 'h', model: 'm' })
+  db.setRunSession(run, 'sess-1')
+  db.enqueue(queued, false)
+
+  const items = db.overview().items
+  expect(items.map((i) => [i.kind, i.id])).toEqual([['task', running], ['task', queued]]) // by board, then task id
+  expect(items[0]).toMatchObject({
+    kind: 'task', id: running, title: 'running card', board: { id: alpha }, section: 'running',
+    column: { id: alphaPlan.id }, attention: null, detail: null,
+    status: 'running', live: true, task: { id: running, column_id: alphaPlan.id, status: 'running' }
+  })
+  if (items[0].kind !== 'task') throw new Error('expected a task item')
+  expect(items[0].runs).toMatchObject([{ id: run, task_id: running, column_id: alphaPlan.id, session_id: 'sess-1' }])
+  expect(items[1]).toMatchObject({
+    kind: 'task', id: queued, title: 'queued card', board: { id: beta }, section: 'running',
+    column: { id: betaBacklog.id }, status: 'queued', live: false,
+    task: { id: queued, column_id: betaBacklog.id, status: 'queued' }
+  })
+  if (items[1].kind !== 'task') throw new Error('expected a task item')
+  expect(items[1].runs).toEqual([])
+})
+
+test('overview lists an attention card once, not again as an active candidate', () => {
+  const db = createDb(':memory:')
+  const a = db.createBoard('alpha', '/a', 'main', 'h')
+  const b = db.createBoard('beta', '/b', 'main', 'h')
+  const [colA] = db.getBoard(a).columns
+  const [colB] = db.getBoard(b).columns
+  const asking = db.createTask(a, colA.id, 'asking while running')
+  db.enqueue(asking, false)
+  db.setStatus(asking, 'running')
+  db.setTaskState(asking, { attention: 'question' })
+  const queued = db.createTask(b, colB.id, 'queued card')
+  db.enqueue(queued, false)
+
+  const items = db.overview().items
+  expect(items.map((i) => [i.id, i.section])).toEqual([[asking, 'needs'], [queued, 'running']]) // attention first, one section each
+  expect(items.filter((i) => i.id === asking)).toHaveLength(1)
+  expect(items[0]).toMatchObject({ kind: 'task', id: asking, status: 'running', attention: 'question', task: { attention: 'question' } })
+})
+
+test('overview reports epic done/total (archived work included) and leaves status to deriveEpicStatus', () => {
+  const { db, id, cols } = setup()
+  const doneCol = cols.find((c) => c.is_done)!
+  const epic = db.createEpic(id, 'Auth', '', '#000000')
+  const finished = db.createTask(id, doneCol.id, 'finished')
+  const archived = db.createTask(id, doneCol.id, 'archived')
+  const todo = db.createTask(id, cols[0].id, 'todo')
+  for (const t of [finished, archived, todo]) db.updateTask(t, { epic_id: epic })
+  db.archiveDone(doneCol.id) // archived cards stay in the epic's progress
+  const allDone = db.createEpic(id, 'All done', '', '#000000')
+  const only = db.createTask(id, doneCol.id, 'only')
+  db.updateTask(only, { epic_id: allDone })
+  db.setEpicState(epic, { attention: 'done' })
+  db.setEpicState(allDone, { attention: 'done' })
+
+  const response = db.overview()
+  const data = response.boards.find((b) => b.board.id === id)!
+  const item = (epicId: number) => {
+    const found = response.items.find((i) => i.kind === 'epic' && i.id === epicId)
+    if (!found || found.kind !== 'epic') throw new Error('expected an epic item')
+    return found
+  }
+  const progress = item(epic)
+  expect(progress).toMatchObject({
+    title: 'Auth', section: 'finished', column: null, attention: 'done', detail: null, done: 2, total: 3, live: false,
+    breakdown: { running: false, error: null, question: null }
+  })
+  expect(deriveEpicStatus(epic, data.columns, data.tasks)).toBe(progress.status)
+  expect(progress.status).toBe('in_progress')
+  const complete = item(allDone)
+  expect(complete).toMatchObject({ done: 1, total: 1, status: 'done' })
+  expect(deriveEpicStatus(allDone, data.columns, data.tasks)).toBe(complete.status)
+})
+
+test('overview keeps inbox attention ordering, excludes archived attention cards, then appends active cards', () => {
+  const db = createDb(':memory:')
+  const a = db.createBoard('alpha', '/a', 'main', 'h')
+  const b = db.createBoard('beta', '/b', 'main', 'h')
+  const [colA] = db.getBoard(a).columns
+  const [colB] = db.getBoard(b).columns
+  const doneCol = db.getBoard(a).columns.find((c) => c.is_done)!
+  const askA = db.createTask(a, colA.id, 'asking alpha')
+  const askB = db.createTask(b, colB.id, 'asking beta')
+  const fail = db.createTask(a, colA.id, 'failed')
+  const archived = db.createTask(a, doneCol.id, 'archived attention')
+  db.setTaskState(askA, { attention: 'question' })
+  db.setTaskState(askB, { attention: 'question' })
+  db.setTaskState(fail, { attention: 'failed' })
+  db.setTaskState(archived, { attention: 'done' })
+  const running = db.createTask(b, colB.id, 'running')
+  db.enqueue(running, false)
+  db.setStatus(running, 'running')
+  expect(db.archiveDone(doneCol.id)).toBe(1)
+
+  const items = db.overview().items
+  expect(items.map((i) => [i.kind, i.title, i.section])).toEqual([
+    ['task', 'asking alpha', 'needs'], // questions first, by board id across boards
+    ['task', 'asking beta', 'needs'],
+    ['task', 'failed', 'failed'], // then failures
+    ['task', 'running', 'running'] // then running/active candidates
+  ])
+  expect(items.some((i) => i.id === archived)).toBe(false)
+})
+
+test('overview task items include run history and the pending question Composer needs', () => {
+  const { db, id, cols } = setup()
+  const paused = db.createTask(id, cols[1].id, 'paused')
+  db.enqueue(paused, false)
+  db.setStatus(paused, 'running')
+  db.setStatus(paused, 'waiting')
+  const run = db.createRun({ task_id: paused, column_id: cols[1].id, harness: 'h', model: 'm' })
+  db.setRunSession(run, 'sess-1')
+  db.setRunQuestion(run, 'Which color?')
+  db.setTaskState(paused, { attention: 'question' })
+
+  const found = db.overview().items.find((i) => i.kind === 'task' && i.id === paused)
+  if (!found || found.kind !== 'task') throw new Error('expected a task item')
+  expect(found).toMatchObject({ status: 'waiting', live: true, section: 'needs', attention: 'question', detail: 'Which color?' })
+  expect(found.runs).toMatchObject([{ id: run, session_id: 'sess-1', question: 'Which color?', ended_at: null }])
 })
