@@ -1,4 +1,43 @@
 import { DatabaseSync } from 'node:sqlite'
+import {
+  ANALYTICS_ACTIVITY_KINDS,
+  TOKEN_CATEGORIES,
+  classifyCoverage,
+  countersReset,
+  deltaTokens,
+  emptyAnalyticsRollup,
+  emptyTokenCounts,
+  modelKey,
+  observationDedupeKey,
+  validateAnalyticsQuery,
+  validateAnalyticsScope,
+  type ActivityAttribution,
+  type AnalyticsActivityKind,
+  type AnalyticsActivityRollup,
+  type AnalyticsGroup,
+  type AnalyticsGrouping,
+  type AnalyticsMoneyTotal,
+  type AnalyticsPreCollection,
+  type AnalyticsQuery,
+  type AnalyticsResult,
+  type AnalyticsRollup,
+  type AnalyticsScope,
+  type BillingBasis,
+  type Charge,
+  type ChargeSource,
+  type CollectionStatusKind,
+  type Coverage,
+  type EpicSessionMode,
+  type HarnessIdentity,
+  type ModelIdentity,
+  type ObservationTimestamps,
+  type TicketChatTrigger,
+  type TokenCategory,
+  type TokenCounts,
+  type UsageObservation,
+  type UsageSemantics
+} from '../shared/analytics'
+import { priceUsage, type PricingCoverage } from '../shared/pricing'
 import { ADHOC_PROMPT } from '../shared/columns'
 import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
@@ -37,7 +76,12 @@ CREATE TABLE IF NOT EXISTS task_deps (
  * transaction. Append new steps — never edit or reorder old ones. Steps use addColumn (add-if-missing) because
  * databases from before versioning may already have some of these columns.
  */
-type Step = (h: { exec: (sql: string) => void; addColumn: (table: string, col: string, def: string) => boolean; all: (sql: string) => Row[] }) => void
+type Step = (h: {
+  exec: (sql: string) => void
+  addColumn: (table: string, col: string, def: string) => boolean
+  all: (sql: string) => Row[]
+  run: (sql: string, ...p: (string | number | null)[]) => void
+}) => void
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -100,6 +144,138 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+  },
+  // 13: usage observations, attributed to a ticket, epic or PR review surface. Attribution is deliberately not a
+  // foreign key: epic sessions have no task/run, and usage history must survive archiving or deleting a card.
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS usage_observations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      event_id TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL UNIQUE,
+      session_id TEXT,
+      run_id INTEGER,
+      attempt INTEGER NOT NULL CHECK (attempt > 0),
+      attribution_kind TEXT NOT NULL CHECK (attribution_kind IN ('ticket_chat', 'epic_session', 'pr_review')),
+      board_id INTEGER NOT NULL CHECK (board_id > 0),
+      task_id INTEGER CHECK (task_id IS NULL OR task_id > 0),
+      epic_id INTEGER CHECK (epic_id IS NULL OR epic_id > 0),
+      ticket_trigger TEXT CHECK (ticket_trigger IS NULL OR ticket_trigger IN ('column_trigger', 'run_again', 'answer', 'follow_up', 'new_session')),
+      epic_mode TEXT CHECK (epic_mode IS NULL OR epic_mode IN ('brainstorm', 'breakdown')),
+      pr_number INTEGER CHECK (pr_number IS NULL OR pr_number > 0),
+      pr_url TEXT,
+      provider TEXT,
+      requested_model TEXT,
+      resolved_model TEXT,
+      semantics TEXT NOT NULL CHECK (semantics IN ('cumulative', 'incremental')),
+      billing_basis TEXT NOT NULL CHECK (billing_basis IN ('subscription', 'metered', 'unknown')),
+      harness_id TEXT NOT NULL,
+      harness_version TEXT,
+      observed_at TEXT NOT NULL,
+      session_started_at TEXT,
+      collected_at TEXT NOT NULL,
+      duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+      collection_status TEXT NOT NULL CHECK (collection_status IN ('active', 'not_started', 'disabled', 'unknown')),
+      coverage TEXT NOT NULL CHECK (coverage IN ('collected', 'pre_collection', 'partial')),
+      recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      CHECK (
+        (attribution_kind = 'ticket_chat' AND task_id IS NOT NULL AND ticket_trigger IS NOT NULL
+          AND epic_mode IS NULL AND pr_number IS NULL AND pr_url IS NULL)
+        OR (attribution_kind = 'epic_session' AND epic_id IS NOT NULL AND epic_mode IS NOT NULL
+          AND task_id IS NULL AND ticket_trigger IS NULL AND pr_number IS NULL AND pr_url IS NULL)
+        OR (attribution_kind = 'pr_review' AND task_id IS NOT NULL AND pr_number IS NOT NULL
+          AND epic_id IS NULL AND ticket_trigger IS NULL AND epic_mode IS NULL)
+      )
+    );
+    CREATE INDEX IF NOT EXISTS usage_observations_event ON usage_observations (event_id);
+    CREATE INDEX IF NOT EXISTS usage_observations_ticket ON usage_observations (task_id, observed_at);
+    CREATE INDEX IF NOT EXISTS usage_observations_epic ON usage_observations (epic_id, observed_at);
+    CREATE INDEX IF NOT EXISTS usage_observations_pr ON usage_observations (board_id, pr_number, observed_at);
+    CREATE INDEX IF NOT EXISTS usage_observations_board ON usage_observations (board_id, observed_at);
+    CREATE INDEX IF NOT EXISTS usage_observations_session ON usage_observations (session_id, attempt, observed_at);
+    CREATE INDEX IF NOT EXISTS usage_observations_observed ON usage_observations (observed_at);`)
+  },
+  // 14: reported token categories and charges, kept separate from the contribution that is counted. An absent row
+  // means "the harness did not report it"; a reported zero is a real row with zero reported and counted amounts.
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS usage_token_counts (
+      observation_id INTEGER NOT NULL REFERENCES usage_observations(id) ON DELETE CASCADE,
+      category TEXT NOT NULL CHECK (category IN ('input', 'output', 'cache_read', 'cache_write', 'reasoning')),
+      reported_count INTEGER NOT NULL CHECK (reported_count >= 0),
+      counted_count INTEGER NOT NULL CHECK (counted_count >= 0),
+      PRIMARY KEY (observation_id, category)
+    );
+    CREATE INDEX IF NOT EXISTS usage_token_counts_category ON usage_token_counts (category);
+    CREATE TABLE IF NOT EXISTS usage_charges (
+      observation_id INTEGER PRIMARY KEY REFERENCES usage_observations(id) ON DELETE CASCADE,
+      reported_amount REAL NOT NULL CHECK (reported_amount >= 0),
+      currency TEXT NOT NULL,
+      source TEXT NOT NULL CHECK (source IN ('harness', 'rate_card')),
+      counted_amount REAL NOT NULL CHECK (counted_amount >= 0)
+    )`)
+  },
+  // 15: installation-wide collection start and the cumulative baselines needed to count only new usage. The
+  // checkpoint is keyed by session (or by the event for a standalone observation) and survives attempts/restarts.
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS usage_collection_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      status TEXT NOT NULL CHECK (status IN ('active', 'not_started', 'disabled', 'unknown')),
+      started_at TEXT,
+      CHECK (status != 'active' OR started_at IS NOT NULL)
+    );
+    INSERT OR IGNORE INTO usage_collection_state (id, status, started_at) VALUES (1, 'not_started', NULL);
+    CREATE TABLE IF NOT EXISTS usage_cumulative_checkpoints (
+      scope_key TEXT PRIMARY KEY,
+      scope_kind TEXT NOT NULL CHECK (scope_kind IN ('session', 'event')),
+      session_id TEXT,
+      last_event_id TEXT NOT NULL,
+      last_attempt INTEGER NOT NULL CHECK (last_attempt > 0),
+      last_observed_at TEXT NOT NULL,
+      input_baseline INTEGER CHECK (input_baseline IS NULL OR input_baseline >= 0),
+      output_baseline INTEGER CHECK (output_baseline IS NULL OR output_baseline >= 0),
+      cache_read_baseline INTEGER CHECK (cache_read_baseline IS NULL OR cache_read_baseline >= 0),
+      cache_write_baseline INTEGER CHECK (cache_write_baseline IS NULL OR cache_write_baseline >= 0),
+      reasoning_baseline INTEGER CHECK (reasoning_baseline IS NULL OR reasoning_baseline >= 0),
+      charge_baseline_amount REAL CHECK (charge_baseline_amount IS NULL OR charge_baseline_amount >= 0),
+      charge_baseline_currency TEXT,
+      charge_baseline_source TEXT CHECK (charge_baseline_source IS NULL OR charge_baseline_source IN ('harness', 'rate_card')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      CHECK ((scope_kind = 'session' AND session_id IS NOT NULL) OR (scope_kind = 'event' AND session_id IS NULL)),
+      CHECK (
+        (charge_baseline_amount IS NULL AND charge_baseline_currency IS NULL AND charge_baseline_source IS NULL)
+        OR (charge_baseline_amount IS NOT NULL AND charge_baseline_currency IS NOT NULL AND charge_baseline_source IS NOT NULL)
+      )
+    );
+    CREATE INDEX IF NOT EXISTS usage_cumulative_checkpoints_session ON usage_cumulative_checkpoints (session_id);
+    CREATE INDEX IF NOT EXISTS usage_cumulative_checkpoints_observed ON usage_cumulative_checkpoints (last_observed_at)`)
+  },
+  // 16: durability for attempts, model-scoped cumulative baselines and queued-work attribution.
+  // - attempts: a resumed/replayed process must get the next attempt, even after an application restart.
+  // - model_key: a model change gets its own cumulative baseline instead of resetting/overcharging the old one.
+  // - queued_trigger: attribution survives a restart while the task is still queued.
+  ({ exec, addColumn, all, run }) => {
+    addColumn('usage_cumulative_checkpoints', 'model_key', 'TEXT')
+    addColumn('tasks', 'queued_trigger', 'TEXT')
+    exec(`CREATE TABLE IF NOT EXISTS usage_session_attempts (
+      session_id TEXT PRIMARY KEY,
+      last_attempt INTEGER NOT NULL CHECK (last_attempt > 0),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`)
+    // Checkpoints written before this step are keyed by session/event only. Rewrite them to include the model of
+    // their latest observation, so the new lookup finds the baseline instead of starting over.
+    const quote = (value: string) => `'${value.replace(/'/g, "''")}'`
+    for (const row of all('SELECT scope_key, scope_kind, session_id, last_event_id FROM usage_cumulative_checkpoints')) {
+      const scopeKey = row.scope_key as string
+      if (scopeKey.includes('#model:')) continue
+      const match = row.scope_kind === 'session'
+        ? all(`SELECT COALESCE(resolved_model, requested_model) AS model FROM usage_observations
+               WHERE session_id = ${quote(row.session_id as string)} ORDER BY observed_at DESC, id DESC LIMIT 1`)[0]
+        : all(`SELECT COALESCE(resolved_model, requested_model) AS model FROM usage_observations
+               WHERE event_id = ${quote(row.last_event_id as string)} ORDER BY observed_at DESC, id DESC LIMIT 1`)[0]
+      const model = (match?.model as string | null | undefined) ?? null
+      run('UPDATE usage_cumulative_checkpoints SET model_key = ?, scope_key = ? WHERE scope_key = ?',
+        model, `${scopeKey}#model:${model ?? ''}`, scopeKey)
+    }
   }
 ]
 
@@ -158,6 +334,218 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
 
 type Row = Record<string, unknown>
 
+/** A stored observation plus the contribution this write was allowed to count. */
+export interface StoredUsageObservation extends UsageObservation {
+  id: number
+  dedupeKey: string
+  /** Counted contribution per reported category; `null` where the category was not reported. */
+  countedTokens: TokenCounts
+  /** The counted contribution, separate from the harness-reported `charge`. */
+  countedCharge: Charge
+}
+
+export interface UsageRecordResult {
+  observation: StoredUsageObservation
+  /** False for an exact replay (the stored observation is returned unchanged). */
+  inserted: boolean
+  /** True for an exact replay or a repeated cumulative total that contributes nothing new. */
+  duplicate: boolean
+  countedTokens: TokenCounts
+  countedCharge: Charge
+}
+
+export interface UsageObservationFilter {
+  boardId?: number
+  taskId?: number
+  epicId?: number
+  prNumber?: number
+  sessionId?: string
+  eventId?: string
+  attempt?: number
+  /** Restrict one attribution surface (`ticket_chat`, `epic_session` or `pr_review`). */
+  attributionKind?: AnalyticsActivityKind
+  /** Inclusive lower bound on `observed_at` (ISO instant). */
+  observedFrom?: string
+  /** Exclusive upper bound on `observed_at` (ISO instant). */
+  observedUntil?: string
+  /** Exact harness id. */
+  harnessId?: string
+  /** Exact resolved model id; no requested-model fallback. */
+  resolvedModel?: string
+}
+
+export interface UsageCollectionRecord {
+  status: CollectionStatusKind
+  startedAt: string | null
+}
+
+export interface UsageCheckpoint {
+  scopeKey: string
+  scopeKind: 'session' | 'event'
+  sessionId: string | null
+  lastEventId: string
+  lastAttempt: number
+  lastObservedAt: string
+  /** Model the cumulative baseline belongs to (resolved model, else requested model); `null` when unknown. */
+  modelKey: string | null
+  tokens: TokenCounts
+  charge: Charge
+}
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Analytics accumulation
+ *
+ * Money is accumulated in integer nano-units so totals and drill-down groups reconcile exactly, regardless of
+ * the order observations are added. Currencies are never added together.
+ * ------------------------------------------------------------------------------------------------------ */
+
+const MONEY_SCALE = 1_000_000_000
+type MoneySum = Map<string, number>
+
+type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'estimates'> & {
+  reportedCharges: MoneySum
+  estimates: MoneySum
+}
+
+type MutableGroup = Omit<AnalyticsGroup, 'totals'> & { totals: MutableRollup }
+
+interface ObservationContribution {
+  estimate: { amount: number; currency: string } | null
+  pricingCoverage: PricingCoverage | null
+}
+
+function emptyRollup(): MutableRollup {
+  const rollup = emptyAnalyticsRollup()
+  return { ...rollup, reportedCharges: new Map(), estimates: new Map() }
+}
+
+function toNano(amount: number): number {
+  return Number.isFinite(amount) ? Math.round(amount * MONEY_SCALE) : 0
+}
+
+function fromNano(amount: number): number {
+  const value = amount / MONEY_SCALE
+  return Object.is(value, -0) ? 0 : value
+}
+
+function addMoney(sum: MoneySum, currency: string, amount: number): void {
+  sum.set(currency, (sum.get(currency) ?? 0) + toNano(amount))
+}
+
+function moneyTotals(sum: MoneySum): AnalyticsMoneyTotal[] {
+  return [...sum.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, amount]) => ({ currency, amount: fromNano(amount) }))
+}
+
+function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
+  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), estimates: moneyTotals(rollup.estimates) }
+}
+
+/**
+ * Price one observation using its own resolved model and observed date. The counted contribution (never the
+ * cumulative reported total) is priced. Pre-collection rows are context only and are not priced at all.
+ */
+function priceObservation(observation: StoredUsageObservation): ObservationContribution {
+  if (observation.collection.coverage === 'pre_collection') return { estimate: null, pricingCoverage: null }
+  const result = priceUsage({
+    model: observation.model,
+    tokens: observation.countedTokens,
+    billingBasis: observation.billingBasis,
+    observedAt: observation.timestamps.observedAt,
+    reportedCharge: observation.countedCharge
+  })
+  return {
+    estimate: result.estimate === null ? null : { amount: result.estimate.amount, currency: result.estimate.currency },
+    pricingCoverage: result.coverage
+  }
+}
+
+function addObservation(rollup: MutableRollup, observation: StoredUsageObservation, contribution: ObservationContribution): void {
+  rollup.observations++
+  if (observation.collection.coverage === 'pre_collection') {
+    rollup.preCollectionObservations++
+    return // context only: never part of collected totals
+  }
+  if (observation.collection.coverage === 'partial') rollup.partialObservations++
+  else rollup.collectedObservations++
+
+  for (const category of TOKEN_CATEGORIES) {
+    const reported = observation.tokens[category]
+    const coverage = rollup.tokenCoverage[category]
+    if (reported === null) coverage.absent++
+    else {
+      coverage.observations++
+      if (reported === 0) coverage.reportedZeros++
+    }
+    rollup.tokens[category] += observation.countedTokens[category] ?? 0
+  }
+
+  const charge = observation.countedCharge
+  if (charge === null) {
+    rollup.chargeCoverage.absent++
+  } else {
+    rollup.chargeCoverage.reported++
+    if (charge.amount === 0) rollup.chargeCoverage.reportedZeros++
+    addMoney(rollup.reportedCharges, charge.currency, charge.amount)
+  }
+
+  if (contribution.pricingCoverage !== null) rollup.costCoverage[contribution.pricingCoverage]++
+  if (contribution.estimate !== null) {
+    addMoney(rollup.estimates, contribution.estimate.currency, contribution.estimate.amount)
+  }
+}
+
+function groupKey(grouping: AnalyticsGrouping, observation: StoredUsageObservation): string {
+  const a = observation.attribution
+  switch (grouping) {
+    case 'day':
+      return /^\d{4}-\d{2}-\d{2}/.test(observation.timestamps.observedAt)
+        ? observation.timestamps.observedAt.slice(0, 10)
+        : 'unknown'
+    case 'harness':
+      return observation.harness.id === '' ? 'unknown' : observation.harness.id
+    case 'resolved_model':
+      return observation.model.resolvedModel ?? 'unknown'
+    case 'activity_type':
+      return a.kind
+    case 'ticket':
+      return a.kind === 'epic_session' ? 'unknown' : String(a.taskId)
+    case 'epic':
+      return a.kind === 'pr_review' || a.epicId === null ? 'unknown' : String(a.epicId)
+    case 'pr_review':
+      return a.kind === 'pr_review' ? `${a.boardId}:${a.prNumber}` : 'unknown'
+  }
+}
+
+function groupDescriptor(
+  grouping: AnalyticsGrouping,
+  observation: StoredUsageObservation,
+  taskTitles: Map<number, string>,
+  epicTitles: Map<number, string>
+): Omit<AnalyticsGroup, 'totals'> {
+  const a = observation.attribution
+  const taskId = a.kind === 'epic_session' ? null : a.taskId
+  const epicId = a.kind === 'ticket_chat' ? a.epicId : a.kind === 'epic_session' ? a.epicId : null
+  const day = /^\d{4}-\d{2}-\d{2}/.test(observation.timestamps.observedAt)
+    ? observation.timestamps.observedAt.slice(0, 10)
+    : null
+  return {
+    groupBy: grouping,
+    key: groupKey(grouping, observation),
+    day: grouping === 'day' ? day : null,
+    harness: grouping === 'harness' ? (observation.harness.id === '' ? null : observation.harness.id) : null,
+    resolvedModel: grouping === 'resolved_model' ? observation.model.resolvedModel : null,
+    activity: grouping === 'activity_type' ? a.kind : null,
+    ticketId: grouping === 'ticket' || grouping === 'pr_review' ? taskId : null,
+    ticketTitle: taskId === null ? null : (taskTitles.get(taskId) ?? null),
+    epicId: grouping === 'epic' ? epicId : null,
+    epicTitle: epicId === null ? null : (epicTitles.get(epicId) ?? null),
+    prNumber: grouping === 'pr_review' && a.kind === 'pr_review' ? a.prNumber : null,
+    prUrl: grouping === 'pr_review' && a.kind === 'pr_review' ? a.prUrl : null
+  }
+}
+
 export function createDb(file: string) {
   const db = new DatabaseSync(file)
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;')
@@ -172,7 +560,7 @@ export function createDb(file: string) {
     const exec = (sql: string) => db.exec(sql)
     for (let v = Number((db.prepare('PRAGMA user_version').get() as Row).user_version); v < STEPS.length; v++) {
       db.exec('BEGIN')
-      try { STEPS[v]({ exec, addColumn, all }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
+      try { STEPS[v]({ exec, addColumn, all, run: (sql, ...p) => { db.prepare(sql).run(...p) } }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
     }
   }
 
@@ -226,6 +614,169 @@ export function createDb(file: string) {
     return toTask(t)
   }
 
+  // usage: storage and idempotent accounting
+  const sameTokenCounts = (a: TokenCounts, b: TokenCounts) => TOKEN_CATEGORIES.every((category) => a[category] === b[category])
+  const checkpointTokens = (r: Row): TokenCounts => ({
+    input: r.input_baseline as number | null,
+    output: r.output_baseline as number | null,
+    cache_read: r.cache_read_baseline as number | null,
+    cache_write: r.cache_write_baseline as number | null,
+    reasoning: r.reasoning_baseline as number | null
+  })
+  const checkpointCharge = (r: Row): Charge => r.charge_baseline_amount === null ? null : {
+    amount: r.charge_baseline_amount as number,
+    currency: r.charge_baseline_currency as string,
+    source: r.charge_baseline_source as ChargeSource
+  }
+  const toCheckpoint = (r: Row): UsageCheckpoint => ({
+    scopeKey: r.scope_key as string,
+    scopeKind: r.scope_kind as 'session' | 'event',
+    sessionId: r.session_id as string | null,
+    lastEventId: r.last_event_id as string,
+    lastAttempt: r.last_attempt as number,
+    lastObservedAt: r.last_observed_at as string,
+    modelKey: (r.model_key as string | null) ?? null,
+    tokens: checkpointTokens(r),
+    charge: checkpointCharge(r)
+  })
+  const checkpointScope = (identity: UsageObservation['identity'], model: string | null) =>
+    (identity.sessionId !== null ? `session:${identity.sessionId}` : `event:${identity.eventId}`) + `#model:${model ?? ''}`
+
+  const toStoredUsageObservation = (r: Row): StoredUsageObservation => {
+    const id = r.id as number
+    const tokens = emptyTokenCounts()
+    const countedTokens = emptyTokenCounts()
+    for (const t of all<{ category: TokenCategory; reported_count: number; counted_count: number }>(
+      'SELECT category, reported_count, counted_count FROM usage_token_counts WHERE observation_id = ? ORDER BY category', id)) {
+      tokens[t.category] = t.reported_count
+      countedTokens[t.category] = t.counted_count
+    }
+    const chargeRow = get<{
+      reported_amount: number; currency: string; source: ChargeSource; counted_amount: number
+    }>('SELECT reported_amount, currency, source, counted_amount FROM usage_charges WHERE observation_id = ?', id)
+    const charge: Charge = chargeRow
+      ? { amount: chargeRow.reported_amount, currency: chargeRow.currency, source: chargeRow.source }
+      : null
+    const countedCharge: Charge = chargeRow
+      ? { amount: chargeRow.counted_amount, currency: chargeRow.currency, source: chargeRow.source }
+      : null
+
+    let attribution: ActivityAttribution
+    if (r.attribution_kind === 'ticket_chat') {
+      attribution = {
+        kind: 'ticket_chat',
+        boardId: r.board_id as number,
+        taskId: r.task_id as number,
+        epicId: r.epic_id as number | null,
+        trigger: r.ticket_trigger as TicketChatTrigger
+      }
+    } else if (r.attribution_kind === 'epic_session') {
+      attribution = {
+        kind: 'epic_session',
+        boardId: r.board_id as number,
+        epicId: r.epic_id as number,
+        mode: r.epic_mode as EpicSessionMode
+      }
+    } else if (r.attribution_kind === 'pr_review') {
+      attribution = {
+        kind: 'pr_review',
+        boardId: r.board_id as number,
+        taskId: r.task_id as number,
+        prNumber: r.pr_number as number,
+        prUrl: r.pr_url as string | null
+      }
+    } else {
+      throw new Error(`Unknown usage attribution kind: ${String(r.attribution_kind)}`)
+    }
+
+    return {
+      id,
+      dedupeKey: r.dedupe_key as string,
+      schemaVersion: r.schema_version as 1,
+      event: 'usage_observation',
+      identity: {
+        eventId: r.event_id as string,
+        sessionId: r.session_id as string | null,
+        runId: r.run_id as number | null,
+        attempt: r.attempt as number
+      },
+      attribution,
+      model: {
+        provider: r.provider as string | null,
+        requestedModel: r.requested_model as string | null,
+        resolvedModel: r.resolved_model as string | null
+      } satisfies ModelIdentity,
+      tokens,
+      semantics: r.semantics as UsageSemantics,
+      charge,
+      billingBasis: r.billing_basis as BillingBasis,
+      timestamps: {
+        observedAt: r.observed_at as string,
+        sessionStartedAt: r.session_started_at as string | null,
+        collectedAt: r.collected_at as string,
+        durationMs: r.duration_ms as number | null
+      } satisfies ObservationTimestamps,
+      collection: { status: r.collection_status as CollectionStatusKind, coverage: r.coverage as Coverage },
+      harness: { id: r.harness_id as string, version: r.harness_version as string | null } satisfies HarnessIdentity,
+      countedTokens,
+      countedCharge
+    }
+  }
+  const loadUsageObservation = (id: number) => {
+    const r = get<Row>('SELECT * FROM usage_observations WHERE id = ?', id)
+    return r ? toStoredUsageObservation(r) : undefined
+  }
+  const readUsageCollectionState = (): UsageCollectionRecord => {
+    const r = get<{ status: CollectionStatusKind; started_at: string | null }>(
+      'SELECT status, started_at FROM usage_collection_state WHERE id = 1')
+    return r ? { status: r.status, startedAt: r.started_at } : { status: 'not_started', startedAt: null }
+  }
+  const listUsage = (filter: UsageObservationFilter = {}): StoredUsageObservation[] => {
+    const where: string[] = []
+    const params: (string | number)[] = []
+    if (filter.boardId !== undefined) { where.push('board_id = ?'); params.push(filter.boardId) }
+    if (filter.taskId !== undefined) { where.push('task_id = ?'); params.push(filter.taskId) }
+    if (filter.epicId !== undefined) { where.push('epic_id = ?'); params.push(filter.epicId) }
+    if (filter.prNumber !== undefined) { where.push('pr_number = ?'); params.push(filter.prNumber) }
+    if (filter.sessionId !== undefined) { where.push('session_id = ?'); params.push(filter.sessionId) }
+    if (filter.eventId !== undefined) { where.push('event_id = ?'); params.push(filter.eventId) }
+    if (filter.attempt !== undefined) { where.push('attempt = ?'); params.push(filter.attempt) }
+    if (filter.attributionKind !== undefined) { where.push('attribution_kind = ?'); params.push(filter.attributionKind) }
+    if (filter.observedFrom !== undefined) { where.push('observed_at >= ?'); params.push(filter.observedFrom) }
+    if (filter.observedUntil !== undefined) { where.push('observed_at < ?'); params.push(filter.observedUntil) }
+    if (filter.harnessId !== undefined) { where.push('harness_id = ?'); params.push(filter.harnessId) }
+    if (filter.resolvedModel !== undefined) { where.push('resolved_model = ?'); params.push(filter.resolvedModel) }
+    const sql = `SELECT * FROM usage_observations${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY observed_at, id`
+    return all<Row>(sql, ...params).map(toStoredUsageObservation)
+  }
+  const countedTokenContribution = (
+    observation: UsageObservation, coverage: Coverage, previous: TokenCounts | null, repeated: boolean
+  ): TokenCounts => {
+    // Pre-collection is context only. The first cumulative total of a session that predates collection only
+    // seeds the baseline (partial); later deltas, and full totals for sessions that started in the window, count.
+    const contribution = coverage === 'pre_collection' || repeated
+      ? null
+      : observation.semantics === 'incremental' || previous === null
+        ? (coverage === 'partial' ? null : observation.tokens)
+        : deltaTokens(previous, observation.tokens)
+    const counted = emptyTokenCounts()
+    for (const category of TOKEN_CATEGORIES) {
+      counted[category] = observation.tokens[category] === null ? null : (contribution?.[category] ?? 0)
+    }
+    return counted
+  }
+  const countedChargeContribution = (
+    observation: UsageObservation, coverage: Coverage, previous: Charge, repeated: boolean
+  ): Charge => {
+    const reported = observation.charge
+    if (reported === null) return null
+    if (coverage === 'pre_collection' || repeated) return { ...reported, amount: 0 }
+    if (observation.semantics === 'incremental') return { ...reported }
+    if (previous === null) return coverage === 'partial' ? { ...reported, amount: 0 } : { ...reported }
+    if (previous.currency !== reported.currency) return { ...reported }
+    return { ...reported, amount: Math.max(0, reported.amount - previous.amount) }
+  }
+
   return {
     close: () => db.close(),
 
@@ -240,6 +791,278 @@ export function createDb(file: string) {
       run("INSERT INTO settings (key, value) VALUES ('app', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         JSON.stringify(s))
     },
+
+    // usage observations (append-only history, independent of the current card/run rows)
+    /**
+     * Record one observation atomically with its token/charge details and cumulative checkpoint. An exact replay
+     * returns the stored observation unchanged; a repeated cumulative total is stored for its timestamp but
+     * counts zero. The stored collection state, not the observation's snapshot, decides coverage.
+     */
+    recordUsageObservation(observation: UsageObservation): UsageRecordResult {
+      return tx(() => {
+        const dedupeKey = observationDedupeKey(observation)
+        const existing = get<Row>('SELECT * FROM usage_observations WHERE dedupe_key = ?', dedupeKey)
+        if (existing) {
+          const stored = toStoredUsageObservation(existing)
+          return {
+            observation: stored, inserted: false, duplicate: true,
+            countedTokens: stored.countedTokens, countedCharge: stored.countedCharge
+          }
+        }
+
+        const collection = readUsageCollectionState()
+        const semantics = observation.semantics
+        const model = modelKey(observation.model)
+        const checkpointRow = semantics === 'cumulative'
+          ? get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', checkpointScope(observation.identity, model))
+          : undefined
+        // A model change has no baseline of its own yet. The session's other-model checkpoint still proves the
+        // session is already inside the collection window, so the first new-model total counts in full.
+        const sessionCheckpoint = !checkpointRow && semantics === 'cumulative' && observation.identity.sessionId !== null
+          ? get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE session_id = ? ORDER BY last_observed_at DESC, scope_key LIMIT 1',
+            observation.identity.sessionId)
+          : undefined
+        const previousTokens = checkpointRow ? checkpointTokens(checkpointRow) : null
+        const previousCharge = checkpointRow ? checkpointCharge(checkpointRow) : null
+        const counterReset = previousTokens !== null && countersReset(previousTokens, observation.tokens)
+        const baselineObservedAt = (checkpointRow ?? sessionCheckpoint)?.last_observed_at
+        const coverage = classifyCoverage(observation, {
+          status: collection.status,
+          startedAt: collection.startedAt,
+          baselineObservedAt: typeof baselineObservedAt === 'string' ? baselineObservedAt : null,
+          counterReset
+        })
+        const repeated = previousTokens !== null && sameTokenCounts(previousTokens, observation.tokens)
+        const countedTokens = countedTokenContribution(observation, coverage, previousTokens, repeated)
+        const countedCharge = countedChargeContribution(observation, coverage, previousCharge, repeated)
+
+        const a = observation.attribution
+        const taskId = a.kind === 'epic_session' ? null : a.taskId
+        const epicId = a.kind === 'pr_review' ? null : a.epicId
+        const ticketTrigger = a.kind === 'ticket_chat' ? a.trigger : null
+        const epicMode = a.kind === 'epic_session' ? a.mode : null
+        const prNumber = a.kind === 'pr_review' ? a.prNumber : null
+        const prUrl = a.kind === 'pr_review' ? a.prUrl : null
+
+        const id = Number(run(`INSERT INTO usage_observations (
+          schema_version, event_id, dedupe_key, session_id, run_id, attempt,
+          attribution_kind, board_id, task_id, epic_id, ticket_trigger, epic_mode, pr_number, pr_url,
+          provider, requested_model, resolved_model, semantics, billing_basis, harness_id, harness_version,
+          observed_at, session_started_at, collected_at, duration_ms, collection_status, coverage
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          observation.schemaVersion, observation.identity.eventId, dedupeKey, observation.identity.sessionId,
+          observation.identity.runId, observation.identity.attempt,
+          a.kind, a.boardId, taskId, epicId, ticketTrigger, epicMode, prNumber, prUrl,
+          observation.model.provider, observation.model.requestedModel, observation.model.resolvedModel,
+          semantics, observation.billingBasis, observation.harness.id, observation.harness.version,
+          observation.timestamps.observedAt, observation.timestamps.sessionStartedAt,
+          observation.timestamps.collectedAt, observation.timestamps.durationMs,
+          collection.status, coverage).lastInsertRowid)
+
+        for (const category of TOKEN_CATEGORIES) {
+          const reported = observation.tokens[category]
+          if (reported === null) continue // absent means the harness did not report it; a reported 0 is stored
+          run('INSERT INTO usage_token_counts (observation_id, category, reported_count, counted_count) VALUES (?, ?, ?, ?)',
+            id, category, reported, countedTokens[category] ?? 0)
+        }
+        if (observation.charge !== null) {
+          run(`INSERT INTO usage_charges (observation_id, reported_amount, currency, source, counted_amount)
+               VALUES (?, ?, ?, ?, ?)`,
+            id, observation.charge.amount, observation.charge.currency, observation.charge.source, countedCharge?.amount ?? 0)
+        }
+
+        if (semantics === 'cumulative') {
+          const nextTokens = previousTokens ?? emptyTokenCounts()
+          for (const category of TOKEN_CATEGORIES) {
+            const current = observation.tokens[category]
+            if (current !== null) nextTokens[category] = current // keep the last known baseline for unreported categories
+          }
+          // A repeated total must not absorb a new charge into the baseline: it was not counted this time.
+          const nextCharge = repeated || observation.charge === null ? previousCharge : observation.charge
+          run(`INSERT INTO usage_cumulative_checkpoints (
+            scope_key, scope_kind, session_id, model_key, last_event_id, last_attempt, last_observed_at,
+            input_baseline, output_baseline, cache_read_baseline, cache_write_baseline, reasoning_baseline,
+            charge_baseline_amount, charge_baseline_currency, charge_baseline_source
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(scope_key) DO UPDATE SET
+            scope_kind = excluded.scope_kind, session_id = excluded.session_id, model_key = excluded.model_key,
+            last_event_id = excluded.last_event_id, last_attempt = excluded.last_attempt,
+            last_observed_at = excluded.last_observed_at,
+            input_baseline = excluded.input_baseline, output_baseline = excluded.output_baseline,
+            cache_read_baseline = excluded.cache_read_baseline, cache_write_baseline = excluded.cache_write_baseline,
+            reasoning_baseline = excluded.reasoning_baseline,
+            charge_baseline_amount = excluded.charge_baseline_amount,
+            charge_baseline_currency = excluded.charge_baseline_currency,
+            charge_baseline_source = excluded.charge_baseline_source,
+            updated_at = datetime('now')`,
+            checkpointScope(observation.identity, model), observation.identity.sessionId === null ? 'event' : 'session',
+            observation.identity.sessionId, model, observation.identity.eventId, observation.identity.attempt,
+            observation.timestamps.observedAt,
+            nextTokens.input, nextTokens.output, nextTokens.cache_read, nextTokens.cache_write, nextTokens.reasoning,
+            nextCharge?.amount ?? null, nextCharge?.currency ?? null, nextCharge?.source ?? null)
+        }
+
+        const stored = loadUsageObservation(id)!
+        return {
+          observation: stored, inserted: true, duplicate: repeated,
+          countedTokens: stored.countedTokens, countedCharge: stored.countedCharge
+        }
+      })
+    },
+    getUsageCollectionState: (): UsageCollectionRecord => readUsageCollectionState(),
+    /** Start collection once for this installation. Later calls keep the original `started_at`. */
+    startUsageCollection(startedAt = new Date().toISOString()): UsageCollectionRecord {
+      const current = readUsageCollectionState()
+      if (current.status === 'active' && current.startedAt !== null) return current
+      run(`INSERT INTO usage_collection_state (id, status, started_at) VALUES (1, 'active', ?)
+           ON CONFLICT(id) DO UPDATE SET status = 'active',
+             started_at = COALESCE(usage_collection_state.started_at, excluded.started_at)`, startedAt)
+      return readUsageCollectionState()
+    },
+    listUsageObservations: (filter: UsageObservationFilter = {}) => listUsage(filter),
+    usageObservationsForTicket: (taskId: number) => listUsage({ taskId }),
+    usageObservationsForEpic: (epicId: number) => listUsage({ epicId }),
+    usageObservationsForPr: (boardId: number, prNumber: number) => listUsage({ boardId, prNumber }),
+    usageObservationsForBoard: (boardId: number) => listUsage({ boardId }),
+    usageObservationsForSession: (sessionId: string) => listUsage({ sessionId }),
+    /**
+     * One filtered analytics query shared by every scope. Scope predicates and common filters are applied here
+     * only, so global/board/ticket/chat boundaries cannot drift. Group totals are accumulated from the same
+     * per-observation contributions as the ungrouped totals.
+     */
+    getAnalytics(scope: AnalyticsScope, scopeId: number | null | undefined, query: AnalyticsQuery = {}): AnalyticsResult {
+      const scopeRef = validateAnalyticsScope(scope, scopeId)
+      const canonical = validateAnalyticsQuery(query)
+      const filter: UsageObservationFilter = {}
+      if (scopeRef.kind === 'board') filter.boardId = scopeRef.id!
+      if (scopeRef.kind === 'ticket') filter.taskId = scopeRef.id!
+      if (scopeRef.kind === 'chat') {
+        filter.taskId = scopeRef.id!
+        filter.attributionKind = 'ticket_chat'
+      }
+      if (canonical.dates.startInclusive !== null) filter.observedFrom = canonical.dates.startInclusive
+      if (canonical.dates.endExclusive !== null) filter.observedUntil = canonical.dates.endExclusive
+      if (canonical.harness !== null) filter.harnessId = canonical.harness
+      if (canonical.resolvedModel !== null) filter.resolvedModel = canonical.resolvedModel
+
+      const observations = listUsage(filter)
+      const totals = emptyRollup()
+      const activities = new Map<AnalyticsActivityKind, MutableRollup>(
+        ANALYTICS_ACTIVITY_KINDS.map((kind) => [kind, emptyRollup()])
+      )
+      const groupBuckets = new Map<AnalyticsGrouping, Map<string, MutableGroup>>(
+        canonical.groupBy.map((grouping) => [grouping, new Map<string, MutableGroup>()])
+      )
+
+      const taskIds = new Set<number>()
+      const epicIds = new Set<number>()
+      for (const observation of observations) {
+        const a = observation.attribution
+        if (a.kind !== 'epic_session') taskIds.add(a.taskId)
+        if (a.kind === 'ticket_chat' && a.epicId !== null) epicIds.add(a.epicId)
+        if (a.kind === 'epic_session') epicIds.add(a.epicId)
+      }
+      // Titles are optional labels. Usage history is never filtered through live task/epic rows: archived and
+      // deleted tickets keep their stable id and simply have no title.
+      const titlesFor = (table: 'tasks' | 'epics', ids: Set<number>): Map<number, string> => {
+        const titles = new Map<number, string>()
+        if (ids.size === 0) return titles
+        const placeholders = [...ids].map(() => '?').join(', ')
+        for (const row of all<{ id: number; title: string }>(
+          `SELECT id, title FROM ${table} WHERE id IN (${placeholders})`, ...ids)) {
+          titles.set(row.id, row.title)
+        }
+        return titles
+      }
+      const taskTitles = titlesFor('tasks', taskIds)
+      const epicTitles = titlesFor('epics', epicIds)
+
+      const preCollection: AnalyticsPreCollection = {
+        observations: 0,
+        reportedTokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        reportedCharges: []
+      }
+      const preCollectionCharges: MoneySum = new Map()
+
+      for (const observation of observations) {
+        const contribution = priceObservation(observation)
+        addObservation(totals, observation, contribution)
+        addObservation(activities.get(observation.attribution.kind)!, observation, contribution)
+
+        for (const grouping of canonical.groupBy) {
+          const descriptor = groupDescriptor(grouping, observation, taskTitles, epicTitles)
+          const buckets = groupBuckets.get(grouping)!
+          let bucket = buckets.get(descriptor.key)
+          if (!bucket) {
+            bucket = { ...descriptor, totals: emptyRollup() }
+            buckets.set(descriptor.key, bucket)
+          }
+          addObservation(bucket.totals, observation, contribution)
+        }
+
+        if (observation.collection.coverage === 'pre_collection') {
+          preCollection.observations++
+          for (const category of TOKEN_CATEGORIES) {
+            const reported = observation.tokens[category]
+            if (reported !== null) preCollection.reportedTokens[category] += reported
+          }
+          if (observation.charge !== null) {
+            addMoney(preCollectionCharges, observation.charge.currency, observation.charge.amount)
+          }
+        }
+      }
+
+      const groups: AnalyticsGroup[] = []
+      for (const grouping of canonical.groupBy) {
+        const buckets = [...groupBuckets.get(grouping)!.values()]
+          .sort((a, b) => a.key.localeCompare(b.key, 'en', { numeric: true }))
+        for (const bucket of buckets) groups.push({ ...bucket, totals: finalizeRollup(bucket.totals) })
+      }
+
+      preCollection.reportedCharges = moneyTotals(preCollectionCharges)
+
+      return {
+        scope: scopeRef,
+        query: canonical,
+        totals: finalizeRollup(totals),
+        activity: ANALYTICS_ACTIVITY_KINDS.map((kind) => ({
+          kind,
+          ...finalizeRollup(activities.get(kind)!)
+        })) as AnalyticsActivityRollup[],
+        groups,
+        preCollection
+      }
+    },
+    /**
+     * The next durable attempt for a harness session. A resume (even after a restart) increments it; a brand-new
+     * session starts at 1. Id-less observations use attempt 1 without consuming a session's sequence.
+     */
+    allocateUsageAttempt(sessionId: string | null): number {
+      if (sessionId === null) return 1
+      return tx(() => {
+        const row = get<{ last_attempt: number }>('SELECT last_attempt FROM usage_session_attempts WHERE session_id = ?', sessionId)
+        const attempt = (row?.last_attempt ?? 0) + 1
+        run(`INSERT INTO usage_session_attempts (session_id, last_attempt, updated_at) VALUES (?, ?, datetime('now'))
+             ON CONFLICT(session_id) DO UPDATE SET last_attempt = excluded.last_attempt, updated_at = excluded.updated_at`,
+        sessionId, attempt)
+        return attempt
+      })
+    },
+    getUsageCheckpoint(scopeKey: string): UsageCheckpoint | undefined {
+      const r = get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', scopeKey)
+      return r ? toCheckpoint(r) : undefined
+    },
+    /** The session's latest baseline (a session may have one per model, if its model changed). */
+    getUsageCheckpointForSession(sessionId: string): UsageCheckpoint | undefined {
+      const r = get<Row>(`SELECT * FROM usage_cumulative_checkpoints WHERE session_id = ?
+        ORDER BY last_observed_at DESC, scope_key LIMIT 1`, sessionId)
+      return r ? toCheckpoint(r) : undefined
+    },
+    getUsageCheckpointForSessionModel(sessionId: string, model: string | null): UsageCheckpoint | undefined {
+      const r = get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', checkpointScope({ eventId: '', sessionId, runId: null, attempt: 1 }, model))
+      return r ? toCheckpoint(r) : undefined
+    },
+    listUsageCheckpoints: () => all<Row>('SELECT * FROM usage_cumulative_checkpoints ORDER BY scope_key').map(toCheckpoint),
 
     // boards
     listBoards: () => all<BoardSummary>(`SELECT b.*,
@@ -618,15 +1441,21 @@ export function createDb(file: string) {
     },
 
     // queue: tasks with status 'queued', first in first out
-    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). */
-    enqueue(taskId: number, resume: boolean, message: string | null = null) {
+    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). `trigger`
+     * is the action that queued the work, persisted so attribution survives a restart before the session starts. */
+    enqueue(taskId: number, resume: boolean, message: string | null = null, trigger: TicketChatTrigger | null = null) {
       mustTask(taskId) // every status may be queued (see NEXT_STATUS)
       run(`UPDATE tasks SET status = 'queued', attention = NULL, queued_at = (SELECT COALESCE(MAX(queued_at), 0) + 1 FROM tasks),
-           queued_resume = ?, queued_message = ? WHERE id = ?`, resume ? 1 : 0, message, taskId)
+           queued_resume = ?, queued_message = ?, queued_trigger = ? WHERE id = ?`, resume ? 1 : 0, message, trigger, taskId)
     },
-    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null }>(
-      "SELECT id, queued_resume, queued_message FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
-    ).map((r) => ({ taskId: r.id, resume: r.queued_resume === 1, message: r.queued_message ?? undefined }))
+    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null; queued_trigger: TicketChatTrigger | null }>(
+      "SELECT id, queued_resume, queued_message, queued_trigger FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
+    ).map((r) => ({
+      taskId: r.id,
+      resume: r.queued_resume === 1,
+      message: r.queued_message ?? undefined,
+      trigger: r.queued_trigger
+    }))
   }
 }
 

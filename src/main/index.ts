@@ -54,6 +54,9 @@ app.whenReady().then(async () => {
   await adoptLoginShellPath()
 
   const db = createDb(join(app.getPath('userData'), 'baton.db'))
+  // Usage collection starts once per installation; the start timestamp is durable, so pre-start usage stays
+  // context-only and later sessions are counted from the first observation after it.
+  db.startUsageCollection()
   db.recover()
   const activeNotifications = new Set<Notification>()
   const notify = (kind: NotifyKind, title: string, body: string) => {
