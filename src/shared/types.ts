@@ -128,7 +128,7 @@ export interface BoardSummary extends Board {
   questions: number
 }
 
-/** A card or epic wanting the user's attention, from any board (the sidebar Inbox). */
+/** A card or epic wanting the user's attention, from any board (the Overview's attention details). */
 export interface InboxItem {
   kind: 'task' | 'epic'
   id: number
@@ -266,6 +266,8 @@ export type OverviewItem = OverviewTaskItem | OverviewEpicItem
 /** The unified Overview: attention items first (inbox order), then running/queued cards, plus every board's data. */
 export interface OverviewResponse {
   items: OverviewItem[]
+  /** Every epic whose derived status is not done, with progress and live session state. */
+  activeEpics: OverviewEpicItem[]
   boards: BoardData[]
 }
 
