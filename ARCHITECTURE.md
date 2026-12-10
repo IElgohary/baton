@@ -150,6 +150,50 @@ start, coverage is `collected`. A non-active status (not started, disabled, or u
 harness) also classifies as `pre_collection`; disabled collection records nothing at all. `classifyCoverage`
 applies these rules.
 
+## Pricing and cost coverage
+
+`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+observation timestamp and an optional reported charge, and returns a result without reading the database or
+mutating its inputs. Persistence and overview surfacing are later steps.
+
+**Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,
+`output`, `cache_read`, `cache_write` and `reasoning`. A card covers a half-open UTC interval:
+`effectiveFrom <= observedAt < effectiveTo`; `effectiveTo: null` means still current. A price change appends a
+new card and sets the old card's `effectiveTo`; historical cards are never edited. `validatePricingCatalog`
+rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
+overlapping windows for the same provider/model.
+
+The built-in `RATE_CARD_CATALOG` is a version-controlled **seed**, not a complete price book. It contains only
+Claude rates with a documented source and effective date. Known harness models without a verified rate (for
+example `fable`, newer Haiku, and pi's provider-qualified models) live in `KNOWN_MODEL_ALIASES`, so they are
+reported as known-but-unpriced rather than unknown. `priceUsage` accepts a `PricingCatalog`, which is the seam
+for a later database-backed catalog; no SQLite schema changes are needed in this step.
+
+**Aliases.** Matching normalizes provider/model case and whitespace, resolves provider-qualified ids such as
+`openrouter/qwen/qwen3-coder`, and prefers an exact canonical model before aliases. Ambiguous aliases are
+unpriced rather than guessed.
+
+**Overlaps.** A rate card can declare `{ category, includedIn }`. The included category's rate covers the
+overlapping tokens and the calculator never adds a second charge. Anthropic cards declare that `reasoning` is
+included in `output`. If an overlap chain is cyclic, the included count is missing, or the charged count is
+smaller than the included total, coverage becomes `partial` instead of silently undercounting.
+
+**Coverage and missing data.** `priced` means every reported category has a rate after overlap rules.
+`partial` means some token detail or needed rate is missing, so the amount may undercount. `unpriced` means no
+applicable card or no priceable token information. A reported `0` is a real zero and prices as zero; a `null`
+token count is never coerced to zero. An unknown model, an observation outside every card window, or an
+unparseable observation date is unpriced.
+
+**Reported charge vs. estimate.** `reportedCharge` is copied from the input unchanged: a harness amount is
+preserved exactly, a reported zero stays zero, and a missing charge stays `null`. A rate-card calculation is
+returned separately as `estimate`, only for `subscription` usage, and is always labelled
+`label: 'api_equivalent'`, `source: 'rate_card'`, USD. It is an API-equivalent comparison, never an incurred
+provider charge. Metered usage keeps its reported amount as the actual charge and produces no estimate. The
+current `usage_charges` table still stores only reported/counted amounts; estimates are not persisted there.
+
+**Rounding.** USD estimates are rounded to nano-dollars (9 decimal places) after summing the unrounded
+per-category amounts, so one-token cache reads remain visible.
+
 ## Security model
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
