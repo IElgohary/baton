@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import type {
   Board,
   Column,
@@ -11,7 +11,7 @@ import type {
   Run,
   Task
 } from '../../shared/types'
-import { Overview } from './Overview'
+import { Overview, overviewAction } from './Overview'
 
 const board = (id = 1, name = 'alpha'): Board => ({
   id,
@@ -307,4 +307,123 @@ test('running rows feed the inline Composer the task and its session history', (
   // The Composer is expanded by the Steer action, not rendered with the row.
   expect(html).toContain('>Steer</button>')
   expect(html).not.toContain('aria-label="Message"')
+})
+
+/** Stub the preload bridge so a row action's IPC call can be observed with no DOM involved. */
+function stubBridge() {
+  const invoke = vi.fn(async () => undefined)
+  vi.stubGlobal('window', { api: { invoke, on: () => () => {} } })
+  return invoke
+}
+
+afterEach(() => vi.unstubAllGlobals())
+
+describe('row actions dispatch the existing API calls', () => {
+  const card = { kind: 'task' as const, id: 7 }
+  const epic = { kind: 'epic' as const, id: 9 }
+
+  test('Stop stops a card\'s session and an epic\'s breakdown session', () => {
+    const invoke = stubBridge()
+    void overviewAction('stop', card)
+    void overviewAction('stop', epic)
+    expect(invoke.mock.calls).toEqual([['stopTask', 7], ['stopBreakdown', 9]])
+  })
+
+  test('Run again retries the card, and is not offered for an epic', () => {
+    const invoke = stubBridge()
+    void overviewAction('retry', card)
+    expect(overviewAction('retry', epic)).toBeNull()
+    expect(invoke.mock.calls).toEqual([['retryTask', 7]])
+  })
+
+  test('Dismiss marks a card or an epic seen', () => {
+    const invoke = stubBridge()
+    void overviewAction('dismiss', card)
+    void overviewAction('dismiss', epic)
+    expect(invoke.mock.calls).toEqual([['seenTask', 7], ['seenEpic', 9]])
+  })
+
+  test('Answer answers a card question or an epic question with the text', () => {
+    const invoke = stubBridge()
+    void overviewAction('answer', card, 'Because blue')
+    void overviewAction('answer', epic, 'Ship it')
+    expect(invoke.mock.calls).toEqual([
+      ['answerQuestion', 7, 'Because blue'],
+      ['answerBreakdown', 9, 'Ship it']
+    ])
+  })
+
+  test('Open routes in the shell, so it makes no IPC call at all', () => {
+    const invoke = stubBridge()
+    expect(overviewAction('open', card)).toBeNull()
+    expect(overviewAction('open', epic)).toBeNull()
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  test('only a waiting question can be answered (Steer and Open use their own paths)', () => {
+    expect(overviewAction('answer', card)).toBeNull() // no text: nothing to send
+  })
+})
+
+describe('the rendered sections keep each item in exactly one place', () => {
+  test('a waiting card and a paused epic appear only in Needs you, never under Running or Active epics', () => {
+    const asking = task({ id: 1, title: 'Waiting card', status: 'running', attention: 'question' })
+    const paused = epic({ id: 2, title: 'Paused epic', attention: 'question' })
+    const html = render(overview([
+      taskItem(asking, { section: 'needs', attention: 'question', detail: 'Which color?' }),
+      epicItem(paused, { section: 'needs', attention: 'question', detail: 'Which scope?', live: true })
+    ]))
+    expect(html).toContain('Needs you · 2')
+    expect(html).not.toContain('Running ·')
+    expect(html).not.toContain('Active epics ·')
+    expect(html.match(/Waiting card/g)).toHaveLength(1)
+    expect(html.match(/Paused epic/g)).toHaveLength(1)
+  })
+
+  test('a running and a queued card appear under Running only', () => {
+    const running = task({ id: 1, title: 'Running card', status: 'running' })
+    const queued = task({ id: 2, title: 'Queued card', status: 'queued' })
+    const html = render(overview([
+      taskItem(running, { status: 'running', live: true }),
+      taskItem(queued, { status: 'queued', live: false })
+    ]))
+    expect(html).toContain('Running · 2')
+    expect(html).not.toContain('Needs you')
+    expect(html).not.toContain('Active epics')
+    expect(html.match(/>Running</g)).toHaveLength(1)
+    expect(html.match(/>Queued</g)).toHaveLength(1)
+  })
+
+  test('an in-progress epic and an epic with only a live session both appear under Active epics', () => {
+    const inProgress = epic({ id: 1, title: 'In progress epic' })
+    const liveOnly = epic({ id: 2, title: 'Live only epic' })
+    const html = render(overview([
+      epicItem(inProgress, { status: 'in_progress', done: 1, total: 3 }),
+      epicItem(liveOnly, { status: 'created', live: true, done: 0, total: 0 })
+    ]))
+    expect(html).toContain('Active epics · 2')
+    expect(html).not.toContain('Needs you')
+    expect(html).not.toContain('Running ·')
+    expect(html.match(/In progress epic/g)).toHaveLength(1)
+    expect(html.match(/Live only epic/g)).toHaveLength(1)
+  })
+
+  test('failed and finished items keep exactly their existing actions', () => {
+    const failedCard = task({ id: 1, title: 'Failed card', attention: 'failed' })
+    const failedEpic = epic({ id: 2, title: 'Failed epic', attention: 'failed' })
+    const doneCard = task({ id: 3, title: 'Finished card', attention: 'done' })
+    const html = render(overview([
+      taskItem(failedCard, { section: 'failed', attention: 'failed' }),
+      epicItem(failedEpic, { section: 'failed', attention: 'failed' }),
+      taskItem(doneCard, { section: 'finished', attention: 'done' })
+    ]))
+    expect(html).toContain('Failed · 2')
+    expect(html).toContain('Finished · 1')
+    expect(html.match(/>Run again</g)).toHaveLength(1) // the card only
+    expect(html.match(/>Dismiss</g)).toHaveLength(3) // every failed and finished row
+    expect(html.match(/>Open</g)).toHaveLength(3)
+    expect(html).not.toContain('>Stop</button>')
+    expect(html).not.toContain('>Steer</button>')
+    expect(html).not.toContain('>Answer</button>')
+  })
 })

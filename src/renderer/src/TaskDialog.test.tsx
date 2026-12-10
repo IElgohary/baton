@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ArtifactView, closesPanel, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
+import { ArtifactView, closesPanel, composerCall, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
 import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
 
 describe('finishButtonLabel', () => {
@@ -369,5 +369,19 @@ describe('closesPanel', () => {
     expect(closesPanel(el(['[data-card]']), panel(null))).toBe(false) // switches to that card instead
     expect(closesPanel(el(['[aria-modal="true"]']), panel(null))).toBe(false)
     expect(closesPanel(null, panel(null))).toBe(false)
+  })
+})
+
+describe('composerCall', () => {
+  it('maps every Composer mode to its existing API call', () => {
+    expect(composerCall('answer')).toBe('answerQuestion')
+    expect(composerCall('continue')).toBe('followUpTask') // Steer: the session continues with the message
+    expect(composerCall('new')).toBe('newTaskSession')
+  })
+
+  it('steers a running card with no question and answers a card that asks one', () => {
+    expect(composerModes(null, true).map(composerCall)).toContain('followUpTask')
+    expect(composerModes('Which color?', true).map(composerCall)).toEqual(['answerQuestion', 'newTaskSession'])
+    expect(composerModes(null, false).map(composerCall)).toEqual(['newTaskSession'])
   })
 })
