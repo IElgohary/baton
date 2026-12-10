@@ -160,3 +160,59 @@ test('usage: a message without usage or a usable charge is not an observation', 
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], usage: { cost: {} } } }))).toEqual([])
 })
+
+test('usage: reported zero counts are kept and an unusable charge is omitted', () => {
+  const p = pi.parser()
+  const [event] = p.line(JSON.stringify({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      content: [],
+      provider: 'openrouter',
+      model: 'moonshotai/kimi-k2.7-code',
+      responseModel: 'moonshotai/kimi-k2.7-code-20260101',
+      responseId: 'zero-usage-1',
+      timestamp: 1800000500000,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: { total: null } }
+    }
+  }))
+
+  expect(event).toMatchObject({
+    kind: 'usage',
+    usage: {
+      eventId: 'pi:zero-usage-1',
+      semantics: 'incremental',
+      tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+      charge: null,
+      model: { provider: 'openrouter', requestedModel: null, resolvedModel: 'moonshotai/kimi-k2.7-code-20260101' }
+    }
+  })
+})
+
+test('usage: a reported charge without token categories is still an observation', () => {
+  const p = pi.parser()
+  const [event] = p.line(JSON.stringify({
+    type: 'message_end',
+    message: { role: 'assistant', content: [], provider: 'openrouter', model: 'm', responseId: 'charge-only-1', usage: { cost: { total: 0.0002 } } }
+  }))
+
+  expect(event).toMatchObject({
+    kind: 'usage',
+    usage: {
+      eventId: 'pi:charge-only-1',
+      tokens: { input: null, output: null, cache_read: null, cache_write: null, reasoning: null },
+      charge: { amount: 0.0002, currency: 'USD', source: 'harness' }
+    }
+  })
+})
+
+test('usage: streaming usage snapshots are not observations on their own', () => {
+  const p = pi.parser()
+  const out = p.line(JSON.stringify({
+    type: 'message_update',
+    usage: { input: 5, output: 1, cost: { total: 0.0001 } },
+    assistantMessageEvent: { type: 'text_delta', delta: 'streaming' }
+  }))
+
+  expect(out).toEqual([{ kind: 'text', text: 'streaming' }])
+})
