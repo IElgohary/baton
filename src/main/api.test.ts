@@ -357,6 +357,15 @@ test('listInbox adds the question of a waiting epic session, which lives in memo
   expect(api.listInbox()).toMatchObject([{ kind: 'epic', id: epic, attention: 'question', detail: 'Which scope?' }])
 })
 
+test('listOverview reports active epics and their live session state', () => {
+  let live = true
+  const { db, api, boardId } = setup({ breakdowns: { get: () => ({ running: live, events: [], error: null, question: null }) } as never })
+  const epic = db.createEpic(boardId, 'E', '', '#000000')
+  expect(api.listOverview().activeEpics).toMatchObject([{ kind: 'epic', id: epic, live: true }])
+  live = false
+  expect(api.listOverview().activeEpics).toMatchObject([{ kind: 'epic', id: epic, live: false }])
+})
+
 test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing created) until addAdhocColumn adds one', () => {
   const { api, db, boardId } = setup()
   const old = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!

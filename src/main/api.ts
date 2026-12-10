@@ -314,7 +314,7 @@ export function createApi(d: ApiDeps) {
     /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */
     listInbox: () => d.db.inbox().map((i) =>
       i.kind === 'epic' && i.attention === 'question' ? { ...i, detail: d.breakdowns.get(i.id).question } : i),
-    /** The unified Overview: attention items plus running/queued cards, with every board's data. */
+    /** The unified Overview: attention items, running/queued cards and active epics, with every board's data. */
     listOverview: (): OverviewResponse => d.db.overview((epicId) => d.breakdowns.get(epicId).running),
     /** The user opened or viewed the epic: clear its attention mark. */
     seenEpic(id: number) {

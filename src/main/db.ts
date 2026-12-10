@@ -310,8 +310,9 @@ export function createDb(file: string) {
     inbox: () => inboxItems(),
     getBoard: (id: number) => boardData(id),
     /**
-     * The unified Overview: attention items in inbox order, then running/queued cards from every board, plus the
-     * board data needed to derive epic status and progress. `epicLive` reports an epic's in-memory session state.
+     * The unified Overview: attention items in inbox order, then running/queued cards from every board, every
+     * non-done epic, plus the board data needed to derive epic status and progress. `epicLive` reports an epic's
+     * in-memory session state.
      */
     overview(epicLive?: (epicId: number) => boolean): OverviewResponse {
       const boards = all<{ id: number }>('SELECT id FROM boards ORDER BY id').map((r) => boardData(r.id))
@@ -337,7 +338,15 @@ export function createDb(file: string) {
         }
       }
       active.sort((a, b) => a.board.id - b.board.id || a.id - b.id)
-      return { items: [...attention, ...active], boards }
+      const activeEpics: OverviewEpicItem[] = []
+      for (const data of boards) {
+        for (const epic of data.epics) {
+          const item = epicItem(epic, data, epicLive)
+          if (item.status !== 'done') activeEpics.push(item)
+        }
+      }
+      activeEpics.sort((a, b) => a.board.id - b.board.id || a.id - b.id)
+      return { items: [...attention, ...active], activeEpics, boards }
     },
     createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
       return tx(() => {
