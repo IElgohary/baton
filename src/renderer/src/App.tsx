@@ -232,7 +232,7 @@ export function App() {
       </main>
       {(() => {
         const epic = data?.epics.find((e) => e.id === editEpic)
-        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} harnesses={harnesses} act={act} onClose={() => setEditEpic(null)} />
+        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act} onClose={() => setEditEpic(null)} />
       })()}
     </div>
   )

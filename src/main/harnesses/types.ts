@@ -1,4 +1,47 @@
-import type { Permission, SessionEvent } from '../../shared/types'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import type { Attachment, Permission, SessionEvent } from '../../shared/types'
+
+export const INLINE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
+export const MAX_INLINE_IMAGE_BYTES = 3_700_000
+export const MAX_INLINE_PDF_BYTES = 10_000_000
+
+/** Detect PNG, JPEG, GIF, WEBP, or PDF from actual file header bytes (never trusts extensions). */
+export function detectMagicMime(buf: Buffer): string | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf'
+  return null
+}
+
+export interface HarnessAttachment {
+  id: number
+  name: string
+  mimeType: string
+  size: number
+  path: string
+  attachment?: Attachment
+}
+
+/**
+ * Read an attachment as base64 only if it exists, stays within `maxBytes`, and its magic bytes match
+ * one of `allowedMimes`. Misnamed or corrupt files return null so callers fall back to path-only listing.
+ */
+export function readInlineMedia(
+  filePath: string,
+  allowedMimes: ReadonlySet<string>,
+  maxBytes: number
+): { mediaType: string; data: string } | null {
+  if (!existsSync(filePath)) return null
+  const st = statSync(filePath)
+  if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null
+  const buf = readFileSync(filePath)
+  const mediaType = detectMagicMime(buf)
+  if (!mediaType || !allowedMimes.has(mediaType)) return null
+  return { mediaType, data: buf.toString('base64') }
+}
 
 export interface ExecResult {
   code: number
@@ -27,6 +70,18 @@ export type ParsedEvent =
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
 
+export interface SessionOpts { model: string; permission: Permission; resume?: string; addDirs?: string[] }
+
+/** One per session process. */
+export interface SessionParser {
+  /** stdout line → events. Must emit `turn_end` when a turn finishes. */
+  line(line: string): ParsedEvent[]
+  /** Stdin lines sent once when the process starts, before the first turn (e.g. asking for its session id). */
+  startup?: string[]
+  /** Stdin lines that send one user turn, for protocols where that needs session state; else `encodeTurn`. */
+  turn?(text: string, attachments?: HarnessAttachment[]): string[]
+}
+
 /**
  * A local coding-agent CLI driven as a long-lived session: the app starts one process,
  * writes user turns to its stdin, and reads a JSON event stream from stdout.
@@ -44,13 +99,10 @@ export interface Harness {
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>
   /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
-  sessionArgs(o: { model: string; permission: Permission; resume?: string }): string[]
-  /** Stdin lines sent once when the session process starts, before the first turn (e.g. asking for its session id). */
-  startup?: string[]
-  /** The stdin line that sends one user turn. */
-  encodeTurn(text: string): string
+  sessionArgs(o: SessionOpts): string[]
+  /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */
+  encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
   /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
   promptNote?(permission: Permission): string
-  /** One parser per session process: stdout line → events. Must emit `turn_end` when a turn finishes. */
-  parser(): { line(line: string): ParsedEvent[] }
+  parser(o: SessionOpts): SessionParser
 }

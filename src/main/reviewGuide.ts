@@ -1,9 +1,11 @@
-import type { PrContext } from './prs'
+import { join } from 'node:path'
+import { parseReviewGuide } from '../shared/reviewGuide'
+import type { PushEvent, SessionEvent } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
-import type { Prs } from './prs'
-import { startSession, type Spawn } from './session'
+import type { PrContext, Prs } from './prs'
+import { startSession, type Marker, type Spawn } from './session'
 
 export const REVIEW_ARTIFACT = 'review-guide.json'
 
@@ -62,11 +64,14 @@ Then end with [DONE].`
 
 export interface ReviewGuideDeps {
   db: Db
-  git: Git
-  prs: Prs
+  git: Pick<Git, 'fetchPrRef' | 'checkoutRef' | 'removeWorktree'>
+  prs: Pick<Prs, 'getPrContext' | 'prContext'>
   harnesses: Harness[]
   resolveBin: (harnessId: string) => string | null
   spawn: Spawn
+  push: (e: PushEvent) => void
+  /** Guides run in `<worktreeRoot>/<board>/guide-<card>`, a throwaway checkout of the PR head. */
+  worktreeRoot: string
 }
 
 export interface ReviewGuideOptions {
@@ -74,83 +79,91 @@ export interface ReviewGuideOptions {
   model: string
 }
 
+/**
+ * Review guides: a read-only session per PR card, recorded as a run on the card (so it streams in Activity), in its
+ * own checkout of the PR head. The card's worktree and any session in it are never touched.
+ */
 export function createReviewGuides(d: ReviewGuideDeps) {
+  const running = new Map<number, { kill: (reason: string) => void; forceKill: () => void }>() // card id → session
+
   return {
+    /** Set the guide going and return at once; its progress and result land on the card. */
     async start(boardId: number, prNumber: number, opts: ReviewGuideOptions) {
       const harness = d.harnesses.find((h) => h.id === opts.harness)
       if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI not found`)
 
-      const prResult = await d.prs.getPrContext(boardId, prNumber)
-      const { task } = prResult
-      const worktreePath = task.worktree_path
-      if (!worktreePath) throw new Error(`PR #${prNumber} card has no worktree`)
-
+      const pr = await d.prs.getPrContext(boardId, prNumber)
+      const task = pr.task
+      if (running.has(task.id)) throw new Error(`A review guide for PR #${prNumber} is already being generated`)
+      running.set(task.id, { kill: () => {}, forceKill: () => {} }) // claim it while we set up
       const { board } = d.db.getBoard(boardId)
-      if (prResult.reused && task.branch) {
-        await d.git.fetchPrHead(board.repo_path, prNumber, task.branch)
-        await d.git.resetHard(worktreePath, task.branch)
-      }
-
-      const context = prResult.context ?? {
-        number: prNumber,
-        title: task.title,
-        body: '',
-        headRefName: task.branch ?? '',
-        baseRefName: board.base_branch,
-        files: [],
-        comments: [],
-        reviews: [],
-        checks: 'none' as const,
-        diff: '',
-        diffTruncated: false
-      }
-
-      const beforeHead = await d.git.headSha(worktreePath)
-      let savedArtifact = false
-
-      const session = startSession({
-        harness,
-        bin,
-        cwd: worktreePath,
-        model: opts.model,
-        permission: 'read',
-        firstTurn: reviewGuidePrompt(context),
-        maxTurns: 1,
-        idleTimeoutMin: 10,
-        spawn: d.spawn,
-        onEvent: () => {},
-        onSessionId: () => {},
-        onArtifact: (a) => {
-          if (a.name === REVIEW_ARTIFACT) {
-            d.db.upsertArtifact(task.id, REVIEW_ARTIFACT, a.content)
-            savedArtifact = true
-          }
+      const dir = join(d.worktreeRoot, String(boardId), `guide-${task.id}`)
+      let runId: number
+      try {
+        const context = pr.context ?? await d.prs.prContext(boardId, prNumber) // an existing card has none: fetch it
+        await d.git.checkoutRef(board.repo_path, await d.git.fetchPrRef(board.repo_path, prNumber), dir)
+        runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model })
+        const record = (event: SessionEvent) => {
+          if (d.db.appendEvent(runId, event)) d.push({ type: 'session', runId, taskId: task.id, event })
         }
-      })
+        record({ kind: 'info', text: `Started ${harness.name} review guide · ${opts.model || 'default model'} · read-only · PR #${prNumber} head` })
 
-      const marker = await session.result
-      const dirty = await d.git.isDirty(worktreePath)
-      const afterHead = await d.git.headSha(worktreePath)
+        let guide: string | null = null
+        let problem = 'it was not saved'
+        const settings = d.db.getSettings()
+        const session = startSession({
+          harness, bin, cwd: dir, model: opts.model, permission: 'read',
+          firstTurn: reviewGuidePrompt(context) + (harness.promptNote?.('read') ?? ''),
+          maxTurns: settings.maxTurns,
+          idleTimeoutMin: settings.idleTimeoutMin,
+          spawn: d.spawn,
+          onEvent: record,
+          onSessionId: (id) => d.db.setRunSession(runId, id),
+          onArtifact: (a) => {
+            if (a.name !== REVIEW_ARTIFACT) return
+            if (parseReviewGuide(a.content)) guide = a.content
+            else problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+          },
+          // Models sometimes skip or break the artifact: ask again in the same session.
+          onDone: () => guide ? null
+            : `The ${REVIEW_ARTIFACT} artifact can't be used: ${problem}. Save the complete guide as <artifact name="${REVIEW_ARTIFACT}">…</artifact>, then end with [DONE].`
+        })
+        running.set(task.id, session)
+        d.push({ type: 'changed' })
 
-      if (dirty || afterHead !== beforeHead) {
-        await d.git.resetHard(worktreePath, beforeHead)
-        throw new Error(
-          `Read-only violation: worktree was modified during review guide session (dirty=${dirty}, headChanged=${afterHead !== beforeHead})`
-        )
+        void session.result.then((m: Marker) => {
+          const ok = m.type === 'done' && guide !== null
+          if (guide) d.db.saveArtifact({ task_id: task.id, run_id: runId, column_id: task.column_id, name: REVIEW_ARTIFACT, content: guide })
+          d.db.finishRun(runId, ok, ok ? 'Review guide saved.' : m.type === 'done' ? `Finished without a usable ${REVIEW_ARTIFACT}: ${problem}.` : m.text)
+          if (!ok) d.db.setTaskState(task.id, { attention: 'failed' })
+        }).catch((e) => {
+          d.db.finishRun(runId, false, e instanceof Error ? e.message : String(e))
+          d.db.setTaskState(task.id, { attention: 'failed' })
+        }).finally(() => {
+          running.delete(task.id)
+          d.git.removeWorktree(board.repo_path, dir).catch(() => {})
+          d.push({ type: 'changed' })
+        })
+      } catch (e) {
+        running.delete(task.id)
+        d.git.removeWorktree(board.repo_path, dir).catch(() => {})
+        throw e
       }
-
-      if (marker.type === 'failed') {
-        throw new Error(marker.text)
-      }
-
-      if (!savedArtifact) {
-        throw new Error(`Review guide session finished without producing ${REVIEW_ARTIFACT}`)
-      }
-
       return { taskId: task.id, artifact: REVIEW_ARTIFACT }
-    }
+    },
+
+    /** Before deleting the card: stop its guide (its late writes to the gone rows are no-ops or caught). */
+    forget: (taskId: number) => running.get(taskId)?.kill('Card deleted'),
+    /** True while a guide is being generated for the card (its `guide-<card>` checkout is in use). */
+    isRunning: (taskId: number) => running.has(taskId),
+
+    /** App quitting: stop every guide session (`force` = SIGKILL). */
+    killAll({ force = false } = {}) {
+      for (const s of running.values()) force ? s.forceKill() : s.kill('Interrupted (app closed)')
+    },
+    runningCount: () => running.size
   }
 }
 

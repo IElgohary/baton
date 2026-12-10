@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -10,20 +12,27 @@ interface Props {
   epic: Epic
   /** The board's columns: verify cards need a Verify / Ad-hoc ⚡ column. */
   columns: Column[]
+  /** The board's workflows: a breakdown can be created in a chosen lane. */
+  workflows?: Workflow[]
   harnesses: HarnessInfo[]
   act: Act
   onClose: () => void
 }
 
-export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
+export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
   const [color, setColor] = useState(epic.color)
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
+  const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
+  const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
+  useEffect(() => {
+    if (workflowId === null && workflows.length > 1) setWorkflowId(defaultWorkflow(workflows, columns)?.id ?? null)
+  }, [workflowId, workflows, columns])
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
   const prevDescription = useRef(epic.description)
 
@@ -45,13 +54,30 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }, [epic.description])
 
   useEffect(() => {
-    const load = () => act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
+    const load = () => {
+      act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
+      act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+    }
     load()
     return onPush((e) => {
       if (e.type === 'changed') load()
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
+
+  const uploadEpicFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addEpicAttachment', epic.id, f))
+    if (added.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const pickEpicFiles = async () => {
+    const added = await act(call('pickEpicAttachments', epic.id))
+    if (added?.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const removeEpicAttachment = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setAttachments((cur) => cur.filter((x) => x.id !== id))
+  }
+  const epicDrop = useFileDrop(uploadEpicFiles)
   const savedDraft = JSON.stringify(epic.draft)
   useEffect(() => setDraft(JSON.parse(savedDraft)), [savedDraft]) // a finished breakdown delivers a new draft; refetches don't reset edits
 
@@ -78,7 +104,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }
   async function approve() {
     if (verify && !(await ensureVerifyColumn())) return
-    const ids = await act(call('approveDraft', epic.id, draft!, verify))
+    const ids = await act(call('approveDraft', epic.id, draft!, verify, workflowId))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -112,11 +138,39 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
             <input type="color" className="h-8 w-12 cursor-pointer rounded" value={color} onChange={(e) => setColor(e.target.value)} />
           </label>
         </div>
-        <label>
-          <span className="label">Description</span>
-          <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
-            value={description} onChange={(e) => setDescription(e.target.value)} />
-        </label>
+        <div {...epicDrop.dropProps}
+          className={`flex flex-col gap-2 rounded-md transition-colors ${epicDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
+          <label>
+            <span className="label">Description</span>
+            <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
+              value={description} onChange={(e) => setDescription(e.target.value)}
+              onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadEpicFiles(files) }} />
+          </label>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
+              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => void pickEpicFiles()}>📎 Attach photo or doc</button>
+            </div>
+            {attachments.length > 0
+              ? <AttachmentList attachments={attachments} onRemove={(id) => void removeEpicAttachment(id)} act={act} />
+              : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
+          </div>
+        </div>
+
+        {epic.worktree_path && (
+          <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+            <div className="mb-2 text-sm font-semibold">Combined worktree</div>
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <code className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={epic.worktree_path}>{epic.worktree_path}</code>
+              <button className="btn" onClick={() => act(call('openEpicWorktree', epic.id))}>Open worktree</button>
+              <button className="btn" onClick={() => navigator.clipboard.writeText(epic.worktree_path!)}>Copy path</button>
+              <button className="btn" onClick={() => {
+                if (confirm('Remove the combined worktree? The task branches are kept.')) act(call('removeEpicWorktree', epic.id))
+              }}>Remove worktree</button>
+            </div>
+            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Created in notify mode once every task is done.</p>
+          </section>
+        )}
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
@@ -143,7 +197,8 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
           {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
           {bd.question && (
             <div className="mt-2">
-              <AnswerBox question={bd.question} onSend={(text) => act(call('answerBreakdown', epic.id, text).then(() => true))}
+              <AnswerBox question={bd.question} target={{ kind: 'epic', id: epic.id }} act={act}
+                onSend={(text, attachmentIds) => act(call('answerBreakdown', epic.id, text, attachmentIds).then(() => true))}
                 onDiscard={() => act(call('stopBreakdown', epic.id))} />
             </div>
           )}
@@ -161,6 +216,14 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
               <span className="flex-1 text-sm font-semibold">Proposed tasks ({draft.length})</span>
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
+              {workflows.length > 1 && (
+                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter">
+                  Workflow
+                  <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
+                    {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                  </select>
+                </label>
+              )}
               <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
                 <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
               </label>

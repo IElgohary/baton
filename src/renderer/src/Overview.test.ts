@@ -18,7 +18,7 @@ const board = (id = 1, name = 'alpha'): Board => ({
   name,
   repo_path: `/${name}`,
   base_branch: 'main',
-  finish_mode: 'merge'
+  finish_mode: 'merge', verification_required: 0, verification_checks: []
 })
 
 const column = (o: Partial<Column> = {}): Column => ({
@@ -28,12 +28,13 @@ const column = (o: Partial<Column> = {}): Column => ({
   position: 0,
   is_done: 0,
   finish_on_enter: 0,
-  trigger: null,
+  trigger: null, verify: null,
   ...o
 })
 
 const task = (o: Partial<Task> & Pick<Task, 'id'>): Task => ({
   board_id: 1,
+  number: o.id, blocker: null,
   epic_id: null,
   column_id: 1,
   position: 0,
@@ -65,6 +66,7 @@ const task = (o: Partial<Task> & Pick<Task, 'id'>): Task => ({
 
 const run = (o: Partial<Run> & Pick<Run, 'id' | 'task_id'>): Run => ({
   column_id: 1,
+  worktree: null, branch: null, head_sha: null, fanout_group_id: null, runner_index: null, runner_label: null,
   harness: 'h',
   model: '',
   session_id: null,
@@ -81,7 +83,7 @@ const epic = (o: Partial<Epic> & Pick<Epic, 'id'>): Epic => ({
   title: 'an epic',
   description: '',
   color: '#6366f1',
-  draft: null,
+  draft: null, worktree_path: null,
   attention: null,
   ...o
 })
@@ -211,8 +213,8 @@ test('running rows show title, board, column and a Running or Queued pill, with 
   ]))
   expect(html).toContain('Running card')
   expect(html).toContain('Queued card')
-  expect(html).toContain('alpha · Build')
-  expect(html).toContain('beta · Review')
+  expect(html).toContain('alpha · #1 · Build')
+  expect(html).toContain('beta · #2 · Review')
   expect(html.match(/>Running</g)).toHaveLength(1)
   expect(html.match(/>Queued</g)).toHaveLength(1)
   expect(html.match(/>Open</g)).toHaveLength(2)
@@ -258,6 +260,15 @@ test('card and epic questions get Answer when a question is known, and always Op
   expect(html.match(/>Open</g)).toHaveLength(3)
   expect(html).not.toContain('>Dismiss</button>') // questions are answered, not dismissed
   expect(html).toContain('>Epic<')
+})
+
+test('blocked tasks offer Resume and Dismiss, rather than Answer', () => {
+  const blocked = task({ id: 7, title: 'Blocked card', status: 'blocked', attention: 'blocked' })
+  const html = render(overview([taskItem(blocked, { section: 'needs', detail: 'Start Docker' })]))
+  expect(html).toContain('Start Docker')
+  expect(html).toContain('>Resume</button>')
+  expect(html).toContain('>Dismiss</button>')
+  expect(html).not.toContain('>Answer</button>')
 })
 
 test('a task detail falls back to the pending run question', () => {
@@ -346,6 +357,12 @@ describe('row actions dispatch the existing API calls', () => {
     void overviewAction('retry', card)
     expect(overviewAction('retry', epic)).toBeNull()
     expect(invoke.mock.calls).toEqual([['retryTask', 7]])
+  })
+
+  test('Resume retries a blocked task preflight', () => {
+    const invoke = stubBridge()
+    void overviewAction('resume', card)
+    expect(invoke.mock.calls).toEqual([['resumeBlockedTask', 7]])
   })
 
   test('Dismiss marks a card or an epic seen', () => {

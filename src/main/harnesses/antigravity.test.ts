@@ -6,7 +6,7 @@ import type { ParsedEvent } from './types'
 
 /** Feed a captured `agy --output-format stream-json` stream through the parser. */
 function replay(fixture: string): ParsedEvent[] {
-  const p = antigravity.parser()
+  const p = antigravity.parser({ model: '', permission: 'read' })
   return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
     .split('\n').filter(Boolean).flatMap((l) => p.line(l))
 }
@@ -42,7 +42,7 @@ test('sessionArgs: stream mode, read-only via deny settings, resume, model', () 
 })
 
 test('encodeTurn is a stream-json user message', () => {
-  expect(JSON.parse(antigravity.encodeTurn('hi'))).toEqual({ event: 'user', message: { role: 'user', content: 'hi' } })
+  expect(JSON.parse(antigravity.encodeTurn!('hi'))).toEqual({ event: 'user', message: { role: 'user', content: 'hi' } })
 })
 
 test('probe parses `agy models`', async () => {
@@ -56,4 +56,9 @@ test('fails closed: an unexpected permission value gets the read-only rules', ()
   const args = antigravity.sessionArgs({ model: '', permission: 'bogus' as never })
   expect(args).not.toContain('--dangerously-skip-permissions')
   expect(args).toContain('--settings')
+})
+
+test('sessionArgs forwards --add-dir for attachments', () => {
+  const args = antigravity.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1', '/tmp/att-2'] })
+  expect(args).toEqual(expect.arrayContaining(['--add-dir', '/tmp/att-1', '--add-dir', '/tmp/att-2']))
 })

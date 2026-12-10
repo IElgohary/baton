@@ -1,6 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { createApi, type Api } from './api'
+import { createAttachments } from './attachments'
 import { createDb } from './db'
+import type { VerificationCheck, VerificationRun } from '../shared/types'
+import { createPrs } from './prs'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { ARGS } from './ipc-args'
 import { fake } from '../../test/fake-harness'
@@ -21,6 +27,16 @@ function setup(o: Partial<Parameters<typeof createApi>[0]> = {}) {
   return { db, api, col: db.getBoard(boardId).columns[1], boardId }
 }
 
+/** API with a real DB and the real PR service, but a fake gh runner. */
+function setupWithPrs(db: ReturnType<typeof createDb>, prs: ReturnType<typeof createPrs>) {
+  return createApi({
+    db, harnesses: [fake],
+    runner: {} as never, breakdowns: {} as never, finisher: {} as never, prs, git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+}
+
 test('updateColumn rejects malformed triggers and unknown permissions (renderer input is untrusted)', () => {
   const { api, col } = setup()
   const t = { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null }
@@ -29,6 +45,26 @@ test('updateColumn rejects malformed triggers and unknown permissions (renderer 
   expect(() => api.updateColumn(col.id, { trigger: { ...t, onSuccess: 'x' } as never })).toThrow(/Invalid trigger/)
   expect(() => api.updateColumn(col.id, { trigger: { ...t, prompt: 42 } as never })).toThrow(/Invalid trigger/)
   expect(() => api.updateColumn(col.id, { trigger: t as never })).not.toThrow()
+})
+
+test('read-only columns may fan out; full-auto, malformed groups and too-wide groups are rejected', () => {
+  const { api, db, col } = setup()
+  const runners = [
+    { harness: 'fake', model: 'logic', prompt: 'review the logic' },
+    { harness: 'fake', model: 'security', prompt: 'review security' }
+  ]
+  const t = { harness: 'fake', model: 'logic', prompt: 'review the logic', permission: 'read' as const, onSuccess: null, onFailure: null, runners }
+  api.updateColumn(col.id, { trigger: t })
+  expect(db.getColumn(col.id)!.trigger).toMatchObject({ permission: 'read', runners })
+  expect(db.getColumn(col.id)!.trigger!.runners).toHaveLength(2)
+
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, permission: 'full' } as never })).toThrow(/full-auto.*one agent/i)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [...runners, { harness: 'nope', model: '', prompt: 'x' }] } as never })).toThrow(/Unknown harness/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [] } as never })).toThrow(/Invalid trigger/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [{ harness: 'fake', model: '', prompt: '   ' }] } as never })).toThrow(/prompt is empty/)
+
+  db.saveSettings({ maxConcurrency: 1, idleTimeoutMin: 1, maxTurns: 1, maxFailureBounces: 1, binPaths: {} })
+  expect(() => api.updateColumn(col.id, { trigger: t })).toThrow(/needs 2 parallel sessions/)
 })
 
 test('setFinishMode accepts all four finish modes and rejects unknown ones', () => {
@@ -49,6 +85,26 @@ test('updateBaseBranch refuses names that are not real branches', async () => {
   expect(db.getBoard(boardId).board.base_branch).toBe('main')
 })
 
+test('updateTask accepts a valid free branch only while the card has none', async () => {
+  const taken = new Set(['main', 'taken'])
+  const git = {
+    isValidBranchName: async (_repo: string, name: string) => name !== 'a..b',
+    branchTaken: async (_repo: string, name: string) => taken.has(name)
+  } as never
+  const { api, db, col, boardId } = setup({ git })
+  const id = db.createTask(boardId, col.id, 't')
+
+  await expect(api.updateTask(id, { branch: '   ' })).rejects.toThrow(/cannot be empty/)
+  await expect(api.updateTask(id, { branch: '--output=/tmp/x' })).rejects.toThrow(/cannot start with "-"/)
+  await expect(api.updateTask(id, { branch: 'a..b' })).rejects.toThrow(/not a valid branch/)
+  await expect(api.updateTask(id, { branch: 'taken' })).rejects.toThrow(/already exists/)
+
+  await api.updateTask(id, { branch: ' feat/login ' })
+  expect(db.getTask(id).branch).toBe('feat/login')
+  await expect(api.updateTask(id, { branch: 'free-branch' })).rejects.toThrow(/already has a branch/)
+  expect(db.getTask(id).branch).toBe('feat/login')
+})
+
 test('createTask refuses a column from another board', () => {
   const { api, db, col } = setup()
   const other = db.createBoard('o', '/other', 'main', 'fake')
@@ -56,20 +112,41 @@ test('createTask refuses a column from another board', () => {
   expect(db.getBoard(other).tasks).toEqual([])
 })
 
-test('deleteBoard stops the breakdown sessions of its epics', async () => {
-  const { db, boardId } = setup()
+test('deleteBoard stops the breakdown sessions of its epics and the review guides of its cards', async () => {
+  const { db, boardId, col } = setup()
   const epic = db.createEpic(boardId, 'e', 'd', '#000000')
+  const card = db.createTask(boardId, col.id, 'PR #1')
   const stopped: number[] = []
+  const guides: number[] = []
   const api = createApi({
     db, harnesses: [fake],
-    runner: { forget: () => {} } as never,
+    runner: { forget: () => {}, pause: () => {}, resume: () => {}, waitForIdle: async () => true, pump: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
-    finisher: { cleanup: async () => {} } as never, prs: {} as never,
+    reviewGuides: { forget: (id: number) => guides.push(id) } as never,
+    finisher: { cleanup: async () => {}, removeEpicWorktree: async () => {} } as never, prs: {} as never,
     git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
   await api.deleteBoard(boardId)
   expect(stopped).toEqual([epic])
+  expect(guides).toEqual([card])
+})
+
+test('deleteEpic removes the epic combined worktree before deleting', async () => {
+  const { db, boardId } = setup()
+  const epic = db.createEpic(boardId, 'e', 'd', '#000000')
+  const removed: number[] = []
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: { stop: () => {} } as never,
+    finisher: { removeEpicWorktree: async (id: number) => { removed.push(id) } } as never, prs: {} as never,
+    git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+  await api.deleteEpic(epic)
+  expect(removed).toEqual([epic])
+  expect(db.getEpic(epic)).toBeUndefined()
 })
 
 test('startBrainstorm and answerBreakdown delegate to the breakdown session', () => {
@@ -97,18 +174,18 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   expect(answers).toEqual([])
 
   api.answerBreakdown(epic, '  use sqlite  ')
-  expect(answers).toEqual([[epic, 'use sqlite']])
+  expect(answers).toEqual([[epic, 'use sqlite', []]])
 })
 
 test('saveSettings rejects out-of-range or malformed values and drops unknown keys', () => {
   const { api, db } = setup()
-  const notifications = { question: true, done: false, failed: true, finished: false, epic: true }
-  const ok = { maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, maxFailureBounces: 3, binPaths: { fake: '/bin/x' }, notifications }
+  const notifications = { question: true, done: false, failed: true, finished: false, epic: true, blocked: true }
+  const ok = { maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, maxFailureBounces: 3, binPaths: { fake: '/bin/x' }, notifications, remoteAccess: false }
   for (const bad of [{ ...ok, maxConcurrency: NaN }, { ...ok, maxConcurrency: 0 }, { ...ok, maxTurns: 1.5 },
     { ...ok, maxFailureBounces: -1 }, { ...ok, maxFailureBounces: 1.5 }, { ...ok, maxFailureBounces: 51 },
     { ...ok, maxFailureBounces: NaN }, { ...ok, maxFailureBounces: '3' }, { ...ok, binPaths: { fake: 1 } },
     { ...ok, notifications: null }, { ...ok, notifications: { ...notifications, done: 'no' } },
-    { ...ok, notifications: { ...notifications, epic: 'yes' } }, { ...ok, notifications: { question: true } }, null]) {
+    { ...ok, notifications: { ...notifications, epic: 'yes' } }, { ...ok, notifications: { question: true } }, { ...ok, remoteAccess: 'yes' }, null]) {
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
@@ -178,7 +255,7 @@ test('openPrSession reuses the card on second call without spawning a second see
   const db = createDb(':memory:')
   const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
   const colId = db.getBoard(boardId).columns[0].id
-  const startAdhocCalls: Array<{ taskId: number; opts: { harness: string; model: string; permission: string; prompt: string } }> = []
+  const startAdhocCalls: number[] = []
   let createdTaskId: number | null = null
 
   const api = createApi({
@@ -191,9 +268,7 @@ test('openPrSession reuses the card on second call without spawning a second see
       stop: () => {},
       forget: () => {},
       pump: () => {},
-      startAdhoc: (taskId: number, opts: { harness: string; model: string; permission: string; prompt: string }) => {
-        startAdhocCalls.push({ taskId, opts })
-      }
+      startAdhoc: (taskId: number) => { startAdhocCalls.push(taskId) }
     } as never,
     breakdowns: {} as never,
     finisher: {} as never,
@@ -219,12 +294,7 @@ test('openPrSession reuses the card on second call without spawning a second see
   expect(first.reused).toBe(false)
   expect(first.task.harness).toBe('fake')
   expect(first.task.model).toBe('custom-model')
-  expect(startAdhocCalls).toEqual([
-    {
-      taskId: first.task.id,
-      opts: { harness: 'fake', model: 'custom-model', permission: 'full', prompt: 'Seed prompt' }
-    }
-  ])
+  expect(startAdhocCalls).toEqual([first.task.id])
 
   const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
   expect(second.reused).toBe(true)
@@ -265,36 +335,105 @@ test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff hel
   ])
 })
 
-test('getChanges diffs PR cards against the PR base ref and falls back to gh pr diff', async () => {
-  const calls: { fn: string; args: unknown[] }[] = []
+test('getChanges diffs a worktree card from its recorded baseline, never from the moving board base', async () => {
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-api-worktree-'))
+  try {
+    const calls: { fn: string; args: unknown[] }[] = []
+    const db = createDb(':memory:')
+    const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+    const col = db.getBoard(boardId).columns[1]
+    const task = db.createTask(boardId, col.id, 'worktree-task')
+    db.setTaskState(task, { branch: 'baton/3-worktree', worktree_path: worktree, merge_base: 'abc123' })
+    const legacy = db.createTask(boardId, col.id, 'legacy-worktree-task')
+    db.setTaskState(legacy, { branch: 'baton/4-legacy', worktree_path: worktree }) // no baseline yet
+
+    const api = createApi({
+      db, harnesses: [fake],
+      runner: { pump: () => {}, onEnter: () => {} } as never,
+      breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+      git: {
+        diff: async (...args: unknown[]) => { calls.push({ fn: 'diff', args }); return 'worktree-diff' }
+      } as never,
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+      pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+    })
+
+    expect(await api.getChanges(task, true)).toBe('worktree-diff')
+    expect(await api.getChanges(legacy, true)).toBe('worktree-diff')
+    // The base branch is only a name now: with a baseline, git.diff compares from that immutable commit.
+    expect(calls).toEqual([
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000, from: 'abc123' }] },
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000 }] } // legacy fallback
+    ])
+  } finally {
+    rmSync(worktree, { recursive: true, force: true })
+  }
+})
+
+test('getChanges uses the GitHub PR diff as the primary source for PR cards', async () => {
+  const gitCalls: { fn: string; args: unknown[] }[] = []
+  const prBaseCalls: unknown[][] = []
+  const prDiffCalls: unknown[][] = []
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const col = db.getBoard(boardId).columns[1]
-  const tStaging = db.createTask(boardId, col.id, 'PR #792')
-  db.setTaskState(tStaging, { branch: 'feat/x', pr_number: 792 })
-  const tFallback = db.createTask(boardId, col.id, 'PR #793')
-  db.setTaskState(tFallback, { branch: 'feat/y', pr_number: 793 })
+  const task = db.createTask(boardId, col.id, 'PR #792')
+  db.setTaskState(task, { branch: 'feat/x', merge_base: 'abc123', pr_number: 792 })
 
   const api = createApi({
     db, harnesses: [fake],
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never,
     prs: {
-      resolvePrBaseRef: async (_repo: string, num: number) => (num === 792 ? 'origin/staging' : null),
-      getPrDiff: async (_repo: string, num: number) => `gh-diff-${num}`
+      resolvePrBaseRef: async (...args: unknown[]) => { prBaseCalls.push(args); return 'origin/staging' },
+      getPrDiff: async (...args: unknown[]) => { prDiffCalls.push(args); return `gh-diff-${args[1]}` }
     } as never,
     git: {
-      diffBranch: async (...args: unknown[]) => { calls.push({ fn: 'diffBranch', args }); return 'pr-git-diff' }
+      diff: async (...args: unknown[]) => { gitCalls.push({ fn: 'diff', args }); return 'local-worktree-diff' },
+      diffBranch: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffBranch', args }); return 'local-branch-diff' },
+      diffRange: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffRange', args }); return 'local-range-diff' }
     } as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
 
-  expect(await api.getChanges(tStaging)).toBe('pr-git-diff')
-  expect(calls).toEqual([
-    { fn: 'diffBranch', args: ['/repo', 'origin/staging', 'feat/x', { ignoreWhitespace: false, maxChars: 1_000_000 }] }
+  expect(await api.getChanges(task)).toBe('gh-diff-792')
+  expect(await api.getChanges(task, true)).toBe('gh-diff-792')
+  expect(prDiffCalls).toEqual([
+    ['/repo', 792, 1_000_000],
+    ['/repo', 792, 1_000_000]
   ])
-  expect(await api.getChanges(tFallback)).toBe('gh-diff-793')
+  expect(prBaseCalls).toEqual([])
+  expect(gitCalls).toEqual([])
+})
+
+test('getChanges propagates gh pr diff errors for PR cards without a local fallback', async () => {
+  const gitCalls: { fn: string; args: unknown[] }[] = []
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const task = db.createTask(boardId, col.id, 'PR #793')
+  db.setTaskState(task, { branch: 'feat/y', pr_number: 793 })
+
+  const api = createApi({
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never,
+    prs: {
+      resolvePrBaseRef: async () => 'origin/main',
+      getPrDiff: async () => { throw new Error('GitHub CLI is not authenticated. Run `gh auth login` in your terminal.') }
+    } as never,
+    git: {
+      diff: async (...args: unknown[]) => { gitCalls.push({ fn: 'diff', args }); return 'local-worktree-diff' },
+      diffBranch: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffBranch', args }); return 'local-branch-diff' },
+      diffRange: async (...args: unknown[]) => { gitCalls.push({ fn: 'diffRange', args }); return 'local-range-diff' }
+    } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  await expect(api.getChanges(task)).rejects.toThrow('GitHub CLI is not authenticated. Run `gh auth login` in your terminal.')
+  expect(gitCalls).toEqual([])
 })
 
 test('addPrCommentDraft validates input and stores normalized drafts; submitPrReview delegates to prs', async () => {
@@ -561,12 +700,13 @@ test('every Overview action targets an existing, argument-checked API call', () 
     stopTask: [1],
     stopBreakdown: [1],
     retryTask: [1],
+    resumeBlockedTask: [1],
     seenTask: [1],
     seenEpic: [1],
-    answerQuestion: [1, 'Because blue'],
-    answerBreakdown: [1, 'Ship it'],
-    followUpTask: [1, 'Steer it'],
-    newTaskSession: [1, 'Try another angle']
+    answerQuestion: [1, 'Because blue', []],
+    answerBreakdown: [1, 'Ship it', []],
+    followUpTask: [1, 'Steer it', []],
+    newTaskSession: [1, 'Try another angle', []]
   }
   for (const [name, values] of Object.entries(calls)) {
     expect(typeof (api as Record<string, unknown>)[name], name).toBe('function')
@@ -575,4 +715,537 @@ test('every Overview action targets an existing, argument-checked API call', () 
     expect(checks.length, name).toBe(values.length)
     expect(checks.every((check, i) => check(values[i])), name).toBe(true)
   }
+})
+
+const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
+  required: true, preflight: false, timeoutSeconds: 60, ...patch
+})
+const verificationConfig = (checks: unknown[], required: unknown = 1) =>
+  ({ verification_required: required, verification_checks: checks })
+
+test('updateBoardVerification round-trips a valid trusted config and is the only verification mutation API', () => {
+  const { api, db, boardId } = setup()
+  const config = verificationConfig([
+    verificationCheck(),
+    verificationCheck({ id: 'types', name: 'Type check', cmd: 'npm', args: ['run', 'typecheck'], cwd: '', env: {}, required: false, timeoutSeconds: 30 })
+  ])
+  const saved = api.updateBoardVerification(boardId, config as never)
+  expect(saved).toEqual(config)
+  expect(db.getVerificationConfig(boardId)).toEqual(config)
+  expect(db.getBoard(boardId).board).toMatchObject(config)
+
+  expect(Object.keys(api).filter((name) => /verification/i.test(name))).toEqual([
+    'updateBoardVerification', 'runTaskVerification', 'getTaskVerification', 'getVerificationOutput',
+    'overrideTaskVerification', 'clearTaskVerificationOverride'
+  ])
+})
+
+test('updateBoardVerification accepts preflight flags, defaults an omitted flag to false, and rejects non-booleans', () => {
+  const { api, db, boardId } = setup()
+  const withFlags = verificationConfig([
+    verificationCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true }),
+    verificationCheck({ id: 'unit', name: 'Unit tests', preflight: false })
+  ])
+  expect(api.updateBoardVerification(boardId, withFlags as never)).toEqual(withFlags)
+
+  const omitted = verificationCheck({ id: 'legacy' }) as Partial<VerificationCheck>
+  delete omitted.preflight
+  const saved = api.updateBoardVerification(boardId, verificationConfig([omitted]) as never)
+  expect(saved.verification_checks[0].preflight).toBe(false)
+  expect(db.getVerificationConfig(boardId).verification_checks[0].preflight).toBe(false)
+
+  for (const preflight of ['yes', 1, null]) {
+    expect(() => api.updateBoardVerification(boardId, verificationConfig([verificationCheck({ preflight: preflight as never })]) as never))
+      .toThrow(/preflight must be a boolean/)
+  }
+  expect(db.getVerificationConfig(boardId).verification_checks[0].id).toBe('legacy')
+})
+
+test('updateBoardVerification rejects malformed configs without changing the stored config', () => {
+  const { api, db, boardId } = setup()
+  const valid = verificationConfig([verificationCheck()])
+  api.updateBoardVerification(boardId, valid as never)
+
+  const noField = (field: keyof VerificationCheck) => {
+    const check = verificationCheck()
+    delete (check as Partial<VerificationCheck>)[field]
+    return verificationConfig([check])
+  }
+  const bad: [string, unknown][] = [
+    ['null config', null],
+    ['not an object', 'nope'],
+    ['missing required flag', { verification_checks: [] }],
+    ['boolean required flag', verificationConfig([], true)],
+    ['checks not an array', { verification_required: 1, verification_checks: {} }],
+    ['unknown top-level field', { ...valid, extra: true }],
+    ['empty id', verificationConfig([verificationCheck({ id: '  ' })])],
+    ['empty name', verificationConfig([verificationCheck({ name: '  ' })])],
+    ['empty command', verificationConfig([verificationCheck({ cmd: '  ' })])],
+    ['shell command line in cmd', verificationConfig([verificationCheck({ cmd: 'npm test' })])],
+    ['duplicate ids', verificationConfig([verificationCheck(), verificationCheck({ name: 'Again' })])],
+    ['args as a string', verificationConfig([verificationCheck({ args: 'test --run' as never })])],
+    ['non-string args', verificationConfig([verificationCheck({ args: ['test', 2] as never })])],
+    ['absolute cwd', verificationConfig([verificationCheck({ cwd: '/tmp' })])],
+    ['windows absolute cwd', verificationConfig([verificationCheck({ cwd: 'C:\\tmp' })])],
+    ['parent cwd', verificationConfig([verificationCheck({ cwd: '../outside' })])],
+    ['parent cwd segment', verificationConfig([verificationCheck({ cwd: 'src/../../outside' })])],
+    ['null byte cwd', verificationConfig([verificationCheck({ cwd: 'src\u0000x' })])],
+    ['invalid env name', verificationConfig([verificationCheck({ env: { 'BAD-NAME': '1' } })])],
+    ['non-string env value', verificationConfig([verificationCheck({ env: { CI: 1 } as never })])],
+    ['GIT_DIR', verificationConfig([verificationCheck({ env: { GIT_DIR: '/tmp/git' } })])],
+    ['GIT_WORK_TREE', verificationConfig([verificationCheck({ env: { GIT_WORK_TREE: '/tmp/wt' } })])],
+    ['GIT_COMMON_DIR', verificationConfig([verificationCheck({ env: { GIT_COMMON_DIR: '/tmp/common' } })])],
+    ['GIT_INDEX_FILE', verificationConfig([verificationCheck({ env: { GIT_INDEX_FILE: '/tmp/index' } })])],
+    ['git env lowercase', verificationConfig([verificationCheck({ env: { git_dir: '/tmp/git' } })])],
+    ['non-boolean required', verificationConfig([verificationCheck({ required: 'yes' as never })])],
+    ['missing timeout', noField('timeoutSeconds')],
+    ['fractional timeout', verificationConfig([verificationCheck({ timeoutSeconds: 1.5 })])],
+    ['zero timeout', verificationConfig([verificationCheck({ timeoutSeconds: 0 })])],
+    ['negative timeout', verificationConfig([verificationCheck({ timeoutSeconds: -1 })])],
+    ['unbounded timeout', verificationConfig([verificationCheck({ timeoutSeconds: 3601 })])],
+    ['string timeout', verificationConfig([verificationCheck({ timeoutSeconds: '60' as never })])],
+    ['unknown check field', verificationConfig([{ ...verificationCheck(), extra: true }])],
+    ['missing check field', noField('name')],
+    ['unknown board', valid]
+  ]
+  for (const [label, config] of bad) {
+    if (label === 'unknown board') {
+      expect(() => api.updateBoardVerification(9999, config as never), label).toThrow(/Board 9999 not found/)
+    } else {
+      expect(() => api.updateBoardVerification(boardId, config as never), label).toThrow()
+    }
+    expect(db.getVerificationConfig(boardId), label).toEqual(valid)
+  }
+})
+
+
+const apiVerificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
+})
+const apiVerificationRun = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
+  id: 1, board_id: 1, task_id: 1, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: '/repo',
+  worktree_dirty: 0, outcome: 'passed', exit_code: 0, started_at: '2024-01-01 10:00:00',
+  ended_at: '2024-01-01 10:00:01', output_ref: null, ...patch
+})
+
+test('runTaskVerification delegates to the verifier without changing the card stage or status', async () => {
+  const calls: number[] = []
+  const runs = [apiVerificationRun()]
+  const { api, db, col, boardId } = setup({
+    verifier: { run: async (taskId: number) => { calls.push(taskId); return runs } }
+  })
+  const id = db.createTask(boardId, col.id, 'verify me')
+  db.setTaskState(id, { branch: 'baton/1-verify-me' })
+  const before = db.getTask(id)
+
+  await expect(api.runTaskVerification(id)).resolves.toEqual(runs)
+  expect(calls).toEqual([id])
+  expect(db.getTask(id)).toMatchObject({ column_id: before.column_id, status: before.status, failure_bounces: before.failure_bounces })
+})
+
+test('getTaskVerification evaluates persisted runs and overrides against the live worktree, then detects staleness', async () => {
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-api-verify-'))
+  let head = 'sha-1'
+  let dirty = false
+  const { api, db, col, boardId } = setup({
+    git: {
+      assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') },
+      headSha: async () => head,
+      isDirty: async () => dirty,
+      branchSha: async () => 'branch-sha'
+    } as never
+  })
+  const check = apiVerificationCheck()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [check] })
+  const id = db.createTask(boardId, col.id, 'status')
+  db.setTaskState(id, { branch: 'baton/1-status', worktree_path: worktree })
+  const runId = db.saveVerificationRun({
+    board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
+    worktree_dirty: 0, outcome: 'passed', exit_code: 0, ended_at: '2024-01-01 10:00:01', output_ref: 'out'
+  })
+  db.saveVerificationOverride({ board_id: boardId, check_id: 'unit', actor: 'Islam', reason: 'reviewed', commit_sha: 'sha-1' })
+
+  const current = await api.getTaskVerification(id)
+  expect(current).toMatchObject({ taskId: id, boardId, currentSha: 'sha-1', isDirty: false })
+  expect(current.checks[0]).toMatchObject({ run: { id: runId }, outcome: 'passed', stale: false, override_applies: true })
+
+  head = 'sha-2' // a new commit makes the old passing run stale
+  const newCommit = await api.getTaskVerification(id)
+  expect(newCommit).toMatchObject({ currentSha: 'sha-2', isDirty: false })
+  expect(newCommit.checks[0]).toMatchObject({ outcome: 'passed', stale: true, override_applies: false })
+
+  head = 'sha-1'
+  dirty = true // an uncommitted edit invalidates the same run too
+  const dirtyWorktree = await api.getTaskVerification(id)
+  expect(dirtyWorktree).toMatchObject({ currentSha: 'sha-1', isDirty: true })
+  expect(dirtyWorktree.checks[0]).toMatchObject({ stale: true, override_applies: false })
+})
+
+test('getTaskVerification falls back to the task branch SHA when there is no worktree', async () => {
+  const { api, db, col, boardId } = setup({
+    git: {
+      assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') },
+      branchSha: async () => 'branch-sha',
+      headSha: async () => { throw new Error('no worktree') },
+      isDirty: async () => { throw new Error('no worktree') }
+    } as never
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [apiVerificationCheck()] })
+  const id = db.createTask(boardId, col.id, 'branch only')
+  db.setTaskState(id, { branch: 'baton/1-branch-only' })
+  expect(await api.getTaskVerification(id)).toMatchObject({ currentSha: 'branch-sha', isDirty: false })
+})
+
+test('getVerificationOutput returns persisted output and undefined for a missing reference', () => {
+  const { api, db, boardId } = setup()
+  db.saveVerificationOutput({ output_ref: 'out-1', board_id: boardId, content: 'logs\n' })
+  expect(api.getVerificationOutput('out-1')).toMatchObject({ output_ref: 'out-1', board_id: boardId, content: 'logs\n' })
+  expect(api.getVerificationOutput('missing')).toBeUndefined()
+})
+
+test('overrideTaskVerification records a trusted actor, timestamp and revision; clearing removes it without rewriting evidence', async () => {
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-api-override-'))
+  let dirty = false
+  const { api, db, col, boardId } = setup({
+    git: {
+      assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') },
+      headSha: async () => 'sha-1',
+      isDirty: async () => dirty,
+      branchSha: async () => 'branch-sha'
+    } as never
+  })
+  const check = apiVerificationCheck()
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [check] })
+  const id = db.createTask(boardId, col.id, 'override')
+  db.setTaskState(id, { branch: 'baton/1-override', worktree_path: worktree })
+  const runId = db.saveVerificationRun({
+    board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'sha-1', cmd: 'npm', args: ['test'], cwd: worktree,
+    worktree_dirty: 0, outcome: 'failed', exit_code: 1, ended_at: '2024-01-01 10:00:01'
+  })
+
+  await expect(api.overrideTaskVerification(id, '   ')).rejects.toThrow(/reason/i)
+  await expect(api.overrideTaskVerification(id, 'x'.repeat(10_001))).rejects.toThrow(/too long/)
+  const noBranch = db.createTask(boardId, col.id, 'no branch')
+  await expect(api.overrideTaskVerification(noBranch, 'reviewed')).rejects.toThrow(/no branch/)
+
+  dirty = true
+  await expect(api.overrideTaskVerification(id, 'reviewed')).rejects.toThrow(/uncommitted changes/)
+  dirty = false
+  const before = Date.now()
+  const override = await api.overrideTaskVerification(id, '  Reviewed manually  ')
+  expect(override).toMatchObject({ task_id: id, reason: 'Reviewed manually', commit_sha: 'sha-1', invalidated_at: null })
+  expect(override.actor.trim()).not.toBe('')
+  expect(new Date(override.created_at).getTime()).toBeGreaterThanOrEqual(before)
+  expect(db.getVerificationRun(runId)?.outcome).toBe('failed') // the override is separate metadata
+
+  const status = await api.getTaskVerification(id)
+  expect(status.override).toMatchObject({ id: override.id, reason: 'Reviewed manually', commit_sha: 'sha-1' })
+  expect(status.override_applies).toBe(true)
+  expect(status.checks[0]).toMatchObject({ outcome: 'failed', stale: false }) // never turned into passed
+
+  expect(api.clearTaskVerificationOverride(id)).toEqual({ ok: true })
+  expect(db.getLatestTaskVerificationOverride(id)).toBeUndefined()
+  expect((await api.getTaskVerification(id)).override).toBeNull()
+  expect(db.getVerificationRun(runId)?.outcome).toBe('failed')
+})
+
+test('updateColumn accepts verification routes and rejects trigger/verify/finish combinations and bad shapes', () => {
+  const { api, db, col, boardId } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  expect(() => api.updateColumn(col.id, { verify: { onSuccess: done.id, onFailure: null, extra: true } as never })).toThrow(/Invalid verification routes/)
+  expect(() => api.updateColumn(col.id, { verify: { onSuccess: 'x', onFailure: null } as never })).toThrow(/Invalid verification routes/)
+  api.updateColumn(col.id, { trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  expect(db.getColumn(col.id)).toMatchObject({ trigger: null, verify: { onSuccess: done.id, onFailure: null } })
+  expect(() => api.updateColumn(col.id, { verify: { onSuccess: 999, onFailure: null } })).toThrow(/not a column/)
+  expect(() => api.updateColumn(col.id, { trigger: col.trigger })).toThrow(/both run an agent/)
+  expect(() => api.updateColumn(col.id, { finish_on_enter: 1 })).toThrow(/finish cards/)
+  api.updateColumn(col.id, { trigger: col.trigger, verify: null })
+  expect(db.getColumn(col.id)!.verify).toBeNull()
+})
+
+test('getPrDetails delegates to prs.getPrDetails with the same task id and returns its result', async () => {
+  const details = { title: 'T', body: 'B', comments: [], reviews: [], inlineComments: [] }
+  const calls: number[] = []
+  const { api } = setup({
+    prs: {
+      getPrDetails: async (taskId: number) => {
+        calls.push(taskId)
+        return details
+      }
+    } as never
+  })
+
+  await expect(api.getPrDetails(7)).resolves.toBe(details)
+  expect(calls).toEqual([7])
+})
+
+test('getPrDetails reads a linked card through gh and leaves its task and board unchanged', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const taskId = db.createTask(boardId, col.id, 'PR #5')
+  db.setTaskState(taskId, { pr_number: 5 })
+  const before = { ...db.getTask(taskId) }
+  const tasksBefore = db.getBoard(boardId).tasks
+
+  const ghCalls: string[][] = []
+  const prs = createPrs({
+    db,
+    gh: async (args) => {
+      ghCalls.push(args)
+      if (args[0] === 'pr') {
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            title: 'Fix login',
+            body: 'Fixes #12',
+            comments: [{ id: 'IC_1', author: { login: 'alice' }, body: 'Nice' }],
+            reviews: [{ id: 'PRR_1', author: { login: 'bob' }, state: 'APPROVED', body: 'LGTM' }]
+          })
+        }
+      }
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify([
+          { id: 1, path: 'src/a.ts', line: 4, original_line: 4, side: 'RIGHT', user: { login: 'bob' }, body: 'Nit' }
+        ])
+      }
+    }
+  })
+  const api = setupWithPrs(db, prs)
+
+  const details = await api.getPrDetails(taskId)
+  expect(details).toMatchObject({
+    title: 'Fix login',
+    body: 'Fixes #12',
+    comments: [{ author: 'alice', body: 'Nice', id: 'IC_1' }],
+    reviews: [{ author: 'bob', state: 'APPROVED', body: 'LGTM', id: 'PRR_1' }],
+    inlineComments: [{ id: 1, path: 'src/a.ts', line: 4, original_line: 4, side: 'RIGHT', author: 'bob', body: 'Nit' }]
+  })
+  expect(ghCalls).toEqual([
+    ['pr', 'view', '5', '--json', 'title,body,comments,reviews'],
+    ['api', 'repos/{owner}/{repo}/pulls/5/comments']
+  ])
+  expect(db.getTask(taskId)).toEqual(before)
+  expect(db.getBoard(boardId).tasks).toEqual(tasksBefore)
+})
+
+test('getPrDetails refuses an unlinked card through the service without creating another task', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[1]
+  const taskId = db.createTask(boardId, col.id, 'Regular card')
+  const countBefore = db.getBoard(boardId).tasks.length
+
+  const ghCalls: string[][] = []
+  const prs = createPrs({
+    db,
+    gh: async (args) => {
+      ghCalls.push(args)
+      return { code: 0, stdout: '{}', stderr: '' }
+    }
+  })
+  const api = setupWithPrs(db, prs)
+
+  await expect(api.getPrDetails(taskId)).rejects.toThrow(/not linked to a PR/)
+  expect(ghCalls).toEqual([])
+  expect(db.getBoard(boardId).tasks).toHaveLength(countBefore)
+  expect(db.getTask(taskId).title).toBe('Regular card')
+})
+
+test('attachments API manages task, epic, and staged photos/docs and allows attachment-only answers/steering', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const col = db.getBoard(boardId).columns[0]
+  const taskId = db.createTask(boardId, col.id, 'Task')
+  const epicId = db.createEpic(boardId, 'Epic', 'd', '#000000')
+  const attachments = createAttachments({ db, rootDir: mkdtempSync(join(tmpdir(), 'baton-api-att-')) })
+
+  const srcDir = mkdtempSync(join(tmpdir(), 'baton-api-src-'))
+  const docPath = join(srcDir, 'spec.md')
+  writeFileSync(docPath, '# Spec')
+
+  const calls: unknown[][] = []
+  const opened: string[] = []
+  const api = createApi({
+    db, harnesses: [fake], attachments,
+    pickAttachments: async () => [docPath],
+    runner: {
+      pump: () => {}, onEnter: () => {}, forget: () => {},
+      answer: (...a: unknown[]) => calls.push(['answer', ...a]),
+      followUp: (...a: unknown[]) => calls.push(['followUp', ...a]),
+      newSession: (...a: unknown[]) => calls.push(['newSession', ...a])
+    } as never,
+    breakdowns: {
+      stop: () => {},
+      answer: (...a: unknown[]) => calls.push(['breakdownAnswer', ...a])
+    } as never,
+    finisher: { cleanup: async () => {} } as never, prs: {} as never, git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async (p) => { opened.push(p) }, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  const picked = await api.pickTaskAttachments(taskId)
+  expect(picked).toHaveLength(1)
+  expect(api.listTaskAttachments(taskId)).toHaveLength(1)
+
+  const epicPhoto = api.addEpicAttachment(epicId, {
+    name: 'wireframe.png',
+    mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  expect(api.listEpicAttachments(epicId)).toHaveLength(1)
+  expect(api.getAttachmentPreview(epicPhoto.id)).toMatch(/^data:image\/png;base64,/)
+  await api.openAttachment(picked[0].id)
+  expect(opened).toHaveLength(1)
+
+  const stagedTask = api.stageAttachment('task', taskId, { name: 'err.txt', mimeType: 'text/plain', dataBase64: Buffer.from('err').toString('base64') })
+  const stagedEpic = api.stageAttachment('epic', epicId, { name: 'note.txt', mimeType: 'text/plain', dataBase64: Buffer.from('note').toString('base64') })
+  expect(api.listTaskAttachments(taskId)).toHaveLength(1) // staged is separate
+
+  api.answerQuestion(taskId, '  ', [stagedTask.id])
+  api.followUpTask(taskId, 'see attached', [stagedTask.id])
+  api.newTaskSession(taskId, '', [stagedTask.id])
+  api.answerBreakdown(epicId, '', [stagedEpic.id])
+  expect(calls).toEqual([
+    ['answer', taskId, '', [stagedTask.id]],
+    ['followUp', taskId, 'see attached', [stagedTask.id]],
+    ['newSession', taskId, '', [stagedTask.id]],
+    ['breakdownAnswer', epicId, '', [stagedEpic.id]]
+  ])
+
+  expect(() => api.answerQuestion(taskId, '   ')).toThrow(/empty/)
+  expect(() => api.followUpTask(taskId, '   ')).toThrow(/empty/)
+
+  api.deleteAttachment(epicPhoto.id)
+  expect(api.listEpicAttachments(epicId)).toEqual([])
+})
+
+test('updateBoardVerification preserves a bounded suggestedAction and rejects malformed values', () => {
+  const { api, db, boardId } = setup()
+  const config = verificationConfig([verificationCheck({ suggestedAction: '  Start Docker, then Resume.  ' })])
+  const saved = api.updateBoardVerification(boardId, config as never)
+  expect(saved.verification_checks[0].suggestedAction).toBe('Start Docker, then Resume.')
+  expect(db.getVerificationConfig(boardId).verification_checks[0].suggestedAction).toBe('Start Docker, then Resume.')
+
+  for (const suggestedAction of [1, null, 'x'.repeat(2_001), 'bad\u0000action']) {
+    expect(() => api.updateBoardVerification(boardId, verificationConfig([verificationCheck({ suggestedAction: suggestedAction as never })]) as never))
+      .toThrow(/suggestedAction is invalid/)
+  }
+  // The stored config is unchanged after each rejected write.
+  expect(db.getVerificationConfig(boardId).verification_checks[0].suggestedAction).toBe('Start Docker, then Resume.')
+})
+
+test('moving a blocked card to another column clears its stale blocker', () => {
+  const { api, db, boardId, col } = setup()
+  const [colA, colB] = db.getBoard(boardId).columns
+  const id = db.createTask(boardId, colA.id, 'blocked move')
+  db.enqueue(id, false)
+  db.setStatus(id, 'running')
+  db.setStatus(id, 'blocked')
+  db.setTaskState(id, {
+    attention: 'blocked',
+    blocker: {
+      check_id: 'docker', check_name: 'Docker', outcome: 'environment_blocked', commit_sha: 'rev', exit_code: 7,
+      verification_run_id: null, output_ref: null, evidence: 'refused', suggested_action: 'Resume.',
+      detected_at: '2024-01-01T00:00:00Z', occurrence_count: 1, notified: true
+    }
+  })
+  api.moveTask(id, colB.id, 0)
+  expect(db.getTask(id).blocker).toBeNull()
+  void col
+})
+
+test('resumeBlockedTask delegates to the runner and finishTask refuses a blocked card', () => {
+  const resumed: number[] = []
+  const { api, db, boardId, col } = setup({
+    runner: { pump: () => {}, onEnter: () => {}, resumeBlocked: (id: number) => resumed.push(id) } as never,
+    finisher: { finish: () => { throw new Error('finish should not run') } } as never
+  })
+  const id = db.createTask(boardId, col.id, 'blocked')
+  db.enqueue(id, false)
+  db.setStatus(id, 'running')
+  db.setStatus(id, 'blocked')
+
+  api.resumeBlockedTask(id)
+  expect(resumed).toEqual([id])
+  expect(() => api.finishTask(id)).toThrow(/environment-blocked/)
+})
+
+// --- workflows (lanes) ---
+
+test('createTask with no workflow starts in shared Backlog; with a workflow it starts in that entry column', () => {
+  const { api, db, boardId } = setup()
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const plain = api.createTask(boardId, 'plain card')
+  expect(db.getTask(plain)).toMatchObject({ column_id: backlog.id, workflow_id: db.getDefaultWorkflow(boardId)!.id })
+  const card = api.createTask(boardId, 'quick card', '', null, quick.id)
+  expect(db.getTask(card)).toMatchObject({ column_id: quick.entry_column_id, workflow_id: quick.id })
+  const other = db.createBoard('o', '/other', 'main', 'fake')
+  const foreign = api.createWorkflow(other, 'Other', { name: 'Other entry' })
+  expect(() => api.createTask(boardId, 'foreign', '', null, foreign.id)).toThrow(/not on this board/)
+})
+
+test('approveDraft without a workflow keeps Backlog placement; with one it creates every task in that entry column', () => {
+  const { api, db, boardId } = setup()
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
+  const plain = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }])
+  expect(plain.map((id) => db.getTask(id).column_id)).toEqual([backlog.id, backlog.id])
+  expect(plain.map((id) => db.getTask(id).workflow_id)).toEqual([db.getDefaultWorkflow(boardId)!.id, db.getDefaultWorkflow(boardId)!.id])
+  const quickIds = api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }, { title: 'four', description: '', blockedBy: [] }], false, quick.id)
+  expect(quickIds.map((id) => db.getTask(id).column_id)).toEqual([quick.entry_column_id, quick.entry_column_id])
+  expect(quickIds.map((id) => db.getTask(id).workflow_id)).toEqual([quick.id, quick.id])
+  const other = db.createBoard('o', '/other', 'main', 'fake')
+  const foreign = api.createWorkflow(other, 'Other', { name: 'Other entry' })
+  expect(() => api.approveDraft(epic, [{ title: 'x', description: '', blockedBy: [] }], false, foreign.id)).toThrow(/another board/)
+})
+
+test('moveTask from Backlog assigns the destination lane; moving to Done preserves it', () => {
+  const { api, db, boardId } = setup()
+  const cols = db.getBoard(boardId).columns
+  const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const task = api.createTask(boardId, 'quick card')
+  api.moveTask(task, quick.entry_column_id, 0)
+  expect(db.getTask(task)).toMatchObject({ column_id: quick.entry_column_id, workflow_id: quick.id })
+  api.moveTask(task, cols.find((c) => c.is_done)!.id, 0)
+  expect(db.getTask(task)).toMatchObject({ workflow_id: quick.id })
+})
+
+test('script columns select known non-preflight scripts and cannot silently fall back to all', () => {
+  const { api, db, boardId } = setup()
+  const scripts = [
+    verificationCheck({ id: 'lint', name: 'Lint', args: ['run', 'lint'] }),
+    verificationCheck({ id: 'unit', name: 'Unit', args: ['test'] }),
+    verificationCheck({ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], preflight: true })
+  ]
+  expect(api.updateBoardScripts(boardId, { scripts_required: 1, scripts })).toEqual({ scripts_required: 1, scripts })
+  expect(db.getBoard(boardId).board.scripts).toEqual(scripts)
+
+  const column = db.getBoard(boardId).columns.find((c) => c.name === 'Build')!
+  api.updateColumn(column.id, { trigger: null, script: { scriptIds: ['lint'], onSuccess: null, onFailure: null } })
+  expect(db.getColumn(column.id)!.script).toEqual({ scriptIds: ['lint'], onSuccess: null, onFailure: null })
+
+  const bad = (scriptIds: string[]) =>
+    expect(() => api.updateColumn(column.id, { script: { scriptIds, onSuccess: null, onFailure: null } }))
+  bad(['missing']).toThrow(/not configured/)
+  bad(['docker']).toThrow(/preflight/)
+  bad(['lint', 'lint']).toThrow(/Duplicate/)
+  // Removing a script an explicit selection still references is refused, never turned into "run all".
+  expect(() => api.updateBoardScripts(boardId, { scripts_required: 1, scripts: [scripts[1], scripts[2]] }))
+    .toThrow(/Column "Build" uses script "lint"/)
+})
+
+test('updateBoardScripts accepts legacy field names but stores one canonical script list', () => {
+  const { api, db, boardId } = setup()
+  const scripts = [verificationCheck({ id: 'unit' })]
+  const saved = api.updateBoardScripts(boardId, { verification_required: 1, scripts } as never)
+  expect(saved).toEqual({ scripts_required: 1, scripts })
+  expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 1, verification_checks: scripts })
+  expect(db.getBoard(boardId).board).toMatchObject({ scripts_required: 1, scripts })
 })

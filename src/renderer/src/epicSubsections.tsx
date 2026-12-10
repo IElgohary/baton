@@ -18,6 +18,7 @@ export interface EpicSubsection {
 const EPIC_ATTENTION = {
   question: { dot: 'bg-amber-500 animate-pulse', label: 'Waiting for your answer' },
   taskQuestion: { dot: 'bg-amber-500 animate-pulse', label: 'A task in this epic is waiting for your answer' },
+  blocked: { dot: 'bg-amber-500', label: 'A task in this epic is environment-blocked' },
   failed: { dot: 'bg-red-500', label: 'Session failed: open epic to see why' },
   done: { dot: 'bg-green-500', label: 'Unread epic update' },
 } as const
@@ -31,6 +32,12 @@ export function getEpicAttention(
   }
   if (epicTasks.some((t) => !t.archived_at && t.attention === 'question')) {
     return { kind: 'question', ...EPIC_ATTENTION.taskQuestion }
+  }
+  if (epic.attention === 'blocked') {
+    return { kind: 'blocked', ...EPIC_ATTENTION.blocked }
+  }
+  if (epicTasks.some((t) => !t.archived_at && t.attention === 'blocked')) {
+    return { kind: 'blocked', ...EPIC_ATTENTION.blocked }
   }
   if (epic.attention === 'failed') {
     return { kind: 'failed', ...EPIC_ATTENTION.failed }
@@ -52,6 +59,7 @@ export function epicSelectAction(
   if (!epic?.attention) return 'none'
   if (
     epic.attention === 'question' ||
+    epic.attention === 'blocked' ||
     epic.attention === 'failed' ||
     epic.draft !== null ||
     !hasTasks
@@ -161,6 +169,7 @@ export function EpicSubsections({
         })
         const collapsedAttn = isCollapsed
           ? rows.find((r) => r.attn?.kind === 'question')?.attn ??
+            rows.find((r) => r.attn?.kind === 'blocked')?.attn ??
             rows.find((r) => r.attn?.kind === 'failed')?.attn ??
             rows.find((r) => r.attn)?.attn ??
             null
@@ -201,6 +210,7 @@ export function EpicSubsections({
                     <button
                       type="button"
                       className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-sm"
+                      title={epicTasks.length > 0 ? epicTasks.map((t) => `#${t.number} ${t.title}`).join('\n') : undefined}
                       onClick={() => onSelectEpic(e.id)}
                     >
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: e.color }} />

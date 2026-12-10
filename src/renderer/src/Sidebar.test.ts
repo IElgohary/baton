@@ -18,7 +18,7 @@ const board = (id = 1, name = 'alpha'): Board => ({
   name,
   repo_path: `/${name}`,
   base_branch: 'main',
-  finish_mode: 'merge'
+  finish_mode: 'merge', verification_required: 0, verification_checks: []
 })
 
 const column = (o: Partial<Column> = {}): Column => ({
@@ -28,7 +28,7 @@ const column = (o: Partial<Column> = {}): Column => ({
   position: 0,
   is_done: 0,
   finish_on_enter: 0,
-  trigger: null,
+  trigger: null, verify: null,
   ...o
 })
 

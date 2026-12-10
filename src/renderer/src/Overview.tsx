@@ -18,7 +18,7 @@ const key = (i: OverviewItem) => `${i.kind}-${i.id}`
 const plain = (md: string) =>
   md.replace(/^#+\s*/gm, '').replace(/[*_`]/g, '').replace(/\n{2,}/g, '\n').trim()
 
-export type OverviewAction = 'answer' | 'dismiss' | 'open' | 'retry' | 'stop'
+export type OverviewAction = 'answer' | 'dismiss' | 'open' | 'retry' | 'resume' | 'stop'
 
 /**
  * The existing API call behind an Overview row action, or null when the action never leaves the renderer.
@@ -29,13 +29,15 @@ export function overviewAction(
   action: OverviewAction,
   item: Pick<OverviewItem, 'kind' | 'id'>,
   text?: string,
+  attachmentIds?: number[],
 ): Promise<unknown> | null {
   const task = item.kind === 'task'
   if (action === 'stop') return task ? call('stopTask', item.id) : call('stopBreakdown', item.id)
+  if (action === 'resume') return task ? call('resumeBlockedTask', item.id) : null
   if (action === 'retry') return task ? call('retryTask', item.id) : null
   if (action === 'dismiss') return task ? call('seenTask', item.id) : call('seenEpic', item.id)
   if (action === 'answer' && text !== undefined) {
-    return task ? call('answerQuestion', item.id, text) : call('answerBreakdown', item.id, text)
+    return task ? call('answerQuestion', item.id, text, ...(attachmentIds ? [attachmentIds] : [])) : call('answerBreakdown', item.id, text, ...(attachmentIds ? [attachmentIds] : []))
   }
   return null
 }
@@ -106,7 +108,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
   const finished = bySection('finished')
 
   /** A row's board, plus the card's column when it has one. */
-  const where = (i: OverviewItem) => `${i.board.name}${i.column ? ` · ${i.column.name}` : ''}`
+  const where = (i: OverviewItem) => [i.board.name, i.kind === 'task' ? `#${i.task.number}` : null, i.column?.name].filter(Boolean).join(' · ')
 
   /**
    * Run a row action: every action but Open is exactly one existing API call. Open never leaves the renderer —
@@ -119,8 +121,8 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
   }
 
   /** Answer a waiting question and report whether it went through, so the box stays open on failure. */
-  const answer = async (i: OverviewItem, text: string) => {
-    const dispatch = overviewAction('answer', i, text)
+  const answer = async (i: OverviewItem, text: string, attachmentIds: number[]) => {
+    const dispatch = overviewAction('answer', i, text, attachmentIds)
     return dispatch ? await act(dispatch.then(() => true)) : false
   }
 
@@ -148,7 +150,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         <Section title="Needs you" count={needsYou.length} tone={ATTENTION.question.tone}>
           {groupRows(needsYou, (i) => {
             const detail = detailOf(i)
-            const canAnswer = detail !== null
+            const canAnswer = i.attention === 'question' && detail !== null
             const open = answering === key(i)
             return (
               <li key={key(i)} className="flex flex-col gap-2 p-3">
@@ -169,14 +171,16 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                     {canAnswer && !open && (
                       <button className="btn-primary" onClick={() => setAnswering(key(i))}>Answer</button>
                     )}
+                    {i.kind === 'task' && i.attention === 'blocked' && <button className="btn-primary" onClick={() => run('resume', i)}>Resume</button>}
                     <button className="btn" onClick={() => run('open', i)}>Open</button>
+                    {i.attention === 'blocked' && <button className="btn-ghost" onClick={() => dismiss(i)}>Dismiss</button>}
                   </div>
                 </div>
                 {canAnswer && open && (
-                  <AnswerBox question={detail}
+                  <AnswerBox question={detail} target={{ kind: i.kind, id: i.id }} act={act}
                     onDiscard={() => setAnswering(null)} discardLabel="Cancel"
-                    onSend={async (text) => {
-                      const sent = await answer(i, text)
+                    onSend={async (text, attachmentIds) => {
+                      const sent = await answer(i, text, attachmentIds)
                       if (sent) setAnswering(null)
                       return sent
                     }} />

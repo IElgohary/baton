@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
 import type { HarnessInfo } from '../../shared/types'
-import { HarnessCard, harnessState } from './Settings'
+import { HarnessCard, harnessState, NOTIFY_LABELS } from './Settings'
 
 const h = (o: Partial<HarnessInfo> = {}): HarnessInfo => ({
   id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '2.1', loggedIn: true, authDetail: 'Signed in', models: [], ...o
@@ -22,4 +22,8 @@ it('folds the binary override away unless it is set or the CLI is missing', () =
   expect(card()).toMatch(/<details class="mt-2">/)
   expect(card({}, '/opt/claude')).toMatch(/<details class="mt-2" open="">/)
   expect(card({ path: null })).toMatch(/<details class="mt-2" open="">/)
+})
+
+it('offers a desktop notification toggle for environment-blocked cards', () => {
+  expect(NOTIFY_LABELS.blocked).toBe('A card is paused by an environment problem')
 })
