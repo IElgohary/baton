@@ -215,6 +215,11 @@ foreign keys to tasks/runs, so history survives archiving, deletion or a removed
 
 ## Usage summaries
 
+Provider-specific usage, pricing and limit coverage is recorded in
+[`docs/analytics-provider-capabilities.md`](docs/analytics-provider-capabilities.md). The offline integrated matrix
+in `src/main/analytics-lifecycle.test.ts` replays captured streams through the real adapters, session enrichment and
+database rollups.
+
 `src/renderer/src/UsageAnalytics.tsx` is the shared renderer surface for usage. It owns the common filter shape
 (UTC `startDate`/`endDate`, exact `harness`, exact `resolvedModel`), builds the IPC query with
 `groupBy: ['resolved_model']`, and renders `AnalyticsResult`/`AnalyticsRollup` values without recomputing them.

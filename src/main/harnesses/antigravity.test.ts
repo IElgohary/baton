@@ -10,7 +10,7 @@ function fixtureLines(fixture: string): string[] {
 }
 
 function parse(lines: string[]): ParsedEvent[] {
-  const p = antigravity.parser()
+  const p = antigravity.parser({ model: '', permission: 'read' })
   return lines.flatMap((l) => p.line(l))
 }
 
@@ -50,7 +50,7 @@ test('sessionArgs: stream mode, read-only via deny settings, resume, model', () 
 })
 
 test('encodeTurn is a stream-json user message', () => {
-  expect(JSON.parse(antigravity.encodeTurn('hi'))).toEqual({ event: 'user', message: { role: 'user', content: 'hi' } })
+  expect(JSON.parse(antigravity.encodeTurn!('hi'))).toEqual({ event: 'user', message: { role: 'user', content: 'hi' } })
 })
 
 test('probe parses `agy models`', async () => {

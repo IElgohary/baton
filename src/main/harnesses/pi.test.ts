@@ -7,7 +7,7 @@ import type { ParsedEvent } from './types'
 
 /** Feed a captured `pi --mode rpc` stdout through the parser. */
 function replay(fixture: string): ParsedEvent[] {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
     .split('\n').filter(Boolean).flatMap((l) => p.line(l))
 }
@@ -37,7 +37,7 @@ test('full-auto session: tool start (args) and end (output) share the call id', 
 })
 
 test('extension dialogs are cancelled (pi would block on them); notify becomes info', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const out = p.line(JSON.stringify({ type: 'extension_ui_request', id: 'u1', method: 'confirm', title: 'Allow dangerous command?' }))
   expect(out[0]).toEqual({ kind: 'reply', line: JSON.stringify({ type: 'extension_ui_response', id: 'u1', cancelled: true }) })
   expect(out[1]).toMatchObject({ kind: 'info', text: expect.stringContaining('Allow dangerous command?') })
@@ -45,7 +45,7 @@ test('extension dialogs are cancelled (pi would block on them); notify becomes i
 })
 
 test('errors: a model error or abort fails the turn; a rejected prompt fails immediately', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: '401 unauthorized' } }))
   expect(p.line(JSON.stringify({ type: 'agent_settled', aborted: false }))).toEqual([{ kind: 'turn_end', ok: false, response: '', error: '401 unauthorized' }])
   expect(p.line(JSON.stringify({ type: 'agent_settled', aborted: true }))).toMatchObject([{ kind: 'turn_end', ok: false, error: 'Aborted' }])
@@ -57,8 +57,8 @@ test('sessionArgs: rpc mode, read-only tool allowlist (fail closed), resume, mod
   expect(ro).toEqual(['--mode', 'rpc', '--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve'])
   expect(pi.sessionArgs({ model: '', permission: 'bogus' as never })).toEqual(ro)
   expect(pi.sessionArgs({ model: 'litellm/x', permission: 'full', resume: 'abc' })).toEqual(['--mode', 'rpc', '--model', 'litellm/x', '--session', 'abc'])
-  expect(JSON.parse(pi.encodeTurn('hi'))).toEqual({ type: 'prompt', message: 'hi' })
-  expect(JSON.parse(pi.startup![0])).toMatchObject({ type: 'get_state' })
+  expect(JSON.parse(pi.encodeTurn!('hi'))).toEqual({ type: 'prompt', message: 'hi' })
+  expect(JSON.parse(pi.parser({ model: '', permission: 'read' }).startup![0])).toMatchObject({ type: 'get_state' })
 })
 
 test('probe parses the `pi --list-models` table into provider/model ids', async () => {
@@ -156,13 +156,13 @@ test('usage: duplicate records keep stable ids and dedupe through the existing o
 })
 
 test('usage: a message without usage or a usable charge is not an observation', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], usage: { cost: {} } } }))).toEqual([])
 })
 
 test('usage: reported zero counts are kept and an unusable charge is omitted', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const [event] = p.line(JSON.stringify({
     type: 'message_end',
     message: {
@@ -190,7 +190,7 @@ test('usage: reported zero counts are kept and an unusable charge is omitted', (
 })
 
 test('usage: a reported charge without token categories is still an observation', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const [event] = p.line(JSON.stringify({
     type: 'message_end',
     message: { role: 'assistant', content: [], provider: 'openrouter', model: 'm', responseId: 'charge-only-1', usage: { cost: { total: 0.0002 } } }
@@ -207,7 +207,7 @@ test('usage: a reported charge without token categories is still an observation'
 })
 
 test('usage: streaming usage snapshots are not observations on their own', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const out = p.line(JSON.stringify({
     type: 'message_update',
     usage: { input: 5, output: 1, cost: { total: 0.0001 } },
