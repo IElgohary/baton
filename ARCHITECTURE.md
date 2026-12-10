@@ -20,6 +20,7 @@ src/main/security.ts                isAppUrl(): what counts as the app's own pag
 src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
 src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
+src/renderer/src/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
 test/                               fake harness and captured CLI output used by the tests
 e2e/                                tests against the real agent CLIs (Claude Code, pi, Antigravity)
 ```
@@ -128,7 +129,8 @@ normalize to `null`. Unrecognized payload fields are ignored, never surfaced or 
 **Attribution.** A discriminated union: `ticket_chat` (column trigger, run again, answer, follow-up, new
 session), `epic_session` (brainstorm or breakdown) and `pr_review` (a card with a PR number and its URL).
 `pr_review` wins over `ticket_chat` for a PR card. Factories throw on missing ids; stored rows are parsed with
-`normalizeActivityAttribution`, which rejects an unknown kind instead of guessing.
+`normalizeActivityAttribution`, which rejects an unknown kind instead of guessing. The `ticket` analytics scope
+includes `ticket_chat` and `pr_review` for a card; the `chat` scope includes `ticket_chat` only.
 
 **Cumulative vs incremental.** The observation, not the harness, states its semantics. `cumulative` counts are
 the total since the session baseline, so an observation contributes `current − previous` (`deltaTokens`).
@@ -158,6 +160,11 @@ applies these rules.
 Collection starts once during application startup (`db.startUsageCollection()` in `src/main/index.ts`); the
 start timestamp is stored in `usage_collection_state` and later calls keep it. The persisted state, not an
 observation's snapshot, decides `collected`, `partial` or `pre_collection`.
+
+`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+observation timestamp and an optional reported charge, and returns a result without reading the database or
+mutating its inputs. `db.ts` applies it when building analytics rollups; the renderer only formats the returned
+coverage and estimates.
 
 **Harness → session.** A parser emits `{ kind: 'usage' }` events (`HarnessUsageEvent`) alongside transcript
 events. Usage is deliberately not a `SessionEvent`: it never reaches the transcript. Each adapter picks one
@@ -202,6 +209,29 @@ only the counter increment. Cumulative checkpoints include the model, so a model
 baseline and the first observation under the new model counts in full; a lower counter rebuilds the baseline and
 is marked `partial`. All of this survives closing and reopening the database. Usage rows are intentionally not
 foreign keys to tasks/runs, so history survives archiving, deletion or a removed run.
+
+## Usage summaries
+
+`src/renderer/src/UsageAnalytics.tsx` is the shared renderer surface for usage. It owns the common filter shape
+(UTC `startDate`/`endDate`, exact `harness`, exact `resolvedModel`), builds the IPC query with
+`groupBy: ['resolved_model']`, and renders `AnalyticsResult`/`AnalyticsRollup` values without recomputing them.
+The same module holds the token/currency formatters, model rows, pricing badges, and the pre-collection notice.
+
+- **Ticket usage** sits in the task dialog's Overview. It calls `getTicketAnalytics(taskId, query)`, so its
+  totals include the ticket chat plus any PR-review usage attributed to that card.
+- **Chat usage** sits in the task dialog's Activity tab. It calls `getChatAnalytics(taskId, query)`, so it
+  includes `ticket_chat` observations only and excludes PR-review usage.
+- Both scopes share one filter state and refresh on the task's `changed` push (when sessions finish or resume).
+  Requests are sequenced so a late reply from an older task or filter cannot overwrite the current summary.
+- Each model row shows its counted contribution and share, every token category, reported charges per currency,
+  API-equivalent estimates (explicitly not incurred charges), and priced/partial/unpriced coverage. Absent token
+  categories and missing charges stay distinct from reported zeros.
+- Observations from before collection began are excluded from tracked totals and shown separately as
+  **not tracked**, using `AnalyticsResult.preCollection` as context only.
+
+The ticket and chat summaries use the same database rollups as the board and global analytics scopes: the board
+total is the sum of ticket-chat, epic-session and PR-review activity, and a ticket total is its chat plus PR-review
+activity.
 
 ## Security model
 
