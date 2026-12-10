@@ -10,7 +10,7 @@ function fixtureLines(fixture: string): string[] {
 }
 
 function parse(lines: string[]): ParsedEvent[] {
-  const p = antigravity.parser()
+  const p = antigravity.parser({ model: '', permission: 'read' })
   return lines.flatMap((l) => p.line(l))
 }
 

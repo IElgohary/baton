@@ -29,6 +29,34 @@ const AUTO_ACCEPT: Record<string, string> = {
 }
 /** Items that are the model talking, not doing; everything else shows as a tool call. */
 const NOT_TOOLS = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'hookPrompt', 'contextCompaction'])
+
+/**
+ * Codex's token breakdown → the shared categories. Codex's `inputTokens` *includes* the cached subset (its own
+ * `totalTokens` is input + output), so the uncached input is the difference. When Codex reports no cached
+ * subset, all of the input is uncached as far as it says. `outputTokens` includes reasoning output (as with
+ * the other harnesses), so reasoning is reported alongside it, never added to it. A field Codex omits stays
+ * `null`; a reported `0` stays `0`. Codex reports no monetary charge in its event stream: `charge` is `null`
+ * and the billing basis is `unknown` (a ChatGPT plan is not a price, and rate-limit percentages, credits and
+ * the plan name are not a charge either).
+ */
+function tokenCounts(breakdown: any): TokenCounts {
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null)
+  const input = n(breakdown?.inputTokens)
+  const cached = n(breakdown?.cachedInputTokens)
+  return {
+    input: input === null ? null : Math.max(0, input - (cached ?? 0)),
+    output: n(breakdown?.outputTokens),
+    cache_read: cached,
+    cache_write: n(breakdown?.cacheWriteInputTokens),
+    reasoning: n(breakdown?.reasoningOutputTokens)
+  }
+}
+
+/** Codex timestamps are Unix seconds; the contract uses ISO 8601 with milliseconds. */
+function timestampOf(seconds: unknown): string | null {
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? usageTimestamp(seconds * 1000) : null
+}
+
 /** The app-server read that returns plan allowance windows; absent on older app-servers. */
 const RATE_LIMIT_METHOD = 'account/rateLimits/read'
 
@@ -97,33 +125,6 @@ function reasonFor(message: string): 'unsupported_version' | 'unauthenticated' |
   if (/method not found|unknown method|not supported|does not exist/i.test(message)) return 'unsupported_version'
   if (/api.?key|not logged in|not signed in|login|auth/i.test(message)) return 'unauthenticated'
   return 'inaccessible'
-}
-
-/**
- * Codex's token breakdown → the shared categories. Codex's `inputTokens` *includes* the cached subset (its own
- * `totalTokens` is input + output), so the uncached input is the difference. When Codex reports no cached
- * subset, all of the input is uncached as far as it says. `outputTokens` includes reasoning output (as with
- * the other harnesses), so reasoning is reported alongside it, never added to it. A field Codex omits stays
- * `null`; a reported `0` stays `0`. Codex reports no monetary charge in its event stream: `charge` is `null`
- * and the billing basis is `unknown` (a ChatGPT plan is not a price, and rate-limit percentages, credits and
- * the plan name are not a charge either).
- */
-function tokenCounts(breakdown: any): TokenCounts {
-  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null)
-  const input = n(breakdown?.inputTokens)
-  const cached = n(breakdown?.cachedInputTokens)
-  return {
-    input: input === null ? null : Math.max(0, input - (cached ?? 0)),
-    output: n(breakdown?.outputTokens),
-    cache_read: cached,
-    cache_write: n(breakdown?.cacheWriteInputTokens),
-    reasoning: n(breakdown?.reasoningOutputTokens)
-  }
-}
-
-/** Codex timestamps are Unix seconds; the contract uses ISO 8601 with milliseconds. */
-function timestampOf(seconds: unknown): string | null {
-  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? usageTimestamp(seconds * 1000) : null
 }
 
 /** A thread item → tool event. Command, file change and MCP calls get readable input/output; others pass through. */

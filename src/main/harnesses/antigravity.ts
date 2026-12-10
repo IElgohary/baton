@@ -22,6 +22,7 @@ const READ_ONLY_SETTINGS = JSON.stringify({
 })
 
 const MAX_TOOL_OUTPUT = 20_000
+
 /** `agy usage` is a live account-quota refresh; it starts no conversation. */
 const USAGE_ARGS = ['usage', '--output-format', 'json']
 

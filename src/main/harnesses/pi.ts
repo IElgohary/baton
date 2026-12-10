@@ -15,6 +15,7 @@ const READ_ONLY_ARGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approv
 const MAX_TOOL_OUTPUT = 20_000
 /** Extension dialogs block pi until answered; nobody can answer in a headless session. */
 const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
+
 /** One isolated, session-less RPC process for the model catalog. */
 const RPC_LINES = [JSON.stringify({ id: 'models', type: 'get_available_models' })]
 

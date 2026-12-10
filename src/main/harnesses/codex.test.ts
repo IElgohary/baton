@@ -201,9 +201,9 @@ test('usage: absent fields stay null and a reported zero stays zero', () => {
   empty.line(JSON.stringify({ method: 'turn/started', params: { turn: { id: 'turn-1' } } }))
   empty.line(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { threadId: 't-3', turnId: 'turn-1', tokenUsage: { total: {}, last: {}, modelContextWindow: null } } }))
   expect(usages(empty.line(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })))).toEqual([])
-
 })
 
+/* ---------------------------------------------------------------------------------------------------------
  * Limits
  * ------------------------------------------------------------------------------------------------------ */
 

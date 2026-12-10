@@ -27,6 +27,7 @@ const READ_ONLY_ARGS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--s
 const MAX_TOOL_OUTPUT = 20_000
 /** Model aliases the CLI resolves to the latest version; any full model id works too. */
 const MODELS = ['opus', 'sonnet', 'haiku', 'fable']
+
 /** `/usage` is a local command: it refreshes the account allowance without starting a model turn. */
 const USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--no-session-persistence']
 /** One allowance row, e.g. `Current week (all models): 100% used · resets Dec 12 at 10am (Africa/Cairo)`. */

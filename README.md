@@ -132,6 +132,8 @@ Linux support is new. If something doesn't work, please [open an issue](https://
 
 Boards live in a SQLite database in the app's data folder: `~/Library/Application Support/Baton` on macOS, `~/.config/Baton` on Linux. Worktrees are created under the same folder. `BATON_USER_DATA=/some/dir npm run dev` uses a separate folder, which is handy for experiments.
 
+Usage analytics are captured from all four harnesses. The [provider capability matrix](docs/analytics-provider-capabilities.md) documents what each one reports, which models have verified rate cards, and which limits or prices are explicitly unavailable rather than shown as zero.
+
 ## Releasing
 
 Bump `version` in `package.json` (through a PR), then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The Release workflow builds both DMGs and the AppImage, smoke-tests the packaged apps and creates a **draft** release with them attached. Review it and publish.
@@ -149,7 +151,9 @@ npm run dist:linux # package dist/Baton-<version>-x86_64.AppImage
 npm run icon       # regenerate build/icon.png and build/icon.icns from build/icon.svg
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together and the
+[analytics provider capability matrix](docs/analytics-provider-capabilities.md) for usage, pricing and limit
+coverage per harness.
 
 ### Adding a harness
 

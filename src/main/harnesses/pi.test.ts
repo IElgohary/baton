@@ -162,7 +162,7 @@ test('usage: a message without usage or a usable charge is not an observation', 
 })
 
 test('usage: reported zero counts are kept and an unusable charge is omitted', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const [event] = p.line(JSON.stringify({
     type: 'message_end',
     message: {
@@ -190,7 +190,7 @@ test('usage: reported zero counts are kept and an unusable charge is omitted', (
 })
 
 test('usage: a reported charge without token categories is still an observation', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const [event] = p.line(JSON.stringify({
     type: 'message_end',
     message: { role: 'assistant', content: [], provider: 'openrouter', model: 'm', responseId: 'charge-only-1', usage: { cost: { total: 0.0002 } } }
@@ -207,7 +207,7 @@ test('usage: a reported charge without token categories is still an observation'
 })
 
 test('usage: streaming usage snapshots are not observations on their own', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const out = p.line(JSON.stringify({
     type: 'message_update',
     usage: { input: 5, output: 1, cost: { total: 0.0001 } },

@@ -195,7 +195,7 @@ test('usage: an exact duplicate result keeps its event identity and dedupes', ()
 })
 
 test('usage: modelUsage fills missing categories, resolves a single model, and sums per-model costs', () => {
-  const p = claude.parser()
+  const p = claude.parser({ model: '', permission: 'read' })
   p.line(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-model-usage', model: 'claude-init-model' }))
   p.line(JSON.stringify({
     type: 'assistant', message: {
@@ -239,7 +239,7 @@ test('usage: modelUsage fills missing categories, resolves a single model, and s
 })
 
 test('usage: missing and malformed values stay unknown and never throw', () => {
-  const p = claude.parser()
+  const p = claude.parser({ model: '', permission: 'read' })
   p.line(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-missing', model: 'claude-init-model' }))
   const [event] = usage(p.line(JSON.stringify({
     type: 'result', subtype: 'success', session_id: 's-missing', uuid: 'missing-values',
@@ -269,13 +269,13 @@ test('usage: a result without a native id gets a stable derived event id', () =>
     type: 'result', subtype: 'success', session_id: 's-derived', uuid: '', timestamp: '2026-05-04T08:00:00.000Z',
     num_turns: 1, duration_ms: 1000, result: 'same turn', usage: { input_tokens: 5 }
   })
-  const first = usage(claude.parser().line(line))[0].usage
-  const replay = usage(claude.parser().line(line))[0].usage
+  const first = usage(claude.parser({ model: '', permission: 'read' }).line(line))[0].usage
+  const replay = usage(claude.parser({ model: '', permission: 'read' }).line(line))[0].usage
   expect(first.eventId).toBe(replay.eventId)
   expect(first.eventId).toMatch(/^claude:/)
   expect(first.eventId).not.toContain('undefined')
 
-  const other = usage(claude.parser().line(line.replace('"num_turns":1', '"num_turns":2')))[0].usage
+  const other = usage(claude.parser({ model: '', permission: 'read' }).line(line.replace('"num_turns":1', '"num_turns":2')))[0].usage
   expect(other.eventId).not.toBe(first.eventId)
 
 })
