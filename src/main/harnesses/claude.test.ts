@@ -98,7 +98,7 @@ test('usage: one normalized observation per result, not per mirrored stream reco
 })
 
 test('usage: a result with a conversation total is cumulative and uses the result id/timestamp', () => {
-  const p = claude.parser()
+  const p = claude.parser({ model: '', permission: 'read' })
   p.line(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-1', model: 'claude-opus-4-5' }))
   p.line(JSON.stringify({
     type: 'result', subtype: 'success', session_id: 's-1', uuid: 'res-1', duration_ms: 1200,
