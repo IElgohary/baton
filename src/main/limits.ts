@@ -1,0 +1,247 @@
+import {
+  limitKey,
+  normalizeLimitReading,
+  withLimitState,
+  type LimitReading,
+  type LimitRecord,
+  type LimitReport,
+  type LimitStatus,
+  type SharedLimitRecord
+} from '../shared/limits'
+import type { ExecResult, Harness } from './harnesses/types'
+
+/** How old a successful check may be before its records are reported as stale. */
+export const DEFAULT_LIMIT_STALE_AFTER_MS = 5 * 60_000
+
+export interface LimitsDeps {
+  harnesses: Harness[]
+  /** Absolute path of a harness binary, or null if it is not installed. */
+  resolveBin: (harnessId: string) => string | null
+  /** Command execution used to build the `RunBin` passed to the harness capability. */
+  exec: (bin: string, args: string[]) => Promise<ExecResult>
+  /** Injectable clock, primarily for tests. */
+  now?: () => Date
+  /** Age after which the last successful value is stale. Defaults to five minutes. */
+  staleAfterMs?: number
+}
+
+export interface HarnessLimitsSnapshot {
+  harnessId: string
+  status: LimitStatus
+  /** Time of the last successful check (ISO-8601 UTC); retained when stale. */
+  checkedAt: string | null
+  /** Why the data is stale/unavailable; `null` when fresh or merely old. */
+  error: string | null
+  records: LimitRecord[]
+}
+
+export interface LimitsSnapshot {
+  /** One row per registered harness, in registration order. */
+  harnesses: HarnessLimitsSnapshot[]
+  /** Cross-harness records; provably shared limits are merged and keep every source harness id. */
+  limits: SharedLimitRecord[]
+}
+
+interface HarnessState {
+  /** Last successful readings. Retained on a later refresh failure. */
+  readings: LimitReading[]
+  /** Time of the last successful refresh (ISO-8601 UTC). */
+  checkedAt: string | null
+  /** At least one refresh has succeeded, so stale data exists to preserve. */
+  hasSuccess: boolean
+  /** Why the most recent refresh attempt failed; cleared by the next success. */
+  failure: string | null
+  /** Sequence of the most recently started refresh. */
+  requested: number
+  /** Sequence of the most recently applied result. Older/late results are ignored. */
+  applied: number
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function statusRank(status: LimitStatus): number {
+  return status === 'available' ? 2 : status === 'stale' ? 1 : 0
+}
+
+function isPreferred(candidate: LimitRecord, current: LimitRecord): boolean {
+  const rank = statusRank(candidate.status) - statusRank(current.status)
+  if (rank !== 0) return rank > 0
+  const left = candidate.checkedAt === null ? Number.NEGATIVE_INFINITY : Date.parse(candidate.checkedAt)
+  const right = current.checkedAt === null ? Number.NEGATIVE_INFINITY : Date.parse(current.checkedAt)
+  return Number.isFinite(left) && left > right
+}
+
+export function createLimits(d: LimitsDeps) {
+  const staleAfterMs = d.staleAfterMs ?? DEFAULT_LIMIT_STALE_AFTER_MS
+  const states = new Map<string, HarnessState>(
+    d.harnesses.map((harness) => [
+      harness.id,
+      { readings: [], checkedAt: null, hasSuccess: false, failure: null, requested: 0, applied: 0 }
+    ])
+  )
+
+  function clock(): Date {
+    return d.now ? d.now() : new Date()
+  }
+
+  function statusOf(state: HarnessState): LimitStatus {
+    if (!state.hasSuccess) return 'unavailable'
+    if (state.failure !== null) return 'stale'
+    if (state.checkedAt === null) return 'stale'
+    const checked = Date.parse(state.checkedAt)
+    if (!Number.isFinite(checked)) return 'stale'
+    return clock().getTime() - checked > staleAfterMs ? 'stale' : 'available'
+  }
+
+  function errorOf(state: HarnessState): string | null {
+    if (!state.hasSuccess) return state.failure ?? 'Limits have not been refreshed'
+    return state.failure
+  }
+
+  function snapshotFor(harness: Harness): HarnessLimitsSnapshot {
+    const state = states.get(harness.id)!
+    const status = statusOf(state)
+    const error = errorOf(state)
+    return {
+      harnessId: harness.id,
+      status,
+      checkedAt: state.checkedAt,
+      error,
+      records: state.readings.map((reading) =>
+        withLimitState(reading, {
+          status,
+          checkedAt: state.checkedAt,
+          error: status === 'available' ? null : error
+        })
+      )
+    }
+  }
+
+  function aggregate(rows: HarnessLimitsSnapshot[]): SharedLimitRecord[] {
+    const merged: SharedLimitRecord[] = []
+    const byKey = new Map<string, SharedLimitRecord>()
+
+    for (const row of rows) {
+      for (const record of row.records) {
+        const key = limitKey(record)
+        if (key === null) {
+          merged.push({ ...record, harnessIds: [row.harnessId] })
+          continue
+        }
+
+        const current = byKey.get(key)
+        if (!current) {
+          const candidate = { ...record, harnessIds: [row.harnessId] }
+          byKey.set(key, candidate)
+          merged.push(candidate)
+          continue
+        }
+
+        if (!current.harnessIds.includes(row.harnessId)) current.harnessIds.push(row.harnessId)
+        if (isPreferred(record, current)) {
+          const harnessIds = current.harnessIds
+          Object.assign(current, record)
+          current.harnessIds = harnessIds
+        }
+      }
+    }
+
+    return merged
+  }
+
+  function snapshot(): LimitsSnapshot {
+    const rows = d.harnesses.map(snapshotFor)
+    return { harnesses: rows, limits: aggregate(rows) }
+  }
+
+  function normalizeReport(report: LimitReport): LimitReading[] {
+    if (!report || !Array.isArray(report.records)) {
+      throw new Error('Limit report must contain a records array')
+    }
+    const readings: LimitReading[] = []
+    for (const raw of report.records) {
+      const reading = normalizeLimitReading(raw)
+      if (!reading) throw new Error('Limit report contained an invalid record')
+      readings.push(reading)
+    }
+    return readings
+  }
+
+  async function refreshOne(harness: Harness): Promise<HarnessLimitsSnapshot> {
+    const state = states.get(harness.id)!
+    const sequence = ++state.requested
+
+    // Only the newest completed request may replace the snapshot. A slower, older request finishing after
+    // a newer one is ignored, so it cannot roll the data back.
+    const apply = (mutate: (state: HarnessState) => void) => {
+      if (sequence <= state.applied) return
+      mutate(state)
+      state.applied = sequence
+    }
+
+    if (!harness.limits) {
+      apply((s) => {
+        s.readings = []
+        s.checkedAt = null
+        s.hasSuccess = false
+        s.failure = `${harness.name} does not report limits`
+      })
+      return snapshotFor(harness)
+    }
+
+    const bin = d.resolveBin(harness.id)
+    if (!bin) {
+      apply((s) => {
+        s.readings = []
+        s.checkedAt = null
+        s.hasSuccess = false
+        s.failure = `${harness.name} CLI (${harness.bin}) not found`
+      })
+      return snapshotFor(harness)
+    }
+
+    try {
+      const report = await harness.limits((args) => d.exec(bin, args))
+      const readings = normalizeReport(report)
+      apply((s) => {
+        s.readings = readings
+        s.checkedAt = clock().toISOString()
+        s.hasSuccess = true
+        s.failure = null
+      })
+    } catch (error) {
+      const message = messageOf(error)
+      apply((s) => {
+        if (s.hasSuccess) {
+          // Keep the last successful snapshot and its original checkedAt; expose the new error as stale.
+          s.failure = message
+        } else {
+          s.readings = []
+          s.checkedAt = null
+          s.failure = message
+        }
+      })
+    }
+
+    return snapshotFor(harness)
+  }
+
+  async function refresh(harnessId: string): Promise<HarnessLimitsSnapshot> {
+    const harness = d.harnesses.find((h) => h.id === harnessId)
+    if (!harness) throw new Error(`Unknown harness "${harnessId}"`)
+    return refreshOne(harness)
+  }
+
+  async function refreshAll(): Promise<LimitsSnapshot> {
+    // Every harness refreshes independently: a rejection is captured inside refreshOne, so one broken
+    // provider cannot abort the others or erase their snapshots.
+    await Promise.all(d.harnesses.map((harness) => refreshOne(harness)))
+    return snapshot()
+  }
+
+  return { refresh, refreshAll, snapshot }
+}
+
+export type Limits = ReturnType<typeof createLimits>
