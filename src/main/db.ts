@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import { deriveEpicStatus } from '../shared/epicStatus'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewTaskItem, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -225,6 +226,63 @@ export function createDb(file: string) {
     if (!t) throw new Error(`Task ${id} not found`)
     return toTask(t)
   }
+  /** A board with its columns, tasks and epics, exactly as getBoard returns it. */
+  const boardData = (id: number): BoardData => {
+    const board = get<Board>('SELECT * FROM boards WHERE id = ?', id)
+    if (!board) throw new Error(`Board ${id} not found`)
+    return {
+      board,
+      columns: all<Row>('SELECT * FROM columns WHERE board_id = ? ORDER BY position', id).map(toColumn),
+      tasks: all<Row>(`${TASKS} WHERE t.board_id = ? ORDER BY t.column_id, t.position`, id).map(toTask),
+      epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic)
+    }
+  }
+  /** Cards and epics wanting attention, across boards: questions, then failures, then the rest. */
+  const inboxItems = () => all<InboxItem>(`SELECT * FROM (
+      SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name,
+        CASE t.attention
+          WHEN 'question' THEN (SELECT r.question FROM runs r WHERE r.task_id = t.id AND r.question IS NOT NULL ORDER BY r.id DESC LIMIT 1)
+          WHEN 'failed' THEN (SELECT r.summary FROM runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1)
+        END AS detail
+      FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
+      WHERE t.attention IS NOT NULL AND t.archived_at IS NULL
+      UNION ALL
+      SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL
+      FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
+    ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`)
+  /** A card's Overview row, with its column and every session (metadata only). */
+  const taskItem = (task: Task, data: BoardData): OverviewTaskItem => {
+    const runs = all<Row>('SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC', task.id).map(toRun)
+    return {
+      kind: 'task',
+      id: task.id,
+      board: data.board,
+      title: task.title,
+      section: data.columns.find((c) => c.id === task.column_id) ?? null,
+      live: task.status === 'running' || runs.some((r) => r.ended_at === null),
+      status: task.status,
+      task,
+      runs
+    }
+  }
+  /** Done/total from the board's tasks: archived work still counts, matching deriveEpicStatus. */
+  const epicProgress = (epicId: number, data: BoardData) => {
+    const doneColumnIds = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
+    const tasks = data.tasks.filter((t) => t.epic_id === epicId)
+    return { total: tasks.length, done: tasks.filter((t) => doneColumnIds.has(t.column_id)).length }
+  }
+  /** An epic's Overview row. Its status uses the same rules as the board (deriveEpicStatus). */
+  const epicItem = (epic: Epic, data: BoardData, epicLive?: (epicId: number) => boolean): OverviewEpicItem => ({
+    kind: 'epic',
+    id: epic.id,
+    board: data.board,
+    title: epic.title,
+    section: null,
+    live: epicLive?.(epic.id) ?? false,
+    status: deriveEpicStatus(epic.id, data.columns, data.tasks),
+    ...epicProgress(epic.id, data),
+    epic
+  })
 
   return {
     close: () => db.close(),
@@ -249,27 +307,37 @@ export function createDb(file: string) {
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention = 'question') AS questions
       FROM boards b ORDER BY b.id`),
     /** Cards and epics wanting the user's attention, across boards: questions, then failures, then the rest. */
-    inbox: () => all<InboxItem>(`SELECT * FROM (
-        SELECT 'task' AS kind, t.id, t.board_id, b.name AS board_name, t.title, t.attention, c.name AS column_name,
-          CASE t.attention
-            WHEN 'question' THEN (SELECT r.question FROM runs r WHERE r.task_id = t.id AND r.question IS NOT NULL ORDER BY r.id DESC LIMIT 1)
-            WHEN 'failed' THEN (SELECT r.summary FROM runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1)
-          END AS detail
-        FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
-        WHERE t.attention IS NOT NULL AND t.archived_at IS NULL
-        UNION ALL
-        SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL
-        FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
-      ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`),
-    getBoard(id: number): BoardData {
-      const board = get<Board>('SELECT * FROM boards WHERE id = ?', id)
-      if (!board) throw new Error(`Board ${id} not found`)
-      return {
-        board,
-        columns: all<Row>('SELECT * FROM columns WHERE board_id = ? ORDER BY position', id).map(toColumn),
-        tasks: all<Row>(`${TASKS} WHERE t.board_id = ? ORDER BY t.column_id, t.position`, id).map(toTask),
-        epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic)
+    inbox: () => inboxItems(),
+    getBoard: (id: number) => boardData(id),
+    /**
+     * The unified Overview: attention items in inbox order, then running/queued cards from every board, plus the
+     * board data needed to derive epic status and progress. `epicLive` reports an epic's in-memory session state.
+     */
+    overview(epicLive?: (epicId: number) => boolean): OverviewResponse {
+      const boards = all<{ id: number }>('SELECT id FROM boards ORDER BY id').map((r) => boardData(r.id))
+      const byId = new Map(boards.map((b) => [b.board.id, b]))
+      const attention: OverviewItem[] = []
+      for (const row of inboxItems()) {
+        const data = byId.get(row.board_id)
+        if (!data) continue
+        if (row.kind === 'task') {
+          const task = data.tasks.find((t) => t.id === row.id)
+          if (task) attention.push(taskItem(task, data))
+        } else {
+          const epic = data.epics.find((e) => e.id === row.id)
+          if (epic) attention.push(epicItem(epic, data, epicLive))
+        }
       }
+      const active: OverviewItem[] = []
+      for (const data of boards) {
+        for (const task of data.tasks) {
+          if (task.status !== 'running' && task.status !== 'queued') continue
+          if (task.attention !== null || task.archived_at !== null) continue // attention items already listed above
+          active.push(taskItem(task, data))
+        }
+      }
+      active.sort((a, b) => a.board.id - b.board.id || a.id - b.id)
+      return { items: [...attention, ...active], boards }
     },
     createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
       return tx(() => {
