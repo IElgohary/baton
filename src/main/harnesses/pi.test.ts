@@ -67,3 +67,29 @@ test('probe parses the `pi --list-models` table into provider/model ids', async 
     : { code: 0, stdout: '1.5.2\n', stderr: '' })
   expect(p).toMatchObject({ version: '1.5.2', loggedIn: true, models: ['litellm/moonshotai.kimi-k3', 'openrouter/qwen/qwen3-coder'] })
 })
+
+const usage = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'usage') as Extract<ParsedEvent, { kind: 'usage' }>[]
+
+test('usage: one incremental observation per assistant message, with the native response id', () => {
+  const events = replay('pi-session-read.jsonl')
+  const observations = usage(events)
+  expect(observations).toHaveLength(2) // one message_end per assistant message; turn_end repeats it
+  expect(observations.map((o) => o.usage.eventId)).toEqual([
+    'pi:gen-1795634551-ZskFekmjHBquzjg5Mmu1',
+    'pi:gen-1795634554-jdHI63PhjdWdfwlY8JyG'
+  ])
+  expect(observations[0].usage).toMatchObject({
+    sessionId: '01a21428-d724-73f0-bf37-c986a6f53b7b',
+    semantics: 'incremental',
+    tokens: { input: 963, output: 114, cache_read: 112, cache_write: 0, reasoning: 59 },
+    charge: { amount: 0.00104969, currency: 'USD', source: 'harness' },
+    model: { provider: 'openrouter', resolvedModel: 'moonshotai/kimi-k2.7-code' },
+    durationMs: 2662
+  })
+  expect(observations[0].usage.observedAt).toBe(new Date(1795634550670).toISOString())
+})
+
+test('usage: a message without usage is not an observation', () => {
+  const p = pi.parser()
+  expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
+})

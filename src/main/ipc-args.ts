@@ -1,4 +1,5 @@
 import type { Api } from './api'
+import { validateAnalyticsQuery } from '../shared/analytics'
 
 /**
  * Argument checks for every API method, run before the method on each IPC call. Renderer input is untrusted:
@@ -29,8 +30,22 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
   Object.entries(fields).every(([k, c]) => c((v as Record<string, unknown>)[k]))
 
 const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
+/** The shared validator rejects unknown keys, malformed dates, reversed ranges and empty filters. */
+const analyticsQuery: Check = (v) => {
+  try {
+    validateAnalyticsQuery(v)
+    return true
+  } catch {
+    return false
+  }
+}
 
 export const ARGS: { [K in keyof Api]: Check[] } = {
+  // analytics
+  getGlobalAnalytics: [opt(analyticsQuery)],
+  getBoardAnalytics: [id, opt(analyticsQuery)],
+  getTicketAnalytics: [id, opt(analyticsQuery)],
+  getChatAnalytics: [id, opt(analyticsQuery)],
   // boards
   listBoards: [],
   getBoard: [id],
