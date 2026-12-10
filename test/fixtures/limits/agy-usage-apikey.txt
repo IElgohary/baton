@@ -1,1 +1,0 @@
-agy: /usage needs a Google sign-in; an API key has no account quota to show. See the key usage in AI Studio.
