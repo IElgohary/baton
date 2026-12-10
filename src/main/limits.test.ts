@@ -61,16 +61,19 @@ function setup(
 ) {
   let now = new Date('2026-01-01T10:00:00.000Z')
   const exec = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }))
+  const runRpc = vi.fn(async () => ({ code: 0, stdout: '', stderr: '' }))
   const limits = createLimits({
     harnesses,
     resolveBin: (id) => (id in (options.bins ?? {}) ? options.bins![id] : `/usr/bin/${id}`),
     exec,
+    runRpc,
     now: () => now,
     staleAfterMs: options.staleAfterMs ?? 60_000
   })
   return {
     limits,
     exec,
+    runRpc,
     advance(ms: number) {
       now = new Date(now.getTime() + ms)
     }
@@ -391,5 +394,119 @@ describe('independent refresh failures', () => {
 
   it('exposes a five-minute default stale threshold', () => {
     expect(DEFAULT_LIMIT_STALE_AFTER_MS).toBe(5 * 60_000)
+  })
+})
+
+describe('explicitly unavailable kinds', () => {
+  it('passes a harness’s unsupported/inaccessible kinds through to the snapshot', async () => {
+    const claude = fakeHarness('claude', async () => ({
+      records: [quota()],
+      unavailable: [
+        { kind: 'api_rate', reason: 'unsupported', detail: 'no request-rate source' },
+        { kind: 'spend', reason: 'inaccessible', detail: 'requires an admin token' }
+      ]
+    }))
+    const { limits } = setup([claude])
+
+    const snapshot = await limits.refreshAll()
+
+    expect(row(snapshot, 'claude').unavailable).toEqual([
+      { kind: 'api_rate', reason: 'unsupported', detail: 'no request-rate source' },
+      { kind: 'spend', reason: 'inaccessible', detail: 'requires an admin token' }
+    ])
+    expect(row(snapshot, 'claude').records).toHaveLength(1)
+  })
+
+  it('keeps the last unavailable list when a later refresh fails, and bounds the detail', async () => {
+    let fails = false
+    const claude = fakeHarness('claude', async () => {
+      if (fails) throw new Error('offline')
+      return { records: [quota()], unavailable: [{ kind: 'spend', reason: 'unsupported', detail: 'x'.repeat(500) }] }
+    })
+    const { limits, advance } = setup([claude])
+
+    await limits.refresh('claude')
+    expect(row(limits.snapshot(), 'claude').unavailable[0].detail).toHaveLength(300)
+
+    fails = true
+    advance(1_000)
+    await limits.refresh('claude')
+    expect(row(limits.snapshot(), 'claude')).toMatchObject({ status: 'stale', error: 'offline' })
+    expect(row(limits.snapshot(), 'claude').unavailable).toHaveLength(1)
+  })
+
+  it('treats an unknown unavailable reason as an invalid report', async () => {
+    const claude = fakeHarness('claude', async () => ({
+      records: [quota()],
+      unavailable: [{ kind: 'spend', reason: 'because' }]
+    }) as never)
+    const { limits } = setup([claude])
+
+    const snapshot = await limits.refreshAll()
+
+    expect(row(snapshot, 'claude')).toMatchObject({
+      status: 'unavailable',
+      records: [],
+      error: 'Limit report contained an invalid unavailable entry'
+    })
+  })
+
+  it('binds the RPC runner to the resolved binary so probes never touch a session', async () => {
+    const claude = fakeHarness('claude', async (_run, rpc) => {
+      await rpc(['app-server'], ['{"id":"x"}'], { timeoutMs: 5 })
+      return { records: [quota()] }
+    })
+    const { limits, runRpc } = setup([claude], { bins: { claude: '/opt/claude' } })
+
+    await limits.refresh('claude')
+
+    expect(runRpc).toHaveBeenCalledWith('/opt/claude', ['app-server'], ['{"id":"x"}'], { timeoutMs: 5 })
+  })
+})
+
+describe('empty reports', () => {
+  it('treats a report with no readings and no explanation as a failed refresh', async () => {
+    const claude = fakeHarness('claude', async () => ({ records: [] }))
+    const { limits } = setup([claude])
+
+    const snapshot = await limits.refreshAll()
+
+    expect(row(snapshot, 'claude')).toMatchObject({
+      status: 'unavailable',
+      records: [],
+      error: 'Limit report contained no limits and no explanation'
+    })
+  })
+
+  it('accepts a report that explains every missing kind', async () => {
+    const claude = fakeHarness('claude', async () => ({
+      records: [],
+      unavailable: [{ kind: 'quota', reason: 'unauthenticated', detail: 'sign in' }]
+    }))
+    const { limits } = setup([claude])
+
+    const snapshot = await limits.refreshAll()
+
+    expect(row(snapshot, 'claude')).toMatchObject({
+      status: 'available',
+      error: null,
+      unavailable: [{ kind: 'quota', reason: 'unauthenticated', detail: 'sign in' }]
+    })
+  })
+})
+
+describe('session isolation', () => {
+  it('never asks a harness for session args or a parser during a refresh', async () => {
+    const sessionArgs = vi.fn(() => ['--resume', 'existing'])
+    const parser = vi.fn(() => ({ line: () => [] }))
+    const claude = fakeHarness('claude', async () => ({ records: [quota()] }))
+    claude.sessionArgs = sessionArgs
+    claude.parser = parser
+    const { limits } = setup([claude])
+
+    await limits.refreshAll()
+
+    expect(sessionArgs).not.toHaveBeenCalled()
+    expect(parser).not.toHaveBeenCalled()
   })
 })

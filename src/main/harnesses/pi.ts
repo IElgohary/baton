@@ -5,6 +5,8 @@ import {
   usageTimestamp
 } from './usage'
 import { normalizeTokenCounts } from '../../shared/analytics'
+import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits'
+import { numberFrom, unavailable } from './limits-util'
 import type { Harness, ParsedEvent } from './types'
 
 /** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
@@ -12,6 +14,8 @@ const READ_ONLY_ARGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approv
 const MAX_TOOL_OUTPUT = 20_000
 /** Extension dialogs block pi until answered; nobody can answer in a headless session. */
 const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
+/** One isolated, session-less RPC process for the model catalog. */
+const RPC_LINES = [JSON.stringify({ id: 'models', type: 'get_available_models' })]
 
 type Content = { type: string; text?: string }
 type AssistantMessage = { role: string; content?: Content[] | string; stopReason?: string; errorMessage?: string }
@@ -43,6 +47,48 @@ export const pi: Harness = {
     }
   },
 
+  async limits(_run, rpc): Promise<LimitReport> {
+    const exchange = await rpc(['--mode', 'rpc', '--no-session'], RPC_LINES, { timeoutMs: 15_000 })
+    let response: any = null
+    for (const line of exchange.stdout.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const message = JSON.parse(line)
+        if (message?.id === 'models' && message.type === 'response') { response = message; break }
+      } catch { /* a log line or an extension request */ }
+    }
+    if (response === null) {
+      throw new Error(`pi did not answer get_available_models: ${(exchange.stderr || 'no output').trim().slice(0, 200)}`)
+    }
+    if (response.success !== true) {
+      throw new Error(`pi could not list models: ${String(response.error ?? 'request failed').slice(0, 200)}`)
+    }
+
+    const models: any[] = Array.isArray(response.data?.models) ? response.data.models : []
+    const records = models.flatMap((model): ContextWindowLimitReading[] => {
+      const provider = typeof model?.provider === 'string' && model.provider.trim() !== '' ? model.provider.trim() : null
+      const id = typeof model?.id === 'string' && model.id.trim() !== '' ? model.id.trim() : null
+      const maxTokens = numberFrom(model?.contextWindow)
+      if (provider === null || id === null || maxTokens === null || maxTokens <= 0) return []
+      const name = `${provider}/${id}`
+      return [{ schemaVersion: 1, kind: 'context_window', provider, model: name, scope: { kind: 'model', id: name }, maxTokens, usedTokens: null }]
+    })
+    if (records.length === 0) throw new Error('pi reported no models with a context window')
+
+    return {
+      records,
+      // pi's catalog is the only limit source: it has no account-quota read, and a probe's own session
+      // stats would be a fresh empty session, not the user's running one, so nothing session-scoped is claimed.
+      unavailable: [
+        unavailable('quota', 'unsupported', 'pi does not expose an account quota or remaining allowance'),
+        unavailable('remaining_allowance', 'unsupported', 'pi does not expose a remaining allowance or its reset'),
+        unavailable('reset', 'unsupported', 'pi does not expose a quota reset time'),
+        unavailable('api_rate', 'unsupported', 'pi does not expose API request rate limits'),
+        unavailable('spend', 'unsupported', 'pi reports per-session cost, which is not an account spend cap')
+      ]
+    }
+  },
+
   sessionArgs({ model, permission, resume }) {
     return [
       '--mode', 'rpc',
@@ -52,8 +98,6 @@ export const pi: Harness = {
       ...(permission === 'full' ? [] : READ_ONLY_ARGS)
     ]
   },
-
-  startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
 
   encodeTurn: (text) => JSON.stringify({ type: 'prompt', message: text }),
 
@@ -65,6 +109,7 @@ export const pi: Harness = {
     let last: AssistantMessage | undefined // final assistant message of the current turn
     let sessionId: string | undefined
     return {
+      startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
       line(line): ParsedEvent[] {
         let e: any
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }

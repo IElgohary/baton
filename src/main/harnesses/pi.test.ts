@@ -6,7 +6,7 @@ import type { ParsedEvent } from './types'
 
 /** Feed a captured `pi --mode rpc` stdout through the parser. */
 function replay(fixture: string): ParsedEvent[] {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
     .split('\n').filter(Boolean).flatMap((l) => p.line(l))
 }
@@ -36,7 +36,7 @@ test('full-auto session: tool start (args) and end (output) share the call id', 
 })
 
 test('extension dialogs are cancelled (pi would block on them); notify becomes info', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   const out = p.line(JSON.stringify({ type: 'extension_ui_request', id: 'u1', method: 'confirm', title: 'Allow dangerous command?' }))
   expect(out[0]).toEqual({ kind: 'reply', line: JSON.stringify({ type: 'extension_ui_response', id: 'u1', cancelled: true }) })
   expect(out[1]).toMatchObject({ kind: 'info', text: expect.stringContaining('Allow dangerous command?') })
@@ -44,7 +44,7 @@ test('extension dialogs are cancelled (pi would block on them); notify becomes i
 })
 
 test('errors: a model error or abort fails the turn; a rejected prompt fails immediately', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: '401 unauthorized' } }))
   expect(p.line(JSON.stringify({ type: 'agent_settled', aborted: false }))).toEqual([{ kind: 'turn_end', ok: false, response: '', error: '401 unauthorized' }])
   expect(p.line(JSON.stringify({ type: 'agent_settled', aborted: true }))).toMatchObject([{ kind: 'turn_end', ok: false, error: 'Aborted' }])
@@ -56,8 +56,8 @@ test('sessionArgs: rpc mode, read-only tool allowlist (fail closed), resume, mod
   expect(ro).toEqual(['--mode', 'rpc', '--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve'])
   expect(pi.sessionArgs({ model: '', permission: 'bogus' as never })).toEqual(ro)
   expect(pi.sessionArgs({ model: 'litellm/x', permission: 'full', resume: 'abc' })).toEqual(['--mode', 'rpc', '--model', 'litellm/x', '--session', 'abc'])
-  expect(JSON.parse(pi.encodeTurn('hi'))).toEqual({ type: 'prompt', message: 'hi' })
-  expect(JSON.parse(pi.startup![0])).toMatchObject({ type: 'get_state' })
+  expect(JSON.parse(pi.encodeTurn!('hi'))).toEqual({ type: 'prompt', message: 'hi' })
+  expect(JSON.parse(pi.parser({ model: '', permission: 'read' }).startup![0])).toMatchObject({ type: 'get_state' })
 })
 
 test('probe parses the `pi --list-models` table into provider/model ids', async () => {
@@ -90,6 +90,71 @@ test('usage: one incremental observation per assistant message, with the native 
 })
 
 test('usage: a message without usage is not an observation', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Limits
+ * ------------------------------------------------------------------------------------------------------ */
+
+const limitFixture = (name: string) => readFileSync(join(__dirname, '../../../test/fixtures/limits', name), 'utf8')
+const NO_RUN = async () => ({ code: 0, stdout: '', stderr: '' })
+
+test('limits: model context capacities come from the catalog, with provider/model identity', async () => {
+  const rpcCalls: Array<{ args: string[]; lines: string[] }> = []
+  const rpc = async (args: string[], lines: string[]) => {
+    rpcCalls.push({ args, lines })
+    return { code: 0, stdout: limitFixture('pi-models.json'), stderr: '' }
+  }
+
+  const report = await pi.limits!(NO_RUN, rpc)
+
+  // An isolated, session-less process: it can never attach to a running Baton session.
+  expect(rpcCalls[0].args).toEqual(['--mode', 'rpc', '--no-session'])
+  expect(JSON.parse(rpcCalls[0].lines[0])).toEqual({ id: 'models', type: 'get_available_models' })
+
+  const contexts = report.records.filter((r) => r.kind === 'context_window')
+  expect(contexts.map((r) => [r.provider, r.model, r.maxTokens, r.scope])).toEqual([
+    ['openrouter', 'openrouter/~anthropic/claude-fable-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-fable-latest' }],
+    ['openrouter', 'openrouter/~anthropic/claude-haiku-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-haiku-latest' }],
+    ['openrouter', 'openrouter/~anthropic/claude-opus-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-opus-latest' }]
+  ])
+  // A probe's own empty session must not be reported as the user's context usage.
+  expect(contexts.every((r) => r.usedTokens === null)).toBe(true)
+})
+
+test('limits: pi states that account quota, reset, API rate and spend are unsupported', async () => {
+  const report = await pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limitFixture('pi-models.json'), stderr: '' }))
+
+  expect(report.unavailable).toEqual([
+    { kind: 'quota', reason: 'unsupported', detail: expect.stringContaining('account quota') },
+    { kind: 'remaining_allowance', reason: 'unsupported', detail: expect.stringContaining('remaining allowance') },
+    { kind: 'reset', reason: 'unsupported', detail: expect.stringContaining('reset') },
+    { kind: 'api_rate', reason: 'unsupported', detail: expect.stringContaining('request rate') },
+    { kind: 'spend', reason: 'unsupported', detail: expect.stringContaining('session cost') }
+  ])
+})
+
+test('limits: no models, a failed response, or no answer fails the refresh with the provider error', async () => {
+  const empty = JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: true, data: { models: [] } })
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: empty, stderr: '' })))
+    .rejects.toThrow(/no models with a context window/)
+
+  const rejected = JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: false, error: 'not signed in' })
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: rejected, stderr: '' })))
+    .rejects.toThrow(/could not list models: not signed in/)
+
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 1, stdout: '', stderr: 'rpc exited' })))
+    .rejects.toThrow(/did not answer get_available_models: rpc exited/)
+})
+
+test('limits: a provider 429 with a reset hint is error information, never a remaining allowance', async () => {
+  const limited = JSON.stringify({
+    id: 'models', type: 'response', command: 'get_available_models', success: false,
+    error: '429 rate limited; resets in 3 hours'
+  })
+
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limited, stderr: '' })))
+    .rejects.toThrow(/429 rate limited; resets in 3 hours/)
 })

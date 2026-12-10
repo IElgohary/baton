@@ -3,11 +3,14 @@ import {
   LIMIT_KINDS,
   LIMIT_SCOPE_KINDS,
   LIMIT_STATUSES,
+  LIMIT_UNAVAILABLE_REASONS,
   LIMIT_UNITS,
   LIMIT_WINDOWS,
+  boundedDetail,
   limitKey,
   normalizeLimitReading,
   normalizeLimitRecord,
+  normalizeLimitUnavailable,
   withLimitState,
   type ApiRateLimitReading,
   type ContextWindowLimitReading,
@@ -306,7 +309,58 @@ describe('limit value validation', () => {
     expect(LIMIT_STATUSES).toEqual(['available', 'stale', 'unavailable'])
     expect(LIMIT_SCOPE_KINDS).toEqual(['session', 'account', 'organization', 'project', 'model'])
     expect(LIMIT_WINDOWS).toEqual(['minute', 'hour', 'day', 'week', 'month', 'session', 'lifetime'])
-    expect(LIMIT_UNITS).toEqual(['tokens', 'requests', 'credits'])
+    expect(LIMIT_UNITS).toEqual(['tokens', 'requests', 'credits', 'percent'])
+    expect(LIMIT_UNAVAILABLE_REASONS).toEqual([
+      'unsupported',
+      'inaccessible',
+      'unauthenticated',
+      'unsupported_version',
+      'malformed'
+    ])
+  })
+})
+
+describe('percentage-only limits', () => {
+  it('keeps a reported percentage as a percent quota with an implicit 100 cap', () => {
+    const reading = normalizeLimitReading({
+      kind: 'quota',
+      provider: 'anthropic',
+      scope: account,
+      limit: 100,
+      used: 24,
+      unit: 'percent',
+      window: 'session',
+      resetAt
+    })
+    expect(reading).toMatchObject({ kind: 'quota', limit: 100, used: 24, unit: 'percent', window: 'session' })
+    expect(limitKey(reading!)).not.toBeNull()
+  })
+
+  it('does not let a percent reading share a key with a token reading', () => {
+    const percent = quota({ unit: 'percent', limit: 100, used: 24 })
+    expect(limitKey(percent)).not.toBe(limitKey(quota()))
+  })
+})
+
+describe('explicitly unavailable data', () => {
+  it('normalizes a bounded unsupported/unavailable entry', () => {
+    expect(normalizeLimitUnavailable({ kind: 'spend', reason: 'unsupported' })).toEqual({
+      kind: 'spend',
+      reason: 'unsupported',
+      detail: null
+    })
+    expect(
+      normalizeLimitUnavailable({ kind: 'quota', reason: 'unauthenticated', detail: 'Not signed in: run `claude auth login`' })
+    ).toEqual({ kind: 'quota', reason: 'unauthenticated', detail: 'Not signed in: run `claude auth login`' })
+  })
+
+  it('rejects unknown kinds/reasons and bounds the detail', () => {
+    expect(normalizeLimitUnavailable({ kind: 'mystery', reason: 'unsupported' })).toBeNull()
+    expect(normalizeLimitUnavailable({ kind: 'quota', reason: 'because' })).toBeNull()
+    expect(normalizeLimitUnavailable(null)).toBeNull()
+    const long = 'x'.repeat(500)
+    expect(normalizeLimitUnavailable({ kind: 'quota', reason: 'malformed', detail: long })!.detail).toHaveLength(300)
+    expect(boundedDetail('a\n\nb\t c')).toBe('a b c')
   })
 })
 
