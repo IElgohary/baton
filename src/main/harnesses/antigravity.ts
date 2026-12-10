@@ -5,7 +5,7 @@ import {
   normalizeHarnessUsage,
   usageTimestamp
 } from './usage'
-import { normalizeTokenCounts } from '../../shared/analytics'
+import { normalizeCharge, normalizeModelIdentity, normalizeTokenCounts } from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
 
 /**
@@ -71,7 +71,8 @@ export const antigravity: Harness = {
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }
         if (e.event === 'init') {
           if (e.conversation_id) sessionId = e.conversation_id
-          if (e.init?.model) model = e.init.model
+          const initModel = normalizeModelIdentity(e.init).resolvedModel
+          if (initModel) model = initModel
           return e.conversation_id ? [{ kind: 'session', id: e.conversation_id }] : []
         }
         if (e.event === 'result') {
@@ -79,11 +80,27 @@ export const antigravity: Harness = {
           const events: ParsedEvent[] = []
           // The result carries the conversation total (steps mirror parts of it): cumulative semantics.
           const tokens = normalizeTokenCounts(r)
-          if (hasReportedTokens(tokens)) {
+          const charge = normalizeCharge(r)
+          if (hasReportedTokens(tokens) || charge !== null) {
             const conversationId = r.conversation_id ?? sessionId ?? null
-            const resolvedModel = r.model ?? model
+            const payloadModel = normalizeModelIdentity(r)
+            const resolvedModel = payloadModel.resolvedModel ?? model ?? null
             const observedAt = usageTimestamp(r.timestamp)
-            const eventId = r.id ?? r.uuid ?? derivedUsageEventId('antigravity', [conversationId, resolvedModel, tokens, r.status, r.response])
+            const durationMs = durationMsFromSeconds(r.duration_seconds)
+            const nativeId = [r.id, r.uuid].find((id): id is string => typeof id === 'string' && id.trim() !== '')
+            const eventId = nativeId
+              ? `antigravity:result:${nativeId.trim()}`
+              : derivedUsageEventId('antigravity', [
+                  conversationId,
+                  resolvedModel,
+                  observedAt,
+                  durationMs,
+                  r.num_turns ?? null,
+                  tokens,
+                  charge,
+                  r.status,
+                  r.response
+                ])
             events.push({
               kind: 'usage',
               usage: normalizeHarnessUsage(r, {
@@ -91,8 +108,10 @@ export const antigravity: Harness = {
                 semantics: 'cumulative',
                 sessionId: conversationId,
                 observedAt,
-                durationMs: durationMsFromSeconds(r.duration_seconds),
-                model: { resolvedModel: resolvedModel ?? null }
+                durationMs,
+                // Antigravity runs Google models unless the result itself identifies another provider.
+                model: { provider: 'google', resolvedModel },
+                charge
               })
             })
           }

@@ -4,11 +4,19 @@ import { expect, test } from 'vitest'
 import { antigravity } from './antigravity'
 import type { ParsedEvent } from './types'
 
+/** The non-empty JSONL lines of a captured `agy --output-format stream-json` stream. */
+function fixtureLines(fixture: string): string[] {
+  return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8').split('\n').filter(Boolean)
+}
+
+function parse(lines: string[]): ParsedEvent[] {
+  const p = antigravity.parser()
+  return lines.flatMap((l) => p.line(l))
+}
+
 /** Feed a captured `agy --output-format stream-json` stream through the parser. */
 function replay(fixture: string): ParsedEvent[] {
-  const p = antigravity.parser()
-  return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
-    .split('\n').filter(Boolean).flatMap((l) => p.line(l))
+  return parse(fixtureLines(fixture))
 }
 
 test('two-turn session: session id, tool calls with output, streamed text, one turn_end per turn', () => {
@@ -69,10 +77,69 @@ test('usage: the result conversation total is one cumulative observation; step u
     semantics: 'cumulative',
     tokens: { input: 12966, output: 453, cache_read: 8389, cache_write: null, reasoning: 331 },
     charge: null,
-    model: { resolvedModel: 'gemini-3.8-flash-medium' },
+    model: { provider: 'google', resolvedModel: 'gemini-3.8-flash-medium' },
     durationMs: 21479
   })
   expect(observations[0].usage.eventId).toMatch(/^antigravity:/)
+})
+
+test('usage: a resumed conversation keeps its id and continues the cumulative total', () => {
+  const observations = usage(replay('antigravity-resume.jsonl'))
+  expect(observations).toHaveLength(1)
+  expect(observations[0].usage).toMatchObject({
+    sessionId: 'aa5d4040-20a5-498f-b311-18dfdf812375',
+    semantics: 'cumulative',
+    tokens: { input: 30120, output: 5120, cache_read: 61234, cache_write: 0, reasoning: 3900 },
+    charge: { amount: 0.0425, currency: 'USD', source: 'harness' },
+    model: { provider: 'vertex-ai', resolvedModel: 'gemini-3.8-pro-high' },
+    observedAt: '2026-11-25T18:10:00.000Z',
+    durationMs: 62500
+  })
+})
+
+test('usage: an exact repeat keeps its id; a later repeated cumulative total gets a new id', () => {
+  const observations = usage(replay('antigravity-repeated.jsonl'))
+  expect(observations).toHaveLength(3)
+  const ids = observations.map((o) => o.usage.eventId)
+  expect(ids[0]).toBe(ids[1]) // the exact replay is the same observation
+  expect(ids[2]).not.toBe(ids[0]) // a later observation may be stored for its timestamp
+  expect(ids.every((id) => id.startsWith('antigravity:'))).toBe(true)
+  expect(observations[2].usage.tokens).toEqual(observations[0].usage.tokens)
+  expect(observations[2].usage.charge).toEqual(observations[0].usage.charge)
+  expect(observations[2].usage.observedAt).toBe('2026-11-25T19:00:10.000Z')
+  // Replaying the whole stream produces exactly the same ids.
+  expect(usage(replay('antigravity-repeated.jsonl')).map((o) => o.usage.eventId)).toEqual(ids)
+})
+
+test('usage: no usage still ends the turn; partial usage leaves absent categories null; a charge-only result is kept', () => {
+  const noUsage = parse(fixtureLines('antigravity-missing-usage.jsonl').slice(0, 2))
+  expect(usage(noUsage)).toEqual([])
+  expect(noUsage.filter((e) => e.kind === 'turn_end')).toEqual([
+    { kind: 'turn_end', ok: true, response: 'No usage\n', error: undefined }
+  ])
+
+  const events = replay('antigravity-missing-usage.jsonl')
+  const observations = usage(events)
+  expect(events.filter((e) => e.kind === 'turn_end')).toHaveLength(3)
+  expect(observations).toHaveLength(2)
+  expect(observations[0].usage.tokens).toEqual({
+    input: 7, output: null, cache_read: 0, cache_write: null, reasoning: null
+  })
+  expect(observations[1].usage.tokens).toEqual({
+    input: null, output: null, cache_read: null, cache_write: null, reasoning: null
+  })
+  expect(observations[1].usage.charge).toEqual({ amount: 0.005, currency: 'USD', source: 'harness' })
+})
+
+test('usage: a native result id wins over the derived id', () => {
+  const events = parse([JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: 'native-id-conversation', id: 'result-42', status: 'SUCCESS', response: 'DONE\n',
+      usage: { input_tokens: 1 }
+    }
+  })])
+  expect(usage(events)[0].usage.eventId).toBe('antigravity:result:result-42')
 })
 
 test('usage: the derived event id is stable across a replay', () => {
