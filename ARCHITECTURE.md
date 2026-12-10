@@ -116,10 +116,10 @@ The read-only permission must be **enforced by the harness**, not just requested
 
 ## Usage observations
 
-`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; persistence, harness
-parsing and renderer surfacing are later steps. One `UsageObservation` records token counts (input, output,
-cache read, cache write, reasoning), provider and requested/resolved model identity, an optional reported charge,
-the billing basis (subscription / metered / unknown), and the activity it belongs to.
+`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
+persistence live in `src/main`, and renderer surfacing is a later step. One `UsageObservation` records token
+counts (input, output, cache read, cache write, reasoning), provider and requested/resolved model identity, an
+optional reported charge, the billing basis (subscription / metered / unknown), and the activity it belongs to.
 
 **Unknown values.** `null` means the harness did not report the value; a reported `0` stays `0`. Empty strings
 normalize to `null`. Unrecognized payload fields are ignored, never surfaced or treated as errors.
@@ -135,8 +135,10 @@ the total since the session baseline, so an observation contributes `current −
 (`countersReset`): rebuild the baseline and mark the observation `coverage: 'partial'`.
 
 **Resume.** A resumed session keeps the same `sessionId` and the same Baton `runId`, but increments `attempt`.
-The cumulative baseline is keyed by `sessionId` and survives the resume; incremental observations are summed
-across attempts. `attempt` never identifies an observation on its own.
+The cumulative baseline is keyed by `sessionId` and model, and survives the resume; incremental observations
+are summed across attempts. `attempt` never identifies an observation on its own. The last allocated attempt
+per harness session is durable (`usage_session_attempts`), so a resume after an application restart does not
+start over at 1.
 
 **Duplicates.** The dedupe key is `observationDedupeKey` (`sessionId`, `attempt`, semantics, `eventId`). An exact
 replay (same key) is dropped. A repeated cumulative total for the same session contributes a zero delta and no
@@ -149,6 +151,49 @@ add usage again?" for both cases.
 start, coverage is `collected`. A non-active status (not started, disabled, or usage not reported by the
 harness) also classifies as `pre_collection`; disabled collection records nothing at all. `classifyCoverage`
 applies these rules.
+
+## Usage capture and persistence
+
+Collection starts once during application startup (`db.startUsageCollection()` in `src/main/index.ts`); the
+start timestamp is stored in `usage_collection_state` and later calls keep it. The persisted state, not an
+observation's snapshot, decides `collected`, `partial` or `pre_collection`.
+
+**Harness → session.** A parser emits `{ kind: 'usage' }` events (`HarnessUsageEvent`) alongside transcript
+events. Usage is deliberately not a `SessionEvent`: it never reaches the transcript. Each adapter picks one
+authoritative usage-bearing record and suppresses mirrored duplicates:
+
+| Harness | Authoritative usage | Semantics |
+|---|---|---|
+| Claude Code | `result` (native result `uuid`), or an accumulation of per-message final usage when an older CLI omits the result total | `cumulative` when the result reports a conversation total, otherwise `incremental` |
+| pi | `message_end` for each assistant message (native `responseId`), before `agent_settled` | `incremental` |
+| Antigravity | `result` conversation total (`conversation_id`); per-step usage is mirrored and ignored | `cumulative` |
+
+Event ids prefer native message/response/conversation ids; without one they are derived deterministically from
+the session, model, timestamp and normalized payload. A missing timestamp falls back to a stable value, so a
+replayed stream dedupes instead of creating new rows.
+
+**Session enrichment.** `startSession` receives a `usage` context from the entry point: the activity attribution,
+optional Baton `runId`, the requested model, optional harness version, an attempt allocator and a synchronous
+`onObservation` sink. It adds the harness session id (learned from the `session` event, falling back to the id on
+the usage payload), the process `sessionStartedAt`, `collectedAt`, the harness identity and the requested model
+when the harness resolved a different one. The sink is called immediately for every usage event, before a turn
+ends and before the process exits, so failed, stopped and question-paused sessions keep what they already
+reported.
+
+**Attribution entry points.** The ticket runner uses `ticket_chat` with `column_trigger`, `run_again`, `answer`,
+`follow_up` or `new_session`; the trigger is stored on the queued task (`tasks.queued_trigger`) so it survives a
+restart before the session starts. A card with a PR number uses `pr_review` instead, including runner follow-ups
+and `startAdhoc`. Epic brainstorm/breakdown sessions use `epic_session` with `runId: null`. Generated review
+guide sessions also use `pr_review` with `runId: null`. Internal routing to another ⚡ column is attributed as
+`column_trigger`.
+
+**Accounting and durability.** `db.recordUsageObservation` writes the observation, its reported/counted token
+rows, its charge row and any cumulative checkpoint in one transaction. Exact source-event replays are no-ops.
+Repeated cumulative totals are kept for their timestamp but count zero tokens and zero charge. A resume counts
+only the counter increment. Cumulative checkpoints include the model, so a model change starts a separate
+baseline and the first observation under the new model counts in full; a lower counter rebuilds the baseline and
+is marked `partial`. All of this survives closing and reopening the database. Usage rows are intentionally not
+foreign keys to tasks/runs, so history survives archiving, deletion or a removed run.
 
 ## Security model
 

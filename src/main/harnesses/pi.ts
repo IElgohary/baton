@@ -1,3 +1,10 @@
+import {
+  derivedUsageEventId,
+  hasReportedTokens,
+  normalizeHarnessUsage,
+  usageTimestamp
+} from './usage'
+import { normalizeTokenCounts } from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
 
 /** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
@@ -56,13 +63,17 @@ export const pi: Harness = {
 
   parser() {
     let last: AssistantMessage | undefined // final assistant message of the current turn
+    let sessionId: string | undefined
     return {
       line(line): ParsedEvent[] {
         let e: any
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }
         switch (e.type) {
           case 'response':
-            if (e.command === 'get_state' && e.success && e.data?.sessionId) return [{ kind: 'session', id: e.data.sessionId }]
+            if (e.command === 'get_state' && e.success && e.data?.sessionId) {
+              sessionId = e.data.sessionId
+              return [{ kind: 'session', id: e.data.sessionId }]
+            }
             if (e.command === 'prompt' && !e.success) return [{ kind: 'turn_end', ok: false, response: '', error: e.error || 'Prompt rejected' }]
             return []
           case 'message_update': {
@@ -72,7 +83,26 @@ export const pi: Harness = {
             return []
           }
           case 'message_end':
-            if (e.message?.role === 'assistant') last = e.message
+            if (e.message?.role === 'assistant') {
+              last = e.message
+              // pi reports one usage block per assistant message (this step only): incremental semantics.
+              const tokens = normalizeTokenCounts(e.message)
+              if (!hasReportedTokens(tokens) && e.message.usage?.cost === undefined) return []
+              const responseId = e.message.responseId ?? e.message.id
+              const eventId = responseId
+                ? `pi:${responseId}`
+                : derivedUsageEventId('pi', [sessionId, e.message.provider, e.message.model, e.message.timestamp, tokens, e.message.usage?.cost])
+              return [{
+                kind: 'usage',
+                usage: normalizeHarnessUsage(e.message, {
+                  eventId,
+                  semantics: 'incremental',
+                  sessionId: e.message.sessionId ?? sessionId ?? null,
+                  observedAt: usageTimestamp(e.message.timestamp),
+                  durationMs: typeof e.message.durationMs === 'number' ? e.message.durationMs : null
+                })
+              }]
+            }
             return []
           case 'tool_execution_start':
             return [{ kind: 'tool', id: e.toolCallId, name: e.toolName, input: e.args, done: false }]
