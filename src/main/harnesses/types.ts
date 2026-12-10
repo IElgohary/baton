@@ -27,6 +27,18 @@ export type ParsedEvent =
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
 
+export interface SessionOpts { model: string; permission: Permission; resume?: string }
+
+/** One parser per session process. */
+export interface SessionParser {
+  /** stdout line → events. Must emit `turn_end` when a turn finishes. */
+  line(line: string): ParsedEvent[]
+  /** Stdin lines sent once when the process starts, before the first turn (e.g. asking for its session id). */
+  startup?: string[]
+  /** Stdin lines that send one user turn, for protocols where that needs session state; else `encodeTurn`. */
+  turn?(text: string): string[]
+}
+
 /**
  * A local coding-agent CLI driven as a long-lived session: the app starts one process,
  * writes user turns to its stdin, and reads a JSON event stream from stdout.
@@ -44,13 +56,10 @@ export interface Harness {
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>
   /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
-  sessionArgs(o: { model: string; permission: Permission; resume?: string }): string[]
-  /** Stdin lines sent once when the session process starts, before the first turn (e.g. asking for its session id). */
-  startup?: string[]
-  /** The stdin line that sends one user turn. */
-  encodeTurn(text: string): string
+  sessionArgs(o: SessionOpts): string[]
+  /** The stdin line that sends one user turn (unless the parser has `turn`). */
+  encodeTurn?(text: string): string
   /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
   promptNote?(permission: Permission): string
-  /** One parser per session process: stdout line → events. Must emit `turn_end` when a turn finishes. */
-  parser(): { line(line: string): ParsedEvent[] }
+  parser(o: SessionOpts): SessionParser
 }

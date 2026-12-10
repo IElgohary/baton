@@ -46,8 +46,6 @@ export const pi: Harness = {
     ]
   },
 
-  startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
-
   encodeTurn: (text) => JSON.stringify({ type: 'prompt', message: text }),
 
   promptNote: (permission) => permission !== 'full'
@@ -57,6 +55,7 @@ export const pi: Harness = {
   parser() {
     let last: AssistantMessage | undefined // final assistant message of the current turn
     return {
+      startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
       line(line): ParsedEvent[] {
         let e: any
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }
