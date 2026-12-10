@@ -242,6 +242,26 @@ describe('provider and resolved model identity', () => {
     expect(modelKey({ provider: null, requestedModel: null, resolvedModel: null })).toBeNull()
   })
 
+  it('prefers the provider responseModel over the requested model name', () => {
+    const topLevel = normalizeModelIdentity({
+      provider: 'openrouter',
+      model: 'moonshotai/kimi-k2.7-code',
+      responseModel: 'moonshotai/kimi-k2.7-code-20260101',
+      requestedModel: 'moonshotai/kimi-k2.7-code'
+    })
+    expect(topLevel).toEqual({
+      provider: 'openrouter',
+      requestedModel: 'moonshotai/kimi-k2.7-code',
+      resolvedModel: 'moonshotai/kimi-k2.7-code-20260101'
+    })
+    expect(modelKey(topLevel)).toBe('moonshotai/kimi-k2.7-code-20260101')
+    expect(
+      normalizeModelIdentity({
+        message: { provider: 'anthropic', model: 'claude-opus-4-5', response_model: 'claude-opus-4-5-20251101' }
+      })
+    ).toEqual({ provider: 'anthropic', requestedModel: null, resolvedModel: 'claude-opus-4-5-20251101' })
+  })
+
   it('keeps unknown providers and the harness default model as null', () => {
     expect(normalizeModelIdentity({ usage: { input_tokens: 1 } })).toEqual({
       provider: null,
