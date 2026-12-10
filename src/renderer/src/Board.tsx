@@ -1,5 +1,5 @@
 import {
-  closestCenter, DndContext, DragOverlay, PointerSensor, pointerWithin, useDroppable, useSensor, useSensors,
+  closestCenter, DndContext, DragOverlay, MouseSensor, pointerWithin, TouchSensor, useDroppable, useSensor, useSensors,
   type CollisionDetection, type DragEndEvent
 } from '@dnd-kit/core'
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
@@ -19,6 +19,15 @@ import { TaskDialog } from './TaskDialog'
 // dnd ids: c<id> = column (sortable), b<id> = column body (drop target), t<id> = task
 const num = (dndId: unknown) => Number(String(dndId).slice(1))
 const kind = (dndId: unknown) => String(dndId)[0]
+
+/**
+ * Sensor configuration. A mouse drags after 5px. Touch drags after 8px of movement too: a hold would be cancelled
+ * by the first bit of finger drift (the app is laid out at desktop width and scaled down on a phone), so a sideways
+ * swipe starts the drag instead. Draggable surfaces use `touch-pan-y`, which keeps vertical swipes scrolling and
+ * stops the browser from stealing a horizontal one mid-gesture.
+ */
+export const MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } } as const
+export const TOUCH_SENSOR_OPTIONS = { activationConstraint: { distance: 8 } } as const
 
 /** Tasks only collide with tasks/column bodies; columns only with columns. */
 const collision: CollisionDetection = (args) => {
@@ -145,7 +154,10 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       onInitialOpenTaskHandled?.()
     }
   }, [initialOpenTask, onInitialOpenTaskHandled])
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
+  const sensors = useSensors(
+    useSensor(MouseSensor, MOUSE_SENSOR_OPTIONS),
+    useSensor(TouchSensor, TOUCH_SENSOR_OPTIONS)
+  )
 
   function onDragEnd({ active, over }: DragEndEvent) {
     setDragging(null)
@@ -223,7 +235,11 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           {!multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
         </div>
         <DragOverlay>
-          {draggedTask && <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} act={act} />}
+          {draggedTask && (
+            <div className="rounded-md shadow-lg ring-2 ring-indigo-500/40">
+              <CardView task={draggedTask} meta={meta} verification={verification.get(draggedTask.id)} act={act} />
+            </div>
+          )}
           {draggedColumn && <div className="rounded-lg bg-white p-3 text-sm font-semibold shadow-lg dark:bg-neutral-800">{draggedColumn.name}</div>}
         </DragOverlay>
       </DndContext>
@@ -737,7 +753,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
     return (
       <section ref={sortable.setNodeRef} style={style} className="flex w-10 shrink-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900">
         <div ref={body.setNodeRef} {...sortable.attributes} {...sortable.listeners} onClick={onToggleCollapsed} title={`Expand ${column.name}`}
-          className={`flex flex-1 cursor-pointer flex-col items-center gap-2 rounded-lg py-3 hover:bg-neutral-200 dark:hover:bg-neutral-800 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
+          className={`flex flex-1 cursor-pointer touch-pan-y select-none flex-col items-center gap-2 rounded-lg py-3 [-webkit-touch-callout:none] hover:bg-neutral-200 dark:hover:bg-neutral-800 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
           <span className="text-xs text-neutral-500">{tasks.length}</span>
           {needsYou > 0 && <span className={`size-2 rounded-full ${TONE.attention.dot}`} title={`${needsYou} waiting for your answer`} />}
           {script && <VerificationColumnIndicator compact />}
@@ -750,7 +766,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
 
   return (
     <section ref={sortable.setNodeRef} style={style} className="flex w-72 shrink-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900">
-      <div {...sortable.attributes} {...sortable.listeners} className="group cursor-grab px-3 pt-3 pb-2">
+      <div {...sortable.attributes} {...sortable.listeners} className="group cursor-grab touch-pan-y select-none px-3 pt-3 pb-2 [-webkit-touch-callout:none]">
         <div className="flex items-center gap-2">
           <InlineEdit value={column.name} className="text-sm font-semibold" onSave={(v) => act(call('updateColumn', column.id, { name: v }))} />
           <span className="text-xs text-neutral-500">{tasks.length}</span>
@@ -809,6 +825,7 @@ function SortableCard({ task, meta, verification, workflowName, act, onOpen }: {
   const s = useSortable({ id: `t${task.id}` })
   return (
     <div ref={s.setNodeRef} {...s.attributes} {...s.listeners} onClick={onOpen}
+      className="touch-pan-y select-none [-webkit-touch-callout:none]"
       style={{ transform: CSS.Translate.toString(s.transform), transition: s.transition, opacity: s.isDragging ? 0.4 : 1 }}>
       <CardView task={task} meta={meta} verification={verification} workflowName={workflowName} act={act} />
     </div>
@@ -947,7 +964,9 @@ function InlineEdit({ value, onSave, className }: { value: string; onSave: (v: s
   if (!editing) return <span className={`cursor-text truncate ${className ?? ''}`} onDoubleClick={() => setEditing(true)} title="Double-click to edit">{value}</span>
   const save = (v: string) => { setEditing(false); if (v.trim() && v.trim() !== value) onSave(v.trim()) }
   return (
-    <input autoFocus defaultValue={value} className={`input w-auto ${className ?? ''}`}
+    <input autoFocus defaultValue={value} className={`input w-auto select-text ${className ?? ''}`}
+      onMouseDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
       onBlur={(e) => save(e.currentTarget.value)}
       onKeyDown={(e) => { if (e.key === 'Enter') save(e.currentTarget.value); if (e.key === 'Escape') setEditing(false) }} />
