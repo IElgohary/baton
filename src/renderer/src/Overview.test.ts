@@ -5,14 +5,13 @@ import type {
   Board,
   Column,
   Epic,
-  InboxItem,
   OverviewEpicItem,
   OverviewResponse,
   OverviewTaskItem,
   Run,
   Task
 } from '../../shared/types'
-import { Overview } from './Inbox'
+import { Overview } from './Overview'
 
 const board = (id = 1, name = 'alpha'): Board => ({
   id,
@@ -92,7 +91,10 @@ const taskItem = (t: Task, o: Partial<OverviewTaskItem> = {}): OverviewTaskItem 
   id: t.id,
   board: board(t.board_id),
   title: t.title,
-  section: column({ id: t.column_id }),
+  section: 'running',
+  column: column({ id: t.column_id }),
+  attention: t.attention,
+  detail: null,
   live: t.status === 'running',
   status: t.status,
   task: t,
@@ -105,35 +107,24 @@ const epicItem = (e: Epic, o: Partial<OverviewEpicItem> = {}): OverviewEpicItem 
   id: e.id,
   board: board(e.board_id),
   title: e.title,
-  section: null,
+  section: 'active',
+  column: null,
+  attention: e.attention,
+  detail: null,
   live: false,
   status: 'in_progress',
   done: 0,
   total: 1,
   epic: e,
+  breakdown: { running: false, events: [], error: null, question: null },
   ...o
 })
 
-const overview = (o: Partial<OverviewResponse> = {}): OverviewResponse => ({
-  items: [],
-  activeEpics: [],
-  boards: [],
-  ...o
-})
+const overview = (items: OverviewResponse['items'] = []): OverviewResponse => ({ items, boards: [] })
 
-const inboxItem = (o: Partial<InboxItem> & Pick<InboxItem, 'kind' | 'id'>): InboxItem => ({
-  board_id: 1,
-  board_name: 'alpha',
-  title: 't',
-  attention: 'question',
-  column_name: null,
-  detail: null,
-  ...o
-})
-
-const render = (o: OverviewResponse, details: InboxItem[] = []) =>
+const render = (o: OverviewResponse) =>
   renderToStaticMarkup(
-    createElement(Overview, { overview: o, details, harnesses: [], act: async (p) => p, onOpen: () => {} })
+    createElement(Overview, { overview: o, harnesses: [], act: async (p) => p, onOpen: () => {} })
   )
 
 const order = (html: string, headings: string[]) => {
@@ -148,16 +139,14 @@ test('renders the sections in order, hiding empty ones, with each visible count'
   const running = task({ id: 4, title: 'Working', status: 'running' })
   const queued = task({ id: 5, title: 'Waiting', status: 'queued' })
   const active = epic({ id: 6, title: 'Active epic' })
-  const html = render(
-    overview({
-      items: [taskItem(asking), taskItem(failed), taskItem(done), taskItem(running), taskItem(queued)],
-      activeEpics: [epicItem(active)]
-    }),
-    [
-      inboxItem({ kind: 'task', id: 1, attention: 'question', detail: 'Which color?' }),
-      inboxItem({ kind: 'task', id: 2, attention: 'failed', detail: 'tests failed' })
-    ]
-  )
+  const html = render(overview([
+    taskItem(asking, { section: 'needs', attention: 'question', detail: 'Which color?' }),
+    taskItem(failed, { section: 'failed', attention: 'failed', detail: 'tests failed' }),
+    taskItem(done, { section: 'finished', attention: 'done' }),
+    taskItem(running),
+    taskItem(queued, { status: 'queued', live: false }),
+    epicItem(active)
+  ]))
   expect(html).toContain('Overview')
   order(html, ['Needs you · 1', 'Running · 2', 'Active epics · 1', 'Failed · 1', 'Finished · 1'])
   expect(html).not.toContain('Needs you · 0')
@@ -166,7 +155,7 @@ test('renders the sections in order, hiding empty ones, with each visible count'
 
 test('omits empty sections entirely', () => {
   const done = task({ id: 1, title: 'Shipped', attention: 'done' })
-  const html = render(overview({ items: [taskItem(done)] }))
+  const html = render(overview([taskItem(done, { section: 'finished', attention: 'done' })]))
   expect(html).toContain('Finished · 1')
   expect(html).not.toContain('Needs you')
   expect(html).not.toContain('Running')
@@ -180,10 +169,9 @@ test('an all-empty overview shows the exact empty state', () => {
 
 test('attention items take priority: a running question is not repeated under Running', () => {
   const asking = task({ id: 1, title: 'Asks while running', status: 'running', attention: 'question' })
-  const html = render(
-    overview({ items: [taskItem(asking)] }),
-    [inboxItem({ kind: 'task', id: 1, attention: 'question', detail: 'Which color?' })]
-  )
+  const html = render(overview([
+    taskItem(asking, { section: 'needs', attention: 'question', detail: 'Which color?' })
+  ]))
   expect(html).toContain('Needs you · 1')
   expect(html).not.toContain('Running ·')
   expect(html.match(/Asks while running/g)).toHaveLength(1)
@@ -192,13 +180,10 @@ test('attention items take priority: a running question is not repeated under Ru
 test('an epic with attention is not repeated under Active epics', () => {
   const asking = epic({ id: 1, title: 'Epic question', attention: 'question' })
   const live = epic({ id: 2, title: 'Live epic' })
-  const html = render(
-    overview({
-      items: [epicItem(asking, { done: 1, total: 3 })],
-      activeEpics: [epicItem(asking, { done: 1, total: 3 }), epicItem(live, { done: 2, total: 4, live: true })]
-    }),
-    [inboxItem({ kind: 'epic', id: 1, attention: 'question', detail: 'Which scope?' })]
-  )
+  const html = render(overview([
+    epicItem(asking, { section: 'needs', attention: 'question', detail: 'Which scope?', done: 1, total: 3 }),
+    epicItem(live, { done: 2, total: 4, live: true })
+  ]))
   expect(html).toContain('Needs you · 1')
   expect(html).toContain('Active epics · 1')
   expect(html.match(/Epic question/g)).toHaveLength(1)
@@ -208,14 +193,10 @@ test('an epic with attention is not repeated under Active epics', () => {
 test('running rows show title, board, column and a Running or Queued pill, with Open, Stop and Steer', () => {
   const running = task({ id: 1, title: 'Running card', status: 'running' })
   const queued = task({ id: 2, title: 'Queued card', status: 'queued' })
-  const html = render(
-    overview({
-      items: [
-        taskItem(running, { board: board(1, 'alpha'), section: column({ id: 1, name: 'Build' }) }),
-        taskItem(queued, { board: board(2, 'beta'), section: column({ id: 2, name: 'Review' }) })
-      ]
-    })
-  )
+  const html = render(overview([
+    taskItem(running, { board: board(1, 'alpha'), column: column({ id: 1, name: 'Build' }) }),
+    taskItem(queued, { board: board(2, 'beta'), column: column({ id: 2, name: 'Review' }), status: 'queued', live: false })
+  ]))
   expect(html).toContain('Running card')
   expect(html).toContain('Queued card')
   expect(html).toContain('alpha · Build')
@@ -230,14 +211,10 @@ test('running rows show title, board, column and a Running or Queued pill, with 
 test('active epics show title, board and done/total, with Session running only when live', () => {
   const live = epic({ id: 1, title: 'Live epic' })
   const quiet = epic({ id: 2, title: 'Quiet epic' })
-  const html = render(
-    overview({
-      activeEpics: [
-        epicItem(live, { board: board(1, 'alpha'), done: 3, total: 5, live: true }),
-        epicItem(quiet, { board: board(2, 'beta'), done: 1, total: 2, live: false })
-      ]
-    })
-  )
+  const html = render(overview([
+    epicItem(live, { board: board(1, 'alpha'), done: 3, total: 5, live: true }),
+    epicItem(quiet, { board: board(2, 'beta'), done: 1, total: 2, live: false })
+  ]))
   expect(html).toContain('Live epic')
   expect(html).toContain('Quiet epic')
   expect(html).toContain('alpha · 3/5')
@@ -248,7 +225,7 @@ test('active epics show title, board and done/total, with Session running only w
 })
 
 test('a non-live active epic has Open but no Stop', () => {
-  const html = render(overview({ activeEpics: [epicItem(epic({ id: 1, title: 'Quiet epic' }))] }))
+  const html = render(overview([epicItem(epic({ id: 1, title: 'Quiet epic' }))]))
   expect(html.match(/>Open</g)).toHaveLength(1)
   expect(html).not.toContain('>Stop</button>')
   expect(html).not.toContain('Session running')
@@ -258,15 +235,11 @@ test('card and epic questions get Answer when a question is known, and always Op
   const card = task({ id: 1, title: 'Card question', attention: 'question' })
   const epicWithDetail = epic({ id: 2, title: 'Epic question', attention: 'question' })
   const epicWithoutDetail = epic({ id: 3, title: 'Lost question', attention: 'question' })
-  const html = render(
-    overview({
-      items: [taskItem(card), epicItem(epicWithDetail), epicItem(epicWithoutDetail)]
-    }),
-    [
-      inboxItem({ kind: 'task', id: 1, attention: 'question', detail: 'Which color?' }),
-      inboxItem({ kind: 'epic', id: 2, attention: 'question', detail: 'Which scope?' })
-    ]
-  )
+  const html = render(overview([
+    taskItem(card, { section: 'needs', attention: 'question', detail: 'Which color?' }),
+    epicItem(epicWithDetail, { section: 'needs', attention: 'question', detail: 'Which scope?' }),
+    epicItem(epicWithoutDetail, { section: 'needs', attention: 'question' })
+  ]))
   expect(html).toContain('Which color?')
   expect(html).toContain('Which scope?')
   expect(html.match(/>Answer</g)).toHaveLength(2) // the lost epic question is Open only
@@ -275,16 +248,25 @@ test('card and epic questions get Answer when a question is known, and always Op
   expect(html).toContain('>Epic<')
 })
 
+test('a task detail falls back to the pending run question', () => {
+  const card = task({ id: 1, title: 'Card question', attention: 'question' })
+  const html = render(overview([
+    taskItem(card, {
+      section: 'needs',
+      attention: 'question',
+      runs: [run({ id: 10, task_id: 1, question: 'From the run?' })]
+    })
+  ]))
+  expect(html).toContain('From the run?')
+})
+
 test('failed cards offer Run again, Open and Dismiss; failed epics offer Open and Dismiss', () => {
   const card = task({ id: 1, title: 'Failed card', attention: 'failed' })
   const epicFail = epic({ id: 2, title: 'Failed epic', attention: 'failed' })
-  const html = render(
-    overview({ items: [taskItem(card), epicItem(epicFail)] }),
-    [
-      inboxItem({ kind: 'task', id: 1, attention: 'failed', detail: 'tests failed' }),
-      inboxItem({ kind: 'epic', id: 2, attention: 'failed' })
-    ]
-  )
+  const html = render(overview([
+    taskItem(card, { section: 'failed', attention: 'failed', detail: 'tests failed' }),
+    epicItem(epicFail, { section: 'failed', attention: 'failed' })
+  ]))
   expect(html).toContain('tests failed')
   expect(html.match(/>Run again</g)).toHaveLength(1)
   expect(html.match(/>Open</g)).toHaveLength(2)
@@ -294,32 +276,34 @@ test('failed cards offer Run again, Open and Dismiss; failed epics offer Open an
 test('finished items offer Open and Dismiss', () => {
   const card = task({ id: 1, title: 'Finished card', attention: 'done' })
   const epicDone = epic({ id: 2, title: 'Finished epic', attention: 'done' })
-  const html = render(overview({ items: [taskItem(card), epicItem(epicDone)] }))
+  const html = render(overview([
+    taskItem(card, { section: 'finished', attention: 'done' }),
+    epicItem(epicDone, { section: 'finished', attention: 'done' })
+  ]))
   expect(html.match(/>Open</g)).toHaveLength(2)
   expect(html.match(/>Dismiss</g)).toHaveLength(2)
   expect(html).not.toContain('>Run again</button>')
 })
 
 test('a Markdown detail is previewed as plain text', () => {
-  const html = render(
-    overview({ items: [taskItem(task({ id: 1, attention: 'failed' }))] }),
-    [inboxItem({ kind: 'task', id: 1, attention: 'failed', detail: '## Review: PR #794\n\n**Blocking:** tests' })]
-  )
+  const html = render(overview([
+    taskItem(task({ id: 1, attention: 'failed' }), {
+      section: 'failed',
+      attention: 'failed',
+      detail: '## Review: PR #794\n\n**Blocking:** tests'
+    })
+  ]))
   expect(html).toContain('Review: PR #794\nBlocking: tests')
 })
 
 test('running rows feed the inline Composer the task and its session history', () => {
   const running = task({ id: 1, title: 'Running card', status: 'running' })
-  const html = render(
-    overview({
-      items: [
-        taskItem(running, {
-          section: column({ trigger: { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null } }),
-          runs: [run({ id: 10, task_id: 1, session_id: 'sess-1' })]
-        })
-      ]
+  const html = render(overview([
+    taskItem(running, {
+      column: column({ trigger: { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null } }),
+      runs: [run({ id: 10, task_id: 1, session_id: 'sess-1' })]
     })
-  )
+  ]))
   // The Composer is expanded by the Steer action, not rendered with the row.
   expect(html).toContain('>Steer</button>')
   expect(html).not.toContain('aria-label="Message"')

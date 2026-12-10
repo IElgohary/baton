@@ -533,21 +533,3 @@ test('overview task items include run history and the pending question Composer 
   expect(found).toMatchObject({ status: 'waiting', live: true, section: 'needs', attention: 'question', detail: 'Which color?' })
   expect(found.runs).toMatchObject([{ id: run, session_id: 'sess-1', question: 'Which color?', ended_at: null }])
 })
-
-test('overview lists every non-done epic as active, with progress and live session state', () => {
-  const { db, id, cols } = setup()
-  const epic = db.createEpic(id, 'Active', '', '#000000')
-  const complete = db.createEpic(id, 'Complete', '', '#000000')
-  const todo = db.createTask(id, cols[0].id, 'todo')
-  const done = db.createTask(id, cols.find((c) => c.is_done)!.id, 'done')
-  db.updateTask(todo, { epic_id: epic })
-  db.updateTask(done, { epic_id: complete })
-
-  const response = db.overview((epicId) => epicId === epic)
-  const data = response.boards.find((b) => b.board.id === id)!
-  expect(response.activeEpics.map((e) => e.id)).toEqual([epic]) // done epics are not active
-  expect(response.activeEpics[0]).toMatchObject({
-    kind: 'epic', id: epic, title: 'Active', board: { id }, section: null, done: 0, total: 1, live: true
-  })
-  expect(response.activeEpics[0].status).toBe(deriveEpicStatus(epic, data.columns, data.tasks))
-})

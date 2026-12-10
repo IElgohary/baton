@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react'
 import type {
   HarnessInfo,
-  InboxItem,
+  OverviewEpicItem,
   OverviewItem,
   OverviewResponse,
+  OverviewSection,
   OverviewTaskItem
 } from '../../shared/types'
 import { AnswerBox } from './AnswerBox'
@@ -16,8 +17,6 @@ const key = (i: OverviewItem) => `${i.kind}-${i.id}`
 /** A short preview of Markdown: no heading marks or emphasis, blank lines collapsed. */
 const plain = (md: string) =>
   md.replace(/^#+\s*/gm, '').replace(/[*_`]/g, '').replace(/\n{2,}/g, '\n').trim()
-
-const attentionOf = (i: OverviewItem) => (i.kind === 'task' ? i.task.attention : i.epic.attention)
 
 /** One visible group: hidden entirely when it has no rows. */
 function Section({ title, count, tone, children }: {
@@ -40,9 +39,8 @@ function Section({ title, count, tone, children }: {
 }
 
 interface Props {
+  /** The complete Overview: every grouped row plus the boards they belong to. */
   overview: OverviewResponse
-  /** Attention details (pending questions, failure summaries) that only the inbox query knows. */
-  details: InboxItem[]
   harnesses?: HarnessInfo[]
   act: Act
   onOpen: (item: OverviewItem) => void
@@ -50,36 +48,28 @@ interface Props {
 
 /**
  * The Overview: everything happening across boards, in the order it matters. Needs you and the
- * attention sections come first; running cards and active epics follow. Attention items are never repeated.
+ * attention sections come first; running cards and active epics follow. Every item is in exactly one
+ * section, so attention rows never repeat under Running or Active epics.
  */
-export function Overview({ overview, details, harnesses = [], act, onOpen }: Props) {
+export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
   const [answering, setAnswering] = useState<string | null>(null)
   const [steering, setSteering] = useState<string | null>(null)
 
-  const attentionItems = overview.items.filter((i) => attentionOf(i) !== null)
-  const needsYou = attentionItems.filter((i) => attentionOf(i) === 'question')
-  const failed = attentionItems.filter((i) => attentionOf(i) === 'failed')
-  const finished = attentionItems.filter((i) => attentionOf(i) === 'done')
-  const running = overview.items.filter(
-    (i): i is OverviewTaskItem =>
-      i.kind === 'task' &&
-      attentionOf(i) === null &&
-      (i.status === 'running' || i.status === 'queued')
-  )
-  // An epic waiting on the user already has a row above: don't show it twice.
-  const attentionEpicIds = new Set(
-    attentionItems.filter((i) => i.kind === 'epic').map((i) => i.id)
-  )
-  const activeEpics = overview.activeEpics.filter(
-    (e) => e.status !== 'done' && !attentionEpicIds.has(e.id)
-  )
+  const bySection = (section: OverviewSection) => overview.items.filter((i) => i.section === section)
+  const needsYou = bySection('needs')
+  const running = bySection('running').filter((i): i is OverviewTaskItem => i.kind === 'task')
+  const activeEpics = bySection('active').filter((i): i is OverviewEpicItem => i.kind === 'epic')
+  const failed = bySection('failed')
+  const finished = bySection('finished')
+
+  /** A row's board, plus the card's column when it has one. */
+  const where = (i: OverviewItem) => `${i.board.name}${i.column ? ` · ${i.column.name}` : ''}`
 
   const detailOf = (i: OverviewItem) => {
-    const detail = details.find((d) => d.kind === i.kind && d.id === i.id)?.detail
-    if (detail) return detail
+    if (i.detail) return i.detail
     if (i.kind === 'task') {
-      if (i.task.attention === 'question') return i.runs.find((r) => r.question)?.question ?? null
-      if (i.task.attention === 'failed') return i.runs.find((r) => r.summary)?.summary ?? null
+      if (i.attention === 'question') return i.runs.find((r) => r.question)?.question ?? null
+      if (i.attention === 'failed') return i.runs.find((r) => r.summary)?.summary ?? null
     }
     return null
   }
@@ -111,9 +101,7 @@ export function Overview({ overview, details, harnesses = [], act, onOpen }: Pro
                     </button>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
                       {i.kind === 'epic' && <Pill tone="neutral" label="Epic" />}
-                      <span className="truncate">
-                        {i.board.name}{i.section ? ` · ${i.section.name}` : ''}
-                      </span>
+                      <span className="truncate">{where(i)}</span>
                     </div>
                     {detail && !open && (
                       <p className="mt-1.5 line-clamp-2 text-sm whitespace-pre-line text-neutral-600 dark:text-neutral-400">{plain(detail)}</p>
@@ -143,7 +131,7 @@ export function Overview({ overview, details, harnesses = [], act, onOpen }: Pro
         <Section title="Running" count={running.length} tone="running">
           {running.map((i) => {
             const open = steering === key(i)
-            const agent = harnesses.find((h) => h.id === (i.task.harness || i.section?.trigger?.harness))?.name ?? 'the default agent'
+            const agent = harnesses.find((h) => h.id === (i.task.harness || i.column?.trigger?.harness))?.name ?? 'the default agent'
             return (
               <li key={key(i)} className="flex flex-col gap-2 p-3">
                 <div className="flex items-start gap-3">
@@ -153,9 +141,7 @@ export function Overview({ overview, details, harnesses = [], act, onOpen }: Pro
                     </button>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
                       <Pill tone={i.status === 'running' ? 'running' : 'neutral'} label={i.status === 'running' ? 'Running' : 'Queued'} />
-                      <span className="truncate">
-                        {i.board.name}{i.section ? ` · ${i.section.name}` : ''}
-                      </span>
+                      <span className="truncate">{where(i)}</span>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -206,9 +192,7 @@ export function Overview({ overview, details, harnesses = [], act, onOpen }: Pro
                   </button>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
                     {i.kind === 'epic' && <Pill tone="neutral" label="Epic" />}
-                    <span className="truncate">
-                      {i.board.name}{i.section ? ` · ${i.section.name}` : ''}
-                    </span>
+                    <span className="truncate">{where(i)}</span>
                   </div>
                   {detail && (
                     <p className="mt-1.5 line-clamp-2 text-sm whitespace-pre-line text-neutral-600 dark:text-neutral-400">{plain(detail)}</p>
@@ -235,9 +219,7 @@ export function Overview({ overview, details, harnesses = [], act, onOpen }: Pro
                 </button>
                 <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
                   {i.kind === 'epic' && <Pill tone="neutral" label="Epic" />}
-                  <span className="truncate">
-                    {i.board.name}{i.section ? ` · ${i.section.name}` : ''}
-                  </span>
+                  <span className="truncate">{where(i)}</span>
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
