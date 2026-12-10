@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { claude } from './claude'
+import { deltaTokens, isDuplicateObservation, type UsageObservation } from '../../shared/analytics'
 import type { ParsedEvent } from './types'
 
 /** Feed a captured `claude -p --output-format stream-json` stdout through the parser. */
@@ -87,7 +88,7 @@ test('usage: one normalized observation per result, not per mirrored stream reco
     model: { resolvedModel: 'claude-haiku-5-5' }
   })
   expect(observations[0].usage.tokens).toEqual({
-    input: 4, output: 452, cache_read: 12873, cache_write: 6822, reasoning: null
+    input: 4, output: 452, cache_read: 12873, cache_write: 6822, reasoning: 78
   })
   expect(observations[0].usage.charge?.amount).toBeCloseTo(0.00185163)
   expect(observations[0].usage.observedAt).toBe('2026-11-26T14:45:02.698Z')
@@ -116,4 +117,164 @@ test('usage: a result with a conversation total is cumulative and uses the resul
     charge: { amount: 0.03, currency: 'USD', source: 'harness' },
     model: { resolvedModel: 'claude-opus-4-5' }
   })
+})
+
+const dedupeShape = (u: Extract<ParsedEvent, { kind: 'usage' }>['usage']): Pick<UsageObservation, 'identity' | 'semantics' | 'tokens'> => ({
+  identity: { eventId: u.eventId, sessionId: u.sessionId, runId: null, attempt: 1 },
+  semantics: u.semantics,
+  tokens: u.tokens
+})
+
+test('usage: result totals are cumulative, include every category, and use the resolved model', () => {
+  const events = replay('claude-usage.jsonl')
+  expect(events.filter((e) => e.kind === 'session')).toEqual([{
+    kind: 'session', id: '7f3c2b1a-4d5e-4f60-8a9b-0c1d2e3f4a5b'
+  }])
+  const observations = usage(events).map((e) => e.usage)
+  expect(observations).toHaveLength(2)
+
+  expect(observations[0]).toEqual({
+    eventId: 'claude:result:result-turn-1',
+    sessionId: '7f3c2b1a-4d5e-4f60-8a9b-0c1d2e3f4a5b',
+    observedAt: '2026-05-01T12:00:05.000Z',
+    durationMs: 5000,
+    tokens: { input: 1000, output: 200, cache_read: 4000, cache_write: 150, reasoning: 70 },
+    charge: { amount: 0.0123, currency: 'USD', source: 'harness' },
+    model: { provider: null, requestedModel: null, resolvedModel: 'claude-sonnet-4-5-20250929' },
+    semantics: 'cumulative',
+    billingBasis: 'unknown'
+  })
+
+  // The second result omits cache_write and reasoning from `usage`: only those come from modelUsage.
+  expect(observations[1]).toMatchObject({
+    eventId: 'claude:result:result-turn-2',
+    observedAt: '2026-05-01T12:00:12.000Z',
+    durationMs: 7000,
+    tokens: { input: 1600, output: 350, cache_read: 9000, cache_write: 260, reasoning: 130 },
+    charge: { amount: 0.0234, currency: 'USD', source: 'harness' },
+    model: { resolvedModel: 'claude-sonnet-4-5-20250929' },
+    semantics: 'cumulative'
+  })
+
+  // Unknown payload fields are ignored rather than surfaced as part of the observation.
+  expect(Object.keys(observations[0]).sort()).toEqual([
+    'billingBasis', 'charge', 'durationMs', 'eventId', 'model', 'observedAt', 'semantics', 'sessionId', 'tokens'
+  ])
+  expect(Object.keys(observations[0].tokens).sort()).toEqual([
+    'cache_read', 'cache_write', 'input', 'output', 'reasoning'
+  ])
+})
+
+test('usage: a resumed process keeps the session baseline and reports only the increase', () => {
+  const previous = usage(replay('claude-usage.jsonl'))[1].usage
+  const resumed = usage(replay('claude-resume.jsonl'))
+  expect(resumed).toHaveLength(1)
+  const next = resumed[0].usage
+
+  expect(next.sessionId).toBe(previous.sessionId)
+  expect(next.eventId).toBe('claude:result:result-turn-3')
+  expect(next.eventId).not.toBe(previous.eventId)
+  expect(next.semantics).toBe('cumulative')
+  expect(next.tokens).toEqual({ input: 2100, output: 450, cache_read: 12000, cache_write: 300, reasoning: 180 })
+  expect(deltaTokens(previous.tokens, next.tokens)).toEqual({
+    input: 500, output: 100, cache_read: 3000, cache_write: 40, reasoning: 50
+  })
+  expect(next.charge!.amount - previous.charge!.amount).toBeCloseTo(0.0066)
+})
+
+test('usage: an exact duplicate result keeps its event identity and dedupes', () => {
+  const observations = usage(replay('claude-duplicate.jsonl')).map((e) => e.usage)
+  expect(observations).toHaveLength(3)
+  expect(observations.map((o) => o.eventId)).toEqual([
+    'claude:result:result-turn-1', 'claude:result:result-turn-2', 'claude:result:result-turn-2'
+  ])
+  expect(observations[2].tokens).toEqual(observations[1].tokens)
+  expect(isDuplicateObservation(dedupeShape(observations[1]), dedupeShape(observations[2]))).toBe(true)
+  // Distinct turns remain distinguishable; only the replay is deduplicated.
+  expect(new Set(observations.map((o) => o.eventId)).size).toBe(2)
+})
+
+test('usage: modelUsage fills missing categories, resolves a single model, and sums per-model costs', () => {
+  const p = claude.parser()
+  p.line(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-model-usage', model: 'claude-init-model' }))
+  p.line(JSON.stringify({
+    type: 'assistant', message: {
+      id: 'msg-latest', model: 'claude-latest-model', role: 'assistant', content: [],
+      usage: { input_tokens: 9 }
+    }, timestamp: '2026-05-02T08:00:00.000Z'
+  }))
+
+  const [first] = usage(p.line(JSON.stringify({
+    type: 'result', subtype: 'success', session_id: 's-model-usage', uuid: 'model-usage-1',
+    timestamp: '2026-05-02T08:00:01.000Z', duration_ms: 1000,
+    modelUsage: {
+      'claude-model-usage': {
+        inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 2, cacheCreationInputTokens: 1,
+        outputTokensDetails: { thinkingTokens: 3 }, costUSD: 0.004
+      }
+    }
+  })))
+  expect(first.usage).toMatchObject({
+    eventId: 'claude:result:model-usage-1',
+    semantics: 'cumulative',
+    tokens: { input: 10, output: 5, cache_read: 2, cache_write: 1, reasoning: 3 },
+    charge: { amount: 0.004, currency: 'USD', source: 'harness' },
+    model: { resolvedModel: 'claude-model-usage' }
+  })
+
+  const [second] = usage(p.line(JSON.stringify({
+    type: 'result', subtype: 'success', session_id: 's-model-usage', uuid: 'model-usage-2',
+    timestamp: '2026-05-02T08:00:02.000Z', duration_ms: 1000,
+    modelUsage: {
+      'claude-model-a': { inputTokens: 10, outputTokens: 5, costUSD: 0.004 },
+      'claude-model-b': { inputTokens: 2, outputTokens: 1, cacheReadInputTokens: 1, costUSD: 0.002 }
+    }
+  })))
+  expect(second.usage).toMatchObject({
+    semantics: 'cumulative',
+    tokens: { input: 12, output: 6, cache_read: 1, cache_write: null, reasoning: null },
+    charge: { amount: 0.006, currency: 'USD', source: 'harness' },
+    model: { resolvedModel: 'claude-latest-model' } // multiple modelUsage keys: latest assistant message wins
+  })
+})
+
+test('usage: missing and malformed values stay unknown and never throw', () => {
+  const p = claude.parser()
+  p.line(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-missing', model: 'claude-init-model' }))
+  const [event] = usage(p.line(JSON.stringify({
+    type: 'result', subtype: 'success', session_id: 's-missing', uuid: 'missing-values',
+    timestamp: '2026-05-03T08:00:01.000Z', duration_ms: -1, total_cost_usd: -1,
+    usage: {
+      input_tokens: 5, output_tokens: 0, cache_read_input_tokens: -1, cache_creation_input_tokens: '12',
+      output_tokens_details: { thinking_tokens: Number.NaN }, future_tokens: 99
+    },
+    futureField: { nested: true }
+  })))
+  expect(event.usage).toMatchObject({
+    observedAt: '2026-05-03T08:00:01.000Z',
+    durationMs: null,
+    semantics: 'cumulative',
+    tokens: { input: 5, output: 0, cache_read: null, cache_write: null, reasoning: null },
+    charge: null,
+    model: { resolvedModel: 'claude-init-model' }
+  })
+  expect(Object.keys(event.usage)).not.toContain('futureField')
+
+  expect(usage(p.line(JSON.stringify({ type: 'result', subtype: 'success', usage: { input_tokens: -1, output_tokens: 'x' }, total_cost_usd: 'free' })))).toHaveLength(0)
+  expect(() => p.line(JSON.stringify({ type: 'result', subtype: 'success', usage: 'nope', modelUsage: [] }))).not.toThrow()
+})
+
+test('usage: a result without a native id gets a stable derived event id', () => {
+  const line = JSON.stringify({
+    type: 'result', subtype: 'success', session_id: 's-derived', uuid: '', timestamp: '2026-05-04T08:00:00.000Z',
+    num_turns: 1, duration_ms: 1000, result: 'same turn', usage: { input_tokens: 5 }
+  })
+  const first = usage(claude.parser().line(line))[0].usage
+  const replay = usage(claude.parser().line(line))[0].usage
+  expect(first.eventId).toBe(replay.eventId)
+  expect(first.eventId).toMatch(/^claude:/)
+  expect(first.eventId).not.toContain('undefined')
+
+  const other = usage(claude.parser().line(line.replace('"num_turns":1', '"num_turns":2')))[0].usage
+  expect(other.eventId).not.toBe(first.eventId)
 })
