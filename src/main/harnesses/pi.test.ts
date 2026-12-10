@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
+import { isDuplicateObservation, observationDedupeKey } from '../../shared/analytics'
 import { pi } from './pi'
 import type { ParsedEvent } from './types'
 
@@ -73,7 +74,7 @@ const usage = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'usage'
 test('usage: one incremental observation per assistant message, with the native response id', () => {
   const events = replay('pi-session-read.jsonl')
   const observations = usage(events)
-  expect(observations).toHaveLength(2) // one message_end per assistant message; turn_end repeats it
+  expect(observations).toHaveLength(2) // one message_end per assistant message, not one per turn
   expect(observations.map((o) => o.usage.eventId)).toEqual([
     'pi:gen-1795634551-ZskFekmjHBquzjg5Mmu1',
     'pi:gen-1795634554-jdHI63PhjdWdfwlY8JyG'
@@ -89,7 +90,73 @@ test('usage: one incremental observation per assistant message, with the native 
   expect(observations[0].usage.observedAt).toBe(new Date(1795634550670).toISOString())
 })
 
-test('usage: a message without usage is not an observation', () => {
+test('usage: one incremental observation per assistant message with provider/model/charge identity', () => {
+  const events = replay('pi-usage-models.jsonl')
+  const observations = usage(events)
+
+  // 3 assistant messages across 2 turns; repeated message_update.usage snapshots are not observations.
+  expect(observations).toHaveLength(3)
+  expect(ends(events)).toHaveLength(2)
+  expect(observations.map((o) => o.usage.eventId)).toEqual(['pi:gen-models-1', 'pi:msg-models-2a', 'pi:msg-models-2b'])
+  expect(observations.map((o) => o.usage.model)).toEqual([
+    { provider: 'openrouter', requestedModel: null, resolvedModel: 'moonshotai/kimi-k2.7-code-20260101' },
+    { provider: 'anthropic', requestedModel: null, resolvedModel: 'claude-opus-4-5-20251101' },
+    { provider: 'anthropic', requestedModel: null, resolvedModel: 'claude-opus-4-5-20251101' }
+  ])
+  expect(observations.map((o) => o.usage.semantics)).toEqual(['incremental', 'incremental', 'incremental'])
+  expect(observations.map((o) => o.usage.tokens)).toEqual([
+    { input: 100, output: 20, cache_read: 10, cache_write: 0, reasoning: 5 },
+    { input: 200, output: 30, cache_read: 0, cache_write: 40, reasoning: null },
+    { input: 250, output: 12, cache_read: 60, cache_write: 0, reasoning: 3 }
+  ])
+  expect(observations.map((o) => o.usage.charge)).toEqual([
+    { amount: 0.00105, currency: 'USD', source: 'harness' },
+    { amount: 0.00234, currency: 'USD', source: 'harness' },
+    { amount: 0, currency: 'USD', source: 'harness' } // a reported zero charge stays zero
+  ])
+  expect(observations[0].usage).toMatchObject({
+    sessionId: 'sess-models-001',
+    observedAt: '2027-01-15T08:00:00.000Z',
+    durationMs: 1200
+  })
+})
+
+test('usage: a resumed session keeps its id but each response is its own incremental observation', () => {
+  const observations = usage(replay('pi-usage-resume.jsonl'))
+
+  expect(observations).toHaveLength(2)
+  expect(observations.map((o) => o.usage.sessionId)).toEqual(['sess-resume-001', 'sess-resume-001'])
+  expect(new Set(observations.map((o) => o.usage.eventId)).size).toBe(2)
+  expect(observations.every((o) => o.usage.semantics === 'incremental')).toBe(true)
+  // Both messages report only their own usage: the resumed message is not a new cumulative total.
+  expect(observations.map((o) => o.usage.tokens)).toEqual([
+    { input: 500, output: 40, cache_read: 0, cache_write: 0, reasoning: 0 },
+    { input: 50, output: 5, cache_read: 200, cache_write: 0, reasoning: null }
+  ])
+  expect(observations.map((o) => o.usage.charge?.amount)).toEqual([0.005, 0.0005])
+})
+
+test('usage: duplicate records keep stable ids and dedupe through the existing observation key', () => {
+  const observations = usage(replay('pi-usage-duplicates.jsonl'))
+
+  expect(observations).toHaveLength(4) // two logical messages, each replayed once
+  expect(observations.slice(0, 2).map((o) => o.usage.eventId)).toEqual(['pi:dup-native-1', 'pi:dup-native-1'])
+  expect(observations[2].usage.eventId).toMatch(/^pi:[a-f0-9]{20}$/) // derived when there is no response id
+  expect(observations[3].usage.eventId).toBe(observations[2].usage.eventId)
+
+  const asObservation = (o: (typeof observations)[number]) => ({
+    identity: { eventId: o.usage.eventId, sessionId: o.usage.sessionId, runId: null, attempt: 1 },
+    semantics: o.usage.semantics,
+    tokens: o.usage.tokens
+  })
+  expect(observationDedupeKey(asObservation(observations[0]))).toBe(observationDedupeKey(asObservation(observations[1])))
+  expect(observationDedupeKey(asObservation(observations[2]))).toBe(observationDedupeKey(asObservation(observations[3])))
+  expect(isDuplicateObservation(asObservation(observations[0]), asObservation(observations[1]))).toBe(true)
+  expect(isDuplicateObservation(asObservation(observations[2]), asObservation(observations[3]))).toBe(true)
+})
+
+test('usage: a message without usage or a usable charge is not an observation', () => {
   const p = pi.parser()
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
+  expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], usage: { cost: {} } } }))).toEqual([])
 })
