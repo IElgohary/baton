@@ -1084,3 +1084,177 @@ test('analytics keeps cumulative model baselines without losing or duplicating u
   expect(db.getAnalytics('global', null, { resolvedModel: 'claude-opus-4-5' }).totals.tokens.input).toBe(300)
   expect(db.getAnalytics('global', null, { resolvedModel: 'claude-sonnet-4-5' }).totals.tokens.input).toBe(200)
 })
+
+test('ticket and chat summaries group every resolved model and reconcile with board totals', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('summary', '/repo', 'main', 'claude')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 'multi-model ticket')
+  const epic = db.createEpic(board, 'Epic', '', '#000000')
+  db.startUsageCollection('2026-01-02T00:00:00.000Z')
+
+  const add = (eventId: string, at: string, model: string, input: number, output: number, overrides: Partial<UsageObservation> = {}) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: `session-${eventId}`, runId: null, attempt: 1 },
+      attribution: buildTicketChatAttribution({ boardId: board, taskId: task, trigger: 'column_trigger' }),
+      model: { provider: 'anthropic', requestedModel: model, resolvedModel: model },
+      tokens: usageTokens({ input, output }),
+      semantics: 'incremental',
+      charge: { amount: 0.01, currency: 'USD', source: 'harness' },
+      billingBasis: 'subscription',
+      ...overrides,
+      timestamps: observedAt(at)
+    }))
+
+  add('chat-opus', '2026-01-02T01:00:00.000Z', 'claude-opus-4-5', 100, 10)
+  add('chat-sonnet', '2026-01-02T02:00:00.000Z', 'claude-sonnet-4-5', 50, 5)
+  add('review-opus', '2026-01-02T03:00:00.000Z', 'claude-opus-4-5', 25, 5, {
+    attribution: buildPrReviewAttribution({ boardId: board, taskId: task, prNumber: 7 })
+  })
+  add('epic-session', '2026-01-02T04:00:00.000Z', 'fable', 7, 1, {
+    identity: { eventId: 'epic-session', sessionId: null, runId: null, attempt: 1 },
+    attribution: buildEpicSessionAttribution({ boardId: board, epicId: epic, mode: 'brainstorm' }),
+    charge: null
+  })
+
+  const query = { groupBy: 'resolved_model' as const }
+  const ticket = db.getAnalytics('ticket', task, query)
+  const chat = db.getAnalytics('chat', task, query)
+  const boardResult = db.getAnalytics('board', board, query)
+
+  expect(ticket.totals.tokens.input).toBe(175) // ticket chat 150 + PR review 25
+  expect(chat.totals.tokens.input).toBe(150) // ticket chat only
+  expect(boardResult.totals.tokens.input).toBe(182) // chat + epic session + PR review
+
+  const ticketModels = ticket.groups.filter((group) => group.groupBy === 'resolved_model')
+  expect(ticketModels.map((group) => [group.resolvedModel, group.totals.tokens.input])).toEqual([
+    ['claude-opus-4-5', 125],
+    ['claude-sonnet-4-5', 50]
+  ])
+  expect(sumRollups(ticketModels.map((group) => group.totals)).tokens.input).toBe(ticket.totals.tokens.input)
+
+  const chatModels = chat.groups.filter((group) => group.groupBy === 'resolved_model')
+  expect(chatModels.map((group) => [group.resolvedModel, group.totals.tokens.input])).toEqual([
+    ['claude-opus-4-5', 100],
+    ['claude-sonnet-4-5', 50]
+  ])
+  expect(sumRollups(chatModels.map((group) => group.totals)).tokens.input).toBe(chat.totals.tokens.input)
+
+  expect(ticket.activity.find((activity) => activity.kind === 'ticket_chat')?.tokens.input).toBe(150)
+  expect(ticket.activity.find((activity) => activity.kind === 'pr_review')?.tokens.input).toBe(25)
+  expect(chat.activity.find((activity) => activity.kind === 'pr_review')?.tokens.input).toBe(0)
+  expect(
+    (chat.activity.find((activity) => activity.kind === 'ticket_chat')?.tokens.input ?? 0)
+    + (chat.activity.find((activity) => activity.kind === 'pr_review')?.tokens.input ?? 0)
+  ).toBe(chat.totals.tokens.input)
+  expect(ticket.totals.tokens.input).toBe(chat.totals.tokens.input + (ticket.activity.find((activity) => activity.kind === 'pr_review')?.tokens.input ?? 0))
+
+  expect(
+    (boardResult.activity.find((activity) => activity.kind === 'ticket_chat')?.tokens.input ?? 0)
+    + (boardResult.activity.find((activity) => activity.kind === 'epic_session')?.tokens.input ?? 0)
+    + (boardResult.activity.find((activity) => activity.kind === 'pr_review')?.tokens.input ?? 0)
+  ).toBe(boardResult.totals.tokens.input)
+  expect(ticket.totals.tokens.input + (boardResult.activity.find((activity) => activity.kind === 'epic_session')?.tokens.input ?? 0))
+    .toBe(boardResult.totals.tokens.input)
+})
+
+test('a resumed chat summary counts only each increment, never the cumulative baseline twice', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('resume', '/repo', 'main', 'claude')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 'resumed chat')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+
+  const add = (eventId: string, attempt: number, input: number, output: number, charge: number, at: string) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: 'resumed-chat', runId: null, attempt },
+      attribution: buildTicketChatAttribution({ boardId: board, taskId: task, trigger: 'follow_up' }),
+      model: { provider: 'anthropic', requestedModel: 'sonnet', resolvedModel: 'claude-sonnet-4-5' },
+      tokens: usageTokens({ input, output }),
+      semantics: 'cumulative',
+      charge: { amount: charge, currency: 'USD', source: 'harness' },
+      billingBasis: 'subscription',
+      timestamps: observedAt(at)
+    }))
+
+  const first = add('resume-1', 1, 100, 20, 0.02, '2026-01-01T10:01:00.000Z')
+  const resumed = add('resume-2', 2, 180, 50, 0.05, '2026-01-01T10:06:00.000Z')
+  expect(first.countedTokens).toEqual(usageTokens({ input: 100, output: 20 }))
+  expect(resumed.countedTokens).toEqual(usageTokens({ input: 80, output: 30 }))
+
+  const chat = db.getAnalytics('chat', task, { groupBy: 'resolved_model' })
+  expect(chat.totals.observations).toBe(2)
+  expect(chat.totals.tokens.input).toBe(180) // 100 + the 80 increment, not 100 + 180
+  expect(chat.totals.tokens.output).toBe(50)
+  expect(chat.totals.reportedCharges).toEqual([{ currency: 'USD', amount: 0.05 }])
+  expect(chat.groups.filter((group) => group.groupBy === 'resolved_model').map((group) => group.totals.tokens.input))
+    .toEqual([180])
+  expect(db.getAnalytics('ticket', task, { groupBy: 'resolved_model' }).totals.tokens.input).toBe(180)
+})
+
+test('chat summaries keep unpriced and partial pricing visible and exclude pre-collection chats', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('pricing', '/repo', 'main', 'claude')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 'priced chat')
+  db.startUsageCollection('2026-01-02T00:00:00.000Z')
+
+  const add = (eventId: string, at: string, overrides: Partial<UsageObservation>) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: `session-${eventId}`, runId: null, attempt: 1 },
+      attribution: buildTicketChatAttribution({ boardId: board, taskId: task, trigger: 'column_trigger' }),
+      semantics: 'incremental',
+      billingBasis: 'subscription',
+      ...overrides,
+      timestamps: observedAt(at, null)
+    }))
+
+  add('unpriced', '2026-01-02T01:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'haiku', resolvedModel: 'claude-haiku-5-5' },
+    tokens: usageTokens({ input: 10, output: 5 }),
+    charge: { amount: 0.01, currency: 'USD', source: 'harness' }
+  })
+  add('partial', '2026-01-02T02:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'sonnet', resolvedModel: 'claude-sonnet-4-5' },
+    tokens: usageTokens({ input: 100 }), // output/cache/reasoning are absent, so the estimate is partial
+    charge: { amount: 0.02, currency: 'USD', source: 'harness' }
+  })
+  add('pre-collection', '2026-01-01T23:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: usageTokens({ input: 900, output: 100 }),
+    charge: { amount: 9, currency: 'USD', source: 'harness' }
+  })
+
+  const chat = db.getAnalytics('chat', task, { groupBy: 'resolved_model' })
+  expect(chat.totals.observations).toBe(3) // includes the pre-collection row in its total observation count
+  expect(chat.totals.collectedObservations).toBe(2)
+  expect(chat.totals.preCollectionObservations).toBe(1)
+  expect(chat.totals.tokens.input).toBe(110) // pre-collection tokens are context only
+  expect(chat.totals.reportedCharges).toEqual([{ currency: 'USD', amount: 0.03 }])
+  expect(chat.totals.costCoverage).toEqual({ priced: 0, partial: 1, unpriced: 1 })
+
+  expect(chat.preCollection).toMatchObject({
+    observations: 1,
+    reportedTokens: { input: 900, output: 100 },
+    reportedCharges: [{ currency: 'USD', amount: 9 }]
+  })
+
+  const model = (resolvedModel: string) => chat.groups.find(
+    (group) => group.groupBy === 'resolved_model' && group.resolvedModel === resolvedModel
+  )!
+  expect(model('claude-haiku-5-5').totals).toMatchObject({
+    tokens: { input: 10, output: 5 },
+    reportedCharges: [{ currency: 'USD', amount: 0.01 }],
+    estimates: [],
+    costCoverage: { unpriced: 1 }
+  })
+  expect(model('claude-sonnet-4-5').totals.costCoverage).toEqual({ priced: 0, partial: 1, unpriced: 0 })
+  expect(model('claude-sonnet-4-5').totals.estimates).toHaveLength(1)
+  expect(model('claude-opus-4-5').totals).toMatchObject({
+    observations: 1,
+    preCollectionObservations: 1,
+    collectedObservations: 0,
+    tokens: { input: 0, output: 0 }
+  })
+  expect(chat.totals).toEqual(sumRollups(chat.activity))
+})

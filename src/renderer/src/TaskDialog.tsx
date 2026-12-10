@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { AnalyticsResult } from '../../shared/analytics'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
 import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
@@ -7,6 +8,7 @@ import { Transcript } from './Transcript'
 import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
+import { EMPTY_USAGE_FILTERS, UsageFiltersBar, UsageSummary, usageQuery, type UsageFilters } from './UsageAnalytics'
 
 interface Props {
   task: Task
@@ -17,9 +19,11 @@ interface Props {
   epics: Epic[]
   /** For the card's own harness/model picker. */
   harnesses?: HarnessInfo[]
-  /** Optional initial artifacts/runs for synchronous rendering in tests. */
+  /** Optional initial artifacts/runs/usage for synchronous rendering in tests. */
   artifacts?: Artifact[]
   runs?: Run[]
+  ticketUsage?: AnalyticsResult
+  chatUsage?: AnalyticsResult
   busy?: boolean
   act: Act
   onOpenReviewGuide?: (artifactName: string) => void
@@ -50,6 +54,8 @@ export function TaskDialog({
   harnesses = [],
   artifacts: initialArtifacts,
   runs: initialRuns,
+  ticketUsage: initialTicketUsage,
+  chatUsage: initialChatUsage,
   act,
   onOpenReviewGuide,
   onClose
@@ -58,6 +64,16 @@ export function TaskDialog({
   const [description, setDescription] = useState(task.description)
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [usageFilters, setUsageFilters] = useState<UsageFilters>({ ...EMPTY_USAGE_FILTERS })
+  const [ticketUsage, setTicketUsage] = useState<AnalyticsResult | null>(initialTicketUsage ?? null)
+  const [chatUsage, setChatUsage] = useState<AnalyticsResult | null>(initialChatUsage ?? null)
+  const [usageLoading, setUsageLoading] = useState(false)
+  const [usageError, setUsageError] = useState<string | null>(null)
+  const usageRequest = useRef(0)
+  const usageTask = useRef(task.id)
+  const activeUsageTask = useRef(task.id)
+  activeUsageTask.current = task.id
+  const usageReload = useRef<() => void>(() => {})
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
   const [diff, setDiff] = useState<string | null>(null)
@@ -69,6 +85,43 @@ export function TaskDialog({
   const runsRef = useRef(runs)
   runsRef.current = runs
 
+  /** Load both scopes with the same filters. A late reply from an older task/filter must never overwrite this one. */
+  function loadUsage() {
+    const request = ++usageRequest.current
+    const taskId = task.id
+    setUsageLoading(true)
+    setUsageError(null)
+    const query = usageQuery(usageFilters)
+    Promise.all([
+      act(call('getTicketAnalytics', task.id, query)),
+      act(call('getChatAnalytics', task.id, query))
+    ]).then(([ticket, chat]) => {
+      if (request !== usageRequest.current || taskId !== activeUsageTask.current) return
+      if (!ticket || !chat) {
+        setUsageError('Usage could not be loaded.')
+        return
+      }
+      setTicketUsage(ticket)
+      setChatUsage(chat)
+    }).catch((e: unknown) => {
+      if (request !== usageRequest.current || taskId !== activeUsageTask.current) return
+      setUsageError(e instanceof Error ? e.message : String(e))
+    }).finally(() => {
+      if (request === usageRequest.current && taskId === activeUsageTask.current) setUsageLoading(false)
+    })
+  }
+  usageReload.current = loadUsage
+
+  useEffect(() => {
+    if (usageTask.current !== task.id) {
+      usageTask.current = task.id
+      setTicketUsage(initialTicketUsage ?? null)
+      setChatUsage(initialChatUsage ?? null)
+      setUsageError(null)
+    }
+    usageReload.current()
+  }, [task.id, usageFilters.startDate, usageFilters.endDate, usageFilters.harness, usageFilters.resolvedModel, act])
+
   useEffect(() => { if (task.attention) act(call('seenTask', task.id)) }, [task.id, task.attention, act]) // opened: it's been seen
 
   useEffect(() => {
@@ -79,7 +132,7 @@ export function TaskDialog({
     load()
     // Runs are listed without transcripts, so reloading them is cheap; each SessionView loads and streams its own.
     return onPush((e) => {
-      if (e.type === 'changed') load()
+      if (e.type === 'changed') { load(); usageReload.current() }
       if (e.type === 'session' && e.taskId === task.id && !runsRef.current.some((r) => r.id === e.runId)) load() // a new session
     })
   }, [task.id, act])
@@ -183,6 +236,13 @@ export function TaskDialog({
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
 
+          <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
+            <UsageFiltersBar filters={usageFilters} onChange={setUsageFilters} harnesses={harnesses} idPrefix="ticket-usage" />
+            <div className="mt-2">
+              <UsageSummary title="Ticket usage" scope="ticket" result={ticketUsage} loading={usageLoading} error={usageError} />
+            </div>
+          </div>
+
           {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
             <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} />
           )}
@@ -203,9 +263,17 @@ export function TaskDialog({
           </div>
         </div>
 
-        <div role="tabpanel" hidden={tab !== 'activity'}>
-          {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
-          {runs.map((r, i) => <SessionView key={r.id} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+        <div role="tabpanel" hidden={tab !== 'activity'} className="flex flex-col gap-3">
+          <div>
+            <UsageFiltersBar filters={usageFilters} onChange={setUsageFilters} harnesses={harnesses} idPrefix="chat-usage" />
+            <div className="mt-2">
+              <UsageSummary title="Chat usage" scope="chat" result={chatUsage} loading={usageLoading} error={usageError} />
+            </div>
+          </div>
+          <div>
+            {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
+            {runs.map((r, i) => <SessionView key={r.id} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+          </div>
         </div>
 
         <div role="tabpanel" hidden={tab !== 'artifacts'}>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { emptyAnalyticsRollup, validateAnalyticsQuery, type AnalyticsResult } from '../../shared/analytics'
 import { ArtifactView, closesPanel, composerModes, FinishPanel, finishButtonLabel, TaskDialog } from './TaskDialog'
 import type { Artifact, Board, Column, Run, Task } from '../../shared/types'
 
@@ -369,5 +370,73 @@ describe('closesPanel', () => {
     expect(closesPanel(el(['[data-card]']), panel(null))).toBe(false) // switches to that card instead
     expect(closesPanel(el(['[aria-modal="true"]']), panel(null))).toBe(false)
     expect(closesPanel(null, panel(null))).toBe(false)
+  })
+})
+
+
+describe('TaskDialog usage summaries', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge' }
+  const column: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
+  const task: Task = {
+    id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Usage task', description: '', branch: null,
+    worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null,
+    archived_at: null, attention: null, failure_bounces: 0, pr_comment_drafts: null
+  }
+  const usage = (model: string, scope: 'ticket' | 'chat'): AnalyticsResult => {
+    const totals = emptyAnalyticsRollup()
+    totals.observations = 1
+    totals.collectedObservations = 1
+    totals.tokens.input = 10
+    totals.tokenCoverage.input = { observations: 1, reportedZeros: 0, absent: 0 }
+    totals.costCoverage = { priced: 1, partial: 0, unpriced: 0 }
+    return {
+      scope: { kind: scope, id: task.id },
+      query: validateAnalyticsQuery({ groupBy: 'resolved_model' }),
+      totals,
+      activity: [],
+      groups: [{
+        groupBy: 'resolved_model', key: model, day: null, harness: null, resolvedModel: model, activity: null,
+        ticketId: null, ticketTitle: null, epicId: null, epicTitle: null, prNumber: null, prUrl: null, totals
+      }],
+      preCollection: {
+        observations: 0,
+        reportedTokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        reportedCharges: []
+      }
+    }
+  }
+
+  it('renders ticket usage in Overview and chat usage in Activity from supplied scoped results', () => {
+    const html = renderToStaticMarkup(
+      <TaskDialog
+        task={task}
+        tasks={[task]}
+        columns={[column]}
+        board={board}
+        epics={[]}
+        runs={[]}
+        ticketUsage={usage('ticket-model', 'ticket')}
+        chatUsage={usage('chat-model', 'chat')}
+        act={() => Promise.resolve()}
+        onClose={() => {}}
+      />
+    )
+
+    expect(html).toContain('Ticket usage')
+    expect(html).toContain('Chat usage')
+    expect(html).toContain('Usage filters')
+    const ticketStart = html.indexOf('data-usage-scope="ticket"')
+    const chatStart = html.indexOf('data-usage-scope="chat"')
+    expect(ticketStart).toBeGreaterThanOrEqual(0)
+    expect(chatStart).toBeGreaterThan(ticketStart)
+    const ticketSection = html.slice(ticketStart, chatStart)
+    const chatSection = html.slice(chatStart)
+    expect(ticketSection).toContain('ticket-model')
+    expect(ticketSection).not.toContain('chat-model')
+    expect(chatSection).toContain('chat-model')
+    expect(chatSection).not.toContain('ticket-model')
+    expect(ticketSection).toContain('Includes PR-review usage')
+    expect(chatSection).toContain('PR reviews are excluded')
   })
 })
