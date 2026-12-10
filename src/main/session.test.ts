@@ -22,8 +22,6 @@ test("a harness's env reaches the session process", async () => {
   expect(await s.result).toEqual({ type: 'done', text: 'yes' })
 })
 
-import type { UsageObservation } from '../shared/analytics'
-import { buildTicketChatAttribution } from '../shared/analytics'
 
 /** A tiny harness that emits scripted usage lines and then a turn end. */
 function usageHarness(script: string): Harness {

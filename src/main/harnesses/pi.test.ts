@@ -156,7 +156,7 @@ test('usage: duplicate records keep stable ids and dedupe through the existing o
 })
 
 test('usage: a message without usage or a usable charge is not an observation', () => {
-  const p = pi.parser()
+  const p = pi.parser({ model: '', permission: 'read' })
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
   expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], usage: { cost: {} } } }))).toEqual([])
 })
