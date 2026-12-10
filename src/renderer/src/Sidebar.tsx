@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { BoardSummary, InboxItem } from '../../shared/types'
 import { TONE } from './status'
 
-export type View = 'inbox' | 'board' | 'prs' | 'settings'
+export type View = 'inbox' | 'board' | 'prs' | 'analytics' | 'settings'
 
 /** A count bubble: amber when something waits for an answer, quiet otherwise. */
 function Count({ n, urgent, title }: { n: number; urgent: boolean; title?: string }) {
@@ -39,13 +39,17 @@ export function Sidebar({ boards, boardId, view, inbox, onSelect, onNewBoard, ep
         <Count n={inbox.length} urgent={questions > 0} title={questions ? `${questions} waiting for your answer` : undefined} />
       </button>
 
+      <button className="nav-item" aria-current={current('analytics')} onClick={() => onSelect('analytics')}>
+        <span className="flex-1">Analytics</span>
+      </button>
+
       <nav className="flex flex-col gap-0.5">
         <div className="nav-heading mb-1">
           <span className="flex-1">Boards</span>
           <button title="New board: choose a git repository" className="text-base leading-none hover:text-neutral-900 dark:hover:text-neutral-100" onClick={onNewBoard}>+</button>
         </div>
         {boards.map((b) => {
-          const open = b.id === boardId && view !== 'inbox' && view !== 'settings'
+          const open = b.id === boardId && (view === 'board' || view === 'prs')
           return (
             <div key={b.id}>
               <button className="nav-item" title={b.repo_path} aria-current={open && view === 'board' ? 'page' : undefined}

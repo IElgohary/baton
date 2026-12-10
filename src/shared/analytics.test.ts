@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   BILLING_BASES,
   TOKEN_CATEGORIES,
+  analyticsDateBounds,
+  emptyAnalyticsRollup,
+  endOfUtcDayExclusive,
+  validateAnalyticsQuery,
+  validateAnalyticsScope,
   buildEpicSessionAttribution,
   buildPrReviewAttribution,
   buildTicketChatAttribution,
@@ -520,5 +525,104 @@ describe('attribution validation', () => {
     expect(normalizeActivityAttribution({ kind: 'epic_session', boardId: 1, epicId: 2, mode: 'plan' })).toBeNull()
     const valid: ActivityAttribution = { kind: 'ticket_chat', boardId: 1, taskId: 2, epicId: null, trigger: 'answer' }
     expect(normalizeActivityAttribution(valid)).toEqual(valid)
+  })
+})
+
+describe('analytics query validation', () => {
+  it('canonicalizes an empty query and computes half-open UTC boundaries', () => {
+    expect(validateAnalyticsQuery({})).toEqual({
+      startDate: null,
+      endDate: null,
+      harness: null,
+      resolvedModel: null,
+      groupBy: [],
+      dates: { startDate: null, endDate: null, startInclusive: null, endExclusive: null }
+    })
+    expect(validateAnalyticsQuery({ startDate: '2026-01-02', endDate: '2026-01-03' }).dates).toEqual({
+      startDate: '2026-01-02',
+      endDate: '2026-01-03',
+      startInclusive: '2026-01-02T00:00:00.000Z',
+      endExclusive: '2026-01-04T00:00:00.000Z'
+    })
+    // A single end date includes the whole day, so a same-day range is valid.
+    expect(validateAnalyticsQuery({ startDate: '2026-01-03', endDate: '2026-01-03' }).dates).toEqual({
+      startDate: '2026-01-03',
+      endDate: '2026-01-03',
+      startInclusive: '2026-01-03T00:00:00.000Z',
+      endExclusive: '2026-01-04T00:00:00.000Z'
+    })
+    expect(analyticsDateBounds('2026-02-28', '2026-02-28').endExclusive).toBe('2026-03-01T00:00:00.000Z')
+    expect(endOfUtcDayExclusive('2026-12-31')).toBe('2027-01-01T00:00:00.000Z')
+  })
+
+  it('trims exact filters and rejects empty ones', () => {
+    expect(validateAnalyticsQuery({ harness: '  claude  ', resolvedModel: ' claude-opus-4-5 ' }))
+      .toMatchObject({ harness: 'claude', resolvedModel: 'claude-opus-4-5' })
+    expect(() => validateAnalyticsQuery({ resolvedModel: null, harness: null })).not.toThrow()
+    for (const query of [{ harness: '' }, { harness: '   ' }, { resolvedModel: '' }, { resolvedModel: 42 }, { harness: false }]) {
+      expect(() => validateAnalyticsQuery(query)).toThrow(/Analytics query/)
+    }
+    expect(() => validateAnalyticsQuery({ startDate: '' })).toThrow(/startDate/)
+  })
+
+  it('rejects malformed and impossible dates and reversed ranges', () => {
+    for (const value of ['2026-1-01', '2026-01-1', '01-01-2026', '2026-02-30', '2026-13-01', 'yesterday', '2026-01-01T00:00:00Z']) {
+      expect(() => validateAnalyticsQuery({ startDate: value }), value).toThrow(/valid UTC calendar date/)
+    }
+    expect(() => validateAnalyticsQuery({ startDate: '2026-01-02', endDate: '2026-01-01' }))
+      .toThrow(/startDate must not be after endDate/)
+    expect(validateAnalyticsQuery({ startDate: null, endDate: '2026-01-01' }).startDate).toBeNull()
+  })
+
+  it('rejects unknown keys, group values and empty group lists', () => {
+    expect(() => validateAnalyticsQuery({ scope: 'board' })).toThrow(/unknown field "scope"/)
+    expect(() => validateAnalyticsQuery({ start_date: '2026-01-01' })).toThrow(/unknown field/)
+    expect(() => validateAnalyticsQuery({ groupBy: 'bogus' })).toThrow(/unknown grouping/)
+    expect(() => validateAnalyticsQuery({ groupBy: ['day', 'bogus'] })).toThrow(/unknown grouping/)
+    expect(() => validateAnalyticsQuery({ groupBy: [] })).toThrow(/groupBy cannot be empty/)
+    expect(() => validateAnalyticsQuery({ groupBy: [1] })).toThrow(/groupBy values must be strings/)
+    expect(() => validateAnalyticsQuery(null as never)).toThrow(/must be an object/)
+    expect(() => validateAnalyticsQuery([] as never)).toThrow(/must be an object/)
+    expect(() => validateAnalyticsQuery(undefined)).not.toThrow() // omitted query is the same as {}
+  })
+
+  it('canonicalizes grouping aliases, order and duplicates', () => {
+    expect(validateAnalyticsQuery({ groupBy: ['model', 'utc_day', 'activity', 'ticket', 'day'] }).groupBy)
+      .toEqual(['day', 'resolved_model', 'activity_type', 'ticket'])
+    expect(validateAnalyticsQuery({ groupBy: 'harness' }).groupBy).toEqual(['harness'])
+    expect(validateAnalyticsQuery({ groupBy: ['epic', 'pr', 'pr_review'] }).groupBy).toEqual(['epic', 'pr_review'])
+  })
+})
+
+describe('analytics scope validation', () => {
+  it('accepts a global scope with no id and positive ids for the other scopes', () => {
+    expect(validateAnalyticsScope('global')).toEqual({ kind: 'global', id: null })
+    expect(validateAnalyticsScope('global', null)).toEqual({ kind: 'global', id: null })
+    expect(validateAnalyticsScope('board', 3)).toEqual({ kind: 'board', id: 3 })
+    expect(validateAnalyticsScope('ticket', 7)).toEqual({ kind: 'ticket', id: 7 })
+    expect(validateAnalyticsScope('chat', 7)).toEqual({ kind: 'chat', id: 7 })
+  })
+
+  it('rejects unknown scopes and malformed ids', () => {
+    for (const scope of ['everything', '', null, 1]) expect(() => validateAnalyticsScope(scope as never, 1)).toThrow(/scope/)
+    for (const id of [0, -1, 1.5, '1', null, undefined, Infinity]) {
+      expect(() => validateAnalyticsScope('board', id), String(id)).toThrow(/positive integer id/)
+    }
+    expect(() => validateAnalyticsScope('global', 1)).toThrow(/does not take an id/)
+  })
+})
+
+describe('analytics rollup defaults', () => {
+  it('starts every token category and coverage counter at zero', () => {
+    const rollup = emptyAnalyticsRollup()
+    expect(rollup.tokens).toEqual({ input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 })
+    expect(Object.keys(rollup.tokenCoverage)).toEqual([...TOKEN_CATEGORIES])
+    for (const category of TOKEN_CATEGORIES) {
+      expect(rollup.tokenCoverage[category]).toEqual({ observations: 0, reportedZeros: 0, absent: 0 })
+    }
+    expect(rollup.chargeCoverage).toEqual({ reported: 0, absent: 0, reportedZeros: 0 })
+    expect(rollup.costCoverage).toEqual({ priced: 0, partial: 0, unpriced: 0 })
+    expect(rollup.reportedCharges).toEqual([])
+    expect(rollup.estimates).toEqual([])
   })
 })
