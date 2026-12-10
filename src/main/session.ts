@@ -169,8 +169,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       s.onEvent({ kind: 'info', text: `Could not record usage: ${e instanceof Error ? e.message : String(e)}` })
     }
   }
-
-  const child = s.spawn(s.bin, s.harness.sessionArgs({ model: s.model, permission: s.permission, resume: s.resume }), {
+  const opts = { model: s.model, permission: s.permission, resume: s.resume }
+  const parser = s.harness.parser(opts)
+  const child = s.spawn(s.bin, s.harness.sessionArgs(opts), {
     cwd: s.cwd,
     env: { ...process.env, ...s.harness.env },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -208,7 +209,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     turns++
     turnText = ''
     s.onEvent({ kind: 'user', text })
-    child.stdin!.write(s.harness.encodeTurn(text) + '\n')
+    for (const l of parser.turn ? parser.turn(text) : [s.harness.encodeTurn!(text)]) child.stdin!.write(l + '\n')
     touch()
   }
   const end = (o: Marker) => {
@@ -237,7 +238,6 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     send(CONTINUE_PROMPT)
   }
 
-  const parser = s.harness.parser()
   let buf = ''
   const onLine = (l: string) => {
     if (!l.trim()) return
@@ -269,7 +269,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     s.onEvent({ kind: 'info', text: chunk.trimEnd() })
   })
 
-  for (const line of s.harness.startup ?? []) child.stdin!.write(line + '\n')
+  for (const line of parser.startup ?? []) child.stdin!.write(line + '\n')
   send(s.firstTurn)
   const result = new Promise<number | null>((resolve) => {
     child.on('error', (e) => { stderr += e.message; resolve(null) })

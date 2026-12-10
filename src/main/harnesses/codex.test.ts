@@ -1,0 +1,204 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { expect, test } from 'vitest'
+import { codex } from './codex'
+import type { ParsedEvent, SessionOpts } from './types'
+
+const READ: SessionOpts = { model: '', permission: 'read' }
+const THREAD = '01a26167-81ba-7282-8ab5-7c392b22e1cc'
+
+/** Feed a captured `codex app-server` stdout through a parser that already sent its first turn. */
+function replay(fixture: string, opts: SessionOpts = READ): ParsedEvent[] {
+  const p = codex.parser(opts)
+  expect(p.turn!('first')).toEqual([]) // queued until the thread exists
+  return readFileSync(join(__dirname, '../../../test/fixtures', fixture), 'utf8')
+    .split('\n').filter(Boolean).flatMap((l) => p.line(l))
+}
+const ends = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'turn_end') as Extract<ParsedEvent, { kind: 'turn_end' }>[]
+const usages = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'usage') as Extract<ParsedEvent, { kind: 'usage' }>[]
+
+test('read-only two-turn session: thread id, queued first turn, one turn_end per turn/completed', () => {
+  const events = replay('codex-read.jsonl')
+  expect(events[0]).toEqual({ kind: 'session', id: '01a255c2-d295-7851-8175-4525e5a3be6c' })
+  expect(JSON.parse((events[1] as { line: string }).line)).toMatchObject({
+    method: 'turn/start', params: { threadId: '01a255c2-d295-7851-8175-4525e5a3be6c', input: [{ type: 'text', text: 'first' }] }
+  })
+  const turns = ends(events)
+  expect(turns.map((t) => [t.ok, t.response])).toEqual([[true, 'BLOCKED'], [true, '`a.js`, `README.md`']])
+  const tools = events.filter((e) => e.kind === 'tool') as Extract<ParsedEvent, { kind: 'tool' }>[]
+  expect(tools.map((t) => [t.name, t.done])).toEqual([['shell', false], ['shell', true]])
+  expect(tools[1].output).toBe('a.js\nREADME.md\n')
+  expect(events.some((e) => e.kind === 'text')).toBe(true)
+})
+
+test('file change: path as input, status as output', () => {
+  const tools = replay('codex-full.jsonl').filter((e) => e.kind === 'tool') as Extract<ParsedEvent, { kind: 'tool' }>[]
+  expect(tools.slice(0, 2).map((t) => [t.name, t.done])).toEqual([['edit', false], ['edit', true]])
+  expect(tools[0].input).toMatchObject({ path: '/repo/x.txt' })
+  expect(tools[1].output).toBe('completed')
+})
+
+test('after the thread exists, turns go straight out; startup resumes with the sandbox for the permission', () => {
+  const p = codex.parser({ model: 'gpt-x', permission: 'full', resume: 't1' })
+  const [init, initialized, thread] = p.startup!.map((l) => JSON.parse(l))
+  expect(init.method).toBe('initialize')
+  expect(initialized).toEqual({ method: 'initialized' })
+  expect(thread).toEqual({ id: 'thread', method: 'thread/resume', params: { threadId: 't1', approvalPolicy: 'on-request', sandbox: 'danger-full-access', model: 'gpt-x' } })
+  expect(p.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't1' } } }))).toEqual([{ kind: 'session', id: 't1' }])
+  expect(JSON.parse(p.turn!('hi')[0])).toMatchObject({ method: 'turn/start', params: { threadId: 't1' } })
+  // a new thread carries the selected model too
+  const fresh = JSON.parse(codex.parser({ model: 'gpt-y', permission: 'read' }).startup![2])
+  expect(fresh).toMatchObject({ method: 'thread/start', params: { approvalPolicy: 'never', sandbox: 'read-only', model: 'gpt-y' } })
+  expect(fresh.params.threadId).toBeUndefined() // start, not resume
+  // fail closed: an unknown permission gets the read-only sandbox and no MCP/plugins
+  const ro = JSON.parse(codex.parser({ model: '', permission: 'bogus' as never }).startup![2])
+  expect(ro.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: {} } })
+})
+
+test('full access: command and file approvals (e.g. Codex flagging `rm -f` as dangerous) are accepted, other requests declined', () => {
+  const p = codex.parser({ model: '', permission: 'full' })
+  const reply = (method: string) => JSON.parse((p.line(JSON.stringify({ id: 9, method, params: {} }))[0] as { line: string }).line)
+  expect(reply('item/commandExecution/requestApproval')).toEqual({ id: 9, result: { decision: 'accept' } })
+  expect(reply('item/fileChange/requestApproval')).toEqual({ id: 9, result: { decision: 'accept' } })
+  expect(reply('execCommandApproval')).toEqual({ id: 9, result: { decision: 'approved' } })
+  expect(reply('applyPatchApproval')).toEqual({ id: 9, result: { decision: 'approved' } })
+  expect(reply('item/tool/requestUserInput')).toMatchObject({ id: 9, error: {} })
+})
+
+test('errors: failed turn, failed thread start; server requests are declined', () => {
+  const p = codex.parser(READ)
+  expect(p.line(JSON.stringify({ id: 'thread', error: { message: 'no rollout' } })))
+    .toEqual([{ kind: 'turn_end', ok: false, response: '', error: 'Could not start the Codex thread: no rollout' }])
+  expect(p.line(JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'failed', error: { message: 'usage limit' } } } })))
+    .toEqual([{ kind: 'turn_end', ok: false, response: '', error: 'usage limit' }])
+  const out = p.line(JSON.stringify({ id: 7, method: 'item/commandExecution/requestApproval', params: {} }))
+  expect(JSON.parse((out[0] as { line: string }).line)).toMatchObject({ id: 7, error: {} })
+  expect(out[1]).toMatchObject({ kind: 'info', text: expect.stringContaining('declined') })
+  // a rejected turn/start fails the turn instead of hanging the session
+  expect(p.line(JSON.stringify({ id: 'turn-1', error: { message: 'thread not found' } })))
+    .toEqual([{ kind: 'turn_end', ok: false, response: '', error: 'thread not found' }])
+})
+
+test('probe: version, login status, listed models only', async () => {
+  const p = await codex.probe(async (args) =>
+    args[0] === 'debug' ? { code: 0, stdout: JSON.stringify({ models: [{ slug: 'a', visibility: 'list' }, { slug: 'b', visibility: 'hide' }] }), stderr: '' }
+    : args[0] === 'login' ? { code: 0, stdout: 'Logged in using ChatGPT\n', stderr: '' }
+    : { code: 0, stdout: 'codex-cli 0.174.0\n', stderr: '' })
+  expect(p).toEqual({ version: 'codex-cli 0.174.0', loggedIn: true, detail: 'Logged in using ChatGPT', models: ['a'] })
+})
+
+test('probe: an older CLI without `debug models` still reports sign-in, with no models', async () => {
+  const p = await codex.probe(async (args) =>
+    args[0] === 'debug' ? { code: 1, stdout: '', stderr: "error: unknown command 'debug'" }
+    : args[0] === 'login' ? { code: 0, stdout: 'Logged in using ChatGPT\n', stderr: '' }
+    : { code: 0, stdout: 'codex-cli 0.120.0\n', stderr: '' })
+  expect(p).toMatchObject({ version: 'codex-cli 0.120.0', loggedIn: true, models: [] })
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Usage
+ * ------------------------------------------------------------------------------------------------------ */
+
+// Captured with codex-cli 0.175.0 against a throwaway thread; the totals match the CLI's own rollout
+// `token_count` records. Codex reports no charge in its event stream, so the adapter never invents one.
+test('usage: one cumulative observation per completed turn, from the thread total, before its turn_end', () => {
+  const events = replay('codex-usage.jsonl')
+  const observations = usages(events)
+  expect(observations).toHaveLength(2) // exactly one per turn/completed, never per item or per notification
+  for (const o of observations) expect(events[events.indexOf(o) + 1].kind).toBe('turn_end') // usage precedes the turn end
+
+  expect(observations[0].usage).toMatchObject({
+    sessionId: THREAD,
+    semantics: 'cumulative',
+    observedAt: '2026-12-10T19:21:48.000Z', // the turn's completedAt, in Unix seconds
+    durationMs: 5112,
+    billingBasis: 'unknown', // Codex's event stream reports no charge, plan or price
+    charge: null,
+    // inputTokens includes the cached subset: input is the uncached remainder (13348 − 11904)
+    tokens: { input: 1444, output: 5, cache_read: 11904, cache_write: 0, reasoning: 0 },
+    model: { provider: 'openai', requestedModel: null, resolvedModel: 'gpt-6.1-terra' }
+  })
+  expect(observations[0].usage.eventId).toMatch(/^codex:/)
+
+  // The second turn reports the higher thread total under the same session, with a distinct id.
+  expect(observations[1].usage).toMatchObject({
+    sessionId: THREAD,
+    tokens: { input: 1627, output: 10, cache_read: 25088, cache_write: 0, reasoning: 0 },
+    observedAt: '2026-12-10T19:21:49.000Z',
+    durationMs: 1314
+  })
+  expect(observations[1].usage.tokens.input!).toBeGreaterThan(observations[0].usage.tokens.input!)
+  expect(observations[1].usage.eventId).not.toBe(observations[0].usage.eventId)
+})
+
+test('usage: a resumed thread keeps its id and total, ignores the replayed snapshot, and continues cumulatively', () => {
+  const events = replay('codex-usage-resume.jsonl', { model: '', permission: 'read', resume: THREAD })
+  expect(usages(events)).toHaveLength(1) // the resumed thread re-sends the previous turn's snapshot: no new turn ends
+
+  const [observation] = usages(events)
+  expect(observation.usage).toMatchObject({
+    sessionId: THREAD,
+    semantics: 'cumulative',
+    // 40101 − 38272 uncached input on top of the pre-resume total of 26715 / 25088
+    tokens: { input: 1829, output: 15, cache_read: 38272, cache_write: 0, reasoning: 0 },
+    observedAt: '2026-12-10T19:24:51.000Z',
+    durationMs: 3853
+  })
+  expect(usages(replay('codex-usage.jsonl'))[1].usage.tokens.input!).toBeLessThan(observation.usage.tokens.input!)
+})
+
+test('usage: an exact replay keeps its event id; a repeated snapshot in one turn is reported once', () => {
+  const ids = () => usages(replay('codex-usage.jsonl')).map((o) => o.usage.eventId)
+  expect(ids()).toEqual(ids())
+  expect(new Set(ids()).size).toBe(2) // a new turn with an increased total is a different observation
+
+  // Codex may push several snapshots for one turn (one per model response): only the last one at completion counts.
+  const p = codex.parser(READ)
+  const notification = (turnId: string, total: Record<string, number>) => JSON.stringify({
+    method: 'thread/tokenUsage/updated', params: { threadId: 't-1', turnId, tokenUsage: { total, last: total, modelContextWindow: null } }
+  })
+  p.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't-1' }, model: 'gpt-x', modelProvider: 'openai' } }))
+  p.line(JSON.stringify({ method: 'turn/started', params: { turn: { id: 'turn-a' } } }))
+  expect(p.line(notification('turn-a', { inputTokens: 10, outputTokens: 1 }))).toEqual([])
+  expect(p.line(notification('turn-a', { inputTokens: 20, outputTokens: 2 }))).toEqual([])
+  const [observation] = usages(p.line(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-a', status: 'completed' } } })))
+  expect(observation.usage.tokens).toMatchObject({ input: 20, output: 2 })
+  // A snapshot for a turn this process never ran (a resume replay) never becomes an observation.
+  expect(p.line(notification('turn-old', { inputTokens: 99, outputTokens: 9 }))).toEqual([])
+  expect(usages(p.line(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-b', status: 'completed' } } })))).toEqual([])
+})
+
+test('usage: a turn without a usage payload reports nothing', () => {
+  const events = replay('codex-usage-missing.jsonl')
+  expect(usages(events)).toEqual([])
+  expect(ends(events)).toHaveLength(1) // the turn still ends normally
+  expect(events.some((e) => e.kind === 'usage')).toBe(false)
+})
+
+test('usage: absent fields stay null and a reported zero stays zero', () => {
+  const p = codex.parser(READ)
+  // A thread payload with no provider/model (an older CLI) and a breakdown without cache-write/reasoning.
+  p.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't-2' } } }))
+  p.line(JSON.stringify({ method: 'turn/started', params: { turn: { id: 'turn-1' } } }))
+  p.line(JSON.stringify({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 't-2', turnId: 'turn-1', tokenUsage: { total: { inputTokens: 10, cachedInputTokens: 4, outputTokens: 0, cacheWriteInputTokens: 0 }, last: null, modelContextWindow: null } }
+  }))
+  const [observation] = usages(p.line(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })))
+  expect(observation.usage).toMatchObject({
+    sessionId: 't-2',
+    observedAt: null, // no completedAt: the session applies its stable fallback
+    durationMs: null,
+    charge: null,
+    billingBasis: 'unknown',
+    tokens: { input: 6, output: 0, cache_read: 4, cache_write: 0, reasoning: null },
+    model: { provider: null, requestedModel: null, resolvedModel: null }
+  })
+
+  // Nothing usable in the breakdown: no observation at all (all-null is "not reported", not zero).
+  const empty = codex.parser(READ)
+  empty.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't-3' } } }))
+  empty.line(JSON.stringify({ method: 'turn/started', params: { turn: { id: 'turn-1' } } }))
+  empty.line(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { threadId: 't-3', turnId: 'turn-1', tokenUsage: { total: {}, last: {}, modelContextWindow: null } } }))
+  expect(usages(empty.line(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })))).toEqual([])
+})
