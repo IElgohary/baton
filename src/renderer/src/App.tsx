@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { BoardData, EpicStatus, HarnessInfo, OverviewItem, OverviewResponse } from '../../shared/types'
+import { useCallback, useEffect, useState } from 'react'
+import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, OverviewItem, OverviewResponse } from '../../shared/types'
 import { call, onPush } from './api'
 import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
@@ -17,6 +17,7 @@ import {
   toggleEpicSubsection,
 } from './epicSubsections'
 import { Overview } from './Overview'
+import { createOverviewLoader, refetchesOn } from './overviewRefresh'
 import { PrsView } from './PrsView'
 import { Settings } from './Settings'
 import { Sidebar, type View } from './Sidebar'
@@ -58,6 +59,21 @@ export function pendingOverviewOpen(
     ? data.tasks.some((t) => t.id === target.id)
     : data.epics.some((e) => e.id === target.id)
   return found ? { status: 'open', kind: target.kind, id: target.id } : { status: 'missing' }
+}
+
+/**
+ * The sidebar's per-board badges, derived from the same unified items as the Overview page's sections:
+ * one source of truth, so a board's count can never disagree with what the page lists.
+ */
+export function boardSummaries(overview: OverviewResponse): BoardSummary[] {
+  return overview.boards.map(({ board }) => {
+    const waiting = overview.items.filter((i) => i.board.id === board.id && i.attention !== null)
+    return {
+      ...board,
+      attention: waiting.length,
+      questions: waiting.filter((i) => i.attention === 'question').length
+    }
+  })
 }
 
 export function App() {
@@ -119,20 +135,19 @@ export function App() {
   }, [data, act])
 
   // Refreshes overlap (a burst of 'changed' pushes): only the latest may apply, or an older state wins.
-  const latest = useRef(0)
+  const [loadOverview] = useState(() => createOverviewLoader<OverviewResponse>())
   const refresh = useCallback(async () => {
-    const n = ++latest.current
     // One call returns the complete Overview, including every board's data.
-    const next = await call('listOverview')
-    if (n !== latest.current) return
-    setOverview(next)
-    const id = next.boards.some((b) => b.board.id === boardId) ? boardId : next.boards[0]?.board.id ?? null
-    if (id !== boardId) setBoardId(id)
-    setData(next.boards.find((b) => b.board.id === id) ?? null)
-  }, [boardId])
+    await loadOverview(() => call('listOverview'), (next) => {
+      setOverview(next)
+      const id = next.boards.some((b) => b.board.id === boardId) ? boardId : next.boards[0]?.board.id ?? null
+      if (id !== boardId) setBoardId(id)
+      setData(next.boards.find((b) => b.board.id === id) ?? null)
+    })
+  }, [boardId, loadOverview])
 
   useEffect(() => { act(refresh()) }, [refresh, act])
-  useEffect(() => onPush((e) => { if (e.type === 'changed') act(refresh()) }), [refresh, act])
+  useEffect(() => onPush((e) => { if (refetchesOn(e)) act(refresh()) }), [refresh, act])
   useEffect(() => { if (boardId) store.set(boardId) }, [boardId])
 
   const loadHarnesses = useCallback(async (refresh = false) => {
@@ -147,14 +162,7 @@ export function App() {
   }
 
   // The sidebar's board summaries come from the same Overview response: no separate listBoards call.
-  const boards = overview.boards.map(({ board }) => {
-    const waiting = overview.items.filter((i) => i.board.id === board.id && i.attention !== null)
-    return {
-      ...board,
-      attention: waiting.length,
-      questions: waiting.filter((i) => i.attention === 'question').length
-    }
-  })
+  const boards = boardSummaries(overview)
 
   function openFromOverview(item: OverviewItem) {
     const target = resolveOverviewOpen(item, boardId)

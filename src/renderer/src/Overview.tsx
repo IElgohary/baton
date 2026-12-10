@@ -18,6 +18,28 @@ const key = (i: OverviewItem) => `${i.kind}-${i.id}`
 const plain = (md: string) =>
   md.replace(/^#+\s*/gm, '').replace(/[*_`]/g, '').replace(/\n{2,}/g, '\n').trim()
 
+export type OverviewAction = 'answer' | 'dismiss' | 'open' | 'retry' | 'stop'
+
+/**
+ * The existing API call behind an Overview row action, or null when the action never leaves the renderer.
+ * A card and an epic answer with their own call, and only a card can be run again; Open is routed through the
+ * shell (`resolveOverviewOpen` in App.tsx), so it makes no IPC call at all.
+ */
+export function overviewAction(
+  action: OverviewAction,
+  item: Pick<OverviewItem, 'kind' | 'id'>,
+  text?: string,
+): Promise<unknown> | null {
+  const task = item.kind === 'task'
+  if (action === 'stop') return task ? call('stopTask', item.id) : call('stopBreakdown', item.id)
+  if (action === 'retry') return task ? call('retryTask', item.id) : null
+  if (action === 'dismiss') return task ? call('seenTask', item.id) : call('seenEpic', item.id)
+  if (action === 'answer' && text !== undefined) {
+    return task ? call('answerQuestion', item.id, text) : call('answerBreakdown', item.id, text)
+  }
+  return null
+}
+
 /** One visible group: hidden entirely when it has no rows. */
 function Section({ title, count, tone, children }: {
   title: string
@@ -65,6 +87,22 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
   /** A row's board, plus the card's column when it has one. */
   const where = (i: OverviewItem) => `${i.board.name}${i.column ? ` · ${i.column.name}` : ''}`
 
+  /**
+   * Run a row action: every action but Open is exactly one existing API call. Open never leaves the renderer —
+   * the shell (App.tsx) switches board and opens the card or epic — so it routes through `onOpen` instead.
+   */
+  const run = (action: OverviewAction, i: OverviewItem, text?: string) => {
+    const dispatch = overviewAction(action, i, text)
+    if (dispatch) void act(dispatch)
+    else if (action === 'open') onOpen(i)
+  }
+
+  /** Answer a waiting question and report whether it went through, so the box stays open on failure. */
+  const answer = async (i: OverviewItem, text: string) => {
+    const dispatch = overviewAction('answer', i, text)
+    return dispatch ? await act(dispatch.then(() => true)) : false
+  }
+
   const detailOf = (i: OverviewItem) => {
     if (i.detail) return i.detail
     if (i.kind === 'task') {
@@ -74,8 +112,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
     return null
   }
 
-  const dismiss = (i: OverviewItem) =>
-    act(call(i.kind === 'task' ? 'seenTask' : 'seenEpic', i.id))
+  const dismiss = (i: OverviewItem) => run('dismiss', i)
 
   const empty = !needsYou.length && !running.length && !activeEpics.length && !failed.length && !finished.length
   if (empty) {
@@ -111,14 +148,14 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                     {canAnswer && !open && (
                       <button className="btn-primary" onClick={() => setAnswering(key(i))}>Answer</button>
                     )}
-                    <button className="btn" onClick={() => onOpen(i)}>Open</button>
+                    <button className="btn" onClick={() => run('open', i)}>Open</button>
                   </div>
                 </div>
                 {canAnswer && open && (
                   <AnswerBox question={detail}
                     onDiscard={() => setAnswering(null)} discardLabel="Cancel"
                     onSend={async (text) => {
-                      const sent = await act(call(i.kind === 'task' ? 'answerQuestion' : 'answerBreakdown', i.id, text).then(() => true))
+                      const sent = await answer(i, text)
                       if (sent) setAnswering(null)
                       return sent
                     }} />
@@ -145,8 +182,8 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <button className="btn" onClick={() => onOpen(i)}>Open</button>
-                    <button className="btn" onClick={() => act(call('stopTask', i.id))}>Stop</button>
+                    <button className="btn" onClick={() => run('open', i)}>Open</button>
+                    <button className="btn" onClick={() => run('stop', i)}>Stop</button>
                     <button className="btn" aria-expanded={open} onClick={() => setSteering(open ? null : key(i))}>Steer</button>
                   </div>
                 </div>
@@ -173,8 +210,8 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <button className="btn" onClick={() => onOpen(e)}>Open</button>
-                  {e.live && <button className="btn" onClick={() => act(call('stopBreakdown', e.id))}>Stop</button>}
+                  <button className="btn" onClick={() => run('open', e)}>Open</button>
+                  {e.live && <button className="btn" onClick={() => run('stop', e)}>Stop</button>}
                 </div>
               </div>
             </li>
@@ -200,9 +237,9 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {i.kind === 'task' && (
-                    <button className="btn" onClick={() => act(call('retryTask', i.id))}>Run again</button>
+                    <button className="btn" onClick={() => run('retry', i)}>Run again</button>
                   )}
-                  <button className="btn" onClick={() => onOpen(i)}>Open</button>
+                  <button className="btn" onClick={() => run('open', i)}>Open</button>
                   <button className="btn-ghost" title="Remove from the Overview" onClick={() => dismiss(i)}>Dismiss</button>
                 </div>
               </li>
@@ -223,7 +260,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                <button className="btn" onClick={() => onOpen(i)}>Open</button>
+                <button className="btn" onClick={() => run('open', i)}>Open</button>
                 <button className="btn-ghost" title="Remove from the Overview" onClick={() => dismiss(i)}>Dismiss</button>
               </div>
             </li>

@@ -142,3 +142,30 @@ test('the play badge is hidden when nothing is running or live', () => {
   expect(html).not.toContain('data-running-count')
   expect(html).not.toContain('running or queued')
 })
+
+test('both badges read the same Overview: a waiting, running card counts in each exactly once', () => {
+  const items: OverviewResponse['items'] = [
+    taskItem(1, { section: 'needs', attention: 'question', status: 'running', live: true }),
+    taskItem(2, { status: 'queued' }),
+    taskItem(3, { section: 'finished', attention: 'done' }),
+    epicItem(4, { live: true })
+  ]
+  const o = overview(items)
+  const html = render(o)
+  expect(html).toContain('data-attention-count="2"') // the waiting card and the finished one
+  expect(html).toContain('data-running-count="3"') // the asking card, the queued card and the live epic
+  // Both numbers are derived from this one response, by the same item rules: no second source of truth.
+  expect(items.filter((i) => i.attention !== null).length).toBe(2)
+  expect(runningCount(o)).toBe(items.filter((i) => i.kind === 'task' ? i.status === 'running' || i.status === 'queued' : i.live).length)
+})
+
+test('a card listed only in Needs you still counts as running work, and never twice in the same badge', () => {
+  const o = overview([
+    taskItem(1, { section: 'needs', attention: 'question', status: 'queued', live: false }),
+    taskItem(2, { section: 'needs', attention: 'failed', status: 'running', live: true })
+  ])
+  const html = render(o)
+  expect(html).toContain('data-attention-count="2"')
+  expect(html).toContain('data-running-count="2"')
+  expect(runningCount(o)).toBe(2)
+})

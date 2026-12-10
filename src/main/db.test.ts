@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test } from 'vitest'
 import { deriveEpicStatus } from '../shared/epicStatus'
+import type { Attention, Breakdown } from '../shared/types'
 import { createDb } from './db'
 
 const setup = () => {
@@ -532,4 +533,107 @@ test('overview task items include run history and the pending question Composer 
   if (!found || found.kind !== 'task') throw new Error('expected a task item')
   expect(found).toMatchObject({ status: 'waiting', live: true, section: 'needs', attention: 'question', detail: 'Which color?' })
   expect(found.runs).toMatchObject([{ id: run, session_id: 'sess-1', question: 'Which color?', ended_at: null }])
+})
+
+/** The in-memory breakdown state the API hands the DB: only a running or paused epic surfaces from it. */
+const breakdown = (o: Partial<Breakdown> = {}): Breakdown =>
+  ({ running: false, events: [], error: null, question: null, ...o })
+
+test('overview lists a paused epic once, in needs, and never under Active epics', () => {
+  const { db, id, cols } = setup()
+  const paused = db.createEpic(id, 'Paused epic', '', '#000000')
+  const live = db.createEpic(id, 'Live epic', '', '#000000')
+  db.updateTask(db.createTask(id, cols[2].id, 'building'), { epic_id: paused })
+  db.setEpicState(paused, { attention: 'question' })
+
+  const state: Record<number, Breakdown> = { [paused]: breakdown({ question: 'Which scope?' }), [live]: breakdown({ running: true }) }
+  const items = db.overview((epicId) => state[epicId] ?? breakdown()).items
+
+  expect(items.map((i) => [i.kind, i.id, i.section])).toEqual([['epic', paused, 'needs'], ['epic', live, 'active']])
+  expect(items.filter((i) => i.id === paused && i.kind === 'epic')).toHaveLength(1)
+  expect(items[0]).toMatchObject({ attention: 'question', live: true, section: 'needs', status: 'in_progress' })
+})
+
+test('overview keeps in-progress and live-only epics as active, and drops idle epics entirely', () => {
+  const { db, id, cols } = setup()
+  const inProgress = db.createEpic(id, 'In progress', '', '#000000')
+  const liveOnly = db.createEpic(id, 'Live only', '', '#000000')
+  const pausedQuiet = db.createEpic(id, 'Paused but unseen question', '', '#000000')
+  const created = db.createEpic(id, 'Created', '', '#000000')
+  const ready = db.createEpic(id, 'Ready', '', '#000000')
+  const finished = db.createEpic(id, 'Finished', '', '#000000')
+  const doneCol = cols.find((c) => c.is_done === 1)!
+  db.updateTask(db.createTask(id, cols[2].id, 'building'), { epic_id: inProgress })
+  db.updateTask(db.createTask(id, cols[0].id, 'todo'), { epic_id: ready })
+  db.updateTask(db.createTask(id, doneCol.id, 'shipped'), { epic_id: finished })
+
+  // A live session (running, or paused on a question the user has already seen) is enough on its own: no cards needed.
+  const state: Record<number, Breakdown> = {
+    [liveOnly]: breakdown({ running: true }),
+    [pausedQuiet]: breakdown({ question: 'Which scope?' })
+  }
+  const items = db.overview((epicId) => state[epicId] ?? breakdown()).items
+
+  expect(items.map((i) => [i.id, i.section, i.kind === 'epic' ? i.status : null, i.live])).toEqual([
+    [inProgress, 'active', 'in_progress', false],
+    [liveOnly, 'active', 'created', true],
+    [pausedQuiet, 'active', 'created', true]
+  ])
+  for (const absent of [created, ready, finished]) expect(items.some((i) => i.id === absent)).toBe(false)
+})
+
+test('overview gives attention priority over running: a running card keeps only its attention section', () => {
+  const { db, id, cols } = setup()
+  const card = (attention: Attention, status: 'running' | 'queued' = 'running') => {
+    const t = db.createTask(id, cols[1].id, `card ${attention}`)
+    db.enqueue(t, false)
+    if (status === 'running') db.setStatus(t, 'running')
+    db.setTaskState(t, { attention })
+    return t
+  }
+  const question = card('question')
+  const failed = card('failed')
+  const done = card('done')
+  const queued = card('question', 'queued')
+
+  const items = db.overview().items
+  expect(items.map((i) => [i.id, i.section])).toEqual([
+    [question, 'needs'],
+    [queued, 'needs'],
+    [failed, 'failed'],
+    [done, 'finished']
+  ])
+  // Nothing was listed twice: the running cards are not repeated under Running.
+  expect(items.filter((i) => i.section === 'running')).toHaveLength(0)
+  expect(new Set(items.map((i) => `${i.kind}:${i.id}`)).size).toBe(items.length)
+})
+
+test('overview lists every item exactly once, in section order, then by board and id', () => {
+  const db = createDb(':memory:')
+  const alpha = db.createBoard('alpha', '/a', 'main', 'h')
+  const beta = db.createBoard('beta', '/b', 'main', 'h')
+  const [alphaCol] = db.getBoard(alpha).columns
+  const [betaCol] = db.getBoard(beta).columns
+  const ask = db.createTask(alpha, alphaCol.id, 'asks')
+  db.setTaskState(ask, { attention: 'question' })
+  const fail = db.createTask(beta, betaCol.id, 'fails')
+  db.setTaskState(fail, { attention: 'failed' })
+  const done = db.createTask(alpha, alphaCol.id, 'done')
+  db.setTaskState(done, { attention: 'done' })
+  const running = db.createTask(beta, betaCol.id, 'running')
+  db.enqueue(running, false)
+  db.setStatus(running, 'running')
+  const epic = db.createEpic(alpha, 'epic', '', '#000000')
+  db.updateTask(db.createTask(alpha, db.getBoard(alpha).columns[2].id, 'building'), { epic_id: epic })
+
+  const items = db.overview().items
+  expect(items.map((i) => [i.kind, i.id, i.section])).toEqual([
+    ['task', ask, 'needs'],
+    ['task', fail, 'failed'],
+    ['task', done, 'finished'],
+    ['task', running, 'running'],
+    ['epic', epic, 'active']
+  ])
+  const keys = items.map((i) => `${i.kind}:${i.id}`)
+  expect(new Set(keys).size).toBe(keys.length)
 })
