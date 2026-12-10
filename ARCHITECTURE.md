@@ -166,8 +166,15 @@ authoritative usage-bearing record and suppresses mirrored duplicates:
 | Harness | Authoritative usage | Semantics |
 |---|---|---|
 | Claude Code | `result` (native result `uuid`), or an accumulation of per-message final usage when an older CLI omits the result total | `cumulative` when the result reports a conversation total, otherwise `incremental` |
+| Codex | `thread/tokenUsage/updated`, reported once per completed turn from `tokenUsage.total` (`last` is its per-turn derivative); a resumed thread's replayed snapshot of the previous turn is ignored | `cumulative` |
 | pi | `message_end` for each assistant message (native `responseId`), before `agent_settled` | `incremental` |
 | Antigravity | `result` conversation total (`conversation_id`); per-step usage is mirrored and ignored | `cumulative` |
+
+Codex's breakdown maps to the shared categories as uncached `input` (`inputTokens` minus the cached subset),
+`cache_read` (`cachedInputTokens`), `cache_write` (`cacheWriteInputTokens`), `output` and `reasoning`
+(`reasoningOutputTokens`, included in output as for the other harnesses). Its event stream reports no charge, so
+Codex observations carry `charge: null` and `billingBasis: 'unknown'`: rate-limit percentages, credits and the
+plan type are not a price. Provider and resolved model come from the thread response (`modelProvider`, `model`).
 
 Event ids prefer native message/response/conversation ids; without one they are derived deterministically from
 the session, model, timestamp and normalized payload. A missing timestamp falls back to a stable value, so a

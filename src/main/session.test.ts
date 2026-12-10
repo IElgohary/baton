@@ -1,7 +1,11 @@
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { UsageObservation } from '../shared/analytics'
 import { buildTicketChatAttribution } from '../shared/analytics'
+import { createDb } from './db'
+import { codex } from './harnesses/codex'
 import type { Harness, ParsedEvent } from './harnesses/types'
 import { startSession } from './session'
 
@@ -180,4 +184,155 @@ test('a parser can queue a turn until the session knows where to send it', async
   expect(await s.result).toEqual({ type: 'done', text: 'go' })
   expect(ids).toEqual(['s1'])
   expect(seenOpts).toEqual([{ model: 'm1', permission: 'read', resume: undefined }, { model: 'm1', permission: 'read', resume: undefined }])
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Codex usage, end to end: the real adapter's parser, a scripted `codex app-server` process, real storage
+ * ------------------------------------------------------------------------------------------------------ */
+
+const CODEX_THREAD = '01a26167-81ba-7282-8ab5-7c392b22e1cc'
+
+function fixtureLines(name: string): string[] {
+  return readFileSync(join(__dirname, '../../test/fixtures', name), 'utf8').split('\n').filter(Boolean)
+}
+
+/** The Codex adapter driving a process that just replays captured `codex app-server` stdout. */
+function codexReplay(lines: string[]): Harness {
+  const script = `
+    const lines = ${JSON.stringify(lines)}
+    let sent = false
+    process.stdin.setEncoding('utf8')
+    process.stdin.on('data', () => { if (sent) return; sent = true; for (const l of lines) console.log(l) })
+    process.stdin.on('end', () => process.exit(0))
+  `
+  return { ...codex, sessionArgs: () => ['-e', script] }
+}
+
+function codexSetup() {
+  const db = createDb(':memory:')
+  // The captured streams predate this test run; collection must already be active when they were observed.
+  db.startUsageCollection('2026-01-01T00:00:00.000Z')
+  const boardId = db.createBoard('b', '/repo', 'main', 'codex')
+  const taskId = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'x')
+  return { db, boardId, taskId }
+}
+
+function startCodex(o: {
+  db: ReturnType<typeof createDb>
+  lines: string[]
+  boardId: number
+  taskId: number
+  runId?: number | null
+  requestedModel?: string
+  resume?: string
+  seen?: UsageObservation[]
+}) {
+  const seen = o.seen ?? []
+  return startSession({
+    harness: codexReplay(o.lines), bin: process.execPath, cwd: process.cwd(), model: o.requestedModel ?? 'gpt-6.1-terra',
+    permission: 'read', resume: o.resume, firstTurn: 'go', maxTurns: 1, idleTimeoutMin: 1, spawn,
+    onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {},
+    usage: {
+      attribution: buildTicketChatAttribution({ boardId: o.boardId, taskId: o.taskId, epicId: 9, trigger: 'column_trigger' }),
+      runId: o.runId ?? 42,
+      requestedModel: o.requestedModel ?? 'gpt-6.1-terra',
+      harnessVersion: 'codex-cli 0.175.0',
+      allocateAttempt: (sessionId) => o.db.allocateUsageAttempt(sessionId),
+      onObservation: (observation) => { seen.push(observation); o.db.recordUsageObservation(observation) }
+    }
+  }).result
+}
+
+test('Codex usage: persisted with ticket/run/attempt attribution, the requested model, harness and token categories', async () => {
+  const { db, boardId, taskId } = codexSetup()
+  await startCodex({ db, lines: fixtureLines('codex-usage.jsonl'), boardId, taskId, requestedModel: 'gpt-6.1-terra' })
+
+  const stored = db.usageObservationsForTicket(taskId)
+  expect(stored).toHaveLength(2) // one per completed turn
+  expect(stored[0]).toMatchObject({
+    identity: { sessionId: CODEX_THREAD, runId: 42, attempt: 1 },
+    attribution: { kind: 'ticket_chat', boardId, taskId, epicId: 9, trigger: 'column_trigger' },
+    model: { provider: 'openai', requestedModel: 'gpt-6.1-terra', resolvedModel: 'gpt-6.1-terra' },
+    tokens: { input: 1444, output: 5, cache_read: 11904, cache_write: 0, reasoning: 0 },
+    semantics: 'cumulative',
+    charge: null,
+    billingBasis: 'unknown',
+    harness: { id: 'codex', version: 'codex-cli 0.175.0' },
+    timestamps: { observedAt: '2026-12-10T19:21:48.000Z', durationMs: 5112 }
+  })
+  expect(stored[0].identity.eventId).toMatch(/^codex:/)
+  expect(stored[1].tokens).toMatchObject({ input: 1627, output: 10, cache_read: 25088 })
+  expect(stored[0].countedTokens).toEqual(stored[0].tokens) // a fresh session starts at its first total
+  db.close()
+})
+
+test('Codex usage: the same event twice is stored once and never double-counts tokens', async () => {
+  const { db, boardId, taskId } = codexSetup()
+  const lines = fixtureLines('codex-usage.jsonl')
+  const firstTurn = lines.slice(0, lines.findIndex((l) => JSON.parse(l).method === 'turn/completed') + 1)
+  const turnLines = firstTurn.slice(firstTurn.findIndex((l) => JSON.parse(l).method === 'turn/started'))
+  await startCodex({ db, lines: [...firstTurn, ...turnLines], boardId, taskId }) // turn 1 replayed verbatim
+
+  const stored = db.usageObservationsForTicket(taskId)
+  expect(stored).toHaveLength(1)
+  expect(stored[0].tokens).toEqual({ input: 1444, output: 5, cache_read: 11904, cache_write: 0, reasoning: 0 })
+  expect(stored[0].countedTokens).toEqual(stored[0].tokens)
+  expect(stored[0].charge).toBeNull()
+  db.close()
+})
+
+test('Codex usage: resuming the thread increments the attempt and counts only the new total', async () => {
+  const { db, boardId, taskId } = codexSetup()
+  await startCodex({ db, lines: fixtureLines('codex-usage.jsonl'), boardId, taskId })
+  const seen: UsageObservation[] = []
+  await startCodex({ db, lines: fixtureLines('codex-usage-resume.jsonl'), boardId, taskId, resume: CODEX_THREAD, seen })
+
+  expect(seen).toHaveLength(1) // the replayed pre-resume snapshot is not a new observation
+  expect(seen[0].identity).toMatchObject({ sessionId: CODEX_THREAD, attempt: 2 })
+  expect(seen[0].model.requestedModel).toBe('gpt-6.1-terra')
+
+  const stored = db.usageObservationsForTicket(taskId)
+  expect(stored).toHaveLength(3)
+  expect(stored.map((o) => o.identity.attempt)).toEqual([1, 1, 2])
+  expect(new Set(stored.map((o) => o.identity.sessionId))).toEqual(new Set([CODEX_THREAD]))
+  // The baseline survives the resume: only 40116 − 26725 counts, category by category.
+  expect(stored[2].tokens).toMatchObject({ input: 1829, output: 15, cache_read: 38272 })
+  expect(stored[2].countedTokens).toEqual({ input: 202, output: 5, cache_read: 13184, cache_write: 0, reasoning: 0 })
+  expect(stored[2].tokens).not.toEqual(stored[2].countedTokens)
+  db.close()
+})
+
+test('Codex usage: fields the harness does not report persist as null, not as placeholder strings', async () => {
+  const { db, boardId, taskId } = codexSetup()
+  const thread = '01a26170-0000-7000-8000-000000000000'
+  await startCodex({ db, boardId, taskId, requestedModel: 'gpt-x', lines: [
+    JSON.stringify({ id: 'thread', result: { thread: { id: thread } } }), // no modelProvider / model
+    JSON.stringify({ method: 'turn/started', params: { threadId: thread, turn: { id: 'turn-1' } } }),
+    JSON.stringify({ method: 'item/completed', params: { threadId: thread, item: { type: 'agentMessage', id: 'm1', text: '[DONE]' } } }),
+    JSON.stringify({ method: 'thread/tokenUsage/updated', params: {
+      threadId: thread, turnId: 'turn-1',
+      tokenUsage: { total: { inputTokens: 10, cachedInputTokens: 4, outputTokens: 0, cacheWriteInputTokens: 0 }, last: null, modelContextWindow: null }
+    } }),
+    JSON.stringify({ method: 'turn/completed', params: { threadId: thread, turn: {
+      id: 'turn-1', status: 'completed', error: null, startedAt: null, completedAt: null, durationMs: null
+    } } })
+  ] })
+
+  const [stored] = db.usageObservationsForTicket(taskId)
+  expect(stored.model).toEqual({ provider: null, requestedModel: 'gpt-x', resolvedModel: null })
+  expect(stored.tokens).toEqual({ input: 6, output: 0, cache_read: 4, cache_write: 0, reasoning: null })
+  expect(stored.charge).toBeNull()
+  expect(stored.billingBasis).toBe('unknown')
+  expect(stored.timestamps.durationMs).toBeNull()
+  // No completedAt: the session's stable process start is used, never a random "now".
+  expect(stored.timestamps.observedAt).toBe(stored.timestamps.sessionStartedAt)
+  db.close()
+})
+
+test('Codex usage: a completed turn with no usage payload records nothing', async () => {
+  const { db, boardId, taskId } = codexSetup()
+  await startCodex({ db, lines: fixtureLines('codex-usage-missing.jsonl'), boardId, taskId })
+  expect(db.usageObservationsForTicket(taskId)).toEqual([])
+  expect(db.listUsageCheckpoints()).toEqual([])
+  db.close()
 })

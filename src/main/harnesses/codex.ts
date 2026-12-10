@@ -1,4 +1,6 @@
+import type { TokenCounts } from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
+import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage, usageTimestamp } from './usage'
 
 const MAX_TOOL_OUTPUT = 20_000
 /**
@@ -18,6 +20,33 @@ const AUTO_ACCEPT: Record<string, string> = {
 }
 /** Items that are the model talking, not doing; everything else shows as a tool call. */
 const NOT_TOOLS = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'hookPrompt', 'contextCompaction'])
+
+/**
+ * Codex's token breakdown → the shared categories. Codex's `inputTokens` *includes* the cached subset (its own
+ * `totalTokens` is input + output), so the uncached input is the difference. When Codex reports no cached
+ * subset, all of the input is uncached as far as it says. `outputTokens` includes reasoning output (as with
+ * the other harnesses), so reasoning is reported alongside it, never added to it. A field Codex omits stays
+ * `null`; a reported `0` stays `0`. Codex reports no monetary charge in its event stream: `charge` is `null`
+ * and the billing basis is `unknown` (a ChatGPT plan is not a price, and rate-limit percentages, credits and
+ * the plan name are not a charge either).
+ */
+function tokenCounts(breakdown: any): TokenCounts {
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null)
+  const input = n(breakdown?.inputTokens)
+  const cached = n(breakdown?.cachedInputTokens)
+  return {
+    input: input === null ? null : Math.max(0, input - (cached ?? 0)),
+    output: n(breakdown?.outputTokens),
+    cache_read: cached,
+    cache_write: n(breakdown?.cacheWriteInputTokens),
+    reasoning: n(breakdown?.reasoningOutputTokens)
+  }
+}
+
+/** Codex timestamps are Unix seconds; the contract uses ISO 8601 with milliseconds. */
+function timestampOf(seconds: unknown): string | null {
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? usageTimestamp(seconds * 1000) : null
+}
 
 /** A thread item → tool event. Command, file change and MCP calls get readable input/output; others pass through. */
 function toolOf(item: any, done: boolean): ParsedEvent {
@@ -50,6 +79,15 @@ function toolOf(item: any, done: boolean): ParsedEvent {
  * initialize → thread/start (or thread/resume); each turn is a `turn/start` on that thread and ends with a
  * `turn/completed` notification. Turns need the thread id, so they wait in the parser until it is known.
  * Protocol: `codex app-server generate-ts`. See test/fixtures/codex-*.jsonl.
+ *
+ * Usage: `thread/tokenUsage/updated` (v2 `ThreadTokenUsageUpdatedNotification`) carries `{ threadId, turnId,
+ * tokenUsage: { total, last, modelContextWindow } }` where `total` is cumulative for the whole thread and
+ * `last` covers the turn. The parser reports one `cumulative` observation per completed turn from `total`,
+ * before that turn's `turn_end`; `last` is derived from it, so it is not reported separately. A resumed thread
+ * first replays the previous turn's snapshot with the *old* `turnId`: that turn never completes in this
+ * process, so it produces no observation. The thread response supplies `modelProvider` and the resolved
+ * `model`; the notification carries no provider, model, timestamp, duration or charge — those come from the
+ * thread response and `turn/completed`.
  */
 export const codex: Harness = {
   id: 'codex',
@@ -86,6 +124,10 @@ export const codex: Harness = {
       ...(model ? { model } : {})
     }
     let thread: string | undefined
+    let provider: string | null = null // from the thread response; the usage notification does not carry it
+    let resolvedModel: string | null = null
+    let activeTurn: string | undefined // the turn started in this process, waiting for its turn/completed
+    let usage: { turnId: string; tokens: TokenCounts } | undefined // latest snapshot for the active turn
     let queued: unknown[][] = [] // turn inputs sent before the thread exists
     let last = '' // last agent message of the current turn
     let n = 0
@@ -122,13 +164,29 @@ export const codex: Harness = {
         if (e.id === 'thread') {
           if (e.error) return [{ kind: 'turn_end', ok: false, response: '', error: `Could not start the Codex thread: ${e.error.message}` }]
           thread = e.result.thread.id
+          provider = e.result.modelProvider ?? e.result.thread?.modelProvider ?? null
+          resolvedModel = e.result.model ?? e.result.thread?.model ?? null
           const out: ParsedEvent[] = [{ kind: 'session', id: thread! }, ...queued.map((t): ParsedEvent => ({ kind: 'reply', line: turnStart(t) }))]
           queued = []
           return out
         }
         if (e.error) return [{ kind: 'turn_end', ok: false, response: '', error: e.error.message || 'Request failed' }]
+        // Our own turn/start reply also names the turn, in case an older CLI omits turn/started.
+        if (typeof e.id === 'string' && e.id.startsWith('turn-') && e.result?.turn?.id) activeTurn = e.result.turn.id
         const p = e.params ?? {}
         switch (e.method) {
+          case 'turn/started':
+            if (p.turn?.id) activeTurn = p.turn.id
+            return []
+          case 'thread/tokenUsage/updated': {
+            const turnId = typeof p.turnId === 'string' ? p.turnId : undefined
+            // A resumed thread re-sends the last snapshot, tagged with a turn this process never ran: ignore it.
+            if (!turnId || (activeTurn && turnId !== activeTurn)) return []
+            const breakdown = p.tokenUsage?.total
+            if (!breakdown) return []
+            usage = { turnId, tokens: tokenCounts(breakdown) }
+            return []
+          }
           case 'item/agentMessage/delta':
             return p.delta ? [{ kind: 'text', text: p.delta }] : []
           case 'item/reasoning/summaryTextDelta':
@@ -142,9 +200,32 @@ export const codex: Harness = {
           case 'turn/completed': {
             const t = p.turn ?? {}
             const ok = t.status === 'completed'
-            const ended: ParsedEvent = { kind: 'turn_end', ok, response: last, error: ok ? undefined : t.error?.message || `Turn ${t.status}` }
+            const events: ParsedEvent[] = []
+            // One observation per completed turn that reported usage, before its turn_end. No payload, no observation.
+            if (usage && (t.id === undefined || usage.turnId === t.id) && hasReportedTokens(usage.tokens)) {
+              const turnId = usage.turnId
+              events.push({
+                kind: 'usage',
+                usage: normalizeHarnessUsage(p, {
+                  // Native thread + turn identity, so an exact replay keeps its id and a new turn gets a new one.
+                  eventId: derivedUsageEventId('codex', [thread, turnId, usage.tokens]),
+                  semantics: 'cumulative',
+                  sessionId: thread ?? null,
+                  observedAt: timestampOf(t.completedAt),
+                  durationMs: typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) ? t.durationMs : null,
+                  // The requested model stays unset: the session's `SessionUsageContext.requestedModel` is authoritative.
+                  model: { provider, resolvedModel },
+                  tokens: usage.tokens,
+                  charge: null,
+                  billingBasis: 'unknown'
+                })
+              })
+            }
+            usage = undefined
+            activeTurn = undefined
+            events.push({ kind: 'turn_end', ok, response: last, error: ok ? undefined : t.error?.message || `Turn ${t.status}` })
             last = ''
-            return [ended]
+            return events
           }
           case 'error':
             return [{ kind: 'info', text: `${p.willRetry ? 'Retrying after error' : 'Error'}: ${p.error?.message ?? ''}` }]
