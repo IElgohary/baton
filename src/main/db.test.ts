@@ -101,9 +101,15 @@ test('recover closes cut-off runs; the queue survives, first in first out', () =
   db.recover()
   expect(db.getTask(t1).status).toBe('failed')
   expect(db.listRuns(t1)[0]).toMatchObject({ id: r, ok: 0 })
-  expect(db.queued()).toEqual([{ taskId: t3, resume: true, message: 'blue' }, { taskId: t2, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t3, resume: true, message: 'blue', trigger: null },
+    { taskId: t2, resume: false, message: undefined, trigger: null }
+  ])
   db.enqueue(t3, false) // re-queued: goes to the back, old answer dropped
-  expect(db.queued()).toEqual([{ taskId: t2, resume: false, message: undefined }, { taskId: t3, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t2, resume: false, message: undefined, trigger: null },
+    { taskId: t3, resume: false, message: undefined, trigger: null }
+  ])
 })
 
 test('task status only changes along the allowed transitions', () => {
@@ -465,7 +471,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(15)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(16)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -702,5 +708,102 @@ test('usage observations, details, collection state and checkpoints persist acro
   }))
   expect(resumed.countedTokens).toEqual(usageTokens({ input: 60, output: 10 })) // against the pre-restart baseline
   expect(resumed.countedCharge?.amount).toBeCloseTo(0.03)
+  db.close()
+})
+
+test('a model change gets its own cumulative baseline and returning to a model keeps its earlier delta', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const at = (n: number) => observedAt(`2026-01-01T10:0${n}:00.000Z`)
+  const record = (eventId: string, model: string, input: number, output: number, n: number, charge = 0) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: 'model-session', runId: null, attempt: 1 },
+      model: { provider: 'anthropic', requestedModel: null, resolvedModel: model },
+      tokens: usageTokens({ input, output }),
+      charge: charge ? { amount: charge, currency: 'USD', source: 'harness' } : null,
+      timestamps: at(n)
+    }))
+
+  const a1 = record('a-1', 'model-a', 100, 50, 1, 0.01)
+  expect(a1.countedTokens).toEqual(usageTokens({ input: 100, output: 50 }))
+  const a2 = record('a-2', 'model-a', 160, 70, 2, 0.02)
+  expect(a2.countedTokens).toEqual(usageTokens({ input: 60, output: 20 }))
+  expect(a2.countedCharge?.amount).toBeCloseTo(0.01)
+
+  // The first observation under the new model counts in full: the old model's baseline must not swallow it.
+  const b1 = record('b-1', 'model-b', 40, 20, 3, 0.005)
+  expect(b1.observation.collection.coverage).toBe('collected')
+  expect(b1.countedTokens).toEqual(usageTokens({ input: 40, output: 20 }))
+  expect(b1.countedCharge?.amount).toBeCloseTo(0.005)
+  const b2 = record('b-2', 'model-b', 55, 25, 4, 0.008)
+  expect(b2.countedTokens).toEqual(usageTokens({ input: 15, output: 5 }))
+  expect(b2.countedCharge?.amount).toBeCloseTo(0.003)
+
+  // Back to the first model: its own counter continued, so use its baseline rather than the newer model's.
+  const a3 = record('a-3', 'model-a', 200, 90, 5, 0.03)
+  expect(a3.countedTokens).toEqual(usageTokens({ input: 40, output: 20 }))
+  expect(a3.countedCharge?.amount).toBeCloseTo(0.01)
+
+  expect(db.listUsageCheckpoints().map((c) => [c.sessionId, c.modelKey, c.tokens.input]).sort())
+    .toEqual([['model-session', 'model-a', 200], ['model-session', 'model-b', 55]])
+  expect(db.getUsageCheckpointForSessionModel('model-session', 'model-b')?.modelKey).toBe('model-b')
+})
+
+test('attempt allocation is durable: resumes increment, new sessions restart at 1, restarts continue', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(1)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(2)
+  expect(db.allocateUsageAttempt('sess-b')).toBe(1)
+  expect(db.allocateUsageAttempt(null)).toBe(1) // no session id: no durable sequence is consumed
+  db.close()
+
+  db = createDb(file)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(3) // an app restart still resumes the same sequence
+  expect(db.allocateUsageAttempt('sess-b')).toBe(2)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(4)
+  db.close()
+})
+
+test('the originating ticket trigger is persisted with queued work and survives a restart', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('b', '/repo', 'main', 'h')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 't')
+  db.enqueue(task, true, 'blue', 'answer')
+  expect(db.queued()).toEqual([{ taskId: task, resume: true, message: 'blue', trigger: 'answer' }])
+  db.close()
+
+  db = createDb(file)
+  db.recover() // queued work stays queued; the trigger it was queued with must stay too
+  expect(db.queued()).toEqual([{ taskId: task, resume: true, message: 'blue', trigger: 'answer' }])
+  db.close()
+})
+
+test('migrating a version-15 checkpoint adds the model key and rewrites it so the baseline is still found', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'old-1', sessionId: 'old-session', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 100, output: 50 }),
+    timestamps: observedAt('2026-01-01T10:01:00.000Z')
+  }))
+  db.close()
+
+  const raw = new DatabaseSync(file) // simulate a database written before step 16
+  raw.exec(`ALTER TABLE usage_cumulative_checkpoints DROP COLUMN model_key;
+    UPDATE usage_cumulative_checkpoints SET scope_key = 'session:old-session';
+    DROP TABLE usage_session_attempts;
+    ALTER TABLE tasks DROP COLUMN queued_trigger;
+    PRAGMA user_version = 15;`)
+  raw.close()
+
+  db = createDb(file)
+  const checkpoint = db.getUsageCheckpointForSession('old-session')
+  expect(checkpoint).toMatchObject({ modelKey: 'claude-opus-4-5', tokens: { input: 100, output: 50 } })
+  expect(checkpoint?.scopeKey).toContain('#model:claude-opus-4-5')
+  expect(db.allocateUsageAttempt('old-session')).toBe(1)
   db.close()
 })

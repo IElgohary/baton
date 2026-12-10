@@ -1,5 +1,10 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import {
+  buildPrReviewAttribution,
+  buildTicketChatAttribution,
+  type TicketChatTrigger
+} from '../shared/analytics'
 import type { NotifyKind, PushEvent, SessionEvent } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
@@ -62,13 +67,13 @@ export function createRunner(d: RunnerDeps) {
 
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
 
-  function enter(taskId: number, resume: boolean) {
+  function enter(taskId: number, resume: boolean, origin: TicketChatTrigger = 'column_trigger') {
     kill(taskId, 'Card moved while running', false)
     const task = d.db.getTask(taskId)
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger) d.db.enqueue(taskId, resume)
+    if (col?.trigger) d.db.enqueue(taskId, resume, null, origin)
     else if (['queued', 'running', 'waiting'].includes(task.status)) d.db.setStatus(taskId, 'idle')
     changed()
     if (col?.finish_on_enter && !col.trigger) d.onFinishColumn?.(taskId)
@@ -111,7 +116,7 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
-  async function start({ taskId, resume, message }: Queued) {
+  async function start({ taskId, resume, message, trigger: origin }: Queued) {
     let a: Active | undefined // set once the session's run exists
     const record = (event: SessionEvent) => {
       if (!a) return
@@ -200,6 +205,22 @@ export function createRunner(d: RunnerDeps) {
                 : `${prompt}\n\nMessage from the user:\n${message}${rules}`)
           : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
 
+      const originTrigger: TicketChatTrigger = origin ??
+        (fresh ? 'new_session' : message !== undefined ? 'follow_up' : resume ? 'run_again' : 'column_trigger')
+      const attribution = isPrSession
+        ? buildPrReviewAttribution({
+            boardId: task.board_id,
+            taskId,
+            prNumber: task.pr_number!,
+            prUrl: task.pr_url
+          })
+        : buildTicketChatAttribution({
+            boardId: task.board_id,
+            taskId,
+            epicId: task.epic_id,
+            trigger: originTrigger
+          })
+
       record({ kind: 'info', text: `${reuse ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startSession({
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
@@ -217,6 +238,13 @@ export function createRunner(d: RunnerDeps) {
             if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
           }
           changed()
+        },
+        usage: {
+          attribution,
+          runId,
+          requestedModel: trigger.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
       a.stop = session.kill
@@ -345,6 +373,9 @@ export function createRunner(d: RunnerDeps) {
         d.push({ type: 'session', runId, taskId, event: e })
       }
       const settings = d.db.getSettings()
+      const attribution = task.pr_number != null
+        ? buildPrReviewAttribution({ boardId: task.board_id, taskId, prNumber: task.pr_number, prUrl: task.pr_url })
+        : buildTicketChatAttribution({ boardId: task.board_id, taskId, epicId: task.epic_id, trigger: 'column_trigger' })
       const firstTurn = opts.prompt + (harness.promptNote?.(opts.permission) ?? '') + protocol({ questions: true })
       record({ kind: 'info', text: `Started ${harness.name} session · ${opts.model || 'default model'} · ${opts.permission === 'read' ? 'read-only' : 'full-auto'} · ${task.worktree_path}` })
       const session = startSession({
@@ -362,6 +393,13 @@ export function createRunner(d: RunnerDeps) {
             if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
           }
           changed()
+        },
+        usage: {
+          attribution,
+          runId,
+          requestedModel: opts.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
       a.stop = session.kill
@@ -372,12 +410,12 @@ export function createRunner(d: RunnerDeps) {
     /** "Run again": continue the task's last session in its current column. */
     retry: (taskId: number) => {
       d.db.setTaskState(taskId, { failure_bounces: 0 })
-      enter(taskId, true)
+      enter(taskId, true, 'run_again')
     },
     /** Send the user's answer to the session paused on a question. */
     answer(taskId: number, text: string) {
       if (!d.db.pendingRun(taskId)) throw new Error('This task is not waiting for an answer')
-      d.db.enqueue(taskId, true, text)
+      d.db.enqueue(taskId, true, text, 'answer')
       changed()
       pump()
     },
@@ -391,7 +429,7 @@ export function createRunner(d: RunnerDeps) {
         throw new Error('This task has no session to follow up on')
       }
       if (active.has(taskId)) kill(taskId, 'Interrupted by follow-up', false)
-      d.db.enqueue(taskId, true, text)
+      d.db.enqueue(taskId, true, text, 'follow_up')
       changed()
       pump()
     },
@@ -399,7 +437,7 @@ export function createRunner(d: RunnerDeps) {
     newSession(taskId: number, text: string) {
       if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
       d.db.closeOpenRuns(taskId, 'Replaced by a new session')
-      d.db.enqueue(taskId, false, text)
+      d.db.enqueue(taskId, false, text, 'new_session')
       changed()
       pump()
     },

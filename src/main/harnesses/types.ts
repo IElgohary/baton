@@ -1,4 +1,5 @@
 import type { Permission, SessionEvent } from '../../shared/types'
+import type { HarnessUsageEvent } from './usage'
 
 export interface ExecResult {
   code: number
@@ -18,12 +19,15 @@ export interface Probe {
 }
 
 /**
- * What a harness parser emits: transcript events, plus the harness's own session id
- * (used to resume the session later).
+ * What a harness parser emits: transcript events, usage observations, plus the harness's own session id
+ * (used to resume the session later). Usage is deliberately not a `SessionEvent`: it is accounting data,
+ * not something the user reads in the transcript.
  */
 export type ParsedEvent =
   | SessionEvent
   | { kind: 'session'; id: string }
+  /** A normalized usage observation (tokens, charge, model, semantics) reported by the harness. */
+  | { kind: 'usage'; usage: HarnessUsageEvent }
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
 

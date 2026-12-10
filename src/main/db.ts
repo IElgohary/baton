@@ -5,6 +5,7 @@ import {
   countersReset,
   deltaTokens,
   emptyTokenCounts,
+  modelKey,
   observationDedupeKey,
   type ActivityAttribution,
   type BillingBasis,
@@ -60,7 +61,12 @@ CREATE TABLE IF NOT EXISTS task_deps (
  * transaction. Append new steps — never edit or reorder old ones. Steps use addColumn (add-if-missing) because
  * databases from before versioning may already have some of these columns.
  */
-type Step = (h: { exec: (sql: string) => void; addColumn: (table: string, col: string, def: string) => boolean; all: (sql: string) => Row[] }) => void
+type Step = (h: {
+  exec: (sql: string) => void
+  addColumn: (table: string, col: string, def: string) => boolean
+  all: (sql: string) => Row[]
+  run: (sql: string, ...p: (string | number | null)[]) => void
+}) => void
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -227,6 +233,34 @@ const STEPS: Step[] = [
     );
     CREATE INDEX IF NOT EXISTS usage_cumulative_checkpoints_session ON usage_cumulative_checkpoints (session_id);
     CREATE INDEX IF NOT EXISTS usage_cumulative_checkpoints_observed ON usage_cumulative_checkpoints (last_observed_at)`)
+  },
+  // 16: durability for attempts, model-scoped cumulative baselines and queued-work attribution.
+  // - attempts: a resumed/replayed process must get the next attempt, even after an application restart.
+  // - model_key: a model change gets its own cumulative baseline instead of resetting/overcharging the old one.
+  // - queued_trigger: attribution survives a restart while the task is still queued.
+  ({ exec, addColumn, all, run }) => {
+    addColumn('usage_cumulative_checkpoints', 'model_key', 'TEXT')
+    addColumn('tasks', 'queued_trigger', 'TEXT')
+    exec(`CREATE TABLE IF NOT EXISTS usage_session_attempts (
+      session_id TEXT PRIMARY KEY,
+      last_attempt INTEGER NOT NULL CHECK (last_attempt > 0),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`)
+    // Checkpoints written before this step are keyed by session/event only. Rewrite them to include the model of
+    // their latest observation, so the new lookup finds the baseline instead of starting over.
+    const quote = (value: string) => `'${value.replace(/'/g, "''")}'`
+    for (const row of all('SELECT scope_key, scope_kind, session_id, last_event_id FROM usage_cumulative_checkpoints')) {
+      const scopeKey = row.scope_key as string
+      if (scopeKey.includes('#model:')) continue
+      const match = row.scope_kind === 'session'
+        ? all(`SELECT COALESCE(resolved_model, requested_model) AS model FROM usage_observations
+               WHERE session_id = ${quote(row.session_id as string)} ORDER BY observed_at DESC, id DESC LIMIT 1`)[0]
+        : all(`SELECT COALESCE(resolved_model, requested_model) AS model FROM usage_observations
+               WHERE event_id = ${quote(row.last_event_id as string)} ORDER BY observed_at DESC, id DESC LIMIT 1`)[0]
+      const model = (match?.model as string | null | undefined) ?? null
+      run('UPDATE usage_cumulative_checkpoints SET model_key = ?, scope_key = ? WHERE scope_key = ?',
+        model, `${scopeKey}#model:${model ?? ''}`, scopeKey)
+    }
   }
 ]
 
@@ -327,6 +361,8 @@ export interface UsageCheckpoint {
   lastEventId: string
   lastAttempt: number
   lastObservedAt: string
+  /** Model the cumulative baseline belongs to (resolved model, else requested model); `null` when unknown. */
+  modelKey: string | null
   tokens: TokenCounts
   charge: Charge
 }
@@ -345,7 +381,7 @@ export function createDb(file: string) {
     const exec = (sql: string) => db.exec(sql)
     for (let v = Number((db.prepare('PRAGMA user_version').get() as Row).user_version); v < STEPS.length; v++) {
       db.exec('BEGIN')
-      try { STEPS[v]({ exec, addColumn, all }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
+      try { STEPS[v]({ exec, addColumn, all, run: (sql, ...p) => { db.prepare(sql).run(...p) } }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
     }
   }
 
@@ -420,11 +456,12 @@ export function createDb(file: string) {
     lastEventId: r.last_event_id as string,
     lastAttempt: r.last_attempt as number,
     lastObservedAt: r.last_observed_at as string,
+    modelKey: (r.model_key as string | null) ?? null,
     tokens: checkpointTokens(r),
     charge: checkpointCharge(r)
   })
-  const checkpointScope = (identity: UsageObservation['identity']) =>
-    identity.sessionId !== null ? `session:${identity.sessionId}` : `event:${identity.eventId}`
+  const checkpointScope = (identity: UsageObservation['identity'], model: string | null) =>
+    (identity.sessionId !== null ? `session:${identity.sessionId}` : `event:${identity.eventId}`) + `#model:${model ?? ''}`
 
   const toStoredUsageObservation = (r: Row): StoredUsageObservation => {
     const id = r.id as number
@@ -591,16 +628,24 @@ export function createDb(file: string) {
 
         const collection = readUsageCollectionState()
         const semantics = observation.semantics
+        const model = modelKey(observation.model)
         const checkpointRow = semantics === 'cumulative'
-          ? get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', checkpointScope(observation.identity))
+          ? get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', checkpointScope(observation.identity, model))
+          : undefined
+        // A model change has no baseline of its own yet. The session's other-model checkpoint still proves the
+        // session is already inside the collection window, so the first new-model total counts in full.
+        const sessionCheckpoint = !checkpointRow && semantics === 'cumulative' && observation.identity.sessionId !== null
+          ? get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE session_id = ? ORDER BY last_observed_at DESC, scope_key LIMIT 1',
+            observation.identity.sessionId)
           : undefined
         const previousTokens = checkpointRow ? checkpointTokens(checkpointRow) : null
         const previousCharge = checkpointRow ? checkpointCharge(checkpointRow) : null
         const counterReset = previousTokens !== null && countersReset(previousTokens, observation.tokens)
+        const baselineObservedAt = (checkpointRow ?? sessionCheckpoint)?.last_observed_at
         const coverage = classifyCoverage(observation, {
           status: collection.status,
           startedAt: collection.startedAt,
-          baselineObservedAt: checkpointRow ? checkpointRow.last_observed_at as string : null,
+          baselineObservedAt: typeof baselineObservedAt === 'string' ? baselineObservedAt : null,
           counterReset
         })
         const repeated = previousTokens !== null && sameTokenCounts(previousTokens, observation.tokens)
@@ -651,12 +696,12 @@ export function createDb(file: string) {
           // A repeated total must not absorb a new charge into the baseline: it was not counted this time.
           const nextCharge = repeated || observation.charge === null ? previousCharge : observation.charge
           run(`INSERT INTO usage_cumulative_checkpoints (
-            scope_key, scope_kind, session_id, last_event_id, last_attempt, last_observed_at,
+            scope_key, scope_kind, session_id, model_key, last_event_id, last_attempt, last_observed_at,
             input_baseline, output_baseline, cache_read_baseline, cache_write_baseline, reasoning_baseline,
             charge_baseline_amount, charge_baseline_currency, charge_baseline_source
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(scope_key) DO UPDATE SET
-            scope_kind = excluded.scope_kind, session_id = excluded.session_id,
+            scope_kind = excluded.scope_kind, session_id = excluded.session_id, model_key = excluded.model_key,
             last_event_id = excluded.last_event_id, last_attempt = excluded.last_attempt,
             last_observed_at = excluded.last_observed_at,
             input_baseline = excluded.input_baseline, output_baseline = excluded.output_baseline,
@@ -666,8 +711,8 @@ export function createDb(file: string) {
             charge_baseline_currency = excluded.charge_baseline_currency,
             charge_baseline_source = excluded.charge_baseline_source,
             updated_at = datetime('now')`,
-            checkpointScope(observation.identity), observation.identity.sessionId === null ? 'event' : 'session',
-            observation.identity.sessionId, observation.identity.eventId, observation.identity.attempt,
+            checkpointScope(observation.identity, model), observation.identity.sessionId === null ? 'event' : 'session',
+            observation.identity.sessionId, model, observation.identity.eventId, observation.identity.attempt,
             observation.timestamps.observedAt,
             nextTokens.input, nextTokens.output, nextTokens.cache_read, nextTokens.cache_write, nextTokens.reasoning,
             nextCharge?.amount ?? null, nextCharge?.currency ?? null, nextCharge?.source ?? null)
@@ -696,12 +741,33 @@ export function createDb(file: string) {
     usageObservationsForPr: (boardId: number, prNumber: number) => listUsage({ boardId, prNumber }),
     usageObservationsForBoard: (boardId: number) => listUsage({ boardId }),
     usageObservationsForSession: (sessionId: string) => listUsage({ sessionId }),
+    /**
+     * The next durable attempt for a harness session. A resume (even after a restart) increments it; a brand-new
+     * session starts at 1. Id-less observations use attempt 1 without consuming a session's sequence.
+     */
+    allocateUsageAttempt(sessionId: string | null): number {
+      if (sessionId === null) return 1
+      return tx(() => {
+        const row = get<{ last_attempt: number }>('SELECT last_attempt FROM usage_session_attempts WHERE session_id = ?', sessionId)
+        const attempt = (row?.last_attempt ?? 0) + 1
+        run(`INSERT INTO usage_session_attempts (session_id, last_attempt, updated_at) VALUES (?, ?, datetime('now'))
+             ON CONFLICT(session_id) DO UPDATE SET last_attempt = excluded.last_attempt, updated_at = excluded.updated_at`,
+        sessionId, attempt)
+        return attempt
+      })
+    },
     getUsageCheckpoint(scopeKey: string): UsageCheckpoint | undefined {
       const r = get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', scopeKey)
       return r ? toCheckpoint(r) : undefined
     },
+    /** The session's latest baseline (a session may have one per model, if its model changed). */
     getUsageCheckpointForSession(sessionId: string): UsageCheckpoint | undefined {
-      const r = get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE session_id = ?', sessionId)
+      const r = get<Row>(`SELECT * FROM usage_cumulative_checkpoints WHERE session_id = ?
+        ORDER BY last_observed_at DESC, scope_key LIMIT 1`, sessionId)
+      return r ? toCheckpoint(r) : undefined
+    },
+    getUsageCheckpointForSessionModel(sessionId: string, model: string | null): UsageCheckpoint | undefined {
+      const r = get<Row>('SELECT * FROM usage_cumulative_checkpoints WHERE scope_key = ?', checkpointScope({ eventId: '', sessionId, runId: null, attempt: 1 }, model))
       return r ? toCheckpoint(r) : undefined
     },
     listUsageCheckpoints: () => all<Row>('SELECT * FROM usage_cumulative_checkpoints ORDER BY scope_key').map(toCheckpoint),
@@ -1083,15 +1149,21 @@ export function createDb(file: string) {
     },
 
     // queue: tasks with status 'queued', first in first out
-    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). */
-    enqueue(taskId: number, resume: boolean, message: string | null = null) {
+    /** `resume`: continue the column's last session; `message`: its first turn (the user's answer). `trigger`
+     * is the action that queued the work, persisted so attribution survives a restart before the session starts. */
+    enqueue(taskId: number, resume: boolean, message: string | null = null, trigger: TicketChatTrigger | null = null) {
       mustTask(taskId) // every status may be queued (see NEXT_STATUS)
       run(`UPDATE tasks SET status = 'queued', attention = NULL, queued_at = (SELECT COALESCE(MAX(queued_at), 0) + 1 FROM tasks),
-           queued_resume = ?, queued_message = ? WHERE id = ?`, resume ? 1 : 0, message, taskId)
+           queued_resume = ?, queued_message = ?, queued_trigger = ? WHERE id = ?`, resume ? 1 : 0, message, trigger, taskId)
     },
-    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null }>(
-      "SELECT id, queued_resume, queued_message FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
-    ).map((r) => ({ taskId: r.id, resume: r.queued_resume === 1, message: r.queued_message ?? undefined }))
+    queued: () => all<{ id: number; queued_resume: number; queued_message: string | null; queued_trigger: TicketChatTrigger | null }>(
+      "SELECT id, queued_resume, queued_message, queued_trigger FROM tasks WHERE status = 'queued' ORDER BY queued_at, id"
+    ).map((r) => ({
+      taskId: r.id,
+      resume: r.queued_resume === 1,
+      message: r.queued_message ?? undefined,
+      trigger: r.queued_trigger
+    }))
   }
 }
 
