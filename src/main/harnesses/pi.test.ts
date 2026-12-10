@@ -216,3 +216,68 @@ test('usage: streaming usage snapshots are not observations on their own', () =>
 
   expect(out).toEqual([{ kind: 'text', text: 'streaming' }])
 })
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Limits
+ * ------------------------------------------------------------------------------------------------------ */
+
+const limitFixture = (name: string) => readFileSync(join(__dirname, '../../../test/fixtures/limits', name), 'utf8')
+const NO_RUN = async () => ({ code: 0, stdout: '', stderr: '' })
+
+test('limits: model context capacities come from the catalog, with provider/model identity', async () => {
+  const rpcCalls: Array<{ args: string[]; lines: string[] }> = []
+  const rpc = async (args: string[], lines: string[]) => {
+    rpcCalls.push({ args, lines })
+    return { code: 0, stdout: limitFixture('pi-models.json'), stderr: '' }
+  }
+
+  const report = await pi.limits!(NO_RUN, rpc)
+
+  // An isolated, session-less process: it can never attach to a running Baton session.
+  expect(rpcCalls[0].args).toEqual(['--mode', 'rpc', '--no-session'])
+  expect(JSON.parse(rpcCalls[0].lines[0])).toEqual({ id: 'models', type: 'get_available_models' })
+
+  const contexts = report.records.filter((r) => r.kind === 'context_window')
+  expect(contexts.map((r) => [r.provider, r.model, r.maxTokens, r.scope])).toEqual([
+    ['openrouter', 'openrouter/~anthropic/claude-fable-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-fable-latest' }],
+    ['openrouter', 'openrouter/~anthropic/claude-haiku-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-haiku-latest' }],
+    ['openrouter', 'openrouter/~anthropic/claude-opus-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-opus-latest' }]
+  ])
+  // A probe's own empty session must not be reported as the user's context usage.
+  expect(contexts.every((r) => r.usedTokens === null)).toBe(true)
+})
+
+test('limits: pi states that account quota, reset, API rate and spend are unsupported', async () => {
+  const report = await pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limitFixture('pi-models.json'), stderr: '' }))
+
+  expect(report.unavailable).toEqual([
+    { kind: 'quota', reason: 'unsupported', detail: expect.stringContaining('account quota') },
+    { kind: 'remaining_allowance', reason: 'unsupported', detail: expect.stringContaining('remaining allowance') },
+    { kind: 'reset', reason: 'unsupported', detail: expect.stringContaining('reset') },
+    { kind: 'api_rate', reason: 'unsupported', detail: expect.stringContaining('request rate') },
+    { kind: 'spend', reason: 'unsupported', detail: expect.stringContaining('session cost') }
+  ])
+})
+
+test('limits: no models, a failed response, or no answer fails the refresh with the provider error', async () => {
+  const empty = JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: true, data: { models: [] } })
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: empty, stderr: '' })))
+    .rejects.toThrow(/no models with a context window/)
+
+  const rejected = JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: false, error: 'not signed in' })
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: rejected, stderr: '' })))
+    .rejects.toThrow(/could not list models: not signed in/)
+
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 1, stdout: '', stderr: 'rpc exited' })))
+    .rejects.toThrow(/did not answer get_available_models: rpc exited/)
+})
+
+test('limits: a provider 429 with a reset hint is error information, never a remaining allowance', async () => {
+  const limited = JSON.stringify({
+    id: 'models', type: 'response', command: 'get_available_models', success: false,
+    error: '429 rate limited; resets in 3 hours'
+  })
+
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limited, stderr: '' })))
+    .rejects.toThrow(/429 rate limited; resets in 3 hours/)
+})

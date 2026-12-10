@@ -12,6 +12,7 @@ import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
+import type { Limits } from './limits'
 import type { Runner } from './runner'
 
 export interface ApiDeps {
@@ -23,6 +24,8 @@ export interface ApiDeps {
   reviewGuides?: ReviewGuides
   git: Git
   harnesses: Harness[]
+  /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
+  limits: Limits
   exec: (bin: string, args: string[]) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   pickDirectory: () => Promise<string | null>
@@ -79,6 +82,9 @@ export function createApi(d: ApiDeps) {
     getBoardAnalytics: (boardId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('board', boardId, query),
     getTicketAnalytics: (taskId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('ticket', taskId, query),
     getChatAnalytics: (taskId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('chat', taskId, query),
+    // provider limits: `get` reads the in-memory snapshot, `refresh` asks every harness (each independently)
+    getLimits: () => d.limits.snapshot(),
+    refreshLimits: () => d.limits.refreshAll(),
     // boards
     listBoards: () => d.db.listBoards(),
     getBoard: (id: number) => d.db.getBoard(id),

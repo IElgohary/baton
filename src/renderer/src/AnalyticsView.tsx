@@ -11,8 +11,10 @@ import type {
   TokenCategory
 } from '../../shared/analytics'
 import { TOKEN_CATEGORIES, validateAnalyticsQuery } from '../../shared/analytics'
+import type { LimitsSnapshot } from '../../shared/limits'
 import type { BoardSummary } from '../../shared/types'
 import { call, type Act } from './api'
+import { LimitsSection } from './LimitsSection'
 
 /* ---------------------------------------------------------------------------------------------------------
  * Navigation
@@ -389,6 +391,12 @@ export interface AnalyticsReportProps {
   loadError?: string | null
   /** Options remembered from earlier rollups, so a filter does not hide the values already selected. */
   extraFacets?: AnalyticsFacetOptions
+  /** Provider/harness limits are independent of the usage drill-down: they stay visible for every scope. */
+  limits?: LimitsSnapshot | null
+  limitsLoading?: boolean
+  limitsRefreshing?: boolean
+  limitsError?: string | null
+  onRefreshLimits?: () => void
   onNavigate: (action: AnalyticsNavAction) => void
   onFilterChange: (key: keyof AnalyticsFilters, value: string) => void
   onClearFilters: () => void
@@ -403,6 +411,11 @@ export function AnalyticsReport({
   filterError = null,
   loadError = null,
   extraFacets,
+  limits = null,
+  limitsLoading = false,
+  limitsRefreshing = false,
+  limitsError = null,
+  onRefreshLimits,
   onNavigate,
   onFilterChange,
   onClearFilters
@@ -537,6 +550,14 @@ export function AnalyticsReport({
           </div>
         )}
 
+        <LimitsSection
+          snapshot={limits}
+          loading={limitsLoading}
+          refreshing={limitsRefreshing}
+          error={limitsError}
+          onRefresh={onRefreshLimits}
+        />
+
         {loading && !result ? (
           <div className="py-12 text-center text-sm text-neutral-500">Loading usage…</div>
         ) : !result ? (
@@ -664,15 +685,28 @@ export interface AnalyticsViewProps {
   initialPath?: AnalyticsPath
   initialFilters?: Partial<AnalyticsFilters>
   initialResult?: AnalyticsResult | null
+  /** Preseeded limits keep the page server-renderable; when omitted the snapshot is loaded from IPC. */
+  initialLimits?: LimitsSnapshot | null
 }
 
-export function AnalyticsView({ boards, act, initialPath = ALL_PROJECTS_PATH, initialFilters, initialResult = null }: AnalyticsViewProps) {
+export function AnalyticsView({
+  boards,
+  act,
+  initialPath = ALL_PROJECTS_PATH,
+  initialFilters,
+  initialResult = null,
+  initialLimits
+}: AnalyticsViewProps) {
   const [path, setPath] = useState<AnalyticsPath>(initialPath)
   const [filters, setFilters] = useState<AnalyticsFilters>(() => normalizeAnalyticsFilters(initialFilters))
   const [result, setResult] = useState<AnalyticsResult | null>(initialResult)
   const [facets, setFacets] = useState<AnalyticsFacetOptions>(() => analyticsFacets(initialResult))
   const [loading, setLoading] = useState(initialResult === null)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [limits, setLimits] = useState<LimitsSnapshot | null>(initialLimits ?? null)
+  const [limitsLoading, setLimitsLoading] = useState(initialLimits === undefined)
+  const [limitsRefreshing, setLimitsRefreshing] = useState(false)
+  const [limitsError, setLimitsError] = useState<string | null>(null)
   const latest = useRef(0)
 
   const filterError = useMemo(() => analyticsFilterError(path.scope, filters), [path.scope, filters])
@@ -724,6 +758,36 @@ export function AnalyticsView({ boards, act, initialPath = ALL_PROJECTS_PATH, in
     })
   }, [path, filters, filterError, act])
 
+  // Limits are a page-level panel: they load once (a side-effect-free read) and change only on an explicit
+  // refresh. A failed refresh keeps the previous snapshot so successful harnesses stay visible.
+  useEffect(() => {
+    if (initialLimits !== undefined) return
+    let active = true
+    call('getLimits').then((next) => {
+      if (active) setLimits(next)
+    }).catch((error: unknown) => {
+      if (active) setLimitsError(error instanceof Error ? error.message : String(error))
+    }).finally(() => {
+      if (active) setLimitsLoading(false)
+    })
+    return () => { active = false }
+  }, [initialLimits])
+
+  const refreshLimits = useCallback(() => {
+    setLimitsRefreshing(true)
+    setLimitsError(null)
+    const pending = call('refreshLimits')
+    const handled = act
+      ? act(pending)
+      : pending.catch((error: unknown) => {
+          setLimitsError(error instanceof Error ? error.message : String(error))
+          return undefined
+        })
+    void handled.then((next) => {
+      if (next) setLimits(next)
+    }).finally(() => setLimitsRefreshing(false))
+  }, [act])
+
   return (
     <AnalyticsReport
       boards={boards}
@@ -734,6 +798,11 @@ export function AnalyticsView({ boards, act, initialPath = ALL_PROJECTS_PATH, in
       filterError={filterError}
       loadError={loadError}
       extraFacets={facets}
+      limits={limits}
+      limitsLoading={limitsLoading}
+      limitsRefreshing={limitsRefreshing}
+      limitsError={limitsError}
+      onRefreshLimits={refreshLimits}
       onNavigate={navigate}
       onFilterChange={updateFilter}
       onClearFilters={clearFilters}

@@ -1,0 +1,13 @@
+{
+ "is_error": false,
+ "duration_api_ms": 0,
+ "num_turns": 0,
+ "session_id": "<uuid>",
+ "total_cost_usd": 0,
+ "subtype": "success",
+ "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 12% used\nCurrent week (all models): 42% used · resets Dec 12 at 10am (Africa/Cairo)\nCurrent week (Sonnet only): 88% used · resets Dec 12 at 10am (Africa/Cairo)\n",
+ "local_command": "usage",
+ "type": "result",
+ "duration_ms": 300,
+ "uuid": "<uuid>"
+}

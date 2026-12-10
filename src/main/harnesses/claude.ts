@@ -13,6 +13,8 @@ import {
   type Charge,
   type TokenCounts
 } from '../../shared/analytics'
+import type { LimitReport, QuotaLimitReading } from '../../shared/limits'
+import { PERCENT_CAP, resetFromText, slug, unavailable } from './limits-util'
 import type { Harness, ParsedEvent } from './types'
 
 /**
@@ -24,6 +26,11 @@ const READ_ONLY_ARGS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--s
 const MAX_TOOL_OUTPUT = 20_000
 /** Model aliases the CLI resolves to the latest version; any full model id works too. */
 const MODELS = ['opus', 'sonnet', 'haiku', 'fable']
+
+/** `/usage` is a local command: it refreshes the account allowance without starting a model turn. */
+const USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--no-session-persistence']
+/** One allowance row, e.g. `Current week (all models): 100% used · resets Dec 12 at 10am (Africa/Cairo)`. */
+const USAGE_ROW = /^Current (session|week)(?:\s+\(([^)]+)\))?:\s*(\d+(?:\.\d+)?)% used(?:\s*[·•]\s*resets?\s+(.+))?$/i
 
 type Block = { type: string; text?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; content?: string | Block[]; is_error?: boolean }
 type JsonRecord = Record<string, unknown>
@@ -101,6 +108,41 @@ function resultCharge(raw: unknown, modelEntries: ModelUsageEntry[]): Charge {
 }
 
 /**
+ * `/usage` prints human-readable allowance rows, not JSON limits. Each row becomes its own quota so an
+ * account with a weekly all-model row and a weekly model-specific row keeps both, instead of one being
+ * folded into the other. `percent` is what the CLI reports; the absolute token allowance is not exposed.
+ */
+function usageRecords(text: string, now: Date, accountId: string | null): QuotaLimitReading[] {
+  const records: QuotaLimitReading[] = []
+  for (const raw of text.split('\n')) {
+    const match = USAGE_ROW.exec(raw.trim())
+    if (!match) continue
+    const used = Number(match[3])
+    if (!Number.isFinite(used)) continue
+    const label = match[2]?.trim() ?? null
+    // "all models" is the account row; any other label ("Sonnet only") is that model family's row.
+    const model = label !== null && !/^all models$/i.test(label) ? (slug(label.replace(/\s+only$/i, '')) ?? slug(label)) : null
+    records.push({
+      schemaVersion: 1,
+      kind: 'quota',
+      provider: 'anthropic',
+      model,
+      scope: model !== null ? { kind: 'model', id: model } : { kind: 'account', id: accountId },
+      limit: PERCENT_CAP,
+      used,
+      unit: 'percent',
+      window: match[1].toLowerCase() === 'session' ? 'session' : 'week',
+      resetAt: resetFromText(match[4], now)
+    })
+  }
+  return records
+}
+
+function authOf(stdout: string): { loggedIn?: boolean; orgId?: string; storedLoginOrganizationUuid?: string } {
+  try { return JSON.parse(stdout) } catch { return {} }
+}
+
+/**
  * Claude Code (`claude -p --input-format stream-json`): one process, a stream-json user message per turn on
  * stdin, Agent SDK messages on stdout; each turn ends with a `result` message. Closing stdin ends the process.
  * See test/fixtures/claude-*.jsonl.
@@ -124,6 +166,62 @@ export const claude: Harness = {
       loggedIn,
       detail: loggedIn ? `Signed in (${auth.authMethod ?? 'unknown method'})` : 'Not signed in: run `claude auth login`',
       models: loggedIn ? MODELS : []
+    }
+  },
+
+  async limits(run): Promise<LimitReport> {
+    const now = new Date()
+    const authResult = await run(['auth', 'status'])
+    const auth = authOf(authResult.stdout)
+    if (auth.loggedIn !== true) {
+      // A CLI that cannot answer `auth status` at all is different from one that says "signed out".
+      if (!authResult.stdout.trim()) {
+        const detail = (authResult.stderr || 'no output').trim().slice(0, 200)
+        throw new Error(`Could not read Claude Code sign-in state: ${detail}`)
+      }
+      throw new Error('Not signed in: run `claude auth login`')
+    }
+    const accountId = auth.orgId ?? auth.storedLoginOrganizationUuid ?? null
+
+    // JSON first: one result object. stream-json is only a fallback for a CLI whose JSON mode is unusable.
+    let result: any
+    const json = await run(USAGE_ARGS)
+    try {
+      result = JSON.parse(json.stdout)
+    } catch {
+      const stream = await run(['-p', '/usage', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'])
+      const lines = stream.stdout.split('\n').filter(Boolean)
+      for (const line of lines.reverse()) {
+        try {
+          const parsed = JSON.parse(line)
+          if (parsed?.type === 'result') { result = parsed; break }
+        } catch { /* not a JSON line */ }
+      }
+      if (result === undefined) {
+        throw new Error(`Could not read Claude Code usage: ${(json.stderr || stream.stderr || 'unexpected output').trim().slice(0, 200)}`)
+      }
+    }
+
+    if (result.is_error === true) {
+      const detail = typeof result.result === 'string' ? result.result : 'the CLI reported an error'
+      throw new Error(`Claude Code usage failed: ${detail.trim().slice(0, 200)}`)
+    }
+    // A model turn (`num_turns > 0`) means `/usage` was not handled locally: an older CLI sent it to the model.
+    if (typeof result.num_turns === 'number' && result.num_turns > 0) {
+      throw new Error('This Claude Code version does not implement /usage: it was sent to the model')
+    }
+    const text = typeof result.result === 'string' ? result.result : ''
+    const records = usageRecords(text, now, accountId)
+    if (records.length === 0) throw new Error('Claude Code /usage returned no allowance rows')
+
+    return {
+      records,
+      // Context capacity, API request rate limits and spend caps are not in the /usage payload.
+      unavailable: [
+        unavailable('context_window', 'unsupported', 'Claude Code /usage does not report context capacity'),
+        unavailable('api_rate', 'unsupported', 'Claude Code /usage does not report API request rate limits'),
+        unavailable('spend', 'unsupported', 'Claude Code /usage does not report a spend cap')
+      ]
     }
   },
 
