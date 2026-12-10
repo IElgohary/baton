@@ -13,7 +13,9 @@ import { createReviewGuides } from './reviewGuide'
 import { createDb } from './db'
 import { createGit } from './git'
 import { harnesses } from './harnesses'
+import { createLimits } from './limits'
 import { adoptLoginShellPath, exec, which } from './proc'
+import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
@@ -94,8 +96,10 @@ app.whenReady().then(async () => {
   const prs = createPrs({ gh, db, git })
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn })
   const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh })
+  // Limits are refreshed explicitly (renderer button): a read never runs a harness command.
+  const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
   const api = createApi({
-    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal,
+    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, limits, exec, resolveBin, openTerminal,
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]
@@ -111,7 +115,7 @@ app.whenReady().then(async () => {
       try {
         checkArgs(name, args)
         const value = await fn(...args)
-        if (!/^(list|get)/.test(name)) push({ type: 'changed' })
+        if (emitsChanged(name)) push({ type: 'changed' })
         return { value }
       } catch (e) {
         return { error: e instanceof Error ? e.message : String(e) }

@@ -118,6 +118,8 @@ const UNCLASSIFIED_COLLECTION = { status: 'unknown', coverage: 'pre_collection' 
 export function startSession(s: SessionSpec): { kill: (reason: string) => void; forceKill: () => void; result: Promise<Marker> } {
   /** When this process started: used as `sessionStartedAt` and as a stable fallback for an untimestamped event. */
   const sessionStartedAt = new Date().toISOString()
+  const opts = { model: s.model, permission: s.permission, resume: s.resume }
+  const parser = s.harness.parser(opts)
   const requestedModel = normalizeRequestedModel(s.usage?.requestedModel)
   let harnessSessionId: string | undefined = s.resume
   let attempt: number | undefined

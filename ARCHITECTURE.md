@@ -285,6 +285,8 @@ A missing field is `null`, never `0` and never "unlimited". A provider that repo
 
 Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
 
+`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
+
 | Harness | Source | Scope | Refresh |
 |---|---|---|---|
 | Claude Code | `claude -p "/usage" --output-format json --no-session-persistence` (stream-json fallback) | account (`auth status` organization); a labelled row such as `(Sonnet only)` is model-scoped | live allowance read, no model turn; an older CLI sends `/usage` to the model and is reported as an unsupported version |

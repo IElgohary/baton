@@ -1,0 +1,284 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import type { HarnessLimitsSnapshot, LimitsSnapshot, SharedLimitRecord } from '../../shared/limits'
+import { formatScope, formatUtc, LimitsSection, limitsView, timeLimitRows } from './LimitsSection'
+
+const CHECKED_AT = '2026-02-01T09:30:00.000Z'
+const RESET_AT = '2026-02-08T00:00:00.000Z'
+
+const account = { kind: 'account' as const, id: 'acct-a' }
+const otherAccount = { kind: 'account' as const, id: 'acct-b' }
+
+function quota(overrides: Partial<SharedLimitRecord> = {}): SharedLimitRecord {
+  return {
+    schemaVersion: 1,
+    kind: 'quota',
+    provider: 'anthropic',
+    model: null,
+    scope: account,
+    limit: 100,
+    used: 25,
+    unit: 'percent',
+    window: 'week',
+    resetAt: RESET_AT,
+    status: 'available',
+    checkedAt: CHECKED_AT,
+    error: null,
+    harnessIds: ['claude'],
+    ...overrides
+  } as SharedLimitRecord
+}
+
+function remaining(overrides: Partial<SharedLimitRecord> = {}): SharedLimitRecord {
+  return {
+    schemaVersion: 1,
+    kind: 'remaining_allowance',
+    provider: 'anthropic',
+    model: null,
+    scope: account,
+    remaining: 70,
+    unit: 'percent',
+    window: 'week',
+    resetAt: null,
+    status: 'available',
+    checkedAt: CHECKED_AT,
+    error: null,
+    harnessIds: ['claude'],
+    ...overrides
+  } as SharedLimitRecord
+}
+
+function reset(overrides: Partial<SharedLimitRecord> = {}): SharedLimitRecord {
+  return {
+    schemaVersion: 1,
+    kind: 'reset',
+    provider: 'anthropic',
+    model: null,
+    scope: account,
+    window: 'week',
+    resetAt: RESET_AT,
+    status: 'available',
+    checkedAt: CHECKED_AT,
+    error: null,
+    harnessIds: ['claude'],
+    ...overrides
+  } as SharedLimitRecord
+}
+
+function contextWindow(overrides: Partial<SharedLimitRecord> = {}): SharedLimitRecord {
+  return {
+    schemaVersion: 1,
+    kind: 'context_window',
+    provider: 'openrouter',
+    model: 'openrouter/qwen3-coder',
+    scope: { kind: 'model', id: 'openrouter/qwen3-coder' },
+    maxTokens: 256_000,
+    usedTokens: null,
+    status: 'available',
+    checkedAt: CHECKED_AT,
+    error: null,
+    harnessIds: ['pi'],
+    ...overrides
+  } as SharedLimitRecord
+}
+
+function harness(overrides: Partial<HarnessLimitsSnapshot> & Pick<HarnessLimitsSnapshot, 'harnessId'>): HarnessLimitsSnapshot {
+  return { status: 'available', checkedAt: CHECKED_AT, error: null, records: [], unavailable: [], ...overrides }
+}
+
+function snapshot(limits: SharedLimitRecord[], harnesses: HarnessLimitsSnapshot[]): LimitsSnapshot {
+  return { limits, harnesses }
+}
+
+function render(props: Parameters<typeof LimitsSection>[0]): string {
+  return renderToStaticMarkup(createElement(LimitsSection, props))
+}
+
+describe('limit formatting', () => {
+  it('identifies the provider and scope, and says when an id was not reported', () => {
+    expect(formatScope({ kind: 'account', id: 'acct-a' })).toBe('Account acct-a')
+    expect(formatScope({ kind: 'account', id: null })).toBe('Account (id not reported)')
+    expect(formatScope({ kind: 'model', id: null }, 'claude-opus-4-5')).toBe('Model claude-opus-4-5')
+    expect(formatUtc(CHECKED_AT)).toBe('2026-02-01 09:30 UTC')
+  })
+})
+
+describe('grouping', () => {
+  it('joins a quota, its remaining allowance and an unambiguous reset into one family', () => {
+    const rows = timeLimitRows([quota(), remaining(), reset()])
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      window: 'week',
+      resetAt: RESET_AT,
+      limit: 100,
+      used: 25,
+      remaining: 70,
+      remainingDerived: false,
+      unit: 'percent',
+      harnessIds: ['claude']
+    })
+    expect(rows[0].kinds).toEqual(['quota', 'remaining_allowance', 'reset'])
+  })
+
+  it('prefers reported remaining over a computed limit − used', () => {
+    expect(timeLimitRows([quota(), remaining({ remaining: 0 })])[0]).toMatchObject({
+      remaining: 0,
+      remainingDerived: false
+    })
+  })
+
+  it('derives remaining only when both limit and used were reported, keeping a reported zero', () => {
+    expect(timeLimitRows([quota()])[0]).toMatchObject({ remaining: 75, remainingDerived: true })
+    const unknown = timeLimitRows([quota({ limit: null, used: null })])[0]
+    expect(unknown.remaining).toBeNull()
+    expect(unknown.remainingDerived).toBe(false)
+    expect(timeLimitRows([quota({ used: 100 })])[0]).toMatchObject({ remaining: 0, remainingDerived: true })
+  })
+
+  it('keeps different accounts, windows and units apart', () => {
+    const rows = timeLimitRows([
+      quota(),
+      quota({ scope: otherAccount }),
+      quota({ window: 'session' }),
+      quota({ unit: 'tokens', limit: 1_000, used: 10 })
+    ])
+    expect(rows).toHaveLength(4)
+  })
+
+  it('keeps an ambiguous reset as its own row instead of guessing a family', () => {
+    const rows = timeLimitRows([quota(), quota({ window: 'session' }), reset({ window: null })])
+    // The reset names the provider and scope but not a window, so it matches two families: not attached.
+    expect(rows).toHaveLength(3)
+    expect(rows.filter((row) => row.kinds.includes('reset'))).toHaveLength(1)
+    expect(rows[0].resetAt).toBe(RESET_AT) // the quota reported its own reset
+  })
+
+  it('separates context capacity from timed quotas', () => {
+    const view = limitsView(snapshot([quota(), contextWindow()], [harness({ harnessId: 'claude' })]))
+    expect(view.context).toHaveLength(1)
+    expect(view.timed).toHaveLength(1)
+    expect(view.context[0]).toMatchObject({ provider: 'openrouter', maxTokens: 256_000, usedTokens: null })
+  })
+})
+
+describe('LimitsSection', () => {
+  it('shows quota, remaining and reset together, with the provider and account scope', () => {
+    const html = render({
+      snapshot: snapshot(
+        [quota(), remaining(), reset()],
+        [harness({ harnessId: 'claude', records: [quota()] })]
+      )
+    })
+
+    expect(html).toContain('Provider limits')
+    expect(html).toContain('Time-based quotas')
+    expect(html).toContain('Anthropic · Account acct-a')
+    expect(html).toContain('Limit 100%')
+    expect(html).toContain('Used 25%')
+    expect(html).toContain('Remaining 70% (reported)')
+    expect(html).toContain('Resets 2026-02-08 00:00 UTC')
+    expect(html).toContain('weekly')
+    expect(html).toContain('Available')
+    expect(html).toContain('Last checked 2026-02-01 09:30 UTC')
+    expect(html).toContain('Reported by claude')
+  })
+
+  it('shows context capacity as capacity, not as a timed quota', () => {
+    const html = render({
+      snapshot: snapshot([contextWindow()], [harness({ harnessId: 'pi', records: [contextWindow()] })])
+    })
+
+    expect(html).toContain('Context capacity')
+    expect(html).toContain('This is not a timed quota.')
+    expect(html).toContain('Openrouter · Model openrouter/qwen3-coder')
+    expect(html).toContain('Maximum 256,000 tokens')
+    expect(html).not.toContain('Resets')
+    expect(html).not.toContain('Remaining')
+  })
+
+  it('keeps stale values visible with the stale warning and their last successful check', () => {
+    const html = render({
+      snapshot: snapshot(
+        [quota({ status: 'stale', error: 'refresh failed: 429' })],
+        [harness({
+          harnessId: 'claude',
+          status: 'stale',
+          error: 'refresh failed: 429',
+          records: [quota({ status: 'stale', error: 'refresh failed: 429' })]
+        })]
+      )
+    })
+
+    expect(html).toContain('Stale')
+    expect(html).toContain('showing the last successful values')
+    expect(html).toContain('refresh failed: 429')
+    expect(html).toContain('Limit 100%')
+    expect(html).toContain('Remaining 75% (computed from limit − used)')
+    expect(html).toContain('Last checked 2026-02-01 09:30 UTC')
+  })
+
+  it('shows unavailable harnesses with their reason and explicitly unavailable kinds', () => {
+    const html = render({
+      snapshot: snapshot([], [
+        harness({
+          harnessId: 'antigravity',
+          status: 'unavailable',
+          checkedAt: null,
+          error: 'Antigravity CLI (agy) not found',
+          unavailable: [{ kind: 'quota', reason: 'unauthenticated', detail: 'Not signed in' }]
+        })
+      ])
+    })
+
+    expect(html).toContain('Unavailable')
+    expect(html).toContain('Antigravity CLI (agy) not found')
+    expect(html).toContain('Never checked')
+    expect(html).toContain('Quota: unauthenticated — Not signed in')
+    expect(html).toContain('No context capacity reported.')
+    expect(html).toContain('No timed quotas reported.')
+  })
+
+  it('never renders an unknown value as zero', () => {
+    const unknown = quota({ limit: null, used: null, unit: null, window: null, resetAt: null })
+    const html = render({
+      snapshot: snapshot(
+        [unknown, contextWindow({ maxTokens: null, usedTokens: null })],
+        [harness({ harnessId: 'claude', records: [unknown] })]
+      )
+    })
+
+    expect(html).toContain('No amounts reported.')
+    expect(html).toContain('Reset time not reported')
+    expect(html).toContain('Maximum capacity not reported')
+    expect(html).not.toContain('Limit 0')
+    expect(html).not.toContain('Used 0')
+    expect(html).not.toContain('Remaining 0')
+    expect(html).not.toContain('Maximum 0')
+    expect(html).not.toContain('Resets')
+  })
+
+  it('keeps successful values visible next to a section-local refresh error', () => {
+    const html = render({
+      snapshot: snapshot([quota()], [
+        harness({ harnessId: 'claude', records: [quota()] }),
+        harness({ harnessId: 'codex', status: 'unavailable', checkedAt: null, error: 'Not signed in' })
+      ]),
+      error: 'refreshLimits failed',
+      refreshing: true,
+      onRefresh: () => {}
+    })
+
+    expect(html).toContain('Could not refresh limits: refreshLimits failed')
+    expect(html).toContain('Limit 100%')
+    expect(html).toContain('Not signed in')
+    expect(html).toContain('Refreshing limits…')
+  })
+
+  it('renders a refresh affordance and a neutral empty state', () => {
+    const html = render({ snapshot: null, loading: false, onRefresh: () => {} })
+    expect(html).toContain('Refresh limits')
+    expect(html).toContain('Limits have not been checked yet.')
+    expect(html).not.toContain('Context capacity')
+  })
+})
