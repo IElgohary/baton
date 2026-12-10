@@ -314,8 +314,21 @@ export function createApi(d: ApiDeps) {
     /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */
     listInbox: () => d.db.inbox().map((i) =>
       i.kind === 'epic' && i.attention === 'question' ? { ...i, detail: d.breakdowns.get(i.id).question } : i),
-    /** The unified Overview: attention items plus running/queued cards, with every board's data. */
-    listOverview: (): OverviewResponse => d.db.overview((epicId) => d.breakdowns.get(epicId).running),
+    /** The unified Overview: attention items, running/queued cards and active epics, plus every board's data. */
+    listOverview: (): OverviewResponse => {
+      // The DB assembles the cross-board candidates; the breakdown session lives in memory, so hand it the state
+      // it needs to spot live epics, then merge an epic's question/error into its detail (as listInbox does).
+      const response = d.db.overview((epicId) => d.breakdowns.get(epicId))
+      return {
+        ...response,
+        items: response.items.map((item) => item.kind !== 'epic' ? item : {
+          ...item,
+          detail: item.attention === 'question' ? item.breakdown.question
+            : item.attention === 'failed' ? item.breakdown.error
+              : item.detail
+        })
+      }
+    },
     /** The user opened or viewed the epic: clear its attention mark. */
     seenEpic(id: number) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })
