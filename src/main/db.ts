@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
 import { deriveEpicStatus } from '../shared/epicStatus'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewTaskItem, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, Breakdown, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -250,15 +250,21 @@ export function createDb(file: string) {
       SELECT 'epic', e.id, e.board_id, b.name, e.title, e.attention, NULL, NULL
       FROM epics e JOIN boards b ON b.id = e.board_id WHERE e.attention IS NOT NULL)
     ORDER BY CASE attention WHEN 'question' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, board_id, kind DESC, id DESC`)
-  /** A card's Overview row, with its column and every session (metadata only). */
-  const taskItem = (task: Task, data: BoardData): OverviewTaskItem => {
+  /** A card's Overview row, with its column, attention detail and every session (metadata only). */
+  const taskItem = (task: Task, data: BoardData): Omit<OverviewTaskItem, 'section'> => {
     const runs = all<Row>('SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC', task.id).map(toRun)
+    // Same detail the inbox shows: the newest pending question, or the latest session's summary.
+    const detail = task.attention === 'question'
+      ? (runs.find((r) => r.question !== null)?.question ?? null)
+      : task.attention === 'failed' ? (runs[0]?.summary ?? null) : null
     return {
       kind: 'task',
       id: task.id,
       board: data.board,
       title: task.title,
-      section: data.columns.find((c) => c.id === task.column_id) ?? null,
+      column: data.columns.find((c) => c.id === task.column_id) ?? null,
+      attention: task.attention,
+      detail,
       live: task.status === 'running' || runs.some((r) => r.ended_at === null),
       status: task.status,
       task,
@@ -271,18 +277,38 @@ export function createDb(file: string) {
     const tasks = data.tasks.filter((t) => t.epic_id === epicId)
     return { total: tasks.length, done: tasks.filter((t) => doneColumnIds.has(t.column_id)).length }
   }
+  const NO_BREAKDOWN: Breakdown = { running: false, events: [], error: null, question: null }
   /** An epic's Overview row. Its status uses the same rules as the board (deriveEpicStatus). */
-  const epicItem = (epic: Epic, data: BoardData, epicLive?: (epicId: number) => boolean): OverviewEpicItem => ({
-    kind: 'epic',
-    id: epic.id,
-    board: data.board,
-    title: epic.title,
-    section: null,
-    live: epicLive?.(epic.id) ?? false,
-    status: deriveEpicStatus(epic.id, data.columns, data.tasks),
-    ...epicProgress(epic.id, data),
-    epic
-  })
+  const epicItem = (epic: Epic, data: BoardData, breakdownOf: (epicId: number) => Breakdown): Omit<OverviewEpicItem, 'section'> => {
+    const breakdown = breakdownOf(epic.id)
+    return {
+      kind: 'epic',
+      id: epic.id,
+      board: data.board,
+      title: epic.title,
+      column: null,
+      attention: epic.attention,
+      detail: null, // an epic's detail lives in its in-memory session (merged by the API)
+      live: breakdown.running || breakdown.question !== null,
+      status: deriveEpicStatus(epic.id, data.columns, data.tasks),
+      ...epicProgress(epic.id, data),
+      epic,
+      breakdown
+    }
+  }
+  type OverviewCandidate = Omit<OverviewTaskItem, 'section'> | Omit<OverviewEpicItem, 'section'>
+  const SECTION_ORDER: OverviewSection[] = ['needs', 'failed', 'finished', 'running', 'active']
+  /** Attention wins over running/active; only the remaining running cards and live epics reach the fallbacks. */
+  const sectionOf = (item: OverviewCandidate): OverviewSection => {
+    if (item.attention === 'question') return 'needs'
+    if (item.attention === 'failed') return 'failed'
+    if (item.attention === 'done') return 'finished'
+    return item.kind === 'task' ? 'running' : 'active'
+  }
+  const place = (item: OverviewCandidate): OverviewItem => {
+    const section = sectionOf(item)
+    return item.kind === 'task' ? { ...item, section } : { ...item, section }
+  }
 
   return {
     close: () => db.close(),
@@ -310,34 +336,48 @@ export function createDb(file: string) {
     inbox: () => inboxItems(),
     getBoard: (id: number) => boardData(id),
     /**
-     * The unified Overview: attention items in inbox order, then running/queued cards from every board, plus the
-     * board data needed to derive epic status and progress. `epicLive` reports an epic's in-memory session state.
+     * The unified Overview: attention rows, running/queued cards and in_progress (or live-session) epics from every
+     * board, each in exactly one section, plus the board data needed to derive epic status and progress.
+     * `epicBreakdown` reports an epic's in-memory session (kept in memory, so the caller supplies it).
      */
-    overview(epicLive?: (epicId: number) => boolean): OverviewResponse {
+    overview(epicBreakdown: (epicId: number) => Breakdown = () => NO_BREAKDOWN): OverviewResponse {
       const boards = all<{ id: number }>('SELECT id FROM boards ORDER BY id').map((r) => boardData(r.id))
       const byId = new Map(boards.map((b) => [b.board.id, b]))
-      const attention: OverviewItem[] = []
+      // Keyed by kind and id: an item is listed once, in the section its attention earns first.
+      const candidates = new Map<string, OverviewCandidate>()
+      const put = (item: OverviewCandidate) => {
+        const key = `${item.kind}:${item.id}`
+        if (!candidates.has(key)) candidates.set(key, item)
+      }
       for (const row of inboxItems()) {
         const data = byId.get(row.board_id)
         if (!data) continue
         if (row.kind === 'task') {
           const task = data.tasks.find((t) => t.id === row.id)
-          if (task) attention.push(taskItem(task, data))
+          if (task) put(taskItem(task, data))
         } else {
           const epic = data.epics.find((e) => e.id === row.id)
-          if (epic) attention.push(epicItem(epic, data, epicLive))
+          if (epic) put(epicItem(epic, data, epicBreakdown))
         }
       }
-      const active: OverviewItem[] = []
       for (const data of boards) {
         for (const task of data.tasks) {
           if (task.status !== 'running' && task.status !== 'queued') continue
-          if (task.attention !== null || task.archived_at !== null) continue // attention items already listed above
-          active.push(taskItem(task, data))
+          if (task.attention !== null || task.archived_at !== null) continue // already listed (or archived)
+          put(taskItem(task, data))
+        }
+        for (const epic of data.epics) {
+          if (candidates.has(`epic:${epic.id}`)) continue // already listed with its attention section
+          const item = epicItem(epic, data, epicBreakdown)
+          if (item.status !== 'in_progress' && !item.live) continue
+          put(item)
         }
       }
-      active.sort((a, b) => a.board.id - b.board.id || a.id - b.id)
-      return { items: [...attention, ...active], boards }
+      const items = [...candidates.values()]
+        .map(place)
+        .sort((a, b) => SECTION_ORDER.indexOf(a.section) - SECTION_ORDER.indexOf(b.section)
+          || a.board.id - b.board.id || a.id - b.id)
+      return { items, boards }
     },
     createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
       return tx(() => {

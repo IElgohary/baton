@@ -218,6 +218,9 @@ export interface BoardData {
   epics: Epic[]
 }
 
+/** The five Overview sections; every item belongs to exactly one. */
+export type OverviewSection = 'needs' | 'failed' | 'finished' | 'running' | 'active'
+
 /** Fields every unified Overview row has. */
 interface OverviewItemBase {
   kind: 'task' | 'epic'
@@ -225,8 +228,14 @@ interface OverviewItemBase {
   id: number
   board: Board
   title: string
-  /** The card's column; null for an epic. */
-  section: Column | null
+  /** The one section this item belongs to (needs wins over running/active). */
+  section: OverviewSection
+  /** The card's board column; null for an epic. */
+  column: Column | null
+  /** Something the user hasn't looked at yet (question, failed or done), copied from the card or epic. */
+  attention: Attention | null
+  /** The pending question, or the failure summary; null when there is nothing to show. */
+  detail: string | null
   /** A session is live right now (running, or open and paused on a question). */
   live: boolean
 }
@@ -248,6 +257,8 @@ export interface OverviewEpicItem extends OverviewItemBase {
   done: number
   total: number
   epic: Epic
+  /** The epic's in-memory breakdown/brainstorm session (a snapshot; events included). */
+  breakdown: Breakdown
 }
 
 export type OverviewItem = OverviewTaskItem | OverviewEpicItem

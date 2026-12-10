@@ -419,14 +419,16 @@ test('overview lists running and queued cards across boards with board, column, 
   const items = db.overview().items
   expect(items.map((i) => [i.kind, i.id])).toEqual([['task', running], ['task', queued]]) // by board, then task id
   expect(items[0]).toMatchObject({
-    kind: 'task', id: running, title: 'running card', board: { id: alpha }, section: { id: alphaPlan.id },
+    kind: 'task', id: running, title: 'running card', board: { id: alpha }, section: 'running',
+    column: { id: alphaPlan.id }, attention: null, detail: null,
     status: 'running', live: true, task: { id: running, column_id: alphaPlan.id, status: 'running' }
   })
   if (items[0].kind !== 'task') throw new Error('expected a task item')
   expect(items[0].runs).toMatchObject([{ id: run, task_id: running, column_id: alphaPlan.id, session_id: 'sess-1' }])
   expect(items[1]).toMatchObject({
-    kind: 'task', id: queued, title: 'queued card', board: { id: beta }, section: { id: betaBacklog.id },
-    status: 'queued', live: false, task: { id: queued, column_id: betaBacklog.id, status: 'queued' }
+    kind: 'task', id: queued, title: 'queued card', board: { id: beta }, section: 'running',
+    column: { id: betaBacklog.id }, status: 'queued', live: false,
+    task: { id: queued, column_id: betaBacklog.id, status: 'queued' }
   })
   if (items[1].kind !== 'task') throw new Error('expected a task item')
   expect(items[1].runs).toEqual([])
@@ -446,9 +448,9 @@ test('overview lists an attention card once, not again as an active candidate', 
   db.enqueue(queued, false)
 
   const items = db.overview().items
-  expect(items.map((i) => i.id)).toEqual([asking, queued]) // attention first, active candidates appended
+  expect(items.map((i) => [i.id, i.section])).toEqual([[asking, 'needs'], [queued, 'running']]) // attention first, one section each
   expect(items.filter((i) => i.id === asking)).toHaveLength(1)
-  expect(items[0]).toMatchObject({ kind: 'task', id: asking, status: 'running', task: { attention: 'question' } })
+  expect(items[0]).toMatchObject({ kind: 'task', id: asking, status: 'running', attention: 'question', task: { attention: 'question' } })
 })
 
 test('overview reports epic done/total (archived work included) and leaves status to deriveEpicStatus', () => {
@@ -474,7 +476,10 @@ test('overview reports epic done/total (archived work included) and leaves statu
     return found
   }
   const progress = item(epic)
-  expect(progress).toMatchObject({ title: 'Auth', section: null, done: 2, total: 3, live: false })
+  expect(progress).toMatchObject({
+    title: 'Auth', section: 'finished', column: null, attention: 'done', detail: null, done: 2, total: 3, live: false,
+    breakdown: { running: false, error: null, question: null }
+  })
   expect(deriveEpicStatus(epic, data.columns, data.tasks)).toBe(progress.status)
   expect(progress.status).toBe('in_progress')
   const complete = item(allDone)
@@ -503,11 +508,11 @@ test('overview keeps inbox attention ordering, excludes archived attention cards
   expect(db.archiveDone(doneCol.id)).toBe(1)
 
   const items = db.overview().items
-  expect(items.map((i) => [i.kind, i.title])).toEqual([
-    ['task', 'asking alpha'], // questions first, by board id across boards
-    ['task', 'asking beta'],
-    ['task', 'failed'], // then failures
-    ['task', 'running'] // active cards are appended after every attention item
+  expect(items.map((i) => [i.kind, i.title, i.section])).toEqual([
+    ['task', 'asking alpha', 'needs'], // questions first, by board id across boards
+    ['task', 'asking beta', 'needs'],
+    ['task', 'failed', 'failed'], // then failures
+    ['task', 'running', 'running'] // then running/active candidates
   ])
   expect(items.some((i) => i.id === archived)).toBe(false)
 })
@@ -525,6 +530,6 @@ test('overview task items include run history and the pending question Composer 
 
   const found = db.overview().items.find((i) => i.kind === 'task' && i.id === paused)
   if (!found || found.kind !== 'task') throw new Error('expected a task item')
-  expect(found).toMatchObject({ status: 'waiting', live: true })
+  expect(found).toMatchObject({ status: 'waiting', live: true, section: 'needs', attention: 'question', detail: 'Which color?' })
   expect(found.runs).toMatchObject([{ id: run, session_id: 'sess-1', question: 'Which color?', ended_at: null }])
 })
