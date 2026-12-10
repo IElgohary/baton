@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, InboxItem } from '../../shared/types'
+import type { BoardData, EpicStatus, HarnessInfo, OverviewItem, OverviewResponse } from '../../shared/types'
 import { call, onPush } from './api'
 import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
@@ -16,7 +16,7 @@ import {
   saveCollapsedEpicSubsections,
   toggleEpicSubsection,
 } from './epicSubsections'
-import { Inbox } from './Inbox'
+import { Overview } from './Overview'
 import { PrsView } from './PrsView'
 import { Settings } from './Settings'
 import { Sidebar, type View } from './Sidebar'
@@ -27,14 +27,46 @@ const store = {
   set: (id: number) => { try { localStorage.setItem(LAST_BOARD, String(id)) } catch { /* ignore */ } }
 }
 
+/** What "Open" on an Overview row asks the shell to show. */
+export interface OverviewOpenTarget {
+  kind: OverviewItem['kind']
+  id: number
+  boardId: number
+  /** The item lives on another board, so the shell must select it before opening the dialog. */
+  switchesBoard: boolean
+}
+
+/** Overview rows carry their owning board, so Open can route a card or epic across boards. */
+export function resolveOverviewOpen(
+  item: { kind: OverviewItem['kind']; id: number; board: OverviewItem['board'] },
+  selectedBoardId: number | null,
+): OverviewOpenTarget {
+  const boardId = item.board.id
+  return { kind: item.kind, id: item.id, boardId, switchesBoard: boardId !== selectedBoardId }
+}
+
+/**
+ * A requested Overview dialog is only ready once its owning board is the loaded one: opening the card id on the
+ * old board would consume and clear the request. Reports whether the item is missing from that board too.
+ */
+export function pendingOverviewOpen(
+  target: OverviewOpenTarget | null,
+  data: BoardData | null,
+): { status: 'wait' } | { status: 'missing' } | { status: 'open'; kind: OverviewItem['kind']; id: number } {
+  if (!target || data?.board.id !== target.boardId) return { status: 'wait' }
+  const found = target.kind === 'task'
+    ? data.tasks.some((t) => t.id === target.id)
+    : data.epics.some((e) => e.id === target.id)
+  return found ? { status: 'open', kind: target.kind, id: target.id } : { status: 'missing' }
+}
+
 export function App() {
-  const [boards, setBoards] = useState<BoardSummary[]>([])
   const [boardId, setBoardId] = useState<number | null>(store.get())
   const [data, setData] = useState<BoardData | null>(null)
   const [view, setView] = useState<View>('board')
-  const [inbox, setInbox] = useState<InboxItem[]>([])
-  /** An epic to open once its board has loaded (from the Inbox). */
-  const [epicToOpen, setEpicToOpen] = useState<number | null>(null)
+  const [overview, setOverview] = useState<OverviewResponse>({ items: [], boards: [] })
+  /** A card or epic to open once its board's data is the one on screen (from the Overview). */
+  const [pendingOpen, setPendingOpen] = useState<OverviewOpenTarget | null>(null)
   const [openTaskId, setOpenTaskId] = useState<number | null>(null)
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -58,10 +90,18 @@ export function App() {
       return next
     })
   }, [])
-  useEffect(() => { setEpicFilter(null); setEditEpic(null) }, [boardId])
+  useEffect(() => { setEpicFilter(null); setEditEpic(null); setOpenTaskId(null) }, [boardId])
+  // Only route the requested dialog once the owning board is actually loaded. Passing a task id to the old
+  // board would make Board consume and clear it before the switch completes.
   useEffect(() => {
-    if (epicToOpen && data?.epics.some((e) => e.id === epicToOpen)) { setEditEpic(epicToOpen); setEpicToOpen(null) }
-  }, [data, epicToOpen])
+    if (!pendingOpen) return
+    const result = pendingOverviewOpen(pendingOpen, data)
+    if (result.status === 'wait') return
+    if (result.status === 'missing') { setPendingOpen(null); return }
+    if (result.kind === 'task') setOpenTaskId(result.id)
+    else setEditEpic(result.id)
+    setPendingOpen(null)
+  }, [data, pendingOpen])
   useEffect(() => { // the filtered epic was deleted
     if (epicFilter && data && !data.epics.some((e) => e.id === epicFilter)) setEpicFilter(null)
   }, [data, epicFilter])
@@ -78,18 +118,17 @@ export function App() {
     else if (action === 'mark_seen') act(call('seenEpic', id))
   }, [data, act])
 
-  // Refreshes overlap (a burst of 'changed' pushes): only the latest may apply, or an older board state wins.
+  // Refreshes overlap (a burst of 'changed' pushes): only the latest may apply, or an older state wins.
   const latest = useRef(0)
   const refresh = useCallback(async () => {
     const n = ++latest.current
-    const [list, items] = await Promise.all([call('listBoards'), call('listInbox')])
+    // One call returns the complete Overview, including every board's data.
+    const next = await call('listOverview')
     if (n !== latest.current) return
-    setBoards(list)
-    setInbox(items)
-    const id = list.some((b) => b.id === boardId) ? boardId : list[0]?.id ?? null
+    setOverview(next)
+    const id = next.boards.some((b) => b.board.id === boardId) ? boardId : next.boards[0]?.board.id ?? null
     if (id !== boardId) setBoardId(id)
-    const board = id ? await call('getBoard', id) : null
-    if (n === latest.current) setData(board)
+    setData(next.boards.find((b) => b.board.id === id) ?? null)
   }, [boardId])
 
   useEffect(() => { act(refresh()) }, [refresh, act])
@@ -104,13 +143,37 @@ export function App() {
 
   async function newBoard() {
     const id = await act(call('newBoard'))
-    if (id) { setBoardId(id); setView('board') }
+    if (id) { setPendingOpen(null); setBoardId(id); setView('board') }
+  }
+
+  // The sidebar's board summaries come from the same Overview response: no separate listBoards call.
+  const boards = overview.boards.map(({ board }) => {
+    const waiting = overview.items.filter((i) => i.board.id === board.id && i.attention !== null)
+    return {
+      ...board,
+      attention: waiting.length,
+      questions: waiting.filter((i) => i.attention === 'question').length
+    }
+  })
+
+  function openFromOverview(item: OverviewItem) {
+    const target = resolveOverviewOpen(item, boardId)
+    setPendingOpen(target)
+    setEditEpic(null)
+    setOpenTaskId(null)
+    setBoardId(target.boardId)
+    setView('board')
   }
 
   return (
     <div className="flex h-full">
-      <Sidebar boards={boards} boardId={boardId} view={view} inbox={inbox} onNewBoard={newBoard}
-        onSelect={(v, id) => { if (id !== undefined) setBoardId(id); setView(v) }}
+      <Sidebar boards={boards} boardId={boardId} view={view} overview={overview} onNewBoard={newBoard}
+        onSelect={(v, id) => {
+          setPendingOpen(null)
+          setOpenTaskId(null)
+          if (id !== undefined) setBoardId(id)
+          setView(v)
+        }}
         epics={data && view === 'board' && (
           <div className="flex flex-col gap-0.5">
             <div className="nav-heading mb-1">
@@ -144,13 +207,8 @@ export function App() {
             <button onClick={() => setError(null)}>✕</button>
           </div>
         )}
-        {view === 'inbox' ? (
-          <Inbox items={inbox} act={act} onOpen={(i) => {
-            setBoardId(i.board_id)
-            setView('board')
-            if (i.kind === 'task') setOpenTaskId(i.id)
-            else setEpicToOpen(i.id)
-          }} />
+        {view === 'overview' ? (
+          <Overview overview={overview} harnesses={harnesses} act={act} onOpen={openFromOverview} />
         ) : view === 'settings' ? (
           <Settings harnesses={harnesses} reload={loadHarnesses} act={act} />
         ) : view === 'prs' && data ? (

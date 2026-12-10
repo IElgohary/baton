@@ -128,7 +128,7 @@ export interface BoardSummary extends Board {
   questions: number
 }
 
-/** A card or epic wanting the user's attention, from any board (the sidebar Inbox). */
+/** A card or epic wanting the user's attention, from any board (the Overview's attention items). */
 export interface InboxItem {
   kind: 'task' | 'epic'
   id: number

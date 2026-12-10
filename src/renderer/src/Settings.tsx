@@ -85,7 +85,7 @@ export function Settings({ harnesses, reload, act }: Props) {
 
         <section>
           <h2 className="font-semibold">Desktop notifications</h2>
-          <p className="mb-2 text-xs text-neutral-500">The Inbox lists these either way.</p>
+          <p className="mb-2 text-xs text-neutral-500">The Overview lists these either way.</p>
           <div className="flex flex-col gap-1.5">
             {(Object.keys(NOTIFY_LABELS) as NotifyKind[]).map((k) => (
               <label key={k} className="flex items-center gap-2 text-sm">
