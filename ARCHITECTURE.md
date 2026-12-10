@@ -4,6 +4,7 @@ Baton is an Electron app: a React renderer for the board, and a Node main proces
 
 ```
 src/shared/types.ts                 types shared by both sides
+src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
@@ -112,6 +113,86 @@ The read-only permission must be **enforced by the harness**, not just requested
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user` (full-auto: `--permission-mode bypassPermissions`) |
 | pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
 | Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+
+## Usage observations
+
+`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; persistence, harness
+parsing and renderer surfacing are later steps. One `UsageObservation` records token counts (input, output,
+cache read, cache write, reasoning), provider and requested/resolved model identity, an optional reported charge,
+the billing basis (subscription / metered / unknown), and the activity it belongs to.
+
+**Unknown values.** `null` means the harness did not report the value; a reported `0` stays `0`. Empty strings
+normalize to `null`. Unrecognized payload fields are ignored, never surfaced or treated as errors.
+
+**Attribution.** A discriminated union: `ticket_chat` (column trigger, run again, answer, follow-up, new
+session), `epic_session` (brainstorm or breakdown) and `pr_review` (a card with a PR number and its URL).
+`pr_review` wins over `ticket_chat` for a PR card. Factories throw on missing ids; stored rows are parsed with
+`normalizeActivityAttribution`, which rejects an unknown kind instead of guessing.
+
+**Cumulative vs incremental.** The observation, not the harness, states its semantics. `cumulative` counts are
+the total since the session baseline, so an observation contributes `current − previous` (`deltaTokens`).
+`incremental` counts cover only that step and are summed. A decrease means the harness restarted its counter
+(`countersReset`): rebuild the baseline and mark the observation `coverage: 'partial'`.
+
+**Resume.** A resumed session keeps the same `sessionId` and the same Baton `runId`, but increments `attempt`.
+The cumulative baseline is keyed by `sessionId` and survives the resume; incremental observations are summed
+across attempts. `attempt` never identifies an observation on its own.
+
+**Duplicates.** The dedupe key is `observationDedupeKey` (`sessionId`, `attempt`, semantics, `eventId`). An exact
+replay (same key) is dropped. A repeated cumulative total for the same session contributes a zero delta and no
+second charge, although it may still be stored for its timestamp. `isDuplicateObservation` answers "must this
+add usage again?" for both cases.
+
+**Collection start.** `startedAt` is when collection began. An observation observed before it is
+`pre_collection` (context only). A cumulative observation whose baseline was observed before `startedAt` is
+`partial`: the earlier part of the session was never collected. Once a new baseline is observed after the
+start, coverage is `collected`. A non-active status (not started, disabled, or usage not reported by the
+harness) also classifies as `pre_collection`; disabled collection records nothing at all. `classifyCoverage`
+applies these rules.
+
+## Pricing and cost coverage
+
+`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+observation timestamp and an optional reported charge, and returns a result without reading the database or
+mutating its inputs. Persistence and overview surfacing are later steps.
+
+**Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,
+`output`, `cache_read`, `cache_write` and `reasoning`. A card covers a half-open UTC interval:
+`effectiveFrom <= observedAt < effectiveTo`; `effectiveTo: null` means still current. A price change appends a
+new card and sets the old card's `effectiveTo`; historical cards are never edited. `validatePricingCatalog`
+rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
+overlapping windows for the same provider/model.
+
+The built-in `RATE_CARD_CATALOG` is a version-controlled **seed**, not a complete price book. It contains only
+Claude rates with a documented source and effective date. Known harness models without a verified rate (for
+example `fable`, newer Haiku, and pi's provider-qualified models) live in `KNOWN_MODEL_ALIASES`, so they are
+reported as known-but-unpriced rather than unknown. `priceUsage` accepts a `PricingCatalog`, which is the seam
+for a later database-backed catalog; no SQLite schema changes are needed in this step.
+
+**Aliases.** Matching normalizes provider/model case and whitespace, resolves provider-qualified ids such as
+`openrouter/qwen/qwen3-coder`, and prefers an exact canonical model before aliases. Ambiguous aliases are
+unpriced rather than guessed.
+
+**Overlaps.** A rate card can declare `{ category, includedIn }`. The included category's rate covers the
+overlapping tokens and the calculator never adds a second charge. Anthropic cards declare that `reasoning` is
+included in `output`. If an overlap chain is cyclic, the included count is missing, or the charged count is
+smaller than the included total, coverage becomes `partial` instead of silently undercounting.
+
+**Coverage and missing data.** `priced` means every reported category has a rate after overlap rules.
+`partial` means some token detail or needed rate is missing, so the amount may undercount. `unpriced` means no
+applicable card or no priceable token information. A reported `0` is a real zero and prices as zero; a `null`
+token count is never coerced to zero. An unknown model, an observation outside every card window, or an
+unparseable observation date is unpriced.
+
+**Reported charge vs. estimate.** `reportedCharge` is copied from the input unchanged: a harness amount is
+preserved exactly, a reported zero stays zero, and a missing charge stays `null`. A rate-card calculation is
+returned separately as `estimate`, only for `subscription` usage, and is always labelled
+`label: 'api_equivalent'`, `source: 'rate_card'`, USD. It is an API-equivalent comparison, never an incurred
+provider charge. Metered usage keeps its reported amount as the actual charge and produces no estimate. The
+current `usage_charges` table still stores only reported/counted amounts; estimates are not persisted there.
+
+**Rounding.** USD estimates are rounded to nano-dollars (9 decimal places) after summing the unrounded
+per-category amounts, so one-token cache reads remain visible.
 
 ## Security model
 

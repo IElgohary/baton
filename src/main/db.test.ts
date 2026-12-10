@@ -3,6 +3,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test } from 'vitest'
+import {
+  buildEpicSessionAttribution,
+  buildPrReviewAttribution,
+  buildTicketChatAttribution,
+  emptyTokenCounts,
+  type AnalyticsRollup,
+  type TokenCounts,
+  type UsageObservation
+} from '../shared/analytics'
 import { createDb } from './db'
 
 const setup = () => {
@@ -13,6 +22,26 @@ const setup = () => {
 const order = (db: ReturnType<typeof createDb>, boardId: number, columnId: number) =>
   db.getBoard(boardId).tasks.filter((t) => t.column_id === columnId).sort((a, b) => a.position - b.position)
     .map((t) => [t.title, t.position])
+
+const usageTokens = (overrides: Partial<TokenCounts> = {}): TokenCounts => ({ ...emptyTokenCounts(), ...overrides })
+const observedAt = (at: string, sessionStartedAt: string | null = '2026-01-01T10:00:00.000Z'): UsageObservation['timestamps'] => ({
+  observedAt: at, sessionStartedAt, collectedAt: at, durationMs: null
+})
+const usageObservation = (overrides: Partial<UsageObservation> = {}): UsageObservation => ({
+  schemaVersion: 1,
+  event: 'usage_observation',
+  identity: { eventId: 'evt-1', sessionId: 'sess-1', runId: null, attempt: 1 },
+  attribution: buildTicketChatAttribution({ boardId: 1, taskId: 1, trigger: 'column_trigger' }),
+  model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+  tokens: usageTokens({ input: 100, output: 50 }),
+  semantics: 'cumulative',
+  charge: { amount: 0.02, currency: 'USD', source: 'harness' },
+  billingBasis: 'metered',
+  timestamps: observedAt('2026-01-01T10:01:00.000Z'),
+  collection: { status: 'active', coverage: 'collected' },
+  harness: { id: 'claude', version: '2.0.0' },
+  ...overrides
+})
 
 test('new board gets the default columns', () => {
   const { cols } = setup()
@@ -73,9 +102,15 @@ test('recover closes cut-off runs; the queue survives, first in first out', () =
   db.recover()
   expect(db.getTask(t1).status).toBe('failed')
   expect(db.listRuns(t1)[0]).toMatchObject({ id: r, ok: 0 })
-  expect(db.queued()).toEqual([{ taskId: t3, resume: true, message: 'blue' }, { taskId: t2, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t3, resume: true, message: 'blue', trigger: null },
+    { taskId: t2, resume: false, message: undefined, trigger: null }
+  ])
   db.enqueue(t3, false) // re-queued: goes to the back, old answer dropped
-  expect(db.queued()).toEqual([{ taskId: t2, resume: false, message: undefined }, { taskId: t3, resume: false, message: undefined }])
+  expect(db.queued()).toEqual([
+    { taskId: t2, resume: false, message: undefined, trigger: null },
+    { taskId: t3, resume: false, message: undefined, trigger: null }
+  ])
 })
 
 test('task status only changes along the allowed transitions', () => {
@@ -399,4 +434,653 @@ test('inbox lists cards and epics wanting attention across boards: questions, fa
     ['task', 'done card', 'done', 'alpha', 'Backlog', null],
     ['epic', 'epic', 'done', 'beta', null, null]
   ])
+})
+
+test('upgrade from a pre-usage database appends the usage tables/indexes and keeps existing data', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('legacy', '/repo', 'main', 'h')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 'existing card')
+  db.saveSettings({ maxConcurrency: 7 })
+  db.close()
+
+  let raw = new DatabaseSync(file) // simulate a database written before the usage migrations
+  raw.exec(`PRAGMA foreign_keys = OFF;
+    DROP TABLE usage_charges;
+    DROP TABLE usage_token_counts;
+    DROP TABLE usage_cumulative_checkpoints;
+    DROP TABLE usage_collection_state;
+    DROP TABLE usage_observations;
+    PRAGMA user_version = 12;`)
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getUsageCollectionState()).toEqual({ status: 'not_started', startedAt: null })
+  expect(db.listUsageObservations()).toEqual([])
+  expect(db.listUsageCheckpoints()).toEqual([])
+  expect(db.getBoard(board).tasks.map((t) => t.title)).toEqual(['existing card'])
+  expect(db.getSettings().maxConcurrency).toBe(7)
+  db.close()
+
+  raw = new DatabaseSync(file)
+  const names = new Set((raw.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')").all() as { name: string }[])
+    .map((r) => r.name))
+  for (const name of [
+    'usage_observations', 'usage_token_counts', 'usage_charges', 'usage_collection_state', 'usage_cumulative_checkpoints',
+    'usage_observations_event', 'usage_observations_ticket', 'usage_observations_epic', 'usage_observations_pr',
+    'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
+    'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
+  ]) expect(names.has(name)).toBe(true)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(16)
+  raw.close()
+
+  db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
+  expect(db.getTask(task).title).toBe('existing card')
+  expect(db.getUsageCollectionState().status).toBe('not_started')
+  expect(db.usageObservationsForBoard(board)).toEqual([])
+  db.close()
+})
+
+test('usage attribution round-trips for ticket chat, epic sessions and PR reviews without a run', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('usage', '/repo', 'main', 'h')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 't')
+  const epic = db.createEpic(board, 'Epic', '', '#000000')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+
+  const ticket = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'ticket-1', sessionId: 'ticket-session', runId: null, attempt: 1 },
+    attribution: buildTicketChatAttribution({ boardId: board, taskId: task, epicId: epic, trigger: 'run_again' }),
+    timestamps: observedAt('2026-01-01T10:01:00.000Z')
+  }))
+  const epicSession = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'epic-1', sessionId: null, runId: null, attempt: 1 },
+    attribution: buildEpicSessionAttribution({ boardId: board, epicId: epic, mode: 'breakdown' }),
+    semantics: 'incremental',
+    tokens: usageTokens({ input: 5 }),
+    charge: null,
+    timestamps: observedAt('2026-01-01T10:02:00.000Z', null)
+  }))
+  const review = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'review-1', sessionId: 'review-session', runId: null, attempt: 1 },
+    attribution: buildPrReviewAttribution({
+      boardId: board, taskId: task, prNumber: 42, prUrl: 'https://github.com/example/repo/pull/42'
+    }),
+    timestamps: observedAt('2026-01-01T10:03:00.000Z')
+  }))
+
+  expect(ticket.observation.attribution).toEqual({
+    kind: 'ticket_chat', boardId: board, taskId: task, epicId: epic, trigger: 'run_again'
+  })
+  expect(epicSession.observation.identity).toMatchObject({ runId: null, sessionId: null })
+  expect(epicSession.observation.attribution).toEqual({
+    kind: 'epic_session', boardId: board, epicId: epic, mode: 'breakdown'
+  })
+  expect(review.observation.attribution).toEqual({
+    kind: 'pr_review', boardId: board, taskId: task, prNumber: 42,
+    prUrl: 'https://github.com/example/repo/pull/42'
+  })
+  expect(db.usageObservationsForTicket(task).map((o) => o.attribution.kind)).toEqual(['ticket_chat', 'pr_review'])
+  expect(db.usageObservationsForEpic(epic).map((o) => o.attribution.kind)).toEqual(['ticket_chat', 'epic_session'])
+  expect(db.usageObservationsForPr(board, 42).map((o) => o.identity.eventId)).toEqual(['review-1'])
+  expect(db.usageObservationsForSession('review-session').map((o) => o.identity.eventId)).toEqual(['review-1'])
+})
+
+test('duplicate writes are no-ops and a resumed cumulative session counts only the increment', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const firstObservation = usageObservation({
+    identity: { eventId: 'evt-1', sessionId: 's1', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 100, output: 50 }),
+    charge: { amount: 0.02, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T10:01:00.000Z')
+  })
+  const first = db.recordUsageObservation(firstObservation)
+  expect(first.inserted).toBe(true)
+  expect(first.countedTokens).toEqual(usageTokens({ input: 100, output: 50 }))
+  expect(first.countedCharge).toEqual({ amount: 0.02, currency: 'USD', source: 'harness' })
+
+  const replay = db.recordUsageObservation({
+    ...firstObservation,
+    timestamps: observedAt('2026-01-01T10:05:00.000Z') // exact replay: the timestamp does not matter
+  })
+  expect(replay.inserted).toBe(false)
+  expect(replay.duplicate).toBe(true)
+  expect(replay.observation.id).toBe(first.observation.id)
+  expect(db.usageObservationsForSession('s1')).toHaveLength(1)
+  expect(db.getUsageCheckpointForSession('s1')?.lastObservedAt).toBe('2026-01-01T10:01:00.000Z')
+
+  const resumed = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'evt-2', sessionId: 's1', runId: null, attempt: 2 },
+    tokens: usageTokens({ input: 180, output: 70 }),
+    charge: { amount: 0.05, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T10:06:00.000Z')
+  }))
+  expect(resumed.countedTokens).toEqual(usageTokens({ input: 80, output: 20 }))
+  expect(resumed.countedCharge?.amount).toBeCloseTo(0.03)
+  expect(db.getUsageCheckpointForSession('s1')).toMatchObject({
+    lastEventId: 'evt-2', lastAttempt: 2, lastObservedAt: '2026-01-01T10:06:00.000Z',
+    tokens: { input: 180, output: 70 }, charge: { amount: 0.05, currency: 'USD', source: 'harness' }
+  })
+
+  const repeated = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'evt-3', sessionId: 's1', runId: null, attempt: 2 },
+    tokens: usageTokens({ input: 180, output: 70 }),
+    charge: { amount: 0.05, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T10:07:00.000Z')
+  }))
+  expect(repeated.inserted).toBe(true) // retained for its timestamp
+  expect(repeated.duplicate).toBe(true)
+  expect(repeated.countedTokens).toEqual(usageTokens({ input: 0, output: 0 }))
+  expect(repeated.countedCharge?.amount).toBe(0) // the same charge is not counted twice
+  expect(db.usageObservationsForSession('s1')).toHaveLength(3)
+  expect(db.getUsageCheckpointForSession('s1')).toMatchObject({ lastEventId: 'evt-3', lastObservedAt: '2026-01-01T10:07:00.000Z' })
+})
+
+test('usage keeps unreported categories absent, reported zeros present and coverage snapshots accurate', () => {
+  const db = createDb(':memory:')
+  expect(db.getUsageCollectionState()).toEqual({ status: 'not_started', startedAt: null })
+  expect(db.startUsageCollection('2026-01-01T10:00:00.000Z')).toEqual({
+    status: 'active', startedAt: '2026-01-01T10:00:00.000Z'
+  })
+  expect(db.startUsageCollection('2027-01-01T00:00:00.000Z').startedAt).toBe('2026-01-01T10:00:00.000Z')
+
+  const before = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'before', sessionId: 's-before', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 0 }),
+    charge: { amount: 0, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T09:59:00.000Z', null)
+  }))
+  expect(before.observation.collection).toEqual({ status: 'active', coverage: 'pre_collection' })
+  expect(before.observation.tokens).toEqual(usageTokens({ input: 0 }))
+  expect(before.countedTokens).toEqual(usageTokens({ input: 0 }))
+  expect(before.observation.charge).toEqual({ amount: 0, currency: 'USD', source: 'harness' })
+  expect(before.countedCharge?.amount).toBe(0)
+
+  const noCharge = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'no-charge', sessionId: 's-no-charge', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 10, output: 0 }),
+    charge: null,
+    timestamps: observedAt('2026-01-01T10:02:00.000Z')
+  }))
+  expect(noCharge.observation.tokens).toEqual(usageTokens({ input: 10, output: 0 }))
+  expect(noCharge.observation.charge).toBeNull()
+  expect(noCharge.countedCharge).toBeNull()
+
+  const partial = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'partial', sessionId: 's-mid', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 40, output: 10 }),
+    timestamps: observedAt('2026-01-01T10:05:00.000Z', '2026-01-01T09:30:00.000Z')
+  }))
+  expect(partial.observation.collection.coverage).toBe('partial')
+  expect(partial.countedTokens).toEqual(usageTokens({ input: 0, output: 0 })) // seeds the baseline only
+
+  const next = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'next', sessionId: 's-mid', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 70, output: 20 }),
+    timestamps: observedAt('2026-01-01T10:06:00.000Z', '2026-01-01T09:30:00.000Z')
+  }))
+  expect(next.observation.collection.coverage).toBe('collected')
+  expect(next.countedTokens).toEqual(usageTokens({ input: 30, output: 10 }))
+  expect(next.countedCharge?.amount).toBe(0) // the cumulative charge total did not increase
+
+  const reset = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'reset', sessionId: 's-mid', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 10, output: 30 }),
+    charge: { amount: 0.01, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T10:07:00.000Z', '2026-01-01T09:30:00.000Z')
+  }))
+  expect(reset.observation.collection.coverage).toBe('partial')
+  expect(reset.countedTokens).toEqual(usageTokens({ input: 0, output: 10 })) // only the increase is usable
+  expect(reset.countedCharge?.amount).toBe(0)
+  expect(db.getUsageCheckpointForSession('s-mid')).toMatchObject({
+    tokens: { input: 10, output: 30 }, charge: { amount: 0.01, currency: 'USD', source: 'harness' }
+  })
+})
+
+test('usage history remains available after a ticket is archived or deleted', () => {
+  const db = createDb(':memory:')
+  const board = db.createBoard('usage', '/repo', 'main', 'h')
+  const done = db.getBoard(board).columns.find((c) => c.is_done)!
+  const task = db.createTask(board, done.id, 'done card')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const recorded = db.recordUsageObservation(usageObservation({
+    attribution: buildTicketChatAttribution({ boardId: board, taskId: task, trigger: 'column_trigger' }),
+    timestamps: observedAt('2026-01-01T10:01:00.000Z')
+  }))
+
+  expect(db.archiveDone(done.id)).toBe(1)
+  expect(db.getTask(task).archived_at).not.toBeNull()
+  const archived = db.usageObservationsForTicket(task)
+  expect(archived).toHaveLength(1)
+  expect(archived[0]).toEqual(recorded.observation)
+  expect(db.usageObservationsForBoard(board)).toHaveLength(1)
+
+  db.deleteTask(task)
+  const afterDelete = db.usageObservationsForTicket(task)
+  expect(afterDelete).toHaveLength(1)
+  expect(afterDelete[0].attribution).toEqual({
+    kind: 'ticket_chat', boardId: board, taskId: task, epicId: null, trigger: 'column_trigger'
+  })
+})
+
+test('usage observations, details, collection state and checkpoints persist across a restart', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('usage', '/repo', 'main', 'h')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 't')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const observation = usageObservation({
+    identity: { eventId: 'restart-1', sessionId: 'restart-session', runId: null, attempt: 1 },
+    attribution: buildTicketChatAttribution({ boardId: board, taskId: task, trigger: 'column_trigger' }),
+    tokens: usageTokens({ input: 100, output: 0 }),
+    charge: { amount: 0.01, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T10:01:00.000Z')
+  })
+  const first = db.recordUsageObservation(observation)
+  db.close()
+
+  db = createDb(file)
+  expect(db.getUsageCollectionState()).toEqual({
+    status: 'active', startedAt: '2026-01-01T10:00:00.000Z'
+  })
+  const [loaded] = db.usageObservationsForSession('restart-session')
+  expect(loaded).toEqual(first.observation)
+  expect(loaded.tokens).toEqual(usageTokens({ input: 100, output: 0 }))
+  expect(loaded.charge).toEqual({ amount: 0.01, currency: 'USD', source: 'harness' })
+  expect(loaded.countedCharge).toEqual({ amount: 0.01, currency: 'USD', source: 'harness' })
+  expect(db.getUsageCheckpointForSession('restart-session')).toMatchObject({
+    lastEventId: 'restart-1', lastAttempt: 1, lastObservedAt: '2026-01-01T10:01:00.000Z',
+    tokens: { input: 100, output: 0 }, charge: { amount: 0.01, currency: 'USD', source: 'harness' }
+  })
+
+  expect(db.recordUsageObservation(observation).inserted).toBe(false) // replay after restart is a no-op
+  expect(db.usageObservationsForSession('restart-session')).toHaveLength(1)
+
+  const resumed = db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'restart-2', sessionId: 'restart-session', runId: null, attempt: 2 },
+    attribution: buildTicketChatAttribution({ boardId: board, taskId: task, trigger: 'column_trigger' }),
+    tokens: usageTokens({ input: 160, output: 10 }),
+    charge: { amount: 0.04, currency: 'USD', source: 'harness' },
+    timestamps: observedAt('2026-01-01T10:06:00.000Z')
+  }))
+  expect(resumed.countedTokens).toEqual(usageTokens({ input: 60, output: 10 })) // against the pre-restart baseline
+  expect(resumed.countedCharge?.amount).toBeCloseTo(0.03)
+  db.close()
+})
+
+test('a model change gets its own cumulative baseline and returning to a model keeps its earlier delta', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const at = (n: number) => observedAt(`2026-01-01T10:0${n}:00.000Z`)
+  const record = (eventId: string, model: string, input: number, output: number, n: number, charge = 0) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: 'model-session', runId: null, attempt: 1 },
+      model: { provider: 'anthropic', requestedModel: null, resolvedModel: model },
+      tokens: usageTokens({ input, output }),
+      charge: charge ? { amount: charge, currency: 'USD', source: 'harness' } : null,
+      timestamps: at(n)
+    }))
+
+  const a1 = record('a-1', 'model-a', 100, 50, 1, 0.01)
+  expect(a1.countedTokens).toEqual(usageTokens({ input: 100, output: 50 }))
+  const a2 = record('a-2', 'model-a', 160, 70, 2, 0.02)
+  expect(a2.countedTokens).toEqual(usageTokens({ input: 60, output: 20 }))
+  expect(a2.countedCharge?.amount).toBeCloseTo(0.01)
+
+  // The first observation under the new model counts in full: the old model's baseline must not swallow it.
+  const b1 = record('b-1', 'model-b', 40, 20, 3, 0.005)
+  expect(b1.observation.collection.coverage).toBe('collected')
+  expect(b1.countedTokens).toEqual(usageTokens({ input: 40, output: 20 }))
+  expect(b1.countedCharge?.amount).toBeCloseTo(0.005)
+  const b2 = record('b-2', 'model-b', 55, 25, 4, 0.008)
+  expect(b2.countedTokens).toEqual(usageTokens({ input: 15, output: 5 }))
+  expect(b2.countedCharge?.amount).toBeCloseTo(0.003)
+
+  // Back to the first model: its own counter continued, so use its baseline rather than the newer model's.
+  const a3 = record('a-3', 'model-a', 200, 90, 5, 0.03)
+  expect(a3.countedTokens).toEqual(usageTokens({ input: 40, output: 20 }))
+  expect(a3.countedCharge?.amount).toBeCloseTo(0.01)
+
+  expect(db.listUsageCheckpoints().map((c) => [c.sessionId, c.modelKey, c.tokens.input]).sort())
+    .toEqual([['model-session', 'model-a', 200], ['model-session', 'model-b', 55]])
+  expect(db.getUsageCheckpointForSessionModel('model-session', 'model-b')?.modelKey).toBe('model-b')
+})
+
+test('attempt allocation is durable: resumes increment, new sessions restart at 1, restarts continue', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(1)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(2)
+  expect(db.allocateUsageAttempt('sess-b')).toBe(1)
+  expect(db.allocateUsageAttempt(null)).toBe(1) // no session id: no durable sequence is consumed
+  db.close()
+
+  db = createDb(file)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(3) // an app restart still resumes the same sequence
+  expect(db.allocateUsageAttempt('sess-b')).toBe(2)
+  expect(db.allocateUsageAttempt('sess-a')).toBe(4)
+  db.close()
+})
+
+test('the originating ticket trigger is persisted with queued work and survives a restart', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('b', '/repo', 'main', 'h')
+  const [backlog] = db.getBoard(board).columns
+  const task = db.createTask(board, backlog.id, 't')
+  db.enqueue(task, true, 'blue', 'answer')
+  expect(db.queued()).toEqual([{ taskId: task, resume: true, message: 'blue', trigger: 'answer' }])
+  db.close()
+
+  db = createDb(file)
+  db.recover() // queued work stays queued; the trigger it was queued with must stay too
+  expect(db.queued()).toEqual([{ taskId: task, resume: true, message: 'blue', trigger: 'answer' }])
+  db.close()
+})
+
+test('migrating a version-15 checkpoint adds the model key and rewrites it so the baseline is still found', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  let db = createDb(file)
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  db.recordUsageObservation(usageObservation({
+    identity: { eventId: 'old-1', sessionId: 'old-session', runId: null, attempt: 1 },
+    tokens: usageTokens({ input: 100, output: 50 }),
+    timestamps: observedAt('2026-01-01T10:01:00.000Z')
+  }))
+  db.close()
+
+  const raw = new DatabaseSync(file) // simulate a database written before step 16
+  raw.exec(`ALTER TABLE usage_cumulative_checkpoints DROP COLUMN model_key;
+    UPDATE usage_cumulative_checkpoints SET scope_key = 'session:old-session';
+    DROP TABLE usage_session_attempts;
+    ALTER TABLE tasks DROP COLUMN queued_trigger;
+    PRAGMA user_version = 15;`)
+  raw.close()
+
+  db = createDb(file)
+  const checkpoint = db.getUsageCheckpointForSession('old-session')
+  expect(checkpoint).toMatchObject({ modelKey: 'claude-opus-4-5', tokens: { input: 100, output: 50 } })
+  expect(checkpoint?.scopeKey).toContain('#model:claude-opus-4-5')
+  expect(db.allocateUsageAttempt('old-session')).toBe(1)
+  db.close()
+})
+
+const ALL_TOKEN_CATEGORIES = (input: number, output = 0, cache_read = 0, cache_write = 0, reasoning = 0): TokenCounts =>
+  usageTokens({ input, output, cache_read, cache_write, reasoning })
+
+/** Test helper: sum rollups the same way the database does, with per-currency money totals. */
+const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
+  const token = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
+  const report = new Map<string, number>()
+  const estimate = new Map<string, number>()
+  const result: AnalyticsRollup = {
+    observations: 0,
+    collectedObservations: 0,
+    partialObservations: 0,
+    preCollectionObservations: 0,
+    tokens: token,
+    tokenCoverage: {
+      input: { observations: 0, reportedZeros: 0, absent: 0 },
+      output: { observations: 0, reportedZeros: 0, absent: 0 },
+      cache_read: { observations: 0, reportedZeros: 0, absent: 0 },
+      cache_write: { observations: 0, reportedZeros: 0, absent: 0 },
+      reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
+    },
+    reportedCharges: [],
+    estimates: [],
+    chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
+    costCoverage: { priced: 0, partial: 0, unpriced: 0 }
+  }
+  for (const rollup of rollups) {
+    result.observations += rollup.observations
+    result.collectedObservations += rollup.collectedObservations
+    result.partialObservations += rollup.partialObservations
+    result.preCollectionObservations += rollup.preCollectionObservations
+    for (const category of Object.keys(token) as (keyof typeof token)[]) {
+      result.tokens[category] += rollup.tokens[category]
+      const target = result.tokenCoverage[category]
+      const source = rollup.tokenCoverage[category]
+      target.observations += source.observations
+      target.reportedZeros += source.reportedZeros
+      target.absent += source.absent
+    }
+    for (const money of rollup.reportedCharges) report.set(money.currency, (report.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
+    for (const money of rollup.estimates) estimate.set(money.currency, (estimate.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
+    result.chargeCoverage.reported += rollup.chargeCoverage.reported
+    result.chargeCoverage.absent += rollup.chargeCoverage.absent
+    result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros
+    result.costCoverage.priced += rollup.costCoverage.priced
+    result.costCoverage.partial += rollup.costCoverage.partial
+    result.costCoverage.unpriced += rollup.costCoverage.unpriced
+  }
+  result.reportedCharges = [...report.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  result.estimates = [...estimate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  return result
+}
+
+test('analytics rollups reconcile across global, board, ticket and chat scopes', () => {
+  const db = createDb(':memory:')
+  const boardA = db.createBoard('alpha', '/a', 'main', 'claude')
+  const boardB = db.createBoard('beta', '/b', 'main', 'pi')
+  const [backlogA, , , , doneA] = db.getBoard(boardA).columns
+  const [backlogB] = db.getBoard(boardB).columns
+  const taskA = db.createTask(boardA, backlogA.id, 'ticket A')
+  const taskB = db.createTask(boardB, backlogB.id, 'ticket B')
+  const archivedTask = db.createTask(boardA, doneA.id, 'archived card')
+  const deletedTask = db.createTask(boardA, backlogA.id, 'deleted card')
+  const epicA = db.createEpic(boardA, 'Epic A', '', '#000000')
+  db.startUsageCollection('2026-01-02T00:00:00.000Z')
+
+  const record = (overrides: Partial<UsageObservation>) => db.recordUsageObservation(usageObservation(overrides))
+  const ticket = (eventId: string, taskId: number, boardId: number, at: string, overrides: Partial<UsageObservation> = {}) =>
+    record({
+      identity: { eventId, sessionId: `session-${eventId}`, runId: null, attempt: 1 },
+      attribution: buildTicketChatAttribution({ boardId, taskId, trigger: 'column_trigger' }),
+      semantics: 'incremental',
+      ...overrides,
+      timestamps: observedAt(at)
+    })
+
+  // 1/2 share one session and switch resolved model.
+  ticket('ticket-a-opus', taskA, boardA, '2026-01-02T00:00:00.000Z', {
+    identity: { eventId: 'ticket-a-opus', sessionId: 'multi-model', runId: null, attempt: 1 },
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(100, 50, 10, 5),
+    charge: { amount: 0.02, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  ticket('ticket-a-sonnet', taskA, boardA, '2026-01-02T01:00:00.000Z', {
+    identity: { eventId: 'ticket-a-sonnet', sessionId: 'multi-model', runId: null, attempt: 1 },
+    model: { provider: 'anthropic', requestedModel: 'sonnet', resolvedModel: 'claude-sonnet-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(200, 20),
+    charge: { amount: 0.03, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  record({
+    identity: { eventId: 'epic-a', sessionId: null, runId: null, attempt: 1 },
+    attribution: buildEpicSessionAttribution({ boardId: boardA, epicId: epicA, mode: 'brainstorm' }),
+    semantics: 'incremental',
+    model: { provider: 'anthropic', requestedModel: 'fable', resolvedModel: 'fable' },
+    tokens: ALL_TOKEN_CATEGORIES(10),
+    charge: null,
+    billingBasis: 'unknown',
+    timestamps: observedAt('2026-01-02T02:00:00.000Z', null)
+  })
+  record({
+    identity: { eventId: 'pr-review-a', sessionId: 'pr-session', runId: null, attempt: 1 },
+    attribution: buildPrReviewAttribution({ boardId: boardA, taskId: taskA, prNumber: 42, prUrl: 'https://example.test/pr/42' }),
+    semantics: 'incremental',
+    model: { provider: 'anthropic', requestedModel: 'sonnet', resolvedModel: 'claude-sonnet-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(30),
+    charge: { amount: 0.01, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription',
+    timestamps: observedAt('2026-01-02T03:00:00.000Z')
+  })
+  ticket('ticket-b', taskB, boardB, '2026-01-02T04:00:00.000Z', {
+    harness: { id: 'pi', version: '1.0.0' },
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(40),
+    charge: { amount: 0.04, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  // Archived card: reasoning stays absent, so its estimate is partial rather than silently zero.
+  ticket('archived-card', archivedTask, boardA, '2026-01-02T05:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: usageTokens({ input: 7, output: 0, cache_read: 0, cache_write: 0 }),
+    charge: { amount: 0, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  ticket('deleted-card', deletedTask, boardA, '2026-01-02T06:00:00.000Z', {
+    model: { provider: 'anthropic', requestedModel: 'opus', resolvedModel: 'claude-opus-4-5' },
+    tokens: ALL_TOKEN_CATEGORIES(9),
+    charge: { amount: 0.005, currency: 'USD', source: 'harness' },
+    billingBasis: 'subscription'
+  })
+  // Unknown resolved model: counted tokens, no estimate, unpriced cost coverage.
+  ticket('mystery-model', taskA, boardA, '2026-01-02T07:00:00.000Z', {
+    model: { provider: 'unknown-provider', requestedModel: 'opus', resolvedModel: 'mystery-model' },
+    tokens: ALL_TOKEN_CATEGORIES(5),
+    charge: null,
+    billingBasis: 'subscription'
+  })
+  // Boundaries: exactly the excluded end midnight, and a pre-collection row before the range.
+  ticket('end-boundary', taskA, boardA, '2026-01-04T00:00:00.000Z', {
+    tokens: ALL_TOKEN_CATEGORIES(999),
+    charge: { amount: 9, currency: 'USD', source: 'harness' }
+  })
+  ticket('pre-collection', taskA, boardA, '2026-01-01T23:00:00.000Z', {
+    tokens: ALL_TOKEN_CATEGORIES(1000),
+    charge: { amount: 5, currency: 'USD', source: 'harness' }
+  })
+
+  expect(db.archiveDone(doneA.id)).toBe(1)
+  db.deleteTask(deletedTask)
+
+  const dates = {
+    startDate: '2026-01-02',
+    endDate: '2026-01-03',
+    groupBy: ['day', 'harness', 'resolved_model', 'activity_type', 'ticket', 'epic', 'pr_review'] as const
+  }
+  const global = db.getAnalytics('global', null, dates)
+  const alpha = db.getAnalytics('board', boardA, dates)
+  const beta = db.getAnalytics('board', boardB, dates)
+  const ticketA = db.getAnalytics('ticket', taskA, dates)
+  const chatA = db.getAnalytics('chat', taskA, dates)
+
+  // Half-open dates: the start midnight is included, the next midnight after endDate is excluded.
+  expect(global.totals.tokens.input).toBe(401)
+  expect(global.totals.observations).toBe(8) // start through the mystery-model row; end boundary excluded
+  expect(alpha.totals.tokens.input + beta.totals.tokens.input).toBe(global.totals.tokens.input)
+  expect(alpha.totals).toEqual(sumRollups(db.getAnalytics('board', boardA, dates).activity))
+  expect(beta.totals).toEqual(sumRollups(beta.activity))
+
+  // Ticket = ticket chat + PR review; chat = ticket chat only.
+  expect(ticketA.totals.tokens.input).toBe(335)
+  expect(chatA.totals.tokens.input).toBe(305)
+  expect(ticketA.activity.map((a) => a.kind)).toEqual(['ticket_chat', 'epic_session', 'pr_review'])
+  expect(ticketA.activity.find((a) => a.kind === 'pr_review')?.tokens.input).toBe(30)
+  expect(ticketA.activity.find((a) => a.kind === 'epic_session')?.observations).toBe(0)
+  expect(chatA.activity.find((a) => a.kind === 'ticket_chat')?.tokens.input).toBe(305)
+
+  // Activity split reconciles with the board and global totals. Epic activity contributes to board/global only.
+  expect(alpha.activity.find((a) => a.kind === 'ticket_chat')?.tokens.input).toBe(321)
+  expect(alpha.activity.find((a) => a.kind === 'epic_session')?.tokens.input).toBe(10)
+  expect(alpha.activity.find((a) => a.kind === 'pr_review')?.tokens.input).toBe(30)
+  expect(alpha.totals).toEqual(sumRollups(alpha.activity))
+  expect(global.totals).toEqual(sumRollups(global.activity))
+
+  // Archived and deleted cards are still queryable by stable ticket id; the deleted title is just absent.
+  const ticketGroups = global.groups.filter((g) => g.groupBy === 'ticket')
+  const archivedGroup = ticketGroups.find((g) => g.ticketId === archivedTask)
+  const deletedGroup = ticketGroups.find((g) => g.ticketId === deletedTask)
+  expect(archivedGroup).toMatchObject({ ticketTitle: 'archived card', totals: { tokens: { input: 7 } } })
+  expect(deletedGroup).toMatchObject({ ticketTitle: null, totals: { tokens: { input: 9 } } })
+  expect(db.getAnalytics('ticket', deletedTask, dates).totals.tokens.input).toBe(9)
+
+  // Multi-model session: both models are included, exact filters select one, and requestedModel is not a fallback.
+  const opus = db.getAnalytics('global', null, { ...dates, resolvedModel: 'claude-opus-4-5' })
+  const sonnet = db.getAnalytics('global', null, { ...dates, resolvedModel: 'claude-sonnet-4-5' })
+  expect(global.totals.tokens.input).toBe(opus.totals.tokens.input + sonnet.totals.tokens.input + 15)
+  expect(opus.totals.tokens.input).toBe(156)
+  expect(sonnet.totals.tokens.input).toBe(230)
+  expect(db.getAnalytics('global', null, { ...dates, resolvedModel: 'opus' }).totals.observations).toBe(0)
+  expect(db.getAnalytics('global', null, { ...dates, harness: 'pi' }).totals.tokens.input).toBe(40)
+  expect(db.getAnalytics('board', boardA, { ...dates, harness: 'pi' }).totals.observations).toBe(0)
+  expect(alpha.totals.tokens.input + beta.totals.tokens.input).toBe(
+    db.getAnalytics('global', null, { ...dates, harness: 'claude' }).totals.tokens.input
+    + db.getAnalytics('global', null, { ...dates, harness: 'pi' }).totals.tokens.input
+  )
+
+  // Charges are counted contributions (a reported zero stays a real zero), estimates are separate.
+  expect(global.totals.reportedCharges).toEqual([{ currency: 'USD', amount: 0.105 }])
+  expect(global.totals.chargeCoverage).toEqual({ reported: 6, absent: 2, reportedZeros: 1 })
+  expect(global.totals.estimates).toHaveLength(1)
+  expect(global.totals.estimates[0].currency).toBe('USD')
+  expect(global.totals.estimates[0].amount).toBeGreaterThan(0)
+  expect(global.totals.costCoverage).toEqual({ priced: 5, partial: 1, unpriced: 2 })
+  expect(global.totals.tokenCoverage.reasoning).toEqual({ observations: 7, reportedZeros: 7, absent: 1 })
+
+  // Drill-down groups are independent and each grouping sums to the ungrouped totals.
+  for (const grouping of ['day', 'harness', 'resolved_model', 'activity_type', 'ticket', 'epic', 'pr_review'] as const) {
+    const groups = global.groups.filter((g) => g.groupBy === grouping)
+    expect(groups.length, grouping).toBeGreaterThan(0)
+    expect(sumRollups(groups.map((g) => g.totals)), grouping).toEqual(global.totals)
+  }
+  const modelGroups = global.groups.filter((g) => g.groupBy === 'resolved_model')
+  expect(modelGroups.find((g) => g.key === 'claude-opus-4-5')?.totals.tokens.input).toBe(156)
+  expect(modelGroups.find((g) => g.key === 'claude-sonnet-4-5')?.totals.tokens.input).toBe(230)
+  expect(global.groups.find((g) => g.groupBy === 'activity_type' && g.key === 'ticket_chat')?.totals.tokens.input).toBe(361)
+  expect(global.groups.find((g) => g.groupBy === 'pr_review' && g.key === `${boardA}:42`))
+    .toMatchObject({ prNumber: 42, prUrl: 'https://example.test/pr/42', totals: { tokens: { input: 30 } } })
+
+  // Pre-collection is context only: counted totals never include it, and it is reported separately.
+  const all = db.getAnalytics('global', null)
+  expect(all.preCollection.observations).toBe(1)
+  expect(all.preCollection.reportedTokens.input).toBe(1000)
+  expect(all.preCollection.reportedCharges).toEqual([{ currency: 'USD', amount: 5 }])
+  expect(all.totals.tokens.input).toBe(1400) // 401 in range + 999 exactly at the excluded end boundary
+  expect(all.totals).toEqual(sumRollups(all.activity))
+  const preActivity = all.activity.find((a) => a.kind === 'ticket_chat')!
+  expect(preActivity.preCollectionObservations).toBe(1)
+  expect(preActivity.tokens.input).toBe(1360)
+
+  // Common filters apply identically at every scope with no observations outside that scope.
+  expect(db.getAnalytics('global', null, { harness: 'pi' }).totals.tokens.input).toBe(40)
+  expect(db.getAnalytics('board', boardB, { harness: 'pi' }).totals.tokens.input).toBe(40)
+  expect(db.getAnalytics('global', null, { startDate: '2026-01-05' }).totals.observations).toBe(0)
+})
+
+test('analytics keeps cumulative model baselines without losing or duplicating usage', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  const at = (n: number) => observedAt(`2026-01-01T10:0${n}:00.000Z`)
+  const model = (resolvedModel: string): UsageObservation['model'] => ({
+    provider: 'anthropic', requestedModel: resolvedModel, resolvedModel
+  })
+  const record = (eventId: string, resolvedModel: string, input: number, n: number) =>
+    db.recordUsageObservation(usageObservation({
+      identity: { eventId, sessionId: 'model-session', runId: null, attempt: 1 },
+      model: model(resolvedModel),
+      tokens: ALL_TOKEN_CATEGORIES(input),
+      charge: { amount: 0, currency: 'USD', source: 'harness' },
+      timestamps: at(n)
+    }))
+
+  record('m1', 'claude-opus-4-5', 100, 1)
+  record('m2', 'claude-sonnet-4-5', 200, 2) // first total for this model inside the session counts in full
+  record('m3', 'claude-opus-4-5', 300, 3) // delta against the earlier opus baseline
+
+  const all = db.getAnalytics('global', null, { groupBy: 'resolved_model' })
+  expect(all.totals.tokens.input).toBe(500)
+  const models = all.groups.filter((g) => g.groupBy === 'resolved_model')
+  expect(models.map((g) => [g.key, g.totals.tokens.input])).toEqual([
+    ['claude-opus-4-5', 300],
+    ['claude-sonnet-4-5', 200]
+  ])
+  expect(db.getAnalytics('global', null, { resolvedModel: 'claude-opus-4-5' }).totals.tokens.input).toBe(300)
+  expect(db.getAnalytics('global', null, { resolvedModel: 'claude-sonnet-4-5' }).totals.tokens.input).toBe(200)
 })

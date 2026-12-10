@@ -4,6 +4,7 @@ import type { Git } from './git'
 import type { Harness } from './harnesses/types'
 import type { Prs } from './prs'
 import { startSession, type Spawn } from './session'
+import { buildPrReviewAttribution } from '../shared/analytics'
 
 export const REVIEW_ARTIFACT = 'review-guide.json'
 
@@ -127,6 +128,18 @@ export function createReviewGuides(d: ReviewGuideDeps) {
             d.db.upsertArtifact(task.id, REVIEW_ARTIFACT, a.content)
             savedArtifact = true
           }
+        },
+        usage: {
+          attribution: buildPrReviewAttribution({
+            boardId,
+            taskId: task.id,
+            prNumber,
+            prUrl: task.pr_url ?? null
+          }),
+          runId: null,
+          requestedModel: opts.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
 
