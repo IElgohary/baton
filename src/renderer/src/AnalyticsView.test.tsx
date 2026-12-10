@@ -10,6 +10,7 @@ import {
   type AnalyticsRollup
 } from '../../shared/analytics'
 import type { BoardSummary } from '../../shared/types'
+import type { LimitsSnapshot } from '../../shared/limits'
 import {
   ALL_PROJECTS_PATH,
   AnalyticsReport,
@@ -129,6 +130,33 @@ function result(scope: AnalyticsPath['scope'] = 'board'): AnalyticsResult {
       reportedCharges: [{ currency: 'USD', amount: 5 }]
     }
   }
+}
+
+const limitsSnapshot: LimitsSnapshot = {
+  limits: [
+    {
+      schemaVersion: 1, kind: 'quota', provider: 'anthropic', model: null,
+      scope: { kind: 'account', id: 'acct-a' }, limit: 100, used: 25, unit: 'percent',
+      window: 'week', resetAt: '2026-02-08T00:00:00.000Z',
+      status: 'available', checkedAt: '2026-02-01T09:30:00.000Z', error: null, harnessIds: ['claude']
+    },
+    {
+      schemaVersion: 1, kind: 'remaining_allowance', provider: 'anthropic', model: null,
+      scope: { kind: 'account', id: 'acct-a' }, remaining: 70, unit: 'percent', window: 'week',
+      resetAt: null, status: 'available', checkedAt: '2026-02-01T09:30:00.000Z', error: null,
+      harnessIds: ['claude']
+    }
+  ],
+  harnesses: [
+    {
+      harnessId: 'claude', status: 'available', checkedAt: '2026-02-01T09:30:00.000Z',
+      error: null, records: [], unavailable: []
+    },
+    {
+      harnessId: 'codex', status: 'unavailable', checkedAt: null,
+      error: 'Codex CLI (codex) not found', records: [], unavailable: []
+    }
+  ]
 }
 
 const boardPath: AnalyticsPath = { scope: 'board', boardId: 8, ticketId: null, ticketTitle: null }
@@ -324,6 +352,32 @@ describe('analytics report', () => {
     expect(html).toContain('No ticket usage in this selection.')
   })
 
+  it('keeps provider limits visible without any usage result and offers a refresh', () => {
+    const html = renderReport({ result: null, limits: limitsSnapshot, onRefreshLimits: () => {} })
+
+    expect(html).toContain('No analytics available yet.')
+    expect(html).toContain('Provider limits')
+    expect(html).toContain('Anthropic · Account acct-a')
+    expect(html).toContain('Remaining 70% (reported)')
+    expect(html).toContain('Refresh limits')
+  })
+
+  it('keeps provider limits visible when the usage filters match nothing', () => {
+    const empty = emptyAnalyticsRollup()
+    const noUsage = { ...result('global'), totals: empty, groups: [], activity: [] }
+    const html = renderReport({
+      result: { ...noUsage, scope: { kind: 'board', id: 8 } },
+      filters: { ...EMPTY_ANALYTICS_FILTERS, startDate: '2026-01-01' },
+      limits: limitsSnapshot,
+      onRefreshLimits: () => {}
+    })
+
+    expect(html).toContain('No usage matches these filters.')
+    expect(html).toContain('Provider limits')
+    expect(html).toContain('Available')
+    expect(html).toContain('Codex CLI (codex) not found')
+  })
+
   it('reports invalid filter ranges and load failures without hiding the last result', () => {
     const html = renderReport({ filterError: 'Analytics query: startDate must not be after endDate', loadError: 'offline' })
     expect(html).toContain('startDate must not be after endDate')
@@ -342,6 +396,19 @@ describe('Analytics page shell', () => {
     expect(html).toContain('Analytics')
     expect(html).toContain('Token totals')
     expect(html).toContain('Fix login')
+  })
+
+  it('server-renders seeded limits without issuing a request', () => {
+    const html = renderToStaticMarkup(createElement(AnalyticsView, {
+      boards,
+      initialPath: boardPath,
+      initialResult: result('board'),
+      initialLimits: limitsSnapshot
+    }))
+    expect(html).toContain('Provider limits')
+    expect(html).toContain('Refresh limits')
+    expect(html).toContain('Anthropic · Account acct-a')
+    expect(html).toContain('Token totals')
   })
 
   it('adds Analytics to the sidebar and marks it active only on the analytics view', () => {

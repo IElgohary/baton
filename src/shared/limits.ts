@@ -188,6 +188,31 @@ export interface LimitReport {
   unavailable?: LimitUnavailable[]
 }
 
+/**
+ * One registered harness's current limit state: the latest successful readings (if any) plus why they are
+ * stale or unavailable. Shared between the refresh service (main) and the renderer, so both sides agree on
+ * the shape of an IPC response without the renderer importing main-process code.
+ */
+export interface HarnessLimitsSnapshot {
+  harnessId: string
+  status: LimitStatus
+  /** Time of the last successful check (ISO-8601 UTC); retained when stale. */
+  checkedAt: string | null
+  /** Why the data is stale/unavailable; `null` when fresh or merely old. */
+  error: string | null
+  records: LimitRecord[]
+  /** Limit kinds the harness said it could not report, with the reason. */
+  unavailable: LimitUnavailable[]
+}
+
+/** Everything the limits capability knows right now. */
+export interface LimitsSnapshot {
+  /** One row per registered harness, in registration order. */
+  harnesses: HarnessLimitsSnapshot[]
+  /** Cross-harness records; provably shared limits are merged and keep every source harness id. */
+  limits: SharedLimitRecord[]
+}
+
 /** A limit after cross-harness deduplication. All harnesses that reported it are kept. */
 export type SharedLimitRecord = LimitRecord & {
   /** Reporting harness ids, in registration/observation order, without duplicates. */

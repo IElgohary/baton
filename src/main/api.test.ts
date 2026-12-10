@@ -4,12 +4,19 @@ import { createDb } from './db'
 import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatAttribution } from '../shared/analytics'
 import { fake } from '../../test/fake-harness'
 
+/** The limits service is not what these validation tests exercise. */
+const limitsStub = {
+  snapshot: () => ({ harnesses: [], limits: [] }),
+  refresh: async () => { throw new Error('not used') },
+  refreshAll: async () => ({ harnesses: [], limits: [] })
+} as never
+
 /** API with real DB and stubbed side effects: enough to test input validation. */
 function setup(o: Partial<Parameters<typeof createApi>[0]> = {}) {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never, prs: {} as never,
     git: { assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') } } as never,
@@ -60,7 +67,7 @@ test('deleteBoard stops the breakdown sessions of its epics', async () => {
   const epic = db.createEpic(boardId, 'e', 'd', '#000000')
   const stopped: number[] = []
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: { forget: () => {} } as never,
     breakdowns: { stop: (id: number) => stopped.push(id) } as never,
     finisher: { cleanup: async () => {} } as never, prs: {} as never,
@@ -77,7 +84,7 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   const started: unknown[][] = []
   const answers: unknown[][] = []
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {
       startBrainstorm: (...a: unknown[]) => started.push(a),
@@ -139,7 +146,7 @@ test('openExternal forwards only http(s) links (renderer input is untrusted)', a
   const opened: string[] = []
   const db = createDb(':memory:')
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: {} as never, breakdowns: {} as never, finisher: {} as never, prs: {} as never, git: {} as never,
     exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {},
@@ -182,7 +189,7 @@ test('openPrSession reuses the card on second call without spawning a second see
 
   const api = createApi({
     db,
-    harnesses: [fake],
+    harnesses: [fake], limits: limitsStub,
     runner: {
       onEnter: () => {},
       retry: () => {},
@@ -242,7 +249,7 @@ test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff hel
   db.setTaskState(tMerged, { branch: 'baton/2-merged', merge_base: 'abc123' })
 
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never, prs: {} as never,
     git: {
@@ -275,7 +282,7 @@ test('getChanges diffs PR cards against the PR base ref and falls back to gh pr 
   db.setTaskState(tFallback, { branch: 'feat/y', pr_number: 793 })
 
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never,
     prs: {
@@ -306,7 +313,7 @@ test('addPrCommentDraft validates input and stores normalized drafts; submitPrRe
 
   const submitted: unknown[][] = []
   const api = createApi({
-    db, harnesses: [fake],
+    db, harnesses: [fake], limits: limitsStub,
     runner: { pump: () => {}, onEnter: () => {} } as never,
     breakdowns: {} as never, finisher: {} as never,
     prs: {

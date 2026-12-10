@@ -3,8 +3,10 @@ import {
   normalizeLimitReading,
   normalizeLimitUnavailable,
   withLimitState,
+  type HarnessLimitsSnapshot,
   type LimitReading,
   type LimitRecord,
+  type LimitsSnapshot,
   type LimitReport,
   type LimitStatus,
   type LimitUnavailable,
@@ -28,25 +30,6 @@ export interface LimitsDeps {
   now?: () => Date
   /** Age after which the last successful value is stale. Defaults to five minutes. */
   staleAfterMs?: number
-}
-
-export interface HarnessLimitsSnapshot {
-  harnessId: string
-  status: LimitStatus
-  /** Time of the last successful check (ISO-8601 UTC); retained when stale. */
-  checkedAt: string | null
-  /** Why the data is stale/unavailable; `null` when fresh or merely old. */
-  error: string | null
-  records: LimitRecord[]
-  /** Limit kinds the harness said it could not report, with the reason. */
-  unavailable: LimitUnavailable[]
-}
-
-export interface LimitsSnapshot {
-  /** One row per registered harness, in registration order. */
-  harnesses: HarnessLimitsSnapshot[]
-  /** Cross-harness records; provably shared limits are merged and keep every source harness id. */
-  limits: SharedLimitRecord[]
 }
 
 interface HarnessState {
