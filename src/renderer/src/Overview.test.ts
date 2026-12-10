@@ -153,6 +153,18 @@ test('renders the sections in order, hiding empty ones, with each visible count'
   expect(html).not.toContain('Running · 0')
 })
 
+test('groups interleaved rows by board within each section', () => {
+  const html = render(overview([
+    taskItem(task({ id: 1, title: 'Alpha first' }), { section: 'failed', board: board(1, 'alpha') }),
+    taskItem(task({ id: 2, title: 'Beta only' }), { section: 'failed', board: board(2, 'beta') }),
+    taskItem(task({ id: 3, title: 'Alpha second' }), { section: 'failed', board: board(1, 'alpha') }),
+    taskItem(task({ id: 4, title: 'Beta finished' }), { section: 'finished', board: board(2, 'beta') })
+  ]))
+  order(html, ['Failed · 3', '>alpha</h3>', 'Alpha first', 'Alpha second', '>beta</h3>', 'Beta only', 'Finished · 1', 'Beta finished'])
+  expect(html.match(/>alpha<\/h3>/g)).toHaveLength(1)
+  expect(html.match(/>beta<\/h3>/g)).toHaveLength(2)
+})
+
 test('omits empty sections entirely', () => {
   const done = task({ id: 1, title: 'Shipped', attention: 'done' })
   const html = render(overview([taskItem(done, { section: 'finished', attention: 'done' })]))

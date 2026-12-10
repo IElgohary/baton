@@ -53,11 +53,32 @@ function Section({ title, count, tone, children }: {
       <h2 className={`mb-2 text-xs font-semibold tracking-wide uppercase ${TONE[tone].text}`}>
         {title} · {count}
       </h2>
-      <ul className="divide-y divide-neutral-200 rounded-lg border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
+      <ul className="space-y-3">
         {children}
       </ul>
     </section>
   )
+}
+
+/** Group rows by board identity, retaining their original order within each board. */
+function groupRows<T extends OverviewItem>(items: T[], render: (item: T) => ReactNode) {
+  const groups = new Map<number, { name: string; items: T[] }>()
+  for (const item of items) {
+    let group = groups.get(item.board.id)
+    if (!group) {
+      group = { name: item.board.name, items: [] }
+      groups.set(item.board.id, group)
+    }
+    group.items.push(item)
+  }
+  return [...groups].map(([id, group]) => (
+    <li key={id}>
+      <h3 className="mb-1 text-xs font-semibold text-neutral-600 dark:text-neutral-400">{group.name}</h3>
+      <ul className="divide-y divide-neutral-200 rounded-lg border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
+        {group.items.map(render)}
+      </ul>
+    </li>
+  ))
 }
 
 interface Props {
@@ -125,7 +146,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         <h1 className="text-lg font-semibold">Overview</h1>
 
         <Section title="Needs you" count={needsYou.length} tone={ATTENTION.question.tone}>
-          {needsYou.map((i) => {
+          {groupRows(needsYou, (i) => {
             const detail = detailOf(i)
             const canAnswer = detail !== null
             const open = answering === key(i)
@@ -166,7 +187,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         </Section>
 
         <Section title="Running" count={running.length} tone="running">
-          {running.map((i) => {
+          {groupRows(running, (i) => {
             const open = steering === key(i)
             const agent = harnesses.find((h) => h.id === (i.task.harness || i.column?.trigger?.harness))?.name ?? 'the default agent'
             return (
@@ -197,7 +218,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         </Section>
 
         <Section title="Active epics" count={activeEpics.length} tone="neutral">
-          {activeEpics.map((e) => (
+          {groupRows(activeEpics, (e) => (
             <li key={key(e)} className="flex flex-col gap-2 p-3">
               <div className="flex items-start gap-3">
                 <div className="min-w-0 flex-1">
@@ -219,7 +240,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         </Section>
 
         <Section title="Failed" count={failed.length} tone={ATTENTION.failed.tone}>
-          {failed.map((i) => {
+          {groupRows(failed, (i) => {
             const detail = detailOf(i)
             return (
               <li key={key(i)} className="flex items-start gap-3 p-3">
@@ -248,7 +269,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         </Section>
 
         <Section title="Finished" count={finished.length} tone={ATTENTION.done.tone}>
-          {finished.map((i) => (
+          {groupRows(finished, (i) => (
             <li key={key(i)} className="flex items-start gap-3 p-3">
               <div className="min-w-0 flex-1">
                 <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={() => onOpen(i)}>
