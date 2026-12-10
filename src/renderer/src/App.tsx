@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, InboxItem } from '../../shared/types'
+import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, InboxItem, OverviewResponse } from '../../shared/types'
 import { call, onPush } from './api'
 import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
@@ -16,7 +16,7 @@ import {
   saveCollapsedEpicSubsections,
   toggleEpicSubsection,
 } from './epicSubsections'
-import { Inbox } from './Inbox'
+import { Overview } from './Overview'
 import { PrsView } from './PrsView'
 import { Settings } from './Settings'
 import { Sidebar, type View } from './Sidebar'
@@ -33,7 +33,8 @@ export function App() {
   const [data, setData] = useState<BoardData | null>(null)
   const [view, setView] = useState<View>('board')
   const [inbox, setInbox] = useState<InboxItem[]>([])
-  /** An epic to open once its board has loaded (from the Inbox). */
+  const [overview, setOverview] = useState<OverviewResponse>({ items: [], boards: [] })
+  /** An epic to open once its board has loaded (from the Overview). */
   const [epicToOpen, setEpicToOpen] = useState<number | null>(null)
   const [openTaskId, setOpenTaskId] = useState<number | null>(null)
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([])
@@ -82,10 +83,11 @@ export function App() {
   const latest = useRef(0)
   const refresh = useCallback(async () => {
     const n = ++latest.current
-    const [list, items] = await Promise.all([call('listBoards'), call('listInbox')])
+    const [list, items, summary] = await Promise.all([call('listBoards'), call('listInbox'), call('listOverview')])
     if (n !== latest.current) return
     setBoards(list)
     setInbox(items)
+    setOverview(summary)
     const id = list.some((b) => b.id === boardId) ? boardId : list[0]?.id ?? null
     if (id !== boardId) setBoardId(id)
     const board = id ? await call('getBoard', id) : null
@@ -144,9 +146,9 @@ export function App() {
             <button onClick={() => setError(null)}>✕</button>
           </div>
         )}
-        {view === 'inbox' ? (
-          <Inbox items={inbox} act={act} onOpen={(i) => {
-            setBoardId(i.board_id)
+        {view === 'overview' ? (
+          <Overview overview={overview} harnesses={harnesses} act={act} onOpen={(i) => {
+            setBoardId(i.board.id)
             setView('board')
             if (i.kind === 'task') setOpenTaskId(i.id)
             else setEpicToOpen(i.id)
