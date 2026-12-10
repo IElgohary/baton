@@ -2,7 +2,9 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_EPIC_STATUSES } from '../../shared/epicStatus'
-import type { BoardData, Column, Epic, Task } from '../../shared/types'
+import type { Attention, Board, BoardData, Column, Epic, OverviewResponse, OverviewSection, OverviewTaskItem, Task } from '../../shared/types'
+import { boardSummaries, pendingOverviewOpen, resolveOverviewOpen } from './App'
+import { Sidebar } from './Sidebar'
 import {
   EPIC_STATUS_FILTER_KEY,
   EpicStatusFilter,
@@ -490,5 +492,138 @@ describe('epic attention & unread UI', () => {
     expect(collapsedHtml).not.toContain('Done Epic')
     expect(collapsedHtml).toContain('aria-label="Waiting for your answer"')
     expect(collapsedHtml).toContain('aria-label="Unread epic update"')
+  })
+})
+
+describe('resolveOverviewOpen', () => {
+  const board = (id: number): Board => ({
+    id,
+    name: `board ${id}`,
+    repo_path: `/board-${id}`,
+    base_branch: 'main',
+    finish_mode: 'merge', verification_required: 0, verification_checks: []
+  })
+
+  it('routes a card to its own board and the requested card id', () => {
+    const card = { kind: 'task' as const, id: 42, board: board(2) }
+    expect(resolveOverviewOpen(card, 1)).toEqual({
+      kind: 'task',
+      id: 42,
+      boardId: 2,
+      switchesBoard: true
+    })
+  })
+
+  it('routes an epic from another board, and keeps the current board when they match', () => {
+    const epic = { kind: 'epic' as const, id: 7, board: board(3) }
+    expect(resolveOverviewOpen(epic, 1)).toEqual({
+      kind: 'epic',
+      id: 7,
+      boardId: 3,
+      switchesBoard: true
+    })
+    expect(resolveOverviewOpen(epic, 3)).toEqual({
+      kind: 'epic',
+      id: 7,
+      boardId: 3,
+      switchesBoard: false
+    })
+  })
+
+  const dataFor = (id: number, extra: Partial<BoardData> = {}): BoardData => ({
+    board: board(id),
+    columns: [],
+    tasks: [],
+    epics: [],
+    ...extra
+  })
+
+  it('waits for the owning board before opening a card, then reports it missing if it is gone', () => {
+    const target = resolveOverviewOpen({ kind: 'task', id: 42, board: board(2) }, 1)
+    expect(pendingOverviewOpen(target, dataFor(1))).toEqual({ status: 'wait' })
+    expect(pendingOverviewOpen(target, dataFor(2))).toEqual({ status: 'missing' })
+    expect(pendingOverviewOpen(target, dataFor(2, {
+      tasks: [makeTask({ id: 42, column_id: 1, epic_id: null })]
+    }))).toEqual({ status: 'open', kind: 'task', id: 42 })
+  })
+
+  it('waits for the owning board before opening an epic from another board', () => {
+    const target = resolveOverviewOpen({ kind: 'epic', id: 7, board: board(3) }, 1)
+    expect(pendingOverviewOpen(target, dataFor(2))).toEqual({ status: 'wait' })
+    expect(pendingOverviewOpen(target, dataFor(3))).toEqual({ status: 'missing' })
+    expect(pendingOverviewOpen(target, dataFor(3, {
+      epics: [makeEpic(7, 'Epic')]
+    }))).toEqual({ status: 'open', kind: 'epic', id: 7 })
+    expect(pendingOverviewOpen(null, dataFor(3))).toEqual({ status: 'wait' })
+  })
+})
+
+describe('boardSummaries', () => {
+  const board = (id: number): Board => ({
+    id,
+    name: `board ${id}`,
+    repo_path: `/board-${id}`,
+    base_branch: 'main',
+    finish_mode: 'merge', verification_required: 0, verification_checks: []
+  })
+
+  const item = (boardId: number, id: number, attention: Attention, section: OverviewSection): OverviewTaskItem => ({
+    kind: 'task',
+    id,
+    board: board(boardId),
+    title: `task ${id}`,
+    section,
+    column: null,
+    attention,
+    detail: null,
+    live: false,
+    status: 'idle',
+    task: makeTask({ id, column_id: 1, epic_id: null, board_id: boardId }),
+    runs: []
+  })
+
+  const overview = (items: OverviewResponse['items']): OverviewResponse => ({
+    items,
+    boards: [1, 2].map((id) => ({ board: board(id), columns: [], tasks: [], epics: [] }))
+  })
+
+  it('counts each board\'s attention and questions from the same unified items', () => {
+    const res = overview([
+      item(1, 1, 'question', 'needs'),
+      item(1, 2, 'failed', 'failed'),
+      item(2, 3, 'done', 'finished')
+    ])
+    expect(boardSummaries(res)).toMatchObject([
+      { id: 1, attention: 2, questions: 1 },
+      { id: 2, attention: 1, questions: 0 }
+    ])
+  })
+
+  it('gives every board one row of counts, in the Overview response order', () => {
+    expect(boardSummaries(overview([])).map((b) => b.id)).toEqual([1, 2])
+  })
+
+  it('the per-board badges add up to the Overview badge in the sidebar (one source of truth)', () => {
+    const res = overview([
+      item(1, 1, 'question', 'needs'),
+      item(1, 2, 'failed', 'failed'),
+      item(2, 3, 'done', 'finished')
+    ])
+    const boards = boardSummaries(res)
+    const html = renderToStaticMarkup(
+      createElement(Sidebar, {
+        boards,
+        boardId: 1,
+        view: 'board',
+        overview: res,
+        onSelect: () => {},
+        onNewBoard: () => {}
+      })
+    )
+    // Overview badge first, then one per board: the totals are exactly the items, counted once.
+    const counts = [...html.matchAll(/data-attention-count="(\d+)"/g)].map((m) => Number(m[1]))
+    expect(counts).toEqual([3, 2, 1])
+    expect(counts.slice(1).reduce((a, b) => a + b, 0)).toBe(counts[0])
+    expect(counts[0]).toBe(res.items.filter((i) => i.attention !== null).length)
   })
 })

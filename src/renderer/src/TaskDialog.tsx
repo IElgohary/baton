@@ -868,6 +868,11 @@ export function composerModes(question: string | null, hasSession: boolean): Com
 
 const MODE_LABEL: Record<ComposerMode, string> = { answer: 'Answer', continue: 'Continue session', new: 'New session' }
 
+/** The existing API call each mode sends through: a waiting question is answered, a session is steered or started. */
+export function composerCall(mode: ComposerMode): 'answerQuestion' | 'newTaskSession' | 'followUpTask' {
+  return mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
+}
+
 /**
  * The one place to talk to the card's agent, pinned under the conversation: the agent's question sits right above
  * it, and a toggle picks between continuing the session (steering it while it runs) and starting a new one.
@@ -910,7 +915,7 @@ export function Composer({ task, question, questionLabel, hasSession, agent, act
     const t = text.trim()
     if ((!t && staged.length === 0) || sending) return
     setSending(true)
-    const name = mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
+    const name = composerCall(mode)
     const ids = staged.map((a) => a.id)
     const ok = await act(call(name, task.id, t, ids).then(() => true))
     setSending(false)

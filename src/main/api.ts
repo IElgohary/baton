@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type PrCommentDraft, type RemoteAccess, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import type { AttachmentTarget, Attachments } from './attachments'
@@ -741,9 +741,21 @@ export function createApi(d: ApiDeps) {
       await d.finisher.removeEpicWorktree(id).catch(() => {}) // a missing/broken worktree mustn't block deleting
       d.db.deleteEpic(id)
     },
-    /** Everything waiting on the user, across boards. An epic's question lives with its (in-memory) session. */
-    listInbox: () => d.db.inbox().map((i) =>
-      i.kind === 'epic' && i.attention === 'question' ? { ...i, detail: d.breakdowns.get(i.id).question } : i),
+    /** The unified Overview: attention items, running/queued cards and active epics, plus every board's data. */
+    listOverview: (): OverviewResponse => {
+      // The DB assembles the cross-board candidates; the breakdown session lives in memory, so hand it the state
+      // it needs to spot live epics, then merge an epic's question/error into its detail.
+      const response = d.db.overview((epicId) => d.breakdowns.get(epicId))
+      return {
+        ...response,
+        items: response.items.map((item) => item.kind !== 'epic' ? item : {
+          ...item,
+          detail: item.attention === 'question' ? item.breakdown.question
+            : item.attention === 'failed' ? item.breakdown.error
+              : item.detail
+        })
+      }
+    },
     /** The user opened or viewed the epic: clear its attention mark. */
     seenEpic(id: number) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })

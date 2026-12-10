@@ -7,6 +7,7 @@ import {
   CHANGES_DIFF_LAYOUT_KEY,
   ChangesTab,
   closesPanel,
+  composerCall,
   composerModes,
   FinishPanel,
   finishButtonLabel,
@@ -821,6 +822,21 @@ describe('closesPanel', () => {
     expect(closesPanel(null, panel(null))).toBe(false)
   })
 })
+
+describe('composerCall', () => {
+  it('maps every Composer mode to its existing API call', () => {
+    expect(composerCall('answer')).toBe('answerQuestion')
+    expect(composerCall('continue')).toBe('followUpTask') // Steer: the session continues with the message
+    expect(composerCall('new')).toBe('newTaskSession')
+  })
+
+  it('steers a running card with no question and answers a card that asks one', () => {
+    expect(composerModes(null, true).map(composerCall)).toContain('followUpTask')
+    expect(composerModes('Which color?', true).map(composerCall)).toEqual(['answerQuestion', 'newTaskSession'])
+    expect(composerModes(null, false).map(composerCall)).toEqual(['newTaskSession'])
+  })
+})
+
 describe('TaskDialog verification', () => {
   const check: VerificationCheck = {
     id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, timeoutSeconds: 60

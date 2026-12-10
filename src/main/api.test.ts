@@ -2,11 +2,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { createApi } from './api'
+import { createApi, type Api } from './api'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
 import type { VerificationCheck, VerificationRun } from '../shared/types'
 import { createPrs } from './prs'
+import { deriveEpicStatus } from '../shared/epicStatus'
+import { ARGS } from './ipc-args'
 import { fake } from '../../test/fake-harness'
 
 /** API with real DB and stubbed side effects: enough to test input validation. */
@@ -489,11 +491,122 @@ test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the
   expect(api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }])).toHaveLength(1) // verify off by default
 })
 
-test('listInbox adds the question of a waiting epic session, which lives in memory', () => {
-  const { db, api, boardId } = setup({ breakdowns: { get: () => ({ running: false, events: [], error: null, question: 'Which scope?' }) } as never })
-  const epic = db.createEpic(boardId, 'E', '', '#000000')
-  db.setEpicState(epic, { attention: 'question' })
-  expect(api.listInbox()).toMatchObject([{ kind: 'epic', id: epic, attention: 'question', detail: 'Which scope?' }])
+type TestBreakdown = { running: boolean; events: unknown[]; error: string | null; question: string | null; mode?: 'brainstorm' | 'breakdown' }
+
+/** API with a real DB and an in-memory breakdown map, like Breakdowns.get in production. */
+function overviewSetup(initial: Record<number, TestBreakdown> = {}) {
+  const breakdowns = new Map<number, TestBreakdown>(Object.entries(initial).map(([id, b]) => [Number(id), b]))
+  const env = setup({
+    breakdowns: { get: (epicId: number) => breakdowns.get(epicId) ?? { running: false, events: [], error: null, question: null } } as never
+  })
+  return { ...env, breakdowns }
+}
+
+test('listOverview puts attention rows in needs, failed and finished, exactly once each', () => {
+  const { db, api, boardId, col } = overviewSetup()
+  const question = db.createTask(boardId, col.id, 'asking')
+  db.enqueue(question, false)
+  db.setStatus(question, 'running')
+  const questionRun = db.createRun({ task_id: question, column_id: col.id, harness: 'fake', model: '' })
+  db.setRunSession(questionRun, 'sess-q')
+  db.setRunQuestion(questionRun, 'Which color?')
+  db.setTaskState(question, { attention: 'question' })
+
+  const failed = db.createTask(boardId, col.id, 'failed')
+  const failedRun = db.createRun({ task_id: failed, column_id: col.id, harness: 'fake', model: '' })
+  db.finishRun(failedRun, false, 'tests failed')
+  db.setTaskState(failed, { attention: 'failed' })
+
+  const done = db.createTask(boardId, col.id, 'done')
+  db.setTaskState(done, { attention: 'done' })
+
+  const items = api.listOverview().items
+  expect(items.map((i) => [i.id, i.section])).toEqual([[question, 'needs'], [failed, 'failed'], [done, 'finished']])
+  expect(items[0]).toMatchObject({ kind: 'task', attention: 'question', detail: 'Which color?', live: true })
+  expect(items[1]).toMatchObject({ kind: 'task', attention: 'failed', detail: 'tests failed' })
+  expect(items[2]).toMatchObject({ kind: 'task', attention: 'done', detail: null })
+  // The running card asking a question is not repeated in the running section.
+  expect(items.filter((i) => i.kind === 'task' && i.id === question)).toHaveLength(1)
+})
+
+test('listOverview keeps running and queued cards in running with Composer-ready session metadata', () => {
+  const { db, api, boardId, col } = overviewSetup()
+  const running = db.createTask(boardId, col.id, 'running')
+  db.enqueue(running, false)
+  db.setStatus(running, 'running')
+  const run = db.createRun({ task_id: running, column_id: col.id, harness: 'fake', model: 'm' })
+  db.setRunSession(run, 'sess-1')
+  const queued = db.createTask(boardId, col.id, 'queued')
+  db.enqueue(queued, false)
+
+  const items = api.listOverview().items
+  expect(items.map((i) => [i.kind, i.id, i.section])).toEqual([
+    ['task', running, 'running'],
+    ['task', queued, 'running']
+  ])
+  const first = items[0]
+  if (first.kind !== 'task') throw new Error('expected a task item')
+  expect(first).toMatchObject({ live: true, column: { id: col.id }, status: 'running' })
+  // session_id, question and ended_at are what the Composer needs to answer, continue or start a new session.
+  expect(first.runs).toMatchObject([{ session_id: 'sess-1', question: null, ended_at: null }])
+  const second = items[1]
+  if (second.kind !== 'task') throw new Error('expected a task item')
+  expect(second).toMatchObject({ live: false, status: 'queued' })
+  expect(second.runs).toEqual([])
+})
+
+test('listOverview includes in_progress and live-session epics as active, excludes idle ones, and merges session detail', () => {
+  const { db, api, boardId, breakdowns } = overviewSetup()
+  const cols = db.getBoard(boardId).columns
+  const epic = (title: string) => db.createEpic(boardId, title, '', '#000000')
+
+  const inProgress = epic('In progress')
+  const building = db.createTask(boardId, cols[2].id, 'building')
+  const finished = db.createTask(boardId, cols.find((c) => c.is_done === 1)!.id, 'finished')
+  db.updateTask(building, { epic_id: inProgress })
+  db.updateTask(finished, { epic_id: inProgress })
+
+  const ready = epic('Ready')
+  db.updateTask(db.createTask(boardId, cols[0].id, 'todo'), { epic_id: ready })
+  const created = epic('Created')
+  const done = epic('Done')
+  db.updateTask(db.createTask(boardId, cols.find((c) => c.is_done === 1)!.id, 'done task'), { epic_id: done })
+
+  const live = epic('Live brainstorm')
+  breakdowns.set(live, { running: true, events: [], error: null, question: null, mode: 'breakdown' })
+
+  const asking = epic('Asking')
+  db.updateTask(db.createTask(boardId, cols[2].id, 'ask task'), { epic_id: asking })
+  db.setEpicState(asking, { attention: 'question' })
+  breakdowns.set(asking, { running: false, events: [], error: null, question: 'Which scope?', mode: 'brainstorm' })
+
+  const failing = epic('Failing')
+  db.setEpicState(failing, { attention: 'failed' })
+  breakdowns.set(failing, { running: false, events: [], error: 'harness crashed', question: null })
+
+  const res = api.listOverview()
+  const item = (epicId: number) => {
+    const found = res.items.find((i) => i.kind === 'epic' && i.id === epicId)
+    if (!found || found.kind !== 'epic') throw new Error('expected an epic item')
+    return found
+  }
+
+  expect(item(inProgress)).toMatchObject({ section: 'active', status: 'in_progress', done: 1, total: 2, live: false })
+  expect(item(live)).toMatchObject({ section: 'active', live: true, breakdown: { running: true, mode: 'breakdown' } })
+  expect(item(asking)).toMatchObject({
+    section: 'needs', attention: 'question', detail: 'Which scope?', breakdown: { question: 'Which scope?', mode: 'brainstorm' }
+  })
+  expect(item(failing)).toMatchObject({ section: 'failed', attention: 'failed', detail: 'harness crashed' })
+  for (const excluded of [ready, created, done]) expect(res.items.some((i) => i.id === excluded), String(excluded)).toBe(false)
+  expect(res.items.filter((i) => i.id === asking)).toHaveLength(1) // a live, asking epic is only in needs
+
+  // Status and progress come from the same board columns/tasks as the Board view.
+  const data = res.boards.find((b) => b.board.id === boardId)!
+  expect(item(inProgress).status).toBe(deriveEpicStatus(inProgress, data.columns, data.tasks))
+  const epicTasks = data.tasks.filter((t) => t.epic_id === inProgress)
+  const doneColumns = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
+  expect(item(inProgress).done).toBe(epicTasks.filter((t) => doneColumns.has(t.column_id)).length)
+  expect(item(inProgress).total).toBe(epicTasks.length)
 })
 
 test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing created) until addAdhocColumn adds one', () => {
@@ -512,6 +625,96 @@ test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing c
   expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
   expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
   expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
+})
+
+test('one listOverview response drives both sidebar badges, and the per-board counts agree with it', () => {
+  const { db, api, boardId, col, breakdowns } = overviewSetup()
+  const second = db.createBoard('second', '/repo2', 'main', 'fake')
+  const secondCols = db.getBoard(second).columns
+
+  // Board 1: a running card waiting on a question, a running card, a queued card, a failure and a finished card.
+  const asking = db.createTask(boardId, col.id, 'asking')
+  db.enqueue(asking, false)
+  db.setStatus(asking, 'running')
+  db.setTaskState(asking, { attention: 'question' })
+  const running = db.createTask(boardId, col.id, 'running')
+  db.enqueue(running, false)
+  db.setStatus(running, 'running')
+  const queued = db.createTask(boardId, col.id, 'queued')
+  db.enqueue(queued, false)
+  const failed = db.createTask(boardId, col.id, 'failed')
+  db.setTaskState(failed, { attention: 'failed' })
+  const done = db.createTask(boardId, col.id, 'done')
+  db.setTaskState(done, { attention: 'done' })
+  // Board 2: a paused epic (its question lives in memory) and an in-progress epic.
+  const paused = db.createEpic(second, 'Paused epic', '', '#000000')
+  db.setEpicState(paused, { attention: 'question' })
+  db.updateTask(db.createTask(second, secondCols[2].id, 'building'), { epic_id: paused })
+  breakdowns.set(paused, { running: false, events: [], error: null, question: 'Which scope?', mode: 'brainstorm' })
+  const inProgress = db.createEpic(second, 'In progress', '', '#000000')
+  db.updateTask(db.createTask(second, secondCols[2].id, 'working'), { epic_id: inProgress })
+
+  const res = api.listOverview()
+  const items = res.items
+  const attention = items.filter((i) => i.attention !== null).length
+  const questions = items.filter((i) => i.attention === 'question').length
+  const moving = items.filter((i) => i.kind === 'task' ? i.status === 'running' || i.status === 'queued' : i.live).length
+
+  // Both sidebar badges read these same items: attention (questions being the urgent subset) and moving work.
+  expect(attention).toBe(4) // asking, failed, done, paused epic
+  expect(questions).toBe(2)
+  expect(moving).toBe(4) // asking (running), running, queued, live/paused epic
+  expect(items.filter((i) => i.kind === 'epic' && i.id === inProgress)).toHaveLength(1) // noted, not moving
+
+  // The per-board counts the sidebar shows add up to the unified totals: one source of truth.
+  const boards = api.listBoards()
+  expect(boards.reduce((n, b) => n + b.attention, 0)).toBe(attention)
+  expect(boards.reduce((n, b) => n + b.questions, 0)).toBe(questions)
+  expect(boards.find((b) => b.id === boardId)).toMatchObject({ attention: 3, questions: 1 })
+  expect(boards.find((b) => b.id === second)).toMatchObject({ attention: 1, questions: 1 })
+  // Every board's rows in the response are the rows its badge was counted from.
+  for (const { board } of res.boards) {
+    const own = items.filter((i) => i.board.id === board.id)
+    expect(own.filter((i) => i.attention !== null).length).toBe(boards.find((b) => b.id === board.id)!.attention)
+  }
+})
+
+test('a paused epic is listed once, in needs, with its live session question merged from memory', () => {
+  const { db, api, boardId, breakdowns } = overviewSetup()
+  const paused = db.createEpic(boardId, 'Paused', '', '#000000')
+  db.updateTask(db.createTask(boardId, db.getBoard(boardId).columns[2].id, 'building'), { epic_id: paused })
+  db.setEpicState(paused, { attention: 'question' })
+  breakdowns.set(paused, { running: false, events: [], error: null, question: 'Which scope?', mode: 'breakdown' })
+
+  const items = api.listOverview().items
+  expect(items.filter((i) => i.id === paused && i.kind === 'epic')).toHaveLength(1)
+  expect(items.find((i) => i.id === paused)).toMatchObject({
+    kind: 'epic', section: 'needs', attention: 'question', detail: 'Which scope?', live: true
+  })
+  expect(items.filter((i) => i.section === 'active')).toHaveLength(0)
+})
+
+test('every Overview action targets an existing, argument-checked API call', () => {
+  const { api } = overviewSetup()
+  const calls: Record<string, unknown[]> = {
+    stopTask: [1],
+    stopBreakdown: [1],
+    retryTask: [1],
+    resumeBlockedTask: [1],
+    seenTask: [1],
+    seenEpic: [1],
+    answerQuestion: [1, 'Because blue', []],
+    answerBreakdown: [1, 'Ship it', []],
+    followUpTask: [1, 'Steer it', []],
+    newTaskSession: [1, 'Try another angle', []]
+  }
+  for (const [name, values] of Object.entries(calls)) {
+    expect(typeof (api as Record<string, unknown>)[name], name).toBe('function')
+    const checks = ARGS[name as keyof Api]
+    expect(checks, name).toBeDefined()
+    expect(checks.length, name).toBe(values.length)
+    expect(checks.every((check, i) => check(values[i])), name).toBe(true)
+  }
 })
 
 const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({

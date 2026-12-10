@@ -370,6 +370,9 @@ export function createBreakdowns(d: BreakdownDeps) {
       if (s.running) {
         if (s.kill) s.kill('Stopped by user')
         else s.stopped = 'Stopped by user' // still checking out the base branch
+        // Publish the stop request at once, though running stays true until the process is gone (a replacement
+        // must not start on the same checkout). The session's result publishes the transition to running = false.
+        changed()
       } else if (s.question !== null) {
         cleanup(s)
         s.question = null
