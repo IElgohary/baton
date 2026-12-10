@@ -1,3 +1,5 @@
+import type { LimitReading, LimitReport, LimitUnavailable, RemainingAllowanceReading } from '../../shared/limits'
+import { isoFromTimestamp, percentFromFraction, slug, unavailable, windowFromLabel } from './limits-util'
 import type { Harness, ParsedEvent } from './types'
 
 /**
@@ -11,6 +13,55 @@ const READ_ONLY_SETTINGS = JSON.stringify({
 })
 
 const MAX_TOOL_OUTPUT = 20_000
+/** `agy usage` is a live account-quota refresh; it starts no conversation. */
+const USAGE_ARGS = ['usage', '--output-format', 'json']
+
+/**
+ * `agy usage` returns one bucket per model group and window (weekly / 5-hour). Buckets are reported
+ * separately: a group's percentage is shared by the models in it, so it is account-scoped, never
+ * per-model, and it is never summed into one account-wide percentage. Only a fraction is exposed, so the
+ * reading is a percentage, not a token count.
+ */
+function usageRecords(data: any): { records: LimitReading[]; gaps: LimitUnavailable[] } {
+  const records: LimitReading[] = []
+  const gaps: LimitUnavailable[] = []
+  const groups: any[] = Array.isArray(data?.groups) ? data.groups : []
+  for (const group of groups) {
+    const groupId = slug(group?.name)
+    const groupName = typeof group?.name === 'string' && group.name.trim() !== '' ? group.name.trim() : 'this model group'
+    if (groupId === null) continue
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const label = typeof bucket?.name === 'string' && bucket.name.trim() !== '' ? bucket.name.trim() : 'quota'
+      if (bucket?.disabled === true) {
+        // A disabled window does not apply, so its `remaining_fraction` is not a reading.
+        gaps.push(unavailable('remaining_allowance', 'inaccessible', `${groupName}: ${label} is disabled for this account`))
+        continue
+      }
+      const remaining = percentFromFraction(bucket?.remaining_fraction)
+      if (remaining === null) continue
+      const record: RemainingAllowanceReading = {
+        schemaVersion: 1,
+        kind: 'remaining_allowance',
+        provider: 'antigravity',
+        model: null,
+        scope: { kind: 'account', id: `group:${groupId}` },
+        remaining,
+        unit: 'percent',
+        window: windowFromLabel(bucket?.window),
+        resetAt: isoFromTimestamp(bucket?.reset_time)
+      }
+      records.push(record)
+    }
+  }
+  return { records, gaps }
+}
+
+function usageData(stdout: string): any | null {
+  try {
+    const parsed = JSON.parse(stdout)
+    return parsed?.command?.data ?? null
+  } catch { return null }
+}
 
 /**
  * Antigravity CLI (`agy`) in stream mode: `--print= --input-format stream-json` keeps one
@@ -32,6 +83,48 @@ export const antigravity: Harness = {
       loggedIn,
       detail: loggedIn ? `${models.length} models` : (m.stderr || m.stdout).trim().slice(0, 300) || 'Not signed in',
       models
+    }
+  },
+
+  async limits(run): Promise<LimitReport> {
+    const usage = await run(USAGE_ARGS)
+    const output = `${usage.stdout}\n${usage.stderr}`.trim()
+    // Documented API-key behavior: a key has no account quota, and `agy usage` explains that and exits 2.
+    if (usage.code === 2 || (/api.?key/i.test(output) && /no account quota|has no account quota/i.test(output))) {
+      throw new Error('Antigravity API-key sign-in has no account quota; sign in with Google to read plan limits')
+    }
+    if (usage.code !== 0 && usageData(usage.stdout) === null) {
+      if (/sign in|not logged in|not authenticated|no stored credentials/i.test(output)) {
+        throw new Error('Not signed in to Antigravity: launch `agy` once to sign in')
+      }
+      throw new Error(`Antigravity usage failed: ${(output || 'no output').slice(0, 200)}`)
+    }
+
+    let data = usageData(usage.stdout)
+    if (data === null) {
+      // stream-json is the documented fallback; its last `result` line carries the same command payload.
+      const stream = await run(['usage', '--output-format', 'stream-json'])
+      for (const line of stream.stdout.split('\n').reverse()) {
+        if (!line.trim()) continue
+        try {
+          const parsed = JSON.parse(line)
+          if (parsed?.event === 'result' && parsed.result?.command?.data) { data = parsed.result.command.data; break }
+        } catch { /* not a JSON line */ }
+      }
+    }
+    if (data === null) throw new Error('Antigravity usage returned no readable quota payload')
+
+    const { records, gaps } = usageRecords(data)
+    if (records.length === 0) throw new Error('Antigravity usage returned no enabled quota buckets')
+    return {
+      records,
+      unavailable: [
+        ...gaps,
+        // `agy models` prints ids and names only, and usage carries no credits or request rates.
+        unavailable('context_window', 'unsupported', 'Antigravity does not report per-model context capacity'),
+        unavailable('api_rate', 'unsupported', 'Antigravity usage does not report API request rate limits'),
+        unavailable('spend', 'unsupported', 'Antigravity usage does not report a credit balance or spend cap')
+      ]
     }
   },
 

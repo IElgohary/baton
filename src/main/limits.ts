@@ -1,14 +1,17 @@
 import {
   limitKey,
   normalizeLimitReading,
+  normalizeLimitUnavailable,
   withLimitState,
   type LimitReading,
   type LimitRecord,
   type LimitReport,
   type LimitStatus,
+  type LimitUnavailable,
   type SharedLimitRecord
 } from '../shared/limits'
 import type { ExecResult, Harness } from './harnesses/types'
+import { runRpc as runRpcProcess } from './proc'
 
 /** How old a successful check may be before its records are reported as stale. */
 export const DEFAULT_LIMIT_STALE_AFTER_MS = 5 * 60_000
@@ -19,6 +22,8 @@ export interface LimitsDeps {
   resolveBin: (harnessId: string) => string | null
   /** Command execution used to build the `RunBin` passed to the harness capability. */
   exec: (bin: string, args: string[]) => Promise<ExecResult>
+  /** Request/response process used by harnesses whose limits need one (Codex app-server, pi RPC). */
+  runRpc?: (bin: string, args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
   /** Injectable clock, primarily for tests. */
   now?: () => Date
   /** Age after which the last successful value is stale. Defaults to five minutes. */
@@ -33,6 +38,8 @@ export interface HarnessLimitsSnapshot {
   /** Why the data is stale/unavailable; `null` when fresh or merely old. */
   error: string | null
   records: LimitRecord[]
+  /** Limit kinds the harness said it could not report, with the reason. */
+  unavailable: LimitUnavailable[]
 }
 
 export interface LimitsSnapshot {
@@ -45,6 +52,8 @@ export interface LimitsSnapshot {
 interface HarnessState {
   /** Last successful readings. Retained on a later refresh failure. */
   readings: LimitReading[]
+  /** Last successful "could not report" list. Retained on a later refresh failure, like the readings. */
+  unavailable: LimitUnavailable[]
   /** Time of the last successful refresh (ISO-8601 UTC). */
   checkedAt: string | null
   /** At least one refresh has succeeded, so stale data exists to preserve. */
@@ -78,7 +87,7 @@ export function createLimits(d: LimitsDeps) {
   const states = new Map<string, HarnessState>(
     d.harnesses.map((harness) => [
       harness.id,
-      { readings: [], checkedAt: null, hasSuccess: false, failure: null, requested: 0, applied: 0 }
+      { readings: [], unavailable: [], checkedAt: null, hasSuccess: false, failure: null, requested: 0, applied: 0 }
     ])
   )
 
@@ -109,6 +118,7 @@ export function createLimits(d: LimitsDeps) {
       status,
       checkedAt: state.checkedAt,
       error,
+      unavailable: [...state.unavailable],
       records: state.readings.map((reading) =>
         withLimitState(reading, {
           status,
@@ -156,7 +166,7 @@ export function createLimits(d: LimitsDeps) {
     return { harnesses: rows, limits: aggregate(rows) }
   }
 
-  function normalizeReport(report: LimitReport): LimitReading[] {
+  function normalizeReport(report: LimitReport): { readings: LimitReading[]; unavailable: LimitUnavailable[] } {
     if (!report || !Array.isArray(report.records)) {
       throw new Error('Limit report must contain a records array')
     }
@@ -166,7 +176,16 @@ export function createLimits(d: LimitsDeps) {
       if (!reading) throw new Error('Limit report contained an invalid record')
       readings.push(reading)
     }
-    return readings
+    const unavailable: LimitUnavailable[] = []
+    if (report.unavailable !== undefined) {
+      if (!Array.isArray(report.unavailable)) throw new Error('Limit report unavailable must be an array')
+      for (const raw of report.unavailable) {
+        const entry = normalizeLimitUnavailable(raw)
+        if (!entry) throw new Error('Limit report contained an invalid unavailable entry')
+        unavailable.push(entry)
+      }
+    }
+    return { readings, unavailable }
   }
 
   async function refreshOne(harness: Harness): Promise<HarnessLimitsSnapshot> {
@@ -184,6 +203,7 @@ export function createLimits(d: LimitsDeps) {
     if (!harness.limits) {
       apply((s) => {
         s.readings = []
+        s.unavailable = []
         s.checkedAt = null
         s.hasSuccess = false
         s.failure = `${harness.name} does not report limits`
@@ -195,6 +215,7 @@ export function createLimits(d: LimitsDeps) {
     if (!bin) {
       apply((s) => {
         s.readings = []
+        s.unavailable = []
         s.checkedAt = null
         s.hasSuccess = false
         s.failure = `${harness.name} CLI (${harness.bin}) not found`
@@ -203,10 +224,18 @@ export function createLimits(d: LimitsDeps) {
     }
 
     try {
-      const report = await harness.limits((args) => d.exec(bin, args))
-      const readings = normalizeReport(report)
+      const report = await harness.limits(
+        (args) => d.exec(bin, args),
+        (args, lines, opts) => (d.runRpc ?? runRpcProcess)(bin, args, lines, opts)
+      )
+      const { readings, unavailable } = normalizeReport(report)
+      // "Available with nothing to show" is a bug, not a reading: demand data or an explanation.
+      if (readings.length === 0 && unavailable.length === 0) {
+        throw new Error('Limit report contained no limits and no explanation')
+      }
       apply((s) => {
         s.readings = readings
+        s.unavailable = unavailable
         s.checkedAt = clock().toISOString()
         s.hasSuccess = true
         s.failure = null
@@ -219,6 +248,7 @@ export function createLimits(d: LimitsDeps) {
           s.failure = message
         } else {
           s.readings = []
+          s.unavailable = []
           s.checkedAt = null
           s.failure = message
         }

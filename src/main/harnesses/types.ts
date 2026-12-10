@@ -10,6 +10,13 @@ export interface ExecResult {
 /** Runs the harness binary with `args` (no shell). */
 export type RunBin = (args: string[]) => Promise<ExecResult>
 
+/**
+ * Runs a JSONL request/response harness (one long-lived process) for a bounded, isolated probe: each line
+ * is written after the previous request's response arrives, then stdin is closed and the process is
+ * stopped. Returns every stdout line. Used by limit probes that must not touch a Baton session.
+ */
+export type RunRpc = (args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
+
 export interface Probe {
   version: string | null
   loggedIn: boolean
@@ -57,10 +64,11 @@ export interface Harness {
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>
   /**
-   * Optional limit/quota capability. Returns normalized readings only; the refresh service owns
-   * availability, `checkedAt` and stale state. Harnesses without a reliable limit source omit this.
+   * Optional limit/quota capability. Returns normalized readings (and explicitly unavailable kinds) only;
+   * the refresh service owns availability, `checkedAt` and stale state. Harnesses without a reliable limit
+   * source omit this. `rpc` is for protocols that need a short-lived request/response process.
    */
-  limits?(run: RunBin): Promise<LimitReport>
+  limits?(run: RunBin, rpc: RunRpc): Promise<LimitReport>
   /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
   sessionArgs(o: SessionOpts): string[]
   /** The stdin line that sends one user turn (unless the parser has `turn`). */
