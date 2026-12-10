@@ -74,3 +74,46 @@ test('probe reads `claude auth status`', async () => {
   expect(await run(JSON.stringify({ loggedIn: false }), 1)).toMatchObject({ loggedIn: false, detail: expect.stringContaining('claude auth login') })
   expect(await run('not json', 1)).toMatchObject({ loggedIn: false })
 })
+
+const usage = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'usage') as Extract<ParsedEvent, { kind: 'usage' }>[]
+
+test('usage: one normalized observation per result, not per mirrored stream record', () => {
+  const events = replay('claude-read.jsonl')
+  const observations = usage(events)
+  expect(observations).toHaveLength(2) // one result per turn; message_start/assistant/message_delta are mirrored
+  expect(observations[0].usage).toMatchObject({
+    sessionId: 'a5e266b3-db7b-46eb-8017-344125e51538',
+    semantics: 'incremental',
+    model: { resolvedModel: 'claude-haiku-5-5' }
+  })
+  expect(observations[0].usage.tokens).toEqual({
+    input: 4, output: 452, cache_read: 12873, cache_write: 6822, reasoning: null
+  })
+  expect(observations[0].usage.charge?.amount).toBeCloseTo(0.00185163)
+  expect(observations[0].usage.observedAt).toBe('2026-11-26T14:45:02.698Z')
+  // The second result's cost is a running total: only its step is counted for an incremental observation.
+  expect(observations[1].usage.charge?.amount).toBeCloseTo(0.00014855)
+  expect(new Set(observations.map((o) => o.usage.eventId)).size).toBe(2)
+})
+
+test('usage: a result with a conversation total is cumulative and uses the result id/timestamp', () => {
+  const p = claude.parser()
+  p.line(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-1', model: 'claude-opus-4-5' }))
+  p.line(JSON.stringify({
+    type: 'result', subtype: 'success', session_id: 's-1', uuid: 'res-1', duration_ms: 1200,
+    timestamp: '2026-01-01T10:00:05.000Z', total_cost_usd: 0.02,
+    usage: { input_tokens: 120, output_tokens: 60, cache_read_input_tokens: 0, cache_creation_input_tokens: 30 }
+  }))
+  const [event] = usage(p.line(JSON.stringify({ type: 'result', subtype: 'success', session_id: 's-1', uuid: 'res-2',
+    timestamp: '2026-01-01T10:00:09.000Z', duration_ms: 1200, total_cost_usd: 0.03,
+    usage: { input_tokens: 140, output_tokens: 70, cache_read_input_tokens: 0, cache_creation_input_tokens: 30 } })))
+  expect(event.usage).toMatchObject({
+    eventId: 'claude:result:res-2',
+    semantics: 'cumulative',
+    observedAt: '2026-01-01T10:00:09.000Z',
+    durationMs: 1200,
+    tokens: { input: 140, output: 70, cache_read: 0, cache_write: 30, reasoning: null },
+    charge: { amount: 0.03, currency: 'USD', source: 'harness' },
+    model: { resolvedModel: 'claude-opus-4-5' }
+  })
+})

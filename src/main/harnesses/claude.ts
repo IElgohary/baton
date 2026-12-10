@@ -1,3 +1,11 @@
+import {
+  hasReportedTokens,
+  normalizeHarnessUsage,
+  derivedUsageEventId,
+  sumTokenCounts,
+  usageTimestamp
+} from './usage'
+import { normalizeCharge, normalizeTokenCounts, type Charge, type TokenCounts } from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
 
 /**
@@ -66,6 +74,11 @@ export const claude: Harness = {
 
   parser() {
     let sessionId: string | undefined
+    let model: string | undefined
+    let lastTimestamp: string | null = null
+    let lastResultCharge: Charge = null // the previous result's cumulative cost, for the incremental fallback
+    // Usage arrives mirrored on stream records: one entry per API message, final usage winning over partials.
+    const messages = new Map<string, { usage: TokenCounts | null; final: boolean; timestamp: string | null }>()
     const names = new Map<string, string>() // tool_use id → tool name, for its result
     return {
       line(line): ParsedEvent[] {
@@ -74,22 +87,52 @@ export const claude: Harness = {
         switch (e.type) {
           case 'system':
             // `init` repeats at the start of every turn.
+            if (e.subtype === 'init' && e.model) model = e.model
             if (e.subtype === 'init' && e.session_id && e.session_id !== sessionId) {
               sessionId = e.session_id
               return [{ kind: 'session', id: e.session_id }]
             }
             return []
           case 'stream_event': {
-            const d = e.event?.type === 'content_block_delta' ? e.event.delta : undefined
+            const ev = e.event
+            if (ev?.type === 'message_start' && ev.message) {
+              const id = ev.message.id ?? e.api_message_id
+              if (id) {
+                // Do not take the initial (partial) usage: `message_delta` carries the final counts.
+                if (!messages.has(id)) messages.set(id, { usage: null, final: false, timestamp: null })
+                if (ev.message.model) model = ev.message.model
+              }
+            }
+            if (ev?.type === 'message_delta' && ev.usage) {
+              const id = e.api_message_id ?? ev.message?.id ?? e.uuid
+              if (id) {
+                const record = messages.get(id) ?? { usage: null, final: false, timestamp: null }
+                record.usage = normalizeTokenCounts(ev)
+                record.final = true
+                messages.set(id, record)
+              }
+            }
+            const d = ev?.type === 'content_block_delta' ? ev.delta : undefined
             if (d?.type === 'text_delta' && d.text) return [{ kind: 'text', text: d.text }]
             if (d?.type === 'thinking_delta' && d.thinking) return [{ kind: 'thinking', text: d.thinking }]
             return []
           }
-          case 'assistant': // complete messages: text already streamed above, so only tool calls
+          case 'assistant': { // complete messages: text already streamed above, so only tool calls
+            if (e.message?.model) model = e.message.model
+            const timestamp = usageTimestamp(e.timestamp)
+            if (timestamp) lastTimestamp = timestamp
+            const id = e.message?.id
+            if (id) {
+              const record = messages.get(id) ?? { usage: null, final: false, timestamp: null }
+              if (!record.final && record.usage === null) record.usage = normalizeTokenCounts(e.message)
+              record.timestamp ??= timestamp
+              messages.set(id, record)
+            }
             return (e.message?.content as Block[] ?? []).filter((b) => b.type === 'tool_use').map((b): ParsedEvent => {
               names.set(b.id!, b.name!)
               return { kind: 'tool', id: b.id!, name: b.name!, input: b.input, done: false }
             })
+          }
           case 'user': {
             const content = e.message?.content
             if (!Array.isArray(content)) return []
@@ -104,7 +147,42 @@ export const claude: Harness = {
           case 'result': {
             const ok = e.subtype === 'success' && !e.is_error
             const response = typeof e.result === 'string' ? e.result : ''
-            return [{ kind: 'turn_end', ok, response, error: ok ? undefined : response || e.errors?.join('\n') || e.subtype }]
+            const events: ParsedEvent[] = []
+            const resultHasUsage = e.usage !== undefined && hasReportedTokens(normalizeTokenCounts(e))
+            const tokens = resultHasUsage
+              ? normalizeTokenCounts(e)
+              : sumTokenCounts([...messages.values()].flatMap((m) => (m.usage ? [m.usage] : [])))
+            const reported = normalizeCharge(e)
+            // Without a conversation total, the result cost is a per-process running total: count only the step.
+            const charge = resultHasUsage || reported === null || lastResultCharge === null
+              ? reported
+              : reported.currency === lastResultCharge.currency && reported.amount >= lastResultCharge.amount
+                ? { ...reported, amount: reported.amount - lastResultCharge.amount }
+                : reported
+            if (reported !== null) lastResultCharge = reported
+            if (hasReportedTokens(tokens) || charge !== null) {
+              const observedAt = usageTimestamp(e.timestamp) ?? lastTimestamp
+              const resolvedModel = model ?? (e.modelUsage ? Object.keys(e.modelUsage)[0] : undefined)
+              const eventId = typeof e.uuid === 'string' && e.uuid
+                ? `claude:result:${e.uuid}`
+                : derivedUsageEventId('claude', [e.session_id ?? sessionId, resolvedModel, observedAt, tokens, reported])
+              events.push({
+                kind: 'usage',
+                usage: normalizeHarnessUsage(e, {
+                  eventId,
+                  semantics: resultHasUsage ? 'cumulative' : 'incremental',
+                  sessionId: e.session_id ?? sessionId ?? null,
+                  observedAt,
+                  durationMs: typeof e.duration_ms === 'number' ? e.duration_ms : null,
+                  model: { resolvedModel: resolvedModel ?? null },
+                  tokens,
+                  charge
+                })
+              })
+            }
+            messages.clear()
+            events.push({ kind: 'turn_end', ok, response, error: ok ? undefined : response || e.errors?.join('\n') || e.subtype })
+            return events
           }
           default:
             return []

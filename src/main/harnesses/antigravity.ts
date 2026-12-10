@@ -1,3 +1,11 @@
+import {
+  derivedUsageEventId,
+  durationMsFromSeconds,
+  hasReportedTokens,
+  normalizeHarnessUsage,
+  usageTimestamp
+} from './usage'
+import { normalizeTokenCounts } from '../../shared/analytics'
 import type { Harness, ParsedEvent } from './types'
 
 /**
@@ -55,14 +63,41 @@ export const antigravity: Harness = {
     : '',
 
   parser() {
+    let sessionId: string | undefined
+    let model: string | undefined
     return {
       line(line): ParsedEvent[] {
         let e: any
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }
-        if (e.event === 'init') return e.conversation_id ? [{ kind: 'session', id: e.conversation_id }] : []
+        if (e.event === 'init') {
+          if (e.conversation_id) sessionId = e.conversation_id
+          if (e.init?.model) model = e.init.model
+          return e.conversation_id ? [{ kind: 'session', id: e.conversation_id }] : []
+        }
         if (e.event === 'result') {
           const r = e.result ?? {}
-          return [{ kind: 'turn_end', ok: r.status === 'SUCCESS', response: r.response ?? '', error: r.error || undefined }]
+          const events: ParsedEvent[] = []
+          // The result carries the conversation total (steps mirror parts of it): cumulative semantics.
+          const tokens = normalizeTokenCounts(r)
+          if (hasReportedTokens(tokens)) {
+            const conversationId = r.conversation_id ?? sessionId ?? null
+            const resolvedModel = r.model ?? model
+            const observedAt = usageTimestamp(r.timestamp)
+            const eventId = r.id ?? r.uuid ?? derivedUsageEventId('antigravity', [conversationId, resolvedModel, tokens, r.status, r.response])
+            events.push({
+              kind: 'usage',
+              usage: normalizeHarnessUsage(r, {
+                eventId,
+                semantics: 'cumulative',
+                sessionId: conversationId,
+                observedAt,
+                durationMs: durationMsFromSeconds(r.duration_seconds),
+                model: { resolvedModel: resolvedModel ?? null }
+              })
+            })
+          }
+          events.push({ kind: 'turn_end', ok: r.status === 'SUCCESS', response: r.response ?? '', error: r.error || undefined })
+          return events
         }
         const s = e.step_update
         if (!s) return []
