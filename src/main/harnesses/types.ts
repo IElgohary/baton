@@ -1,3 +1,4 @@
+import type { LimitReport } from '../../shared/limits'
 import type { Permission, SessionEvent } from '../../shared/types'
 import type { HarnessUsageEvent } from './usage'
 
@@ -47,6 +48,11 @@ export interface Harness {
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>
+  /**
+   * Optional limit/quota capability. Returns normalized readings only; the refresh service owns
+   * availability, `checkedAt` and stale state. Harnesses without a reliable limit source omit this.
+   */
+  limits?(run: RunBin): Promise<LimitReport>
   /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
   sessionArgs(o: { model: string; permission: Permission; resume?: string }): string[]
   /** Stdin lines sent once when the session process starts, before the first turn (e.g. asking for its session id). */
