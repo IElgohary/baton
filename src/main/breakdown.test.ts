@@ -246,3 +246,73 @@ test('a failed checkout (e.g. fetch) is the epic error, and starting again retri
   await waitFor(() => !bd.get(epic).running)
   expect(c.calls.filter((x) => x.startsWith('checkout'))).toHaveLength(2)
 })
+
+const epicUsageTokens = (input: number, output: number) =>
+  ({ input, output, cache_read: 0, cache_write: 0, reasoning: null })
+
+test('breakdown usage is attributed to the epic session with no run row and the requested model', async () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection()
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
+  const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'draft')
+  await waitFor(() => !bd.get(epic).running)
+
+  const [observation] = db.usageObservationsForEpic(epic)
+  expect(observation).toMatchObject({
+    attribution: { kind: 'epic_session', boardId, epicId: epic, mode: 'breakdown' },
+    identity: { runId: null, attempt: 1 },
+    model: { requestedModel: 'draft', resolvedModel: 'fake-model' },
+    tokens: epicUsageTokens(100, 50),
+    countedTokens: epicUsageTokens(100, 50),
+    semantics: 'cumulative'
+  })
+  expect(observation.identity.sessionId).toMatch(/^sess-/)
+})
+
+test('brainstorm usage keeps the mode, resumes the same session and counts only the new cumulative total', async () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection()
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
+  const epic = db.createEpic(boardId, 'Auth', '', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.startBrainstorm(epic, 'fake', 'brainstorm')
+  await waitFor(() => bd.get(epic).question !== null)
+  expect(db.usageObservationsForEpic(epic)).toMatchObject([{
+    attribution: { kind: 'epic_session', boardId, epicId: epic, mode: 'brainstorm' },
+    identity: { attempt: 1 },
+    countedTokens: epicUsageTokens(100, 50)
+  }])
+
+  bd.answer(epic, 'GitHub and Google')
+  await waitFor(() => !bd.get(epic).running)
+  const observations = db.usageObservationsForEpic(epic)
+  expect(observations.map((o) => o.identity.attempt)).toEqual([1, 2])
+  expect(observations[1].identity.sessionId).toBe(observations[0].identity.sessionId)
+  expect(observations[1].attribution).toMatchObject({ mode: 'brainstorm' })
+  expect(observations[1].countedTokens).toEqual(epicUsageTokens(60, 20))
+})
+
+test('breakdown usage survives a failed session and a stopped session', async () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection()
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
+  const failedEpic = db.createEpic(boardId, 'fails', 'desc', '#000')
+  const stoppedEpic = db.createEpic(boardId, 'stops', '', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+
+  bd.start(failedEpic, 'fake', 'usagefail')
+  await waitFor(() => !bd.get(failedEpic).running)
+  expect(bd.get(failedEpic).error).toMatch(/cannot/)
+  expect(db.usageObservationsForEpic(failedEpic)).toMatchObject([{ tokens: epicUsageTokens(7, 3) }])
+
+  bd.startBrainstorm(stoppedEpic, 'fake', 'usagehang')
+  await waitFor(() => db.usageObservationsForEpic(stoppedEpic).length === 1)
+  bd.stop(stoppedEpic)
+  await waitFor(() => !bd.get(stoppedEpic).running)
+  expect(db.usageObservationsForEpic(stoppedEpic)).toMatchObject([{ tokens: epicUsageTokens(9, 4) }])
+})

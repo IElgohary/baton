@@ -57,3 +57,26 @@ test('fails closed: an unexpected permission value gets the read-only rules', ()
   expect(args).not.toContain('--dangerously-skip-permissions')
   expect(args).toContain('--settings')
 })
+
+const usage = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'usage') as Extract<ParsedEvent, { kind: 'usage' }>[]
+
+test('usage: the result conversation total is one cumulative observation; step usage is mirrored and suppressed', () => {
+  const events = replay('antigravity-full.jsonl')
+  const observations = usage(events)
+  expect(observations).toHaveLength(1)
+  expect(observations[0].usage).toMatchObject({
+    sessionId: '95062f65-9f28-4925-8bc2-6b3a17e7656b',
+    semantics: 'cumulative',
+    tokens: { input: 12966, output: 453, cache_read: 8389, cache_write: null, reasoning: 331 },
+    charge: null,
+    model: { resolvedModel: 'gemini-3.8-flash-medium' },
+    durationMs: 21479
+  })
+  expect(observations[0].usage.eventId).toMatch(/^antigravity:/)
+})
+
+test('usage: the derived event id is stable across a replay', () => {
+  const first = usage(replay('antigravity-full.jsonl'))[0].usage.eventId
+  const second = usage(replay('antigravity-full.jsonl'))[0].usage.eventId
+  expect(second).toBe(first)
+})
