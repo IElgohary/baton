@@ -1,0 +1,4 @@
+{"event":"init","conversation_id":"deadbeef-1111-4222-8333-444455556666","init":{"model":"gemini-3.8-flash-medium","cwd":"/tmp/repo"}}
+{"event":"result","result":{"conversation_id":"deadbeef-1111-4222-8333-444455556666","status":"SUCCESS","response":"No usage\n","duration_seconds":1.5,"num_turns":1,"timestamp":"2026-11-25T19:10:00.000Z"}}
+{"event":"result","result":{"conversation_id":"deadbeef-1111-4222-8333-444455556666","status":"SUCCESS","response":"Partial usage\n","duration_seconds":2.5,"num_turns":2,"timestamp":"2026-11-25T19:10:05.000Z","usage":{"input_tokens":7,"cache_read_tokens":0,"total_tokens":7}}}
+{"event":"result","result":{"conversation_id":"deadbeef-1111-4222-8333-444455556666","status":"SUCCESS","response":"Charge only\n","duration_seconds":3.5,"num_turns":3,"timestamp":"2026-11-25T19:10:10.000Z","total_cost_usd":0.005}}
