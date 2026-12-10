@@ -61,8 +61,13 @@ export const LIMIT_WINDOWS = ['minute', 'hour', 'day', 'week', 'month', 'session
 
 export type LimitWindow = (typeof LIMIT_WINDOWS)[number]
 
-export const LIMIT_UNITS = ['tokens', 'requests', 'credits'] as const
+export const LIMIT_UNITS = ['tokens', 'requests', 'credits', 'percent'] as const
 
+/**
+ * `percent` is for providers that report only a percentage of an unseen cap (e.g. `24% used`). It is not a
+ * token/request count: a `quota` in percent has an implicit limit of 100, and the underlying absolute
+ * allowance stays unknown.
+ */
 export type LimitUnit = (typeof LIMIT_UNITS)[number]
 
 /** Common identity every reported limit carries. `null` means the harness did not say. */
@@ -155,9 +160,32 @@ export interface LimitState {
 /** A normalized limit with its availability state. */
 export type LimitRecord = LimitReading & LimitState
 
+export const LIMIT_UNAVAILABLE_REASONS = [
+  'unsupported',
+  'inaccessible',
+  'unauthenticated',
+  'unsupported_version',
+  'malformed'
+] as const
+
+export type LimitUnavailableReason = (typeof LIMIT_UNAVAILABLE_REASONS)[number]
+
+/**
+ * A limit kind the harness could not report, and why. This is how "no data" stays explicit instead of
+ * looking like "no limit": a missing record never means zero and never means unlimited.
+ */
+export interface LimitUnavailable {
+  kind: LimitKind
+  reason: LimitUnavailableReason
+  /** Short, bounded, credential-free explanation; `null` when the reason says it all. */
+  detail: string | null
+}
+
 /** One harness's answer to the optional limit capability. */
 export interface LimitReport {
   records: LimitReading[]
+  /** Kinds that were checked and could not be reported. Absent means the harness did not say. */
+  unavailable?: LimitUnavailable[]
 }
 
 /** A limit after cross-harness deduplication. All harnesses that reported it are kept. */
@@ -254,6 +282,14 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | nul
   return typeof value === 'string' && (allowed as readonly string[]).includes(value) ? (value as T) : null
 }
 
+/** Provider error text is useful, but unbounded and possibly secret-bearing; keep it short and single-line. */
+export function boundedDetail(value: unknown, max = 300): string | null {
+  const text = nonEmptyString(value)
+  if (text === null) return null
+  const single = text.replace(/\s+/g, ' ').trim()
+  return single.length > max ? `${single.slice(0, max - 1)}…` : single
+}
+
 /** Parse any ISO-8601-compatible timestamp and normalize it to UTC with millisecond precision. */
 function isoTime(value: unknown): string | null {
   if (typeof value !== 'string' || value.trim() === '') return null
@@ -339,6 +375,19 @@ export function normalizeLimitReading(value: unknown): LimitReading | null {
         resetAt
       }
   }
+}
+
+/**
+ * Normalize an untrusted "could not report this" entry. An unknown kind or reason rejects it; the detail is
+ * reduced to one bounded line, and an empty detail becomes `null` rather than an empty string.
+ */
+export function normalizeLimitUnavailable(value: unknown): LimitUnavailable | null {
+  const raw = asRecord(value)
+  if (!raw) return null
+  const kind = oneOf(raw.kind, LIMIT_KINDS)
+  const reason = oneOf(raw.reason, LIMIT_UNAVAILABLE_REASONS)
+  if (!kind || !reason) return null
+  return { kind, reason, detail: boundedDetail(raw.detail) }
 }
 
 /**

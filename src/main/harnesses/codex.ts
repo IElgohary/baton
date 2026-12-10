@@ -1,4 +1,13 @@
 import type { TokenCounts } from '../../shared/analytics'
+
+import type {
+  ContextWindowLimitReading,
+  LimitReading,
+  LimitReport,
+  LimitUnavailable,
+  QuotaLimitReading
+} from '../../shared/limits'
+import { PERCENT_CAP, isoFromEpochSeconds, numberFrom, unavailable, windowFromMinutes } from './limits-util'
 import type { Harness, ParsedEvent } from './types'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage, usageTimestamp } from './usage'
 
@@ -20,6 +29,75 @@ const AUTO_ACCEPT: Record<string, string> = {
 }
 /** Items that are the model talking, not doing; everything else shows as a tool call. */
 const NOT_TOOLS = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'hookPrompt', 'contextCompaction'])
+/** The app-server read that returns plan allowance windows; absent on older app-servers. */
+const RATE_LIMIT_METHOD = 'account/rateLimits/read'
+
+/**
+ * The app-server handshake plus the account rate-limit read. A fresh, short-lived app-server is used for
+ * limits: it must never resume, mutate or create a Baton thread.
+ */
+const RPC_LINES = [
+  JSON.stringify({ id: 'init', method: 'initialize', params: { clientInfo: { name: 'baton', title: 'Baton', version: '1' }, capabilities: null } }),
+  JSON.stringify({ method: 'initialized' }),
+  JSON.stringify({ id: 'limits', method: RATE_LIMIT_METHOD, params: {} })
+]
+
+function responseById(stdout: string, id: string): any | null {
+  for (const line of stdout.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const message = JSON.parse(line)
+      if (message && message.id === id) return message
+    } catch { /* notification or log line */ }
+  }
+  return null
+}
+
+/**
+ * `codex debug models` carries the catalog's per-model context capacity (the app-server `model/list` does
+ * not). Only user-selectable models are reported, matching the model list the probe shows.
+ */
+function contextRecords(stdout: string): ContextWindowLimitReading[] {
+  let models: any[] = []
+  try {
+    const parsed = JSON.parse(stdout)
+    if (Array.isArray(parsed?.models)) models = parsed.models
+  } catch { /* old CLI or an error message */ }
+  return models.flatMap((model): ContextWindowLimitReading[] => {
+    const id = typeof model?.slug === 'string' && model.slug.trim() !== '' ? model.slug.trim() : null
+    const maxTokens = numberFrom(model?.context_window)
+    if (id === null || maxTokens === null || maxTokens <= 0 || model.visibility === 'hide') return []
+    return [{ schemaVersion: 1, kind: 'context_window', provider: 'openai', model: id, scope: { kind: 'model', id }, maxTokens, usedTokens: null }]
+  })
+}
+
+/**
+ * One allowance window. ChatGPT plan windows are account-wide even when the current model consumes them,
+ * so they stay account-scoped: `normalModelSlug` names the model a quota alias is displayed as, which is
+ * not proof that the window is model-exclusive. The bucket id keeps separate metered buckets apart.
+ */
+function quotaRecord(window: any, accountScopeId: string | null): QuotaLimitReading | null {
+  const used = numberFrom(window?.usedPercent)
+  if (used === null) return null
+  return {
+    schemaVersion: 1,
+    kind: 'quota',
+    provider: 'openai',
+    model: null,
+    scope: { kind: 'account', id: accountScopeId },
+    limit: PERCENT_CAP,
+    used,
+    unit: 'percent',
+    window: windowFromMinutes(window?.windowDurationMins),
+    resetAt: isoFromEpochSeconds(window?.resetsAt)
+  }
+}
+
+function reasonFor(message: string): 'unsupported_version' | 'unauthenticated' | 'inaccessible' {
+  if (/method not found|unknown method|not supported|does not exist/i.test(message)) return 'unsupported_version'
+  if (/api.?key|not logged in|not signed in|login|auth/i.test(message)) return 'unauthenticated'
+  return 'inaccessible'
+}
 
 /**
  * Codex's token breakdown → the shared categories. Codex's `inputTokens` *includes* the cached subset (its own
@@ -106,6 +184,92 @@ export const codex: Harness = {
       detail: loggedIn ? (a.stdout || a.stderr).trim() : 'Not signed in: run `codex login`',
       models
     }
+  },
+
+  async limits(run, rpc): Promise<LimitReport> {
+    const [models, exchange] = await Promise.all([
+      run(['debug', 'models']),
+      rpc(['app-server'], RPC_LINES, { timeoutMs: 15_000 })
+    ])
+
+    const records: LimitReading[] = contextRecords(models.stdout)
+    const gaps: LimitUnavailable[] = []
+    if (records.length === 0) {
+      gaps.push(unavailable('context_window', models.code === 0 ? 'malformed' : 'unsupported_version',
+        models.code === 0 ? 'codex debug models listed no context windows' : models.stderr))
+    }
+
+    const response = responseById(exchange.stdout, 'limits')
+    if (response === null) {
+      throw new Error(`Codex app-server did not answer ${RATE_LIMIT_METHOD}: ${(exchange.stderr || 'no output').trim().slice(0, 200)}`)
+    }
+    if (response.error) {
+      const message = String(response.error.message ?? 'request failed')
+      const reason = reasonFor(message)
+      for (const kind of ['quota', 'remaining_allowance', 'spend'] as const) gaps.push(unavailable(kind, reason, message))
+      if (records.length === 0) throw new Error(`Codex ${RATE_LIMIT_METHOD} failed: ${message}`)
+      return { records, unavailable: gaps }
+    }
+
+    const payload = response.result ?? {}
+    const accountId = typeof payload.accountId === 'string' && payload.accountId.trim() !== '' ? payload.accountId : null
+    const byId = payload.rateLimitsByLimitId && typeof payload.rateLimitsByLimitId === 'object'
+      ? Object.values(payload.rateLimitsByLimitId)
+      : []
+    // The multi-bucket view wins when it has entries; otherwise fall back to the single-bucket view.
+    const buckets: any[] = byId.length > 0 ? byId : payload.rateLimits ? [payload.rateLimits] : []
+
+    let quotaCount = 0
+    for (const bucket of buckets) {
+      const bucketId = typeof bucket?.limitId === 'string' && bucket.limitId.trim() !== '' ? bucket.limitId : null
+      // Account + bucket, so two metered buckets of the same account never collapse into one key.
+      const accountScopeId = accountId !== null && bucketId !== null ? `${accountId}/${bucketId}` : accountId ?? bucketId
+      for (const window of [bucket?.primary, bucket?.secondary]) {
+        const record = quotaRecord(window, accountScopeId)
+        if (record !== null) { records.push(record); quotaCount++ }
+      }
+
+      // A credit balance is a remaining amount, not a plan percentage. `unlimited` means no cap to report.
+      const credits = bucket?.credits
+      if (credits && credits.unlimited !== true) {
+        const balance = numberFrom(credits.balance)
+        if (balance !== null) {
+          records.push({
+            schemaVersion: 1, kind: 'remaining_allowance', provider: 'openai', model: null,
+            scope: { kind: 'account', id: accountScopeId }, remaining: balance, unit: 'credits', window: null, resetAt: null
+          })
+        }
+      }
+
+      // The spend-control cap is only a spend limit when it is denominated in money; credits stay a quota.
+      const individual = bucket?.individualLimit
+      if (individual) {
+        const limit = individual.limit === 'unlimited' ? null : numberFrom(individual.limit)
+        const used = numberFrom(individual.used)
+        const resetAt = isoFromEpochSeconds(individual.resetsAt)
+        if (limit !== null || used !== null) {
+          if (individual.unit === 'usd') {
+            records.push({
+              schemaVersion: 1, kind: 'spend', provider: 'openai', model: null,
+              scope: { kind: 'account', id: accountScopeId }, limit, spent: used, currency: 'USD', window: null, resetAt
+            })
+          } else {
+            records.push({
+              schemaVersion: 1, kind: 'quota', provider: 'openai', model: null,
+              scope: { kind: 'account', id: accountScopeId }, limit, used, unit: 'credits', window: null, resetAt
+            })
+          }
+        }
+      }
+    }
+
+    if (quotaCount === 0) {
+      gaps.push(unavailable('quota', 'malformed', 'the rate-limit response contained no allowance window'))
+    }
+    // ChatGPT subscription responses carry no API request-rate limit; only the plan windows above.
+    gaps.push(unavailable('api_rate', 'unsupported', 'Codex reports plan allowance windows, not API request rates'))
+    if (records.length === 0) throw new Error('Codex returned no usable limit data')
+    return { records, unavailable: gaps }
   },
 
   sessionArgs: () => ['app-server'],

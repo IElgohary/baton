@@ -15,7 +15,9 @@ src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + dr
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
 src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
-src/main/proc.ts                    exec without a shell, login-shell PATH, which
+src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
+src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
+src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
 src/main/security.ts                isAppUrl(): what counts as the app's own page
 src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
@@ -106,6 +108,8 @@ Finishes are serialized per repository.
 - `promptNote`: harness-specific guidance.
 - `parser`: one per session process; `startup` lines sent once at start (pi asks `get_state` for its session id; Codex sends `initialize` then `thread/start`), and stdout line → events. It can also emit a `reply` line for the CLI's stdin, e.g. pi extension dialogs, which block until answered and are cancelled because nobody can answer in a headless session.
 - `parser.turn`: optional; how a user turn is written when that depends on state learned from the CLI (Codex needs the thread id before it can send `turn/start`). A parser that does not know the state yet returns `[]` and emits the real line as a `reply` once it does.
+
+- `limits`: optional; returns normalized readings (and the kinds it cannot report) from an isolated, short-lived probe. It never touches a Baton session.
 
 The read-only permission must be **enforced by the harness**, not just requested in the prompt, and must fail closed.
 
@@ -272,6 +276,21 @@ The same module holds the token/currency formatters, model rows, pricing badges,
 The ticket and chat summaries use the same database rollups as the board and global analytics scopes: the board
 total is the sum of ticket-chat, epic-session and PR-review activity, and a ticket total is its chat plus PR-review
 activity.
+
+### Limits
+
+`src/shared/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
+
+A missing field is `null`, never `0` and never "unlimited". A provider that reports only a percentage gets `unit: 'percent'` with an implicit cap of 100; its absolute allowance stays unknown. A kind the source does not expose is listed in `LimitReport.unavailable` with a reason (`unsupported`, `inaccessible`, `unauthenticated`, `unsupported_version`, `malformed`), and a wholly unusable source fails the refresh with a short, credential-free error.
+
+Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
+
+| Harness | Source | Scope | Refresh |
+|---|---|---|---|
+| Claude Code | `claude -p "/usage" --output-format json --no-session-persistence` (stream-json fallback) | account (`auth status` organization); a labelled row such as `(Sonnet only)` is model-scoped | live allowance read, no model turn; an older CLI sends `/usage` to the model and is reported as an unsupported version |
+| Codex | fresh `codex app-server`: `initialize` → `account/rateLimits/read`; `codex debug models` for context | plan windows are account-scoped (`normalModelSlug` is a display alias, not model-exclusive quota); context is per model | live account read in a short-lived app-server; an older app-server or an API-key session keeps the model context and reports the quota as unavailable |
+| pi | `pi --mode rpc --no-session` → `get_available_models` | context capacity is per model; nothing account-scoped | isolated session-less process; account quota, reset, API rate and spend are reported unsupported; a probe's own empty session stats are never used |
+| Antigravity | `agy usage --output-format json` (stream-json fallback) | account, one bucket per model group and window; a group percentage is never split per model or summed across groups | live account-quota refresh; a disabled bucket is unavailable, and API-key sign-in has no account quota |
 
 ## Security model
 

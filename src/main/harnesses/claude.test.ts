@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 import { claude } from './claude'
 import { deltaTokens, isDuplicateObservation, type UsageObservation } from '../../shared/analytics'
 import type { ParsedEvent } from './types'
@@ -277,4 +277,121 @@ test('usage: a result without a native id gets a stable derived event id', () =>
 
   const other = usage(claude.parser().line(line.replace('"num_turns":1', '"num_turns":2')))[0].usage
   expect(other.eventId).not.toBe(first.eventId)
+
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Limits
+ * ------------------------------------------------------------------------------------------------------ */
+
+const limitFixture = (name: string) => readFileSync(join(__dirname, '../../../test/fixtures/limits', name), 'utf8')
+const NO_RPC = async () => ({ code: 0, stdout: '', stderr: '' })
+
+/** A `RunBin` that answers `auth status` and `/usage` from fixtures, and records the calls it saw. */
+function usageRun(usage: string, options: { auth?: string; onUsage?: () => { code: number; stdout: string; stderr: string } } = {}) {
+  const calls: string[][] = []
+  const run = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'auth') return { code: 0, stdout: options.auth ?? limitFixture('claude-auth.json'), stderr: '' }
+    if (options.onUsage) return options.onUsage()
+    return { code: 0, stdout: usage, stderr: '' }
+  }
+  return { run, calls }
+}
+
+function at(iso: string) {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date(iso))
+}
+
+afterEach(() => vi.useRealTimers())
+
+test('limits: session and weekly rows become separate percent quotas with an absolute reset', async () => {
+  at('2026-12-10T12:00:00.000Z')
+  const { run } = usageRun(limitFixture('claude-usage.json'))
+
+  const report = await claude.limits!(run, NO_RPC)
+
+  expect(report.records).toEqual([
+    {
+      schemaVersion: 1, kind: 'quota', provider: 'anthropic', model: null,
+      scope: { kind: 'account', id: '<org>' }, limit: 100, used: 0, unit: 'percent', window: 'session', resetAt: null
+    },
+    {
+      schemaVersion: 1, kind: 'quota', provider: 'anthropic', model: null,
+      scope: { kind: 'account', id: '<org>' }, limit: 100, used: 100, unit: 'percent', window: 'week',
+      // "resets Dec 12 at 10am (Africa/Cairo)" → 10:00 in Cairo (UTC+2) is 08:00Z.
+      resetAt: '2026-12-12T08:00:00.000Z'
+    }
+  ])
+  // Everything /usage does not expose is stated, not silently omitted.
+  expect(report.unavailable).toEqual([
+    { kind: 'context_window', reason: 'unsupported', detail: expect.stringContaining('context') },
+    { kind: 'api_rate', reason: 'unsupported', detail: expect.stringContaining('API request') },
+    { kind: 'spend', reason: 'unsupported', detail: expect.stringContaining('spend') }
+  ])
+})
+
+test('limits: a model-specific weekly row stays its own model-scoped record', async () => {
+  at('2026-12-10T12:00:00.000Z')
+  const { run } = usageRun(limitFixture('claude-usage-model.json'))
+
+  const report = await claude.limits!(run, NO_RPC)
+  const model = report.records.find((r) => r.kind === 'quota' && r.model !== null)
+
+  expect(report.records).toHaveLength(3)
+  expect(model).toMatchObject({
+    kind: 'quota', provider: 'anthropic', model: 'sonnet', scope: { kind: 'model', id: 'sonnet' },
+    used: 88, unit: 'percent', window: 'week', resetAt: '2026-12-12T08:00:00.000Z'
+  })
+  // The all-models row is not relabelled as a model quota.
+  expect(report.records.filter((r) => r.model === null)).toHaveLength(2)
+})
+
+test('limits: stream-json is the fallback when the JSON result cannot be parsed', async () => {
+  at('2026-12-10T12:00:00.000Z')
+  let usageCalls = 0
+  const { run, calls } = usageRun('', {
+    onUsage: () => {
+      usageCalls++
+      return usageCalls === 1
+        ? { code: 0, stdout: 'not json', stderr: '' }
+        : { code: 0, stdout: limitFixture('claude-usage-stream.jsonl'), stderr: '' }
+    }
+  })
+
+  const report = await claude.limits!(run, NO_RPC)
+
+  expect(report.records).toHaveLength(2)
+  expect(report.records[1]).toMatchObject({ kind: 'quota', used: 100, window: 'week', resetAt: '2026-12-12T08:00:00.000Z' })
+  expect(calls.at(-1)).toEqual(['-p', '/usage', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'])
+})
+
+test('limits: an older CLI that sends /usage to the model is an unsupported version, not a limit', async () => {
+  at('2026-12-10T12:00:00.000Z')
+  const { run } = usageRun(limitFixture('claude-usage-old.json'))
+
+  await expect(claude.limits!(run, NO_RPC)).rejects.toThrow(/does not implement \/usage/)
+})
+
+test('limits: not signed in is explicit and never reads /usage (no model turn)', async () => {
+  const { run, calls } = usageRun('', { auth: JSON.stringify({ loggedIn: false }) })
+
+  await expect(claude.limits!(run, NO_RPC)).rejects.toThrow(/Not signed in/)
+  expect(calls).toEqual([['auth', 'status']])
+})
+
+test('limits: an error result is a failure, and a response with no rows is malformed', async () => {
+  at('2026-12-10T12:00:00.000Z')
+  const failed = usageRun(JSON.stringify({ is_error: true, num_turns: 0, result: 'quota endpoint unavailable' }))
+  await expect(claude.limits!(failed.run, NO_RPC)).rejects.toThrow(/usage failed: quota endpoint unavailable/)
+
+  const empty = usageRun(limitFixture('claude-usage-malformed.json'))
+  await expect(claude.limits!(empty.run, NO_RPC)).rejects.toThrow(/no allowance rows/)
+})
+
+test('limits: unreadable JSON and unreadable stream-json fail with the CLI’s own message', async () => {
+  const { run } = usageRun('', { onUsage: () => ({ code: 1, stdout: 'not json', stderr: 'usage endpoint unavailable' }) })
+
+  await expect(claude.limits!(run, NO_RPC)).rejects.toThrow(/Could not read Claude Code usage: usage endpoint unavailable/)
 })
