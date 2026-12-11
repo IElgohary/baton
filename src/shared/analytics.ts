@@ -637,7 +637,8 @@ export const ANALYTICS_GROUPINGS = [
   'activity_type',
   'ticket',
   'epic',
-  'pr_review'
+  'pr_review',
+  'run'
 ] as const
 
 export type AnalyticsGrouping = (typeof ANALYTICS_GROUPINGS)[number]
@@ -746,6 +747,7 @@ function optionalCalendarDate(value: unknown, name: string): string | null {
 }
 
 const GROUPING_ALIASES: Record<string, AnalyticsGrouping> = {
+  run: 'run',
   day: 'day',
   utc_day: 'day',
   utcday: 'day',

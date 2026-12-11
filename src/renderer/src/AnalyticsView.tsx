@@ -1,3 +1,4 @@
+import { RATE_CARD_CATALOG } from '../../shared/pricing'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
   AnalyticsActivityKind,
@@ -550,8 +551,11 @@ export function AnalyticsReport({
           </div>
         )}
 
+        <p className="text-xs text-neutral-500">Project and date filters apply to recorded usage; subscription limits reflect the latest provider refresh.</p>
         <LimitsSection
           snapshot={limits}
+          harness={filters.harness}
+          model={filters.resolvedModel}
           loading={limitsLoading}
           refreshing={limitsRefreshing}
           error={limitsError}
@@ -594,7 +598,7 @@ export function AnalyticsReport({
                     <MoneyList money={totals!.estimates} empty="No estimates available" />
                   </Section>
 
-                  <Section title="Pricing coverage" note="How much usage could be priced from rate cards.">
+                  <Section title="Pricing coverage" note="Usage without a matching rate or sufficient token details has no estimate; reported charges remain visible.">
                     <dl className="grid grid-cols-3 gap-2 text-sm">
                       <div>
                         <dt className="text-xs text-neutral-500">Fully priced</dt>
@@ -637,6 +641,13 @@ export function AnalyticsReport({
                 <Section title="Usage by resolved model">
                   <GroupList groups={modelGroups} empty="No model usage in this selection."
                     label={(g) => g.key === 'unknown' ? 'Unknown model' : g.key} />
+                  {modelGroups.filter((g) => g.key !== 'unknown').map((g) => {
+                    const matches = RATE_CARD_CATALOG.filter((card) => card.effectiveTo === null && card.aliases.some((alias) => alias.toLowerCase() === g.key.toLowerCase()))
+                    const card = matches.length === 1 ? matches[0] : null
+                    return <p key={g.key} className="mt-2 text-xs text-neutral-500">{g.key}: {card
+                      ? `Current API rates per million tokens: input $${card.rates.input}, output $${card.rates.output}, cache read $${card.rates.cache_read}, cache write $${card.rates.cache_write} (since ${card.effectiveFrom.slice(0, 10)}).`
+                      : 'No verified API rate available.'}</p>
+                  })}
                 </Section>
 
                 <Section title="Usage by activity type">

@@ -499,6 +499,8 @@ function addObservation(rollup: MutableRollup, observation: StoredUsageObservati
 function groupKey(grouping: AnalyticsGrouping, observation: StoredUsageObservation): string {
   const a = observation.attribution
   switch (grouping) {
+    case 'run':
+      return observation.identity.runId === null ? 'unknown' : String(observation.identity.runId)
     case 'day':
       return /^\d{4}-\d{2}-\d{2}/.test(observation.timestamps.observedAt)
         ? observation.timestamps.observedAt.slice(0, 10)

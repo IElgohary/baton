@@ -36,7 +36,7 @@ const WINDOW_LABELS: Record<LimitWindow, string> = {
   day: 'daily',
   week: 'weekly',
   month: 'monthly',
-  session: 'per session',
+  session: '5-hour / session',
   lifetime: 'lifetime'
 }
 
@@ -459,6 +459,11 @@ function TimedRow({ row }: { row: TimeLimitRow }) {
         {window !== null ? ` · ${window}` : ''}
       </p>
       <TimedAmounts row={row} />
+      {row.limit !== null && row.limit > 0 && (row.used !== null || row.remaining !== null) && (() => {
+        const used = row.used ?? Math.max(0, row.limit! - row.remaining!)
+        const percent = Math.max(0, Math.min(100, used / row.limit! * 100))
+        return <div className="mt-2"><div role="progressbar" aria-label={`${window ?? 'Quota'} used`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)} className="h-2 overflow-hidden rounded bg-neutral-200 dark:bg-neutral-700"><div className="h-full bg-indigo-500" style={{ width: `${percent}%` }} /></div><p className="mt-1 text-xs text-neutral-500">{formatLimitNumber(percent)}% used</p></div>
+      })()}
       <p className="mt-1 text-sm">
         {row.resetAt === null ? 'Reset time not reported' : `Resets ${formatUtc(row.resetAt)}`}
       </p>
@@ -509,10 +514,13 @@ export interface LimitsSectionProps {
   /** Section-local failure (a refresh that failed for the whole call); values stay visible. */
   error?: string | null
   onRefresh?: () => void
+  harness?: string
+  model?: string
 }
 
-export function LimitsSection({ snapshot, loading = false, refreshing = false, error = null, onRefresh }: LimitsSectionProps) {
+export function LimitsSection({ snapshot, loading = false, refreshing = false, error = null, onRefresh, harness = '', model = '' }: LimitsSectionProps) {
   const view = limitsView(snapshot)
+  const timed = view.timed.filter((row) => (!harness || row.harnessIds.includes(harness)) && (!model || row.model === null || row.model === model))
   const hasHarnesses = snapshot !== null && snapshot.harnesses.length > 0
   return (
     <section aria-label="Provider limits" className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
@@ -537,26 +545,18 @@ export function LimitsSection({ snapshot, loading = false, refreshing = false, e
       ) : (
         <div className="mt-3 flex flex-col gap-4">
           <div>
-            <h3 className="text-sm font-semibold">Context capacity</h3>
-            <p className="mb-2 text-xs text-neutral-500">A model's maximum context window. This is not a timed quota.</p>
-            {view.context.length === 0
-              ? <p className="text-sm text-neutral-500">No context capacity reported.</p>
-              : <ul className="flex flex-col gap-2">{view.context.map((row) => <ContextRow key={row.key} row={row} />)}</ul>}
-          </div>
-
-          <div>
             <h3 className="text-sm font-semibold">Time-based quotas</h3>
-            <p className="mb-2 text-xs text-neutral-500">Allowances for a window, with remaining amounts and reset times when reported.</p>
-            {view.timed.length === 0
+            <p className="mb-2 text-xs text-neutral-500">Subscription allowances as reported by each harness. Account-wide limits are shared across models; missing windows are not estimated.</p>
+            {timed.length === 0
               ? <p className="text-sm text-neutral-500">No timed quotas reported.</p>
-              : <ul className="flex flex-col gap-2">{view.timed.map((row) => <TimedRow key={row.key} row={row} />)}</ul>}
+              : <ul className="flex flex-col gap-2">{timed.map((row) => <TimedRow key={row.key} row={row} />)}</ul>}
           </div>
 
           <div>
             <h3 className="text-sm font-semibold">Harnesses</h3>
             <p className="mb-2 text-xs text-neutral-500">Every harness stays listed so a missing provider is visible, not silent.</p>
             {hasHarnesses
-              ? <ul className="flex flex-col gap-2">{snapshot.harnesses.map((harness) => <HarnessState key={harness.harnessId} harness={harness} />)}</ul>
+              ? <ul className="flex flex-col gap-2">{snapshot.harnesses.filter((item) => !harness || item.harnessId === harness).map((harness) => <HarnessState key={harness.harnessId} harness={harness} />)}</ul>
               : <p className="text-sm text-neutral-500">No harnesses registered.</p>}
           </div>
         </div>

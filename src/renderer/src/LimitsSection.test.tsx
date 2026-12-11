@@ -179,22 +179,17 @@ describe('LimitsSection', () => {
     expect(html).toContain('Remaining 70% (reported)')
     expect(html).toContain('Resets 2026-02-08 00:00 UTC')
     expect(html).toContain('weekly')
+    expect(html).toContain('role="progressbar"')
+    expect(html).toContain('aria-valuenow="25"')
     expect(html).toContain('Available')
     expect(html).toContain('Last checked 2026-02-01 09:30 UTC')
     expect(html).toContain('Reported by claude')
   })
 
-  it('shows context capacity as capacity, not as a timed quota', () => {
-    const html = render({
-      snapshot: snapshot([contextWindow()], [harness({ harnessId: 'pi', records: [contextWindow()] })])
-    })
-
-    expect(html).toContain('Context capacity')
-    expect(html).toContain('This is not a timed quota.')
-    expect(html).toContain('Openrouter · Model openrouter/qwen3-coder')
-    expect(html).toContain('Maximum 256,000 tokens')
-    expect(html).not.toContain('Resets')
-    expect(html).not.toContain('Remaining')
+  it('does not list the model catalog in provider limits', () => {
+    const html = render({ snapshot: snapshot([contextWindow()], [harness({ harnessId: 'pi', records: [contextWindow()] })]) })
+    expect(html).not.toContain('openrouter/qwen3-coder')
+    expect(html).toContain('No timed quotas reported.')
   })
 
   it('keeps stale values visible with the stale warning and their last successful check', () => {
@@ -235,7 +230,6 @@ describe('LimitsSection', () => {
     expect(html).toContain('Antigravity CLI (agy) not found')
     expect(html).toContain('Never checked')
     expect(html).toContain('Quota: unauthenticated — Not signed in')
-    expect(html).toContain('No context capacity reported.')
     expect(html).toContain('No timed quotas reported.')
   })
 
@@ -250,7 +244,6 @@ describe('LimitsSection', () => {
 
     expect(html).toContain('No amounts reported.')
     expect(html).toContain('Reset time not reported')
-    expect(html).toContain('Maximum capacity not reported')
     expect(html).not.toContain('Limit 0')
     expect(html).not.toContain('Used 0')
     expect(html).not.toContain('Remaining 0')

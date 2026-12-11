@@ -1048,6 +1048,11 @@ test('analytics rollups reconcile across global, board, ticket and chat scopes',
   expect(preActivity.preCollectionObservations).toBe(1)
   expect(preActivity.tokens.input).toBe(1360)
 
+  // Per-session groupings retain every contribution, including records with no associated run.
+  const runs = db.getAnalytics('global', null, { ...dates, groupBy: 'run' })
+  expect(sumRollups(runs.groups.map((group) => group.totals))).toEqual(runs.totals)
+  expect(runs.groups.every((group) => group.groupBy === 'run')).toBe(true)
+
   // Common filters apply identically at every scope with no observations outside that scope.
   expect(db.getAnalytics('global', null, { harness: 'pi' }).totals.tokens.input).toBe(40)
   expect(db.getAnalytics('board', boardB, { harness: 'pi' }).totals.tokens.input).toBe(40)

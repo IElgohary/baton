@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AnalyticsResult } from '../../shared/analytics'
+import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
 import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
 import { call, onPush, type Act } from './api'
@@ -8,7 +8,7 @@ import { Transcript } from './Transcript'
 import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
-import { EMPTY_USAGE_FILTERS, UsageFiltersBar, UsageSummary, usageQuery, type UsageFilters } from './UsageAnalytics'
+import { EMPTY_USAGE_FILTERS, UsageSummary, usageQuery, formatMoney, formatTokens } from './UsageAnalytics'
 
 interface Props {
   task: Task
@@ -55,7 +55,6 @@ export function TaskDialog({
   artifacts: initialArtifacts,
   runs: initialRuns,
   ticketUsage: initialTicketUsage,
-  chatUsage: initialChatUsage,
   act,
   onOpenReviewGuide,
   onClose
@@ -64,9 +63,7 @@ export function TaskDialog({
   const [description, setDescription] = useState(task.description)
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
-  const [usageFilters, setUsageFilters] = useState<UsageFilters>({ ...EMPTY_USAGE_FILTERS })
   const [ticketUsage, setTicketUsage] = useState<AnalyticsResult | null>(initialTicketUsage ?? null)
-  const [chatUsage, setChatUsage] = useState<AnalyticsResult | null>(initialChatUsage ?? null)
   const [usageLoading, setUsageLoading] = useState(false)
   const [usageError, setUsageError] = useState<string | null>(null)
   const usageRequest = useRef(0)
@@ -91,18 +88,14 @@ export function TaskDialog({
     const taskId = task.id
     setUsageLoading(true)
     setUsageError(null)
-    const query = usageQuery(usageFilters)
-    Promise.all([
-      act(call('getTicketAnalytics', task.id, query)),
-      act(call('getChatAnalytics', task.id, query))
-    ]).then(([ticket, chat]) => {
+    const query = { ...usageQuery(EMPTY_USAGE_FILTERS), groupBy: ['resolved_model', 'run'] as const }
+    act(call('getTicketAnalytics', task.id, query)).then((ticket) => {
       if (request !== usageRequest.current || taskId !== activeUsageTask.current) return
-      if (!ticket || !chat) {
+      if (!ticket) {
         setUsageError('Usage could not be loaded.')
         return
       }
       setTicketUsage(ticket)
-      setChatUsage(chat)
     }).catch((e: unknown) => {
       if (request !== usageRequest.current || taskId !== activeUsageTask.current) return
       setUsageError(e instanceof Error ? e.message : String(e))
@@ -116,11 +109,10 @@ export function TaskDialog({
     if (usageTask.current !== task.id) {
       usageTask.current = task.id
       setTicketUsage(initialTicketUsage ?? null)
-      setChatUsage(initialChatUsage ?? null)
       setUsageError(null)
     }
     usageReload.current()
-  }, [task.id, usageFilters.startDate, usageFilters.endDate, usageFilters.harness, usageFilters.resolvedModel, act])
+  }, [task.id, act])
 
   useEffect(() => { if (task.attention) act(call('seenTask', task.id)) }, [task.id, task.attention, act]) // opened: it's been seen
 
@@ -237,7 +229,6 @@ export function TaskDialog({
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
 
           <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
-            <UsageFiltersBar filters={usageFilters} onChange={setUsageFilters} harnesses={harnesses} idPrefix="ticket-usage" />
             <div className="mt-2">
               <UsageSummary title="Ticket usage" scope="ticket" result={ticketUsage} loading={usageLoading} error={usageError} />
             </div>
@@ -265,14 +256,8 @@ export function TaskDialog({
 
         <div role="tabpanel" hidden={tab !== 'activity'} className="flex flex-col gap-3">
           <div>
-            <UsageFiltersBar filters={usageFilters} onChange={setUsageFilters} harnesses={harnesses} idPrefix="chat-usage" />
-            <div className="mt-2">
-              <UsageSummary title="Chat usage" scope="chat" result={chatUsage} loading={usageLoading} error={usageError} />
-            </div>
-          </div>
-          <div>
             {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
-            {runs.map((r, i) => <SessionView key={r.id} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+            {runs.map((r, i) => <SessionView key={r.id} usage={ticketUsage?.groups.find((g) => g.groupBy === 'run' && g.key === String(r.id))?.totals} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
           </div>
         </div>
 
@@ -348,7 +333,7 @@ function GuideBanner({ guide, onOpen }: { guide: NonNullable<ReturnType<typeof f
 }
 
 /** One session. Its transcript is fetched the first time it's expanded, then streamed events are appended. */
-function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Column; cwd: string | null; open: boolean; act: Act }) {
+function SessionView({ run, column, cwd, open, act, usage }: { usage?: AnalyticsRollup; run: Run; column?: Column; cwd: string | null; open: boolean; act: Act }) {
   const live = run.ended_at === null
   const [shown, setShown] = useState(open)
   const [events, setEvents] = useState<SessionEvent[] | null>(null)
@@ -370,6 +355,13 @@ function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Colum
         {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
         <span className="text-xs text-neutral-500">{run.started_at} UTC</span>
       </summary>
+      <div className="border-t border-neutral-200 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">
+        {usage ? <>
+          <span>Usage: {Object.entries(usage.tokens).map(([name, value]) => `${name.replace('_', ' ')} ${usage.tokenCoverage[name as keyof typeof usage.tokenCoverage].observations ? formatTokens(value) : 'not reported'}`).join(' · ')}</span>
+          <span> · Reported cost: {usage.reportedCharges.length ? usage.reportedCharges.map(formatMoney).join(', ') : 'not reported'}</span>
+          <span> · API-equivalent estimate: {usage.estimates.length ? usage.estimates.map(formatMoney).join(', ') : 'unavailable'}</span>
+        </> : 'Usage and cost not reported for this session.'}
+      </div>
       {run.summary && !live && (
         <div className="border-t border-neutral-200 px-3 py-2 text-sm dark:border-neutral-800">
           <span className="label">Result</span>
