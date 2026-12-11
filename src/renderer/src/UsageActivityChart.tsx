@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react'
 import type { AnalyticsGroup } from '../../shared/analytics'
 
 const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ec4899', '#0ea5e9', '#a855f7', '#f97316', '#14b8a6']
@@ -43,7 +44,20 @@ export function usageActivityDays(groups: AnalyticsGroup[], bounds?: { startDate
 }
 
 export function UsageActivityChart({ groups, startDate = null, endDate = null }: { groups: AnalyticsGroup[]; startDate?: string | null; endDate?: string | null }) {
-  const days = usageActivityDays(groups, { startDate, endDate, today: new Date().toISOString().slice(0, 10) })
+  const today = new Date().toISOString().slice(0, 10)
+  const days = usageActivityDays(groups, { startDate, endDate, today })
+  const scrollArea = useRef<HTMLDivElement>(null)
+  const activeDay = useRef<HTMLDivElement>(null)
+  const focusDay = days.some((day) => day.day === today) ? today : days[days.length - 1]?.day
+  useLayoutEffect(() => {
+    const container = scrollArea.current
+    const target = activeDay.current
+    if (!container || !target) return
+    const viewport = container.getBoundingClientRect()
+    const bar = target.getBoundingClientRect()
+    if (bar.right > viewport.right) container.scrollLeft += bar.right - viewport.right
+    else if (bar.left < viewport.left) container.scrollLeft += bar.left - viewport.left
+  }, [focusDay, startDate, endDate, days.length])
   const models = [...new Set(days.flatMap((day) => [...day.models.keys()]))].sort((a, b) => a.localeCompare(b))
   const max = Math.max(0, ...days.map((day) => day.total))
   const earliestUsage = groups.filter((group) => group.groupBy === 'model_day' && group.day !== null).map((group) => group.day!).sort()[0]
@@ -58,9 +72,9 @@ export function UsageActivityChart({ groups, startDate = null, endDate = null }:
         <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs">
           {models.map((model, i) => <span key={model} className="flex items-center gap-1"><span aria-hidden="true" className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: color(i) }} />{model}</span>)}
         </div>
-        <div className="mt-3 overflow-x-auto" aria-label="Stacked bars showing daily tokens by model">
+        <div ref={scrollArea} className="mt-3 overflow-x-auto" aria-label="Stacked bars showing daily tokens by model">
           <div className="flex min-w-full items-end gap-2 border-b border-neutral-300 px-1 pt-3 dark:border-neutral-700" style={{ width: `max(100%, ${days.length * 80}px)` }}>
-            {days.map((day) => <div key={day.day} className="flex min-w-20 flex-1 flex-col items-center" title={`${day.day}: ${day.total.toLocaleString('en-US')} tokens`}>
+            {days.map((day) => <div key={day.day} ref={day.day === focusDay ? activeDay : undefined} className="flex min-w-20 flex-1 flex-col items-center" title={`${day.day}: ${day.total.toLocaleString('en-US')} tokens`}>
               <span className="mb-1 text-[10px] text-neutral-500">{format(day.total)}</span>
               <div className="flex h-40 w-full max-w-10 flex-col-reverse justify-start">
                 {models.map((model, i) => {
