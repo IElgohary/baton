@@ -118,7 +118,7 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
-  expect(db.getSettings()).toEqual(ok)
+  expect(db.getSettings()).toEqual({ ...ok, billingModes: {} })
   api.saveSettings({ ...ok, maxFailureBounces: 0 })
   expect(db.getSettings().maxFailureBounces).toBe(0)
 })

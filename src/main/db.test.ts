@@ -832,6 +832,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     },
     reportedCharges: [],
     estimates: [],
+    billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
     costCoverage: { priced: 0, partial: 0, unpriced: 0 }
   }
@@ -850,6 +851,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     }
     for (const money of rollup.reportedCharges) report.set(money.currency, (report.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     for (const money of rollup.estimates) estimate.set(money.currency, (estimate.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
+    for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
     result.chargeCoverage.reported += rollup.chargeCoverage.reported
     result.chargeCoverage.absent += rollup.chargeCoverage.absent
     result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros
@@ -1284,5 +1286,18 @@ test('analytics uses the refreshed catalog without changing stored usage', () =>
   catalog = { rateCards: [{ provider: 'openai', model: 'test-model', aliases: [], effectiveFrom: '2026-01-01T10:00:00.000Z', effectiveTo: null, rates: { input: 2, output: 8 }, source: 'test' }] }
   expect(db.getAnalytics('global', null).totals.estimates).toEqual([{ amount: 2, currency: 'USD' }])
   expect(db.listUsageObservations()[0].charge).toBeNull()
+  db.close()
+})
+
+
+test('records configured billing basis for new observations without reclassifying history', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T00:00:00.000Z')
+  const base = usageObservation({ billingBasis: 'unknown', model: { provider: 'openai', requestedModel: null, resolvedModel: 'example' }, semantics: 'incremental' })
+  db.recordUsageObservation(base)
+  db.saveSettings({ billingModes: { openai: 'subscription', 'harness-claude': 'metered' } })
+  db.recordUsageObservation({ ...base, identity: { ...base.identity, eventId: 'second' } })
+  db.recordUsageObservation({ ...base, identity: { ...base.identity, eventId: 'third' }, model: { ...base.model, provider: null } })
+  expect(db.listUsageObservations().map((entry) => entry.billingBasis)).toEqual(['unknown', 'subscription', 'metered'])
   db.close()
 })

@@ -104,6 +104,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
     },
     reportedCharges: [],
     estimates: [],
+    billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
     costCoverage: { priced: 0, partial: 0, unpriced: 0 }
   }
@@ -126,6 +127,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
     for (const money of rollup.estimates) {
       estimates.set(money.currency, (estimates.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     }
+    for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
     result.chargeCoverage.reported += rollup.chargeCoverage.reported
     result.chargeCoverage.absent += rollup.chargeCoverage.absent
     result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros

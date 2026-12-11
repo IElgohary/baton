@@ -62,6 +62,18 @@ export function Settings({ harnesses, reload, act }: Props) {
         </section>
 
         <section>
+          <h2 className="mb-2 font-semibold">Provider billing</h2>
+          <p className="mb-2 text-xs text-neutral-500">Select how each provider is paid. This applies to newly recorded usage only; leave unknown when the provider is used with multiple billing methods. A reported harness amount is not necessarily a billed charge.</p>
+          <div className="divide-y divide-neutral-200 rounded-lg border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
+            {[...['openai', 'anthropic', 'google', 'openrouter'].map((id) => ({ id, label: id, help: 'Used when this provider is identified in a session.' })), ...harnesses.map((h) => ({ id: `harness-${h.id}`, label: `${h.name}: provider not reported`, help: 'Used only when this agent does not identify the provider.' }))].map(({ id: provider, label, help }) => <Row key={provider} title={label} help={help}>
+              <select aria-label={`${provider} billing method`} className="input w-44" value={s.billingModes?.[provider] ?? 'unknown'} onChange={(e) => save({ ...s, billingModes: { ...s.billingModes, [provider]: e.target.value as 'unknown' | 'metered' | 'subscription' } })}>
+                <option value="unknown">Unknown / mixed</option><option value="metered">Metered API</option><option value="subscription">Subscription</option>
+              </select>
+            </Row>)}
+          </div>
+        </section>
+
+        <section>
           <h2 className="mb-2 font-semibold">Runs</h2>
           <div className="divide-y divide-neutral-200 rounded-lg border border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
             <Row title="Sessions at once" help="How many agent sessions may run at the same time, across all boards. Others wait in the queue.">

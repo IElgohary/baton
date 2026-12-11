@@ -303,7 +303,7 @@ const TASKS = `SELECT t.*, (SELECT count(*) FROM artifacts a WHERE a.task_id = t
   EXISTS (${UNRESOLVED_BLOCKER}) AS blocked, ${resolved('t')} AS resolved FROM tasks t`
 
 const DEFAULT_SETTINGS: Settings = {
-  maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {},
+  maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {},
   notifications: { question: true, done: true, failed: true, finished: true, epic: true }
 }
 
@@ -481,6 +481,7 @@ function addObservation(rollup: MutableRollup, observation: StoredUsageObservati
     rollup.tokens[category] += observation.countedTokens[category] ?? 0
   }
 
+  rollup.billingCounts[observation.billingBasis]++
   const charge = observation.countedCharge
   if (charge === null) {
     rollup.chargeCoverage.absent++
@@ -781,15 +782,17 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     return { ...reported, amount: Math.max(0, reported.amount - previous.amount) }
   }
 
+  function readSettings(): Settings {
+    const row = get<{ value: string }>("SELECT value FROM settings WHERE key = 'app'")
+    const saved: Partial<Settings> = row ? JSON.parse(row.value) : {}
+    return { ...DEFAULT_SETTINGS, ...saved, notifications: { ...DEFAULT_SETTINGS.notifications, ...saved.notifications } }
+  }
+
   return {
     close: () => db.close(),
 
     // settings
-    getSettings(): Settings {
-      const row = get<{ value: string }>("SELECT value FROM settings WHERE key = 'app'")
-      const saved: Partial<Settings> = row ? JSON.parse(row.value) : {}
-      return { ...DEFAULT_SETTINGS, ...saved, notifications: { ...DEFAULT_SETTINGS.notifications, ...saved.notifications } }
-    },
+    getSettings: readSettings,
     /** Missing keys fall back to the defaults. */
     saveSettings(s: Partial<Settings>) {
       run("INSERT INTO settings (key, value) VALUES ('app', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -858,7 +861,9 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           observation.identity.runId, observation.identity.attempt,
           a.kind, a.boardId, taskId, epicId, ticketTrigger, epicMode, prNumber, prUrl,
           observation.model.provider, observation.model.requestedModel, observation.model.resolvedModel,
-          semantics, observation.billingBasis, observation.harness.id, observation.harness.version,
+          semantics, observation.billingBasis !== 'unknown' ? observation.billingBasis
+            : (readSettings().billingModes?.[observation.model.provider?.toLowerCase() ?? `harness-${observation.harness.id}`] ?? 'unknown'),
+          observation.harness.id, observation.harness.version,
           observation.timestamps.observedAt, observation.timestamps.sessionStartedAt,
           observation.timestamps.collectedAt, observation.timestamps.durationMs,
           collection.status, coverage).lastInsertRowid)

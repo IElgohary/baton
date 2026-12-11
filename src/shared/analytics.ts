@@ -890,6 +890,8 @@ export interface AnalyticsRollup {
   reportedCharges: AnalyticsMoneyTotal[]
   /** API-equivalent estimates (rate-card substitutions), kept per currency. */
   estimates: AnalyticsMoneyTotal[]
+  /** Counts of observations by known payment method. */
+  billingCounts: Record<BillingBasis, number>
   chargeCoverage: AnalyticsChargeCoverage
   costCoverage: AnalyticsCostCoverage
 }
@@ -950,6 +952,7 @@ export function emptyAnalyticsRollup(): AnalyticsRollup {
     },
     reportedCharges: [],
     estimates: [],
+    billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
     costCoverage: { priced: 0, partial: 0, unpriced: 0 }
   }

@@ -252,8 +252,8 @@ export function UsageSummary({ title, scope, result, loading = false, error = nu
                   {TOKEN_CATEGORIES.map((category) => (
                     <th key={category} className="px-2 py-1.5 text-right font-medium">{TOKEN_LABELS[category]}</th>
                   ))}
-                  <th className="px-2 py-1.5 text-right font-medium">Reported charges</th>
-                  <th className="px-2 py-1.5 text-right font-medium">API-equivalent estimate</th>
+                  <th className="px-2 py-1.5 text-right font-medium">Harness amount (unverified)</th>
+                  <th className="px-2 py-1.5 text-right font-medium">Subscription API-equivalent</th>
                   <th className="px-2 py-1.5 text-right font-medium">Pricing</th>
                 </tr>
               </thead>
@@ -279,7 +279,7 @@ export function UsageSummary({ title, scope, result, loading = false, error = nu
         {result && <div className="mt-2 space-y-2"><PreCollectionNotice result={result} scope={scope} /></div>}
         {result && tracked > 0 && (
           <p className="mt-2 text-[11px] text-neutral-500">
-            Reported charges are amounts reported by the harness. API-equivalent estimates are rate-card comparisons,
+            Harness-reported amounts are not independently verified. Subscription API-equivalent estimates are comparisons,
             not incurred charges. Partial pricing may undercount; unpriced models keep their tokens and reported charges.
           </p>
         )}

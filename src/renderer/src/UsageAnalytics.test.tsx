@@ -144,7 +144,7 @@ describe('UsageSummary', () => {
     expect(html).toContain('Total (all models)')
     expect(html).toContain('claude-opus-4-5')
     expect(html).toContain('claude-sonnet-4-5')
-    for (const heading of ['Input', 'Output', 'Cache read', 'Cache write', 'Reasoning', 'Reported charges', 'API-equivalent estimate', 'Pricing']) {
+    for (const heading of ['Input', 'Output', 'Cache read', 'Cache write', 'Reasoning', 'Harness amount (unverified)', 'Subscription API-equivalent', 'Pricing']) {
       expect(html).toContain(heading)
     }
     expect(html).toContain('USD 1.25')

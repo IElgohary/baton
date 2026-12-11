@@ -393,13 +393,14 @@ export function createApi(d: ApiDeps) {
       if (!s || !int(s.maxConcurrency, 1, 16) || !int(s.idleTimeoutMin, 1, 1440) || !int(s.maxTurns, 1, 100)
         || !int(s.maxFailureBounces, 0, 50)
         || typeof s.binPaths !== 'object' || s.binPaths === null || Object.values(s.binPaths).some((v) => typeof v !== 'string')
+        || (s.billingModes !== undefined && (typeof s.billingModes !== 'object' || s.billingModes === null || Array.isArray(s.billingModes) || Object.entries(s.billingModes).some(([k, v]) => !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(k) || !['unknown', 'metered', 'subscription'].includes(v))))
         || typeof s.notifications !== 'object' || s.notifications === null || NOTIFY_KINDS.some((k) => typeof s.notifications[k] !== 'boolean')) {
         throw new Error('Invalid settings')
       }
       const notifications = Object.fromEntries(NOTIFY_KINDS.map((k) => [k, s.notifications[k]])) as Settings['notifications']
       d.db.saveSettings({
         maxConcurrency: s.maxConcurrency, idleTimeoutMin: s.idleTimeoutMin, maxTurns: s.maxTurns,
-        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, notifications
+        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, billingModes: s.billingModes ?? {}, notifications
       })
       harnessCache = null
     },

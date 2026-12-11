@@ -358,8 +358,8 @@ function SessionView({ run, column, cwd, open, act, usage }: { usage?: Analytics
       <div className="border-t border-neutral-200 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">
         {usage ? <>
           <span>Usage: {Object.entries(usage.tokens).map(([name, value]) => `${name.replace('_', ' ')} ${usage.tokenCoverage[name as keyof typeof usage.tokenCoverage].observations ? formatTokens(value) : 'not reported'}`).join(' · ')}</span>
-          <span> · Reported cost: {usage.reportedCharges.length ? usage.reportedCharges.map(formatMoney).join(', ') : 'not reported'}</span>
-          <span> · API-equivalent estimate: {usage.estimates.length ? usage.estimates.map(formatMoney).join(', ') : 'unavailable'}</span>
+          <span> · Harness amount (unverified): {usage.reportedCharges.length ? usage.reportedCharges.map(formatMoney).join(', ') : 'not reported'}</span>
+          <span> · Subscription API-equivalent: {usage.estimates.length ? usage.estimates.map(formatMoney).join(', ') : 'unavailable'}</span>
         </> : 'Usage and cost not reported for this session.'}
       </div>
       {run.summary && !live && (

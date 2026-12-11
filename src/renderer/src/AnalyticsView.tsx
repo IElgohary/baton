@@ -317,11 +317,11 @@ function RollupLine({ rollup }: { rollup: AnalyticsRollup }) {
       <span className="tabular-nums">{tokens}</span>
       <span className="flex flex-wrap gap-x-3 gap-y-0.5">
         <span>
-          Reported: <MoneyList money={rollup.reportedCharges} empty="not available" />
+          Harness amount (unverified): <MoneyList money={rollup.reportedCharges} empty="not available" />
         </span>
         {rollup.estimates.length > 0 && (
           <span>
-            API estimate: <MoneyList money={rollup.estimates} empty="" />
+            Subscription API-equivalent: <MoneyList money={rollup.estimates} empty="" />
           </span>
         )}
       </span>
@@ -645,8 +645,9 @@ export function AnalyticsReport({
                   <TokenRows rollup={totals!} />
                 </Section>
 
+                <p className="text-xs text-neutral-500">Billing methods: {totals!.billingCounts.metered} API, {totals!.billingCounts.subscription} subscription, {totals!.billingCounts.unknown} unknown. Configure provider billing in Settings for future usage.</p>
                 <div className="grid gap-4 lg:grid-cols-3">
-                  <Section title="Reported charges" note="Amounts reported by the harness, per currency.">
+                  <Section title="Harness-reported amounts" note="Amounts reported by the agent; these are not independently verified provider charges.">
                     <MoneyList money={totals!.reportedCharges} empty="Not reported" />
                     {totals!.reportedCharges.length > 0 && totals!.chargeCoverage.absent > 0 && (
                       <p className="mt-2 text-xs text-neutral-500">
@@ -655,7 +656,7 @@ export function AnalyticsReport({
                     )}
                   </Section>
 
-                  <Section title="API-equivalent estimates" note="Rate-card comparison, not incurred charges.">
+                  <Section title="Subscription: API-equivalent cost" note="What subscription usage would cost at API rates; not an incurred charge.">
                     <MoneyList money={totals!.estimates} empty="No estimates available" />
                   </Section>
 
