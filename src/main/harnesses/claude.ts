@@ -32,8 +32,10 @@ const MODELS = ['opus', 'sonnet', 'haiku', 'fable']
 
 /** `/usage` is a local command: it refreshes the account allowance without starting a model turn. */
 const USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--no-session-persistence']
-/** One allowance row, e.g. `Current week (all models): 100% used · resets Dec 12 at 10am (Africa/Cairo)`. */
-const USAGE_ROW = /^Current (session|week)(?:\s+\(([^)]+)\))?:\s*(\d+(?:\.\d+)?)% used(?:\s*[·•]\s*resets?\s+(.+))?$/i
+/** One allowance row, e.g. `Current week (all models): 100% used · day 7 of 7 · resets Dec 12 at 10am (Africa/Cairo)`. */
+const USAGE_ROW = /^Current (session|week)(?:\s+\(([^)]+)\))?:\s*(\d+(?:\.\d+)?)% used\b(.*)$/i
+/** The reset clause may follow other details, such as `day 7 of 7`. */
+const RESET_CLAUSE = /(?:^|[·•])\s*resets?\s+(.+?)\s*$/i
 
 type Block = { type: string; text?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; content?: string | Block[]; is_error?: boolean }
 type JsonRecord = Record<string, unknown>
@@ -135,7 +137,7 @@ function usageRecords(text: string, now: Date, accountId: string | null): QuotaL
       used,
       unit: 'percent',
       window: match[1].toLowerCase() === 'session' ? 'session' : 'week',
-      resetAt: resetFromText(match[4], now)
+      resetAt: resetFromText(RESET_CLAUSE.exec(match[4] ?? '')?.[1] ?? null, now)
     })
   }
   return records

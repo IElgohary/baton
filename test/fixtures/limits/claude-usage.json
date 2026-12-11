@@ -57,7 +57,7 @@
  },
  "safety_stops": 0,
  "subtype": "success",
- "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 0% used\nCurrent week (all models): 100% used \u00b7 resets Dec 12 at 10am (Africa/Cairo)\n\nWhat's contributing to your usage?\nApproximate \u00b7 sessions on this machine only \u00b7 shares overlap\n",
+ "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 0% used\nCurrent week (all models): 100% used \u00b7 day 7 of 7 \u00b7 resets Dec 12 at 10am (Africa/Cairo)\n\nWhat's contributing to your usage?\nApproximate \u00b7 sessions on this machine only \u00b7 shares overlap\n",
  "local_command": "usage",
  "type": "result",
  "duration_ms": 1031,

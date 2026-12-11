@@ -5,7 +5,7 @@ organization names, session ids and absolute home paths were replaced with place
 `<account>`, `<org>`, `<home>`, `<redacted>`). Allowance values and timestamps are unchanged, because the
 tests assert the normalization (percent → contract, epoch/calendar reset → ISO).
 
-Captured on 2026-12-10 with:
+Captured on 2026-12-10, with Claude's allowance rows refreshed from the 2026-12-11 CLI output:
 
 | File | Source | Kind |
 |---|---|---|
@@ -36,15 +36,16 @@ Captured on 2026-12-10 with:
 
 ```
 Current session: 0% used
-Current week (all models): 100% used · resets Dec 12 at 10am (Africa/Cairo)
+Current week (all models): 100% used · day 7 of 7 · resets Dec 12 at 10am (Africa/Cairo)
 ```
 
 - Scope: the account (organization) behind `auth status`; a labelled row such as `(Sonnet only)` is the
   model family's own allowance and is reported as a model-scoped record.
 - Values: percentage used. The absolute token allowance is not exposed, so records use `unit: 'percent'`
   with an implicit cap of 100.
-- Reset: the CLI prints a wall-clock time plus an IANA zone (`Africa/Cairo`), with no year. The adapter
-  resolves the next occurrence against the observation time and keeps the zone's wall clock.
+- Reset: the CLI prints a wall-clock time plus an IANA zone (`Africa/Cairo`), with no year. The weekly row
+  may include a `day 7 of 7` counter before that clause. The adapter resolves the next occurrence against
+  the observation time and keeps the zone's wall clock.
 - Not exposed: context capacity, API request rates, spend caps.
 - `auth status` is used only for sign-in state and account identity. It never contains allowance values.
 - An older CLI without the local command sends `/usage` to the model (`num_turns > 0`); that is reported as

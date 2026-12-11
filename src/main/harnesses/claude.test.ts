@@ -307,7 +307,7 @@ function at(iso: string) {
 
 afterEach(() => vi.useRealTimers())
 
-test('limits: session and weekly rows become separate percent quotas with an absolute reset', async () => {
+test('limits: session and weekly rows become separate percent quotas with an absolute reset, even with a day counter', async () => {
   at('2026-12-10T12:00:00.000Z')
   const { run } = usageRun(limitFixture('claude-usage.json'))
 
@@ -321,7 +321,7 @@ test('limits: session and weekly rows become separate percent quotas with an abs
     {
       schemaVersion: 1, kind: 'quota', provider: 'anthropic', model: null,
       scope: { kind: 'account', id: '<org>' }, limit: 100, used: 100, unit: 'percent', window: 'week',
-      // "resets Dec 12 at 10am (Africa/Cairo)" → 10:00 in Cairo (UTC+2) is 08:00Z.
+      // "day 7 of 7 · resets Dec 12 at 10am (Africa/Cairo)" → 10:00 in Cairo (UTC+2) is 08:00Z.
       resetAt: '2026-12-12T08:00:00.000Z'
     }
   ])
