@@ -526,7 +526,7 @@ export function LimitsSection({ snapshot, loading = false, refreshing = false, e
     <section aria-label="Provider limits" className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="font-semibold">Provider limits</h2>
-        <span className="text-xs text-neutral-500">Quotas and context capacity as each harness last reported them.</span>
+        <span className="text-xs text-neutral-500">Subscription limits as each harness last reported them.</span>
         {onRefresh && (
           <button type="button" className="btn ml-auto" onClick={onRefresh} disabled={refreshing}>
             {refreshing ? 'Refreshing limits…' : 'Refresh limits'}

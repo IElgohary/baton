@@ -383,6 +383,7 @@ function Section({ title, note, children }: { title: string; note?: string; chil
  * ------------------------------------------------------------------------------------------------------ */
 
 export interface AnalyticsReportProps {
+  initialTab?: 'usage' | 'limits'
   boards: BoardSummary[]
   path: AnalyticsPath
   filters: AnalyticsFilters
@@ -404,6 +405,7 @@ export interface AnalyticsReportProps {
 }
 
 export function AnalyticsReport({
+  initialTab = 'usage',
   boards,
   path,
   filters,
@@ -421,6 +423,7 @@ export function AnalyticsReport({
   onFilterChange,
   onClearFilters
 }: AnalyticsReportProps) {
+  const [tab, setTab] = useState<'usage' | 'limits'>(initialTab)
   const board = path.boardId === null ? null : boards.find((b) => b.id === path.boardId) ?? null
   const boardName = board?.name ?? (path.boardId === null ? null : `Board #${path.boardId}`)
   const ticketName = path.ticketId === null
@@ -453,13 +456,13 @@ export function AnalyticsReport({
       <header className="border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="text-lg font-semibold">Analytics</h1>
-          {path.scope !== 'global' && (
+          {tab === 'usage' && path.scope !== 'global' && (
             <button type="button" className="btn-ghost ml-auto" onClick={() => onNavigate({ type: 'back' })}>
               ← Back
             </button>
           )}
         </div>
-        <nav aria-label="Analytics breadcrumbs" className="mt-1 flex flex-wrap items-center gap-1 text-sm">
+        {tab === 'usage' && <nav aria-label="Analytics breadcrumbs" className="mt-1 flex flex-wrap items-center gap-1 text-sm">
           <button type="button" className="hover:underline" aria-current={path.scope === 'global' ? 'page' : undefined}
             onClick={() => onNavigate({ type: 'selectBoard', boardId: null })}>
             All projects
@@ -488,10 +491,25 @@ export function AnalyticsReport({
               <span aria-current="page">Ticket chat</span>
             </>
           )}
+        </nav>}
+        <nav role="tablist" aria-label="Analytics sections" className="mt-3 flex gap-4 text-sm">
+          {(['usage', 'limits'] as const).map((item) => (
+            <button key={item} type="button" role="tab" id={`analytics-${item}-tab`} aria-controls={`analytics-${item}-panel`}
+              aria-selected={tab === item} onClick={() => setTab(item)}
+              className={`border-b-2 pb-2 ${tab === item ? 'border-indigo-500 font-medium' : 'border-transparent text-neutral-500'}`}>
+              {item === 'usage' ? 'Usage' : '5-hour and weekly limits'}
+            </button>
+          ))}
         </nav>
       </header>
 
-      <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+      {tab === 'limits' ? (
+        <div role="tabpanel" id="analytics-limits-panel" aria-labelledby="analytics-limits-tab" className="flex-1 overflow-y-auto p-4">
+          <LimitsSection snapshot={limits} loading={limitsLoading} refreshing={limitsRefreshing}
+            error={limitsError} onRefresh={onRefreshLimits} />
+        </div>
+      ) : (
+      <div role="tabpanel" id="analytics-usage-panel" aria-labelledby="analytics-usage-tab" className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
         <div className="flex flex-wrap items-end gap-3 rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
           <label className="text-xs text-neutral-500">
             <span className="label">Project</span>
@@ -550,17 +568,6 @@ export function AnalyticsReport({
             Unable to load analytics: {loadError}
           </div>
         )}
-
-        <p className="text-xs text-neutral-500">Project and date filters apply to recorded usage; subscription limits reflect the latest provider refresh.</p>
-        <LimitsSection
-          snapshot={limits}
-          harness={filters.harness}
-          model={filters.resolvedModel}
-          loading={limitsLoading}
-          refreshing={limitsRefreshing}
-          error={limitsError}
-          onRefresh={onRefreshLimits}
-        />
 
         {loading && !result ? (
           <div className="py-12 text-center text-sm text-neutral-500">Loading usage…</div>
@@ -682,6 +689,7 @@ export function AnalyticsReport({
           </>
         )}
       </div>
+      )}
     </div>
   )
 }

@@ -353,26 +353,29 @@ describe('analytics report', () => {
   })
 
   it('keeps provider limits visible without any usage result and offers a refresh', () => {
-    const html = renderReport({ result: null, limits: limitsSnapshot, onRefreshLimits: () => {} })
+    const html = renderReport({ initialTab: 'limits', result: null, limits: limitsSnapshot, onRefreshLimits: () => {} })
 
-    expect(html).toContain('No analytics available yet.')
+    expect(html).not.toContain('No analytics available yet.')
     expect(html).toContain('Provider limits')
     expect(html).toContain('Anthropic · Account acct-a')
     expect(html).toContain('Remaining 70% (reported)')
     expect(html).toContain('Refresh limits')
+    expect(html).not.toContain('Start date')
+    expect(html).not.toContain('Token totals')
   })
 
   it('keeps provider limits visible when the usage filters match nothing', () => {
     const empty = emptyAnalyticsRollup()
     const noUsage = { ...result('global'), totals: empty, groups: [], activity: [] }
     const html = renderReport({
+      initialTab: 'limits',
       result: { ...noUsage, scope: { kind: 'board', id: 8 } },
       filters: { ...EMPTY_ANALYTICS_FILTERS, startDate: '2026-01-01' },
       limits: limitsSnapshot,
       onRefreshLimits: () => {}
     })
 
-    expect(html).toContain('No usage matches these filters.')
+    expect(html).not.toContain('No usage matches these filters.')
     expect(html).toContain('Provider limits')
     expect(html).toContain('Available')
     expect(html).toContain('Codex CLI (codex) not found')
@@ -405,9 +408,8 @@ describe('Analytics page shell', () => {
       initialResult: result('board'),
       initialLimits: limitsSnapshot
     }))
-    expect(html).toContain('Provider limits')
-    expect(html).toContain('Refresh limits')
-    expect(html).toContain('Anthropic · Account acct-a')
+    expect(html).toContain('5-hour and weekly limits')
+    expect(html).not.toContain('Provider limits')
     expect(html).toContain('Token totals')
   })
 
