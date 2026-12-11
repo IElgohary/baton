@@ -163,44 +163,58 @@ describe('grouping', () => {
 })
 
 describe('LimitsSection', () => {
-  it('shows quota, remaining and reset together, with the provider and account scope', () => {
+  it('creates one card per harness with its 5-hour and weekly limits together', () => {
+    const week = quota()
+    const fiveHour = quota({ window: 'session', used: 10, resetAt: null })
     const html = render({
       snapshot: snapshot(
-        [quota(), remaining(), reset()],
-        [harness({ harnessId: 'claude', records: [quota()] })]
+        [week, fiveHour, remaining(), reset()],
+        [harness({ harnessId: 'claude', records: [week, fiveHour, remaining(), reset()] })]
       )
     })
 
     expect(html).toContain('Provider limits')
-    expect(html).toContain('Time-based quotas')
+    expect(html).toContain('Harness limits')
+    expect(html).toContain('Claude Code')
+    expect(html).toContain('5-hour limit')
+    expect(html).toContain('Weekly limit')
     expect(html).toContain('Anthropic · Account acct-a')
     expect(html).toContain('Limit 100%')
     expect(html).toContain('Used 25%')
     expect(html).toContain('Remaining 70% (reported)')
     expect(html).toContain('Resets 2026-02-08 00:00 UTC')
-    expect(html).toContain('weekly')
     expect(html).toContain('role="progressbar"')
     expect(html).toContain('aria-valuenow="25"')
     expect(html).toContain('Available')
     expect(html).toContain('Last checked 2026-02-01 09:30 UTC')
-    expect(html).toContain('Reported by claude')
+    expect(html.match(/data-harness="claude"/g)).toHaveLength(1)
   })
 
-  it('does not list the model catalog in provider limits', () => {
-    const html = render({ snapshot: snapshot([contextWindow()], [harness({ harnessId: 'pi', records: [contextWindow()] })]) })
+  it('keeps one card for every harness, including those without timed limits', () => {
+    const html = render({
+      snapshot: snapshot([contextWindow()], [
+        harness({ harnessId: 'claude' }),
+        harness({ harnessId: 'pi', records: [contextWindow()] })
+      ])
+    })
+
+    expect(html).toContain('Claude Code')
+    expect(html).toContain('pi')
     expect(html).not.toContain('openrouter/qwen3-coder')
-    expect(html).toContain('No timed quotas reported.')
+    expect(html.match(/data-harness=/g)).toHaveLength(2)
+    expect(html).toContain('Not reported')
   })
 
   it('keeps stale values visible with the stale warning and their last successful check', () => {
+    const stale = quota({ status: 'stale', error: 'refresh failed: 429' })
     const html = render({
       snapshot: snapshot(
-        [quota({ status: 'stale', error: 'refresh failed: 429' })],
+        [stale],
         [harness({
           harnessId: 'claude',
           status: 'stale',
           error: 'refresh failed: 429',
-          records: [quota({ status: 'stale', error: 'refresh failed: 429' })]
+          records: [stale]
         })]
       )
     })
@@ -213,7 +227,7 @@ describe('LimitsSection', () => {
     expect(html).toContain('Last checked 2026-02-01 09:30 UTC')
   })
 
-  it('shows unavailable harnesses with their reason and explicitly unavailable kinds', () => {
+  it('shows unavailable harnesses with both limit sections and their reason', () => {
     const html = render({
       snapshot: snapshot([], [
         harness({
@@ -226,11 +240,13 @@ describe('LimitsSection', () => {
       ])
     })
 
+    expect(html).toContain('Antigravity')
+    expect(html).toContain('5-hour limit')
+    expect(html).toContain('Weekly limit')
     expect(html).toContain('Unavailable')
     expect(html).toContain('Antigravity CLI (agy) not found')
     expect(html).toContain('Never checked')
     expect(html).toContain('Quota: unauthenticated — Not signed in')
-    expect(html).toContain('No timed quotas reported.')
   })
 
   it('never renders an unknown value as zero', () => {

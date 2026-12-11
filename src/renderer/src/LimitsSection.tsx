@@ -351,6 +351,42 @@ export function limitsView(snapshot: LimitsSnapshot | null): LimitsView {
   }
 }
 
+const HARNESS_NAMES: Record<string, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  pi: 'pi'
+}
+
+function harnessName(id: string): string {
+  return HARNESS_NAMES[id] ?? id
+}
+
+/** The limits shown on one harness card, split into the two subscription windows users care about. */
+export interface HarnessLimitsCard {
+  harness: HarnessLimitsSnapshot
+  fiveHour: TimeLimitRow[]
+  weekly: TimeLimitRow[]
+  other: TimeLimitRow[]
+}
+
+export function harnessLimitCards(snapshot: LimitsSnapshot | null, model = ''): HarnessLimitsCard[] {
+  if (snapshot === null) return []
+  return snapshot.harnesses.map((harness) => {
+    const records = harness.records.map((record) => ({
+      ...record,
+      harnessIds: [harness.harnessId]
+    } as SharedLimitRecord))
+    const rows = timeLimitRows(records).filter((row) => !model || row.model === null || row.model === model)
+    return {
+      harness,
+      fiveHour: rows.filter((row) => row.window === 'session'),
+      weekly: rows.filter((row) => row.window === 'week'),
+      other: rows.filter((row) => row.window !== 'session' && row.window !== 'week')
+    }
+  })
+}
+
 /* ---------------------------------------------------------------------------------------------------------
  * Presentation
  * ------------------------------------------------------------------------------------------------------ */
@@ -365,10 +401,6 @@ function StatusBadge({ status }: { status: LimitStatus }) {
 
 function Checked({ checkedAt }: { checkedAt: string | null }) {
   return <span className="text-xs text-neutral-500">{checkedAt === null ? 'Never checked' : `Last checked ${formatUtc(checkedAt)}`}</span>
-}
-
-function Reported({ harnessIds }: { harnessIds: string[] }) {
-  return <span className="text-xs text-neutral-500">Reported by {harnessIds.join(', ')}</span>
 }
 
 function StateNote({ status, error }: { status: LimitStatus; error: string | null }) {
@@ -391,28 +423,6 @@ function LimitIdentity({ provider, scope, model }: { provider: string | null; sc
       <p className="font-medium">{formatProvider(provider)} · {formatScope(scope, model)}</p>
       {scope.kind !== 'model' && model !== null && <p className="text-xs text-neutral-500">Model {model}</p>}
     </div>
-  )
-}
-
-function ContextRow({ row }: { row: ContextCapacityRow }) {
-  return (
-    <li data-limit-kind="context_window" className="rounded-md border border-neutral-200 p-2 dark:border-neutral-800">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <LimitIdentity provider={row.provider} scope={row.scope} model={row.model} />
-        <StatusBadge status={row.status} />
-      </div>
-      <p className="mt-1 text-sm tabular-nums">
-        {row.maxTokens === null
-          ? 'Maximum capacity not reported'
-          : <>Maximum {formatQuantity(row.maxTokens, 'tokens')}</>}
-        {row.usedTokens !== null && <> · used {formatQuantity(row.usedTokens, 'tokens')}</>}
-      </p>
-      <div className="mt-1 flex flex-wrap gap-x-3">
-        <Checked checkedAt={row.checkedAt} />
-        <Reported harnessIds={row.harnessIds} />
-      </div>
-      <StateNote status={row.status} error={row.error} />
-    </li>
   )
 }
 
@@ -446,55 +456,80 @@ function TimedAmounts({ row }: { row: TimeLimitRow }) {
   )
 }
 
-function TimedRow({ row }: { row: TimeLimitRow }) {
-  const window = formatWindow(row.window)
+function LimitProgress({ row }: { row: TimeLimitRow }) {
+  if (row.limit === null || row.limit <= 0 || (row.used === null && row.remaining === null)) return null
+  const used = row.used ?? Math.max(0, row.limit - row.remaining!)
+  const percent = Math.max(0, Math.min(100, used / row.limit * 100))
+  const label = formatWindow(row.window) ?? 'Quota'
   return (
-    <li data-limit-kind={row.kinds[0]} className="rounded-md border border-neutral-200 p-2 dark:border-neutral-800">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <LimitIdentity provider={row.provider} scope={row.scope} model={row.model} />
-        <StatusBadge status={row.status} />
+    <div className="mt-2">
+      <div role="progressbar" aria-label={`${label} used`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}
+        className="h-2 overflow-hidden rounded bg-neutral-200 dark:bg-neutral-700">
+        <div className="h-full bg-indigo-500" style={{ width: `${percent}%` }} />
       </div>
-      <p className="mt-1 text-xs text-neutral-500">
-        {row.kinds.map((kind) => KIND_LABELS[kind]).join(' · ')}
-        {window !== null ? ` · ${window}` : ''}
-      </p>
+      <p className="mt-1 text-xs text-neutral-500">{formatLimitNumber(percent)}% used</p>
+    </div>
+  )
+}
+
+/** One limit inside a harness's 5-hour or weekly section. */
+function HarnessLimitRow({ row }: { row: TimeLimitRow }) {
+  return (
+    <li data-limit-kind={row.kinds[0]} className="rounded-md bg-neutral-50 p-2 dark:bg-neutral-900">
+      <LimitIdentity provider={row.provider} scope={row.scope} model={row.model} />
+      <p className="mt-1 text-xs text-neutral-500">{row.kinds.map((kind) => KIND_LABELS[kind]).join(' · ')}</p>
       <TimedAmounts row={row} />
-      {row.limit !== null && row.limit > 0 && (row.used !== null || row.remaining !== null) && (() => {
-        const used = row.used ?? Math.max(0, row.limit! - row.remaining!)
-        const percent = Math.max(0, Math.min(100, used / row.limit! * 100))
-        return <div className="mt-2"><div role="progressbar" aria-label={`${window ?? 'Quota'} used`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)} className="h-2 overflow-hidden rounded bg-neutral-200 dark:bg-neutral-700"><div className="h-full bg-indigo-500" style={{ width: `${percent}%` }} /></div><p className="mt-1 text-xs text-neutral-500">{formatLimitNumber(percent)}% used</p></div>
-      })()}
+      <LimitProgress row={row} />
       <p className="mt-1 text-sm">
         {row.resetAt === null ? 'Reset time not reported' : `Resets ${formatUtc(row.resetAt)}`}
       </p>
-      <div className="mt-1 flex flex-wrap gap-x-3">
-        <Checked checkedAt={row.checkedAt} />
-        <Reported harnessIds={row.harnessIds} />
-      </div>
-      <StateNote status={row.status} error={row.error} />
     </li>
   )
 }
 
-function HarnessState({ harness }: { harness: HarnessLimitsSnapshot }) {
+function LimitWindow({ title, rows, emptyLabel }: { title: string; rows: TimeLimitRow[]; emptyLabel: string }) {
   return (
-    <li data-harness={harness.harnessId} className="rounded-md border border-neutral-200 p-2 dark:border-neutral-800">
+    <div>
+      <h4 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">{title}</h4>
+      {rows.length === 0
+        ? <p className="mt-1 text-sm text-neutral-500">{emptyLabel}</p>
+        : <ul className="mt-1 flex flex-col gap-2">{rows.map((row) => <HarnessLimitRow key={row.key} row={row} />)}</ul>}
+    </div>
+  )
+}
+
+/** A harness's own card: both subscription windows live together, never in separate global lists. */
+function HarnessLimitCard({ card }: { card: HarnessLimitsCard }) {
+  const { harness } = card
+  const emptyLabel = harness.status === 'unavailable' ? 'Unavailable' : 'Not reported'
+  const unavailable = harness.unavailable.filter((item) =>
+    item.kind === 'quota' || item.kind === 'remaining_allowance' || item.kind === 'reset')
+  return (
+    <li data-harness={harness.harnessId} className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-medium">{harness.harnessId}</span>
+        <div>
+          <p className="font-semibold">{harnessName(harness.harnessId)}</p>
+          <p className="text-xs text-neutral-500">{harness.harnessId}</p>
+        </div>
         <StatusBadge status={harness.status} />
       </div>
-      <div className="mt-1 flex flex-wrap gap-x-3">
-        <Checked checkedAt={harness.checkedAt} />
-        <span className="text-xs text-neutral-500">
-          {harness.records.length === 0
-            ? 'No limits reported'
-            : `${harness.records.length} limit${harness.records.length === 1 ? '' : 's'} reported`}
-        </span>
+      <StateNote status={harness.status} error={harness.error} />
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <LimitWindow title="5-hour limit" rows={card.fiveHour} emptyLabel={emptyLabel} />
+        <LimitWindow title="Weekly limit" rows={card.weekly} emptyLabel={emptyLabel} />
       </div>
-      {harness.error !== null && <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-300">{harness.error}</p>}
-      {harness.unavailable.length > 0 && (
-        <ul className="mt-1 list-disc pl-4 text-xs text-neutral-500">
-          {harness.unavailable.map((item, index) => (
+      {card.other.length > 0 && (
+        <div className="mt-3">
+          <h4 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Other limits</h4>
+          <ul className="mt-1 flex flex-col gap-2">{card.other.map((row) => <HarnessLimitRow key={row.key} row={row} />)}</ul>
+        </div>
+      )}
+      <div className="mt-3">
+        <Checked checkedAt={harness.checkedAt} />
+      </div>
+      {unavailable.length > 0 && (
+        <ul className="mt-2 list-disc pl-4 text-xs text-neutral-500">
+          {unavailable.map((item, index) => (
             <li key={`${item.kind}-${index}`}>
               {KIND_LABELS[item.kind]}: {item.reason.replace(/_/g, ' ')}
               {item.detail === null ? '' : ` — ${item.detail}`}
@@ -519,9 +554,7 @@ export interface LimitsSectionProps {
 }
 
 export function LimitsSection({ snapshot, loading = false, refreshing = false, error = null, onRefresh, harness = '', model = '' }: LimitsSectionProps) {
-  const view = limitsView(snapshot)
-  const timed = view.timed.filter((row) => (!harness || row.harnessIds.includes(harness)) && (!model || row.model === null || row.model === model))
-  const hasHarnesses = snapshot !== null && snapshot.harnesses.length > 0
+  const cards = harnessLimitCards(snapshot, model).filter((card) => !harness || card.harness.harnessId === harness)
   return (
     <section aria-label="Provider limits" className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center gap-2">
@@ -543,22 +576,12 @@ export function LimitsSection({ snapshot, loading = false, refreshing = false, e
       {snapshot === null ? (
         <p className="mt-2 text-sm text-neutral-500">{loading ? 'Loading limits…' : 'Limits have not been checked yet.'}</p>
       ) : (
-        <div className="mt-3 flex flex-col gap-4">
-          <div>
-            <h3 className="text-sm font-semibold">Time-based quotas</h3>
-            <p className="mb-2 text-xs text-neutral-500">Subscription allowances as reported by each harness. Account-wide limits are shared across models; missing windows are not estimated.</p>
-            {timed.length === 0
-              ? <p className="text-sm text-neutral-500">No timed quotas reported.</p>
-              : <ul className="flex flex-col gap-2">{timed.map((row) => <TimedRow key={row.key} row={row} />)}</ul>}
-          </div>
-
-          <div>
-            <h3 className="text-sm font-semibold">Harnesses</h3>
-            <p className="mb-2 text-xs text-neutral-500">Every harness stays listed so a missing provider is visible, not silent.</p>
-            {hasHarnesses
-              ? <ul className="flex flex-col gap-2">{snapshot.harnesses.filter((item) => !harness || item.harnessId === harness).map((harness) => <HarnessState key={harness.harnessId} harness={harness} />)}</ul>
-              : <p className="text-sm text-neutral-500">No harnesses registered.</p>}
-          </div>
+        <div className="mt-3">
+          <h3 className="text-sm font-semibold">Harness limits</h3>
+          <p className="mb-2 text-xs text-neutral-500">Each card shows the harness's 5-hour and weekly subscription limits together.</p>
+          {cards.length === 0
+            ? <p className="text-sm text-neutral-500">No harnesses registered.</p>
+            : <ul className="grid gap-3 lg:grid-cols-2">{cards.map((card) => <HarnessLimitCard key={card.harness.harnessId} card={card} />)}</ul>}
         </div>
       )}
     </section>

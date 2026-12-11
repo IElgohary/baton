@@ -154,7 +154,21 @@ const limitsSnapshot: LimitsSnapshot = {
   harnesses: [
     {
       harnessId: 'claude', status: 'available', checkedAt: '2026-02-01T09:30:00.000Z',
-      error: null, records: [], unavailable: []
+      error: null,
+      records: [
+        {
+          schemaVersion: 1, kind: 'quota', provider: 'anthropic', model: null,
+          scope: { kind: 'account', id: 'acct-a' }, limit: 100, used: 25, unit: 'percent',
+          window: 'week', resetAt: '2026-02-08T00:00:00.000Z',
+          status: 'available', checkedAt: '2026-02-01T09:30:00.000Z', error: null
+        },
+        {
+          schemaVersion: 1, kind: 'remaining_allowance', provider: 'anthropic', model: null,
+          scope: { kind: 'account', id: 'acct-a' }, remaining: 70, unit: 'percent', window: 'week',
+          resetAt: null, status: 'available', checkedAt: '2026-02-01T09:30:00.000Z', error: null
+        }
+      ],
+      unavailable: []
     },
     {
       harnessId: 'codex', status: 'unavailable', checkedAt: null,
