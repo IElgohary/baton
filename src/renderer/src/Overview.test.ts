@@ -258,7 +258,7 @@ test('card and epic questions get Answer when a question is known, and always Op
   expect(html).toContain('Which scope?')
   expect(html.match(/>Answer</g)).toHaveLength(2) // the lost epic question is Open only
   expect(html.match(/>Open</g)).toHaveLength(3)
-  expect(html).not.toContain('>Dismiss</button>') // questions are answered, not dismissed
+  expect(html.match(/>Dismiss</g)).toHaveLength(3) // a question can be dismissed explicitly
   expect(html).toContain('>Epic<')
 })
 
@@ -365,11 +365,11 @@ describe('row actions dispatch the existing API calls', () => {
     expect(invoke.mock.calls).toEqual([['resumeBlockedTask', 7]])
   })
 
-  test('Dismiss marks a card or an epic seen', () => {
+  test('Dismiss clears the attention mark of a card or an epic', () => {
     const invoke = stubBridge()
     void overviewAction('dismiss', card)
     void overviewAction('dismiss', epic)
-    expect(invoke.mock.calls).toEqual([['seenTask', 7], ['seenEpic', 9]])
+    expect(invoke.mock.calls).toEqual([['dismissTask', 7], ['dismissEpic', 9]])
   })
 
   test('Answer answers a card question or an epic question with the text', () => {

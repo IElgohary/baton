@@ -21,6 +21,10 @@ test('valid calls pass', () => {
   expect(() => checkArgs('answerBreakdown', [1, 'yes'])).not.toThrow()
   expect(() => checkArgs('seenEpic', [1])).not.toThrow()
   expect(() => checkArgs('removeUnusedWorktree', [1, '/w/1/x'])).not.toThrow()
+  expect(() => checkArgs('dismissTask', [1])).not.toThrow()
+  expect(() => checkArgs('dismissEpic', [1])).not.toThrow()
+  expect(() => checkArgs('removeWorktree', [1])).not.toThrow()
+  expect(() => checkArgs('purgeWorktrees', [1])).not.toThrow()
   expect(() => checkArgs('openEpicWorktree', [1])).not.toThrow()
   expect(() => checkArgs('removeEpicWorktree', [1])).not.toThrow()
   expect(() => checkArgs('openExternal', ['https://a'])).not.toThrow()
@@ -100,6 +104,10 @@ test('malformed calls are rejected before reaching the method', () => {
     ['answerBreakdown', [1]], ['answerBreakdown', [1, 'yes', 'extra']],
     ['seenEpic', []], ['seenEpic', [0]], ['seenEpic', ['1']], ['seenEpic', [1, 'extra']],
     ['removeUnusedWorktree', [0, '/x']], ['removeUnusedWorktree', [1]],
+    ['dismissTask', []], ['dismissTask', [0]], ['dismissTask', ['1']], ['dismissTask', [1, 'extra']],
+    ['dismissEpic', []], ['dismissEpic', [0]], ['dismissEpic', ['1']], ['dismissEpic', [1, 'extra']],
+    ['removeWorktree', []], ['removeWorktree', [0]], ['removeWorktree', ['1']], ['removeWorktree', [1, 'extra']],
+    ['purgeWorktrees', []], ['purgeWorktrees', [0]], ['purgeWorktrees', ['1']], ['purgeWorktrees', [1, 'extra']],
     ['openEpicWorktree', []], ['openEpicWorktree', [1, 'extra']],
     ['removeEpicWorktree', [0]], ['removeEpicWorktree', [1, 'extra']],
     ['openExternal', [123]],

@@ -2,11 +2,11 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { createDb } from '../../main/db'
-import type { BoardData, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
+import type { BoardData, BoardWorktree, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
 import {
   addVerificationCheck, Board, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, MOUSE_SENSOR_OPTIONS, moveLocal, moveVerificationCheck,
   newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
-  TOUCH_SENSOR_OPTIONS, visibleTasks, VerificationColumnIndicator, type Meta
+  TOUCH_SENSOR_OPTIONS, visibleTasks, VerificationColumnIndicator, WorktreeRows, type Meta
 } from './Board'
 import { ColumnDialog, columnDialogPatch, triggerFromRunners } from './ColumnDialog'
 import { EpicDialog } from './EpicDialog'
@@ -84,6 +84,41 @@ test('BoardSettings renders finish mode options with exact labels and mode-neutr
   expect(header).toContain('publish branch')
   expect(header).not.toContain('<select')
   expect(header).not.toContain('Delete board')
+})
+
+test('the board settings has a Worktrees view next to the board settings', () => {
+  const data: BoardData = {
+    board: {
+      id: 1,
+      name: 'Test Board',
+      repo_path: '/repo/path',
+      base_branch: 'main',
+      finish_mode: 'merge',
+      verification_required: 0,
+      verification_checks: []
+    },
+    columns: [], tasks: [], epics: [], workflows: []
+  }
+  const html = renderToStaticMarkup(createElement(BoardSettings, { data, act: vi.fn().mockResolvedValue([]), onClose: () => {} }))
+  expect(html).toContain('>Board</button>')
+  expect(html).toContain('>Worktrees</button>')
+})
+
+test('every worktree is listed with its card or epic, and can be removed', () => {
+  const list: BoardWorktree[] = [
+    { path: '/wt/12', taskId: 12, title: 'Ship it' },
+    { path: '/wt/epic-3', epicId: 3, title: 'An epic' },
+    { path: '/wt/orphan' },
+    { path: '/wt/session', session: true }
+  ]
+  const html = renderToStaticMarkup(createElement(WorktreeRows, { list, onRemove: () => {} }))
+  expect(html).toContain('#12 Ship it')
+  expect(html).toContain('Epic: An epic')
+  expect(html).toContain('Not used by any card')
+  expect(html).toContain('Session in progress')
+  expect(html).toContain('/wt/epic-3')
+  // A session's checkout is in use: it cannot be removed.
+  expect(html.match(/>Remove</g)).toHaveLength(3)
 })
 
 test('CardView renders finish status badges appropriately', () => {

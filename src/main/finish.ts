@@ -180,9 +180,10 @@ export function createFinisher(d: FinisherDeps) {
   }
 
   let cleanups: Promise<unknown> = Promise.resolve()
-  async function removeDoneOnce(): Promise<number> {
+  /** `boardId` limits the sweep to one board (the board settings' purge); without it, every board. */
+  async function removeDoneOnce(boardId?: number): Promise<number> {
     let n = 0
-    for (const { id } of d.db.listBoards()) {
+    for (const { id } of boardId ? [{ id: boardId }] : d.db.listBoards()) {
       const { columns, tasks, epics } = d.db.getBoard(id)
       const done = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
       for (const { id: taskId } of tasks) {
@@ -345,10 +346,11 @@ export function createFinisher(d: FinisherDeps) {
 
     /**
      * Cards in Done or archived keep no worktree (an epic's combined one goes once all its cards are archived).
-     * Run after archiving and at startup; a card with a session going is left alone. Returns how many were removed.
+     * Run after archiving and at startup; a card with a session going is left alone. With `boardId`, only that
+     * board is swept (the board settings' purge). Returns how many were removed.
      */
-    removeDone(): Promise<number> {
-      const run = cleanups.then(removeDoneOnce) // one at a time: two would clean the same card at once
+    removeDone(boardId?: number): Promise<number> {
+      const run = cleanups.then(() => removeDoneOnce(boardId)) // one at a time: two would clean the same card at once
       cleanups = run.catch(() => 0)
       return run
     },
