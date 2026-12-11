@@ -175,6 +175,7 @@ function UsageRow({ model, rollup, total, aggregate = false }: {
       })}
       <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.verifiedCharges.length ? rollup.verifiedCharges.map(formatMoney).join(' · ') : 'Not verified'}</td>
       <td className="px-2 py-1.5 text-right align-top whitespace-nowrap"><ReportedCharges rollup={rollup} /></td>
+      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.piReportedCosts.length ? rollup.piReportedCosts.map(formatMoney).join(' · ') : '—'}</td>
       <td className="px-2 py-1.5 text-right align-top whitespace-nowrap"><EstimateCell rollup={rollup} /></td>
       <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.googleApiEstimates.length ? rollup.googleApiEstimates.map(formatMoney).join(' · ') : '—'}</td>
       <td className="px-2 py-1.5 text-right align-top"><PricingCoverage rollup={rollup} /></td>
@@ -255,7 +256,8 @@ export function UsageSummary({ title, scope, result, loading = false, error = nu
                     <th key={category} className="px-2 py-1.5 text-right font-medium">{TOKEN_LABELS[category]}</th>
                   ))}
                   <th className="px-2 py-1.5 text-right font-medium">Verified API charge</th>
-                  <th className="px-2 py-1.5 text-right font-medium">Harness amount (unverified)</th>
+                  <th className="px-2 py-1.5 text-right font-medium">Harness-reported cost</th>
+                  <th className="px-2 py-1.5 text-right font-medium">Pi-reported cost</th>
                   <th className="px-2 py-1.5 text-right font-medium">Subscription API-equivalent</th>
                   <th className="px-2 py-1.5 text-right font-medium">Google API-rate estimate</th>
                   <th className="px-2 py-1.5 text-right font-medium">Pricing</th>
@@ -283,7 +285,7 @@ export function UsageSummary({ title, scope, result, loading = false, error = nu
         {result && <div className="mt-2 space-y-2"><PreCollectionNotice result={result} scope={scope} /></div>}
         {result && tracked > 0 && (
           <p className="mt-2 text-[11px] text-neutral-500">
-            Harness-reported amounts are not independently verified. Subscription API-equivalent estimates are comparisons,
+            Pi-reported cost is included in harness-reported cost, not an additional charge. Harness amounts may be estimates, not verified provider charges. Subscription API-equivalent estimates are comparisons,
             not incurred charges. Google API-rate estimates are not verified charges. Partial pricing may undercount; unpriced models keep their tokens and reported charges.
           </p>
         )}

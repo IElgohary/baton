@@ -817,6 +817,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
   const token = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
   const report = new Map<string, number>()
   const estimate = new Map<string, number>()
+  const piCosts = new Map<string, number>()
   const verified = new Map<string, number>()
   const google = new Map<string, number>()
   const result: AnalyticsRollup = {
@@ -833,6 +834,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
       reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
     },
     reportedCharges: [],
+    piReportedCosts: [],
     verifiedCharges: [],
     verifiedChargeCount: 0,
     estimates: [],
@@ -857,6 +859,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     for (const money of rollup.reportedCharges) report.set(money.currency, (report.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     for (const money of rollup.estimates) estimate.set(money.currency, (estimate.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
+    for (const entry of rollup.piReportedCosts) piCosts.set(entry.currency, (piCosts.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
     for (const entry of rollup.verifiedCharges) verified.set(entry.currency, (verified.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
     result.verifiedChargeCount += rollup.verifiedChargeCount
     for (const entry of rollup.googleApiEstimates) google.set(entry.currency, (google.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
@@ -868,6 +871,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     result.costCoverage.unpriced += rollup.costCoverage.unpriced
   }
   result.reportedCharges = [...report.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  result.piReportedCosts = [...piCosts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.verifiedCharges = [...verified.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.googleApiEstimates = [...google.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.estimates = [...estimate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
@@ -1347,5 +1351,16 @@ test('Google usage has a separate API-rate estimate without treating it as an ac
   const both = db.getAnalytics('global', null).totals
   expect(both.googleApiEstimates).toEqual([{ amount: 2, currency: 'USD' }])
   expect(both.estimates).toEqual([{ amount: 2, currency: 'USD' }])
+  db.close()
+})
+
+test('Pi-reported costs stay visible separately without being double counted as verified charges', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T00:00:00.000Z')
+  db.recordUsageObservation(usageObservation({ harness: { id: 'pi', version: null }, semantics: 'incremental', charge: { amount: 0.25, currency: 'USD', source: 'harness' } }))
+  const totals = db.getAnalytics('global', null).totals
+  expect(totals.piReportedCosts).toEqual([{ currency: 'USD', amount: 0.25 }])
+  expect(totals.reportedCharges).toEqual(totals.piReportedCosts)
+  expect(totals.verifiedCharges).toEqual([])
   db.close()
 })

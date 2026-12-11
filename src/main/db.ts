@@ -414,8 +414,9 @@ export interface UsageCheckpoint {
 const MONEY_SCALE = 1_000_000_000
 type MoneySum = Map<string, number>
 
-type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'verifiedCharges' | 'estimates' | 'googleApiEstimates'> & {
+type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'piReportedCosts' | 'verifiedCharges' | 'estimates' | 'googleApiEstimates'> & {
   reportedCharges: MoneySum
+  piReportedCosts: MoneySum
   verifiedCharges: MoneySum
   estimates: MoneySum
   googleApiEstimates: MoneySum
@@ -431,7 +432,7 @@ interface ObservationContribution {
 
 function emptyRollup(): MutableRollup {
   const rollup = emptyAnalyticsRollup()
-  return { ...rollup, reportedCharges: new Map(), verifiedCharges: new Map(), estimates: new Map(), googleApiEstimates: new Map() }
+  return { ...rollup, reportedCharges: new Map(), piReportedCosts: new Map(), verifiedCharges: new Map(), estimates: new Map(), googleApiEstimates: new Map() }
 }
 
 function toNano(amount: number): number {
@@ -454,7 +455,7 @@ function moneyTotals(sum: MoneySum): AnalyticsMoneyTotal[] {
 }
 
 function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
-  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), verifiedCharges: moneyTotals(rollup.verifiedCharges), estimates: moneyTotals(rollup.estimates), googleApiEstimates: moneyTotals(rollup.googleApiEstimates) }
+  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), piReportedCosts: moneyTotals(rollup.piReportedCosts), verifiedCharges: moneyTotals(rollup.verifiedCharges), estimates: moneyTotals(rollup.estimates), googleApiEstimates: moneyTotals(rollup.googleApiEstimates) }
 }
 
 /**
@@ -511,6 +512,7 @@ function addObservation(rollup: MutableRollup, observation: StoredUsageObservati
     rollup.chargeCoverage.reported++
     if (charge.amount === 0) rollup.chargeCoverage.reportedZeros++
     addMoney(rollup.reportedCharges, charge.currency, charge.amount)
+    if (observation.harness.id === 'pi') addMoney(rollup.piReportedCosts, charge.currency, charge.amount)
   }
 
   if (contribution.pricingCoverage !== null) rollup.costCoverage[contribution.pricingCoverage]++

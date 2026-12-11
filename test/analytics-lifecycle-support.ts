@@ -89,6 +89,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
   const tokens = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
   const reported = new Map<string, number>()
   const estimates = new Map<string, number>()
+  const piCosts = new Map<string, number>()
   const verified = new Map<string, number>()
   const google = new Map<string, number>()
   const result: AnalyticsRollup = {
@@ -105,6 +106,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
       reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
     },
     reportedCharges: [],
+    piReportedCosts: [],
     verifiedCharges: [],
     verifiedChargeCount: 0,
     estimates: [],
@@ -133,6 +135,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
       estimates.set(money.currency, (estimates.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     }
     for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
+    for (const entry of rollup.piReportedCosts) piCosts.set(entry.currency, (piCosts.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
     for (const entry of rollup.verifiedCharges) verified.set(entry.currency, (verified.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
     result.verifiedChargeCount += rollup.verifiedChargeCount
     for (const entry of rollup.googleApiEstimates) google.set(entry.currency, (google.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
@@ -147,6 +150,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.reportedCharges = money(reported)
+  result.piReportedCosts = money(piCosts)
   result.verifiedCharges = money(verified)
   result.googleApiEstimates = money(google)
   result.estimates = money(estimates)

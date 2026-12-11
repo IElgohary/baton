@@ -245,7 +245,9 @@ For OpenRouter, only a collected incremental observation with an exact native ge
 provider lookup. Verified amounts are stored separately in `verified_usage_charges`, keyed uniquely by generation,
 and included in the relevant rollups without changing the harness-reported amount. Each refresh checks at most 50
 generations and reports failures and remaining work. Other charges, including Google billing, remain unavailable
-unless a trustworthy provider source is added. Google usage with metered or unknown billing can instead show a
+unless a trustworthy provider source is added. Pi's own reported cost remains available separately as a Pi-reported amount; it is also
+included in harness-reported totals and must not be added to them or assumed to be an invoice charge. Google usage
+with metered or unknown billing can instead show a
 separate API-rate estimate when a matching dated rate is available; this is not a verified bill and is never added
 to subscription comparisons or verified charges. Users may set billing methods by provider (or by harness when the
 provider is unknown) in Settings; these declarations apply to new observations, not historical usage. A subscription

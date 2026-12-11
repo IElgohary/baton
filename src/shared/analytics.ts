@@ -888,6 +888,8 @@ export interface AnalyticsRollup {
   tokenCoverage: AnalyticsTokenCoverage
   /** Counted contribution of charges reported by the harness/rate card, kept per currency. */
   reportedCharges: AnalyticsMoneyTotal[]
+  /** Pi-reported cost amounts; these are also included in reportedCharges, not additional spending. */
+  piReportedCosts: AnalyticsMoneyTotal[]
   /** Provider-verified per-request charges, kept separately from harness amounts. */
   verifiedCharges: AnalyticsMoneyTotal[]
   verifiedChargeCount: number
@@ -956,6 +958,7 @@ export function emptyAnalyticsRollup(): AnalyticsRollup {
       reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
     },
     reportedCharges: [],
+    piReportedCosts: [],
     verifiedCharges: [],
     verifiedChargeCount: 0,
     estimates: [],
