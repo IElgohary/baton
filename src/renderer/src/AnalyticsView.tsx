@@ -320,6 +320,7 @@ function RollupLine({ rollup }: { rollup: AnalyticsRollup }) {
         <span>
           Harness amount (unverified): <MoneyList money={rollup.reportedCharges} empty="not available" />
         </span>
+        {rollup.googleApiEstimates.length > 0 && <span>Google API-rate estimate: <MoneyList money={rollup.googleApiEstimates} empty="" /></span>}
         {rollup.estimates.length > 0 && (
           <span>
             Subscription API-equivalent: <MoneyList money={rollup.estimates} empty="" />
@@ -605,7 +606,7 @@ export function AnalyticsReport({
           <div className="flex flex-wrap items-center gap-2"><span>Price catalog: {pricing?.checkedAt ? `updated ${pricing.checkedAt}` : 'bundled seed; not yet refreshed'}</span>
             {onRefreshPricing && <button type="button" className="btn ml-auto" onClick={onRefreshPricing} disabled={pricingRefreshing}>{pricingRefreshing ? 'Refreshing prices…' : 'Refresh prices'}</button>}
           </div>
-          <p className="mt-1">Source: Models.dev public API rates and bundled seed. Fetched prices apply from the refresh date; earlier usage needs a historical rate. Estimates are comparisons, not charges, and require a known subscription billing basis. Metered and unknown billing may have no estimate even when a rate exists.</p>
+          <p className="mt-1">Source: Models.dev public API rates and bundled seed. Fetched prices apply from the refresh date; earlier usage needs a historical rate. Estimates are comparisons, not charges. Subscription usage and Google usage with metered or unknown billing can have API-rate estimates; other metered or unknown usage may have no estimate.</p>
           {pricing?.error && <p role="alert" className="mt-1 text-red-700 dark:text-red-300">Price refresh failed: {pricing.error}. Using the last saved catalog.</p>}
           <ModelPriceLookup cards={pricing?.catalog.rateCards ?? RATE_CARD_CATALOG} />
         </div>
@@ -667,6 +668,10 @@ export function AnalyticsReport({
 
                   <Section title="Subscription: API-equivalent cost" note="What subscription usage would cost at API rates; not an incurred charge.">
                     <MoneyList money={totals!.estimates} empty="No estimates available" />
+                  </Section>
+
+                  <Section title="Google API-rate estimate" note="Estimated from the rate catalog, not a verified Google charge. Missing rates or token details can make an estimate partial. Subscription comparisons appear separately.">
+                    <MoneyList money={totals!.googleApiEstimates} empty="No estimates available" />
                   </Section>
 
                   <Section title="Pricing coverage" note="Usage without a matching rate or sufficient token details has no estimate; reported charges remain visible.">

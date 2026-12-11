@@ -818,6 +818,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
   const report = new Map<string, number>()
   const estimate = new Map<string, number>()
   const verified = new Map<string, number>()
+  const google = new Map<string, number>()
   const result: AnalyticsRollup = {
     observations: 0,
     collectedObservations: 0,
@@ -835,6 +836,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     verifiedCharges: [],
     verifiedChargeCount: 0,
     estimates: [],
+    googleApiEstimates: [],
     billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
     costCoverage: { priced: 0, partial: 0, unpriced: 0 }
@@ -857,6 +859,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
     for (const entry of rollup.verifiedCharges) verified.set(entry.currency, (verified.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
     result.verifiedChargeCount += rollup.verifiedChargeCount
+    for (const entry of rollup.googleApiEstimates) google.set(entry.currency, (google.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
     result.chargeCoverage.reported += rollup.chargeCoverage.reported
     result.chargeCoverage.absent += rollup.chargeCoverage.absent
     result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros
@@ -866,6 +869,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
   }
   result.reportedCharges = [...report.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.verifiedCharges = [...verified.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  result.googleApiEstimates = [...google.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.estimates = [...estimate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   return result
 }
@@ -1326,5 +1330,22 @@ test('verified OpenRouter charges are attributed only once to a matching collect
   expect(result.totals.verifiedChargeCount).toBe(1)
   expect(result.groups[0].totals.verifiedCharges).toEqual(result.totals.verifiedCharges)
   expect(db.listUsageObservations()[0].charge).toBeNull()
+  db.close()
+})
+
+test('Google usage has a separate API-rate estimate without treating it as an actual charge', () => {
+  const catalog: import('../shared/pricing').PricingCatalog = { rateCards: [{ provider: 'google', model: 'test-model', aliases: [], effectiveFrom: '2026-01-01T00:00:00.000Z', effectiveTo: null, rates: { input: 2, output: 8 }, source: 'test' }] }
+  const db = createDb(':memory:', () => catalog)
+  db.startUsageCollection('2026-01-01T00:00:00.000Z')
+  const base = usageObservation({ model: { provider: 'google', requestedModel: null, resolvedModel: 'test-model' }, tokens: usageTokens({ input: 1_000_000, output: 0 }), semantics: 'incremental', billingBasis: 'metered', charge: null })
+  db.recordUsageObservation(base)
+  const total = db.getAnalytics('global', null).totals
+  expect(total.googleApiEstimates).toEqual([{ amount: 2, currency: 'USD' }])
+  expect(total.estimates).toEqual([])
+  expect(total.verifiedCharges).toEqual([])
+  db.recordUsageObservation({ ...base, identity: { ...base.identity, eventId: 'subscription' }, billingBasis: 'subscription' })
+  const both = db.getAnalytics('global', null).totals
+  expect(both.googleApiEstimates).toEqual([{ amount: 2, currency: 'USD' }])
+  expect(both.estimates).toEqual([{ amount: 2, currency: 'USD' }])
   db.close()
 })

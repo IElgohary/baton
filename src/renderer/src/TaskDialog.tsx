@@ -360,6 +360,7 @@ function SessionView({ run, column, cwd, open, act, usage }: { usage?: Analytics
           <span>Usage: {Object.entries(usage.tokens).map(([name, value]) => `${name.replace('_', ' ')} ${usage.tokenCoverage[name as keyof typeof usage.tokenCoverage].observations ? formatTokens(value) : 'not reported'}`).join(' · ')}</span>
           <span> · Verified API charge: {usage.verifiedCharges.length ? usage.verifiedCharges.map(formatMoney).join(', ') : 'not available'}</span>
           <span> · Harness amount (unverified): {usage.reportedCharges.length ? usage.reportedCharges.map(formatMoney).join(', ') : 'not reported'}</span>
+          {usage.googleApiEstimates.length > 0 && <span> · Google API-rate estimate (not verified): {usage.googleApiEstimates.map(formatMoney).join(', ')}</span>}
           <span> · Subscription API-equivalent: {usage.estimates.length ? usage.estimates.map(formatMoney).join(', ') : 'unavailable'}</span>
         </> : 'Usage and cost not reported for this session.'}
       </div>

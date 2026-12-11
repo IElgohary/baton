@@ -893,6 +893,8 @@ export interface AnalyticsRollup {
   verifiedChargeCount: number
   /** API-equivalent estimates (rate-card substitutions), kept per currency. */
   estimates: AnalyticsMoneyTotal[]
+  /** Estimated Google API-equivalent costs for metered or unknown billing, not verified charges. */
+  googleApiEstimates: AnalyticsMoneyTotal[]
   /** Counts of observations by known payment method. */
   billingCounts: Record<BillingBasis, number>
   chargeCoverage: AnalyticsChargeCoverage
@@ -957,6 +959,7 @@ export function emptyAnalyticsRollup(): AnalyticsRollup {
     verifiedCharges: [],
     verifiedChargeCount: 0,
     estimates: [],
+    googleApiEstimates: [],
     billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
     costCoverage: { priced: 0, partial: 0, unpriced: 0 }

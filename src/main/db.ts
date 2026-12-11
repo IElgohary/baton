@@ -414,22 +414,24 @@ export interface UsageCheckpoint {
 const MONEY_SCALE = 1_000_000_000
 type MoneySum = Map<string, number>
 
-type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'verifiedCharges' | 'estimates'> & {
+type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'verifiedCharges' | 'estimates' | 'googleApiEstimates'> & {
   reportedCharges: MoneySum
   verifiedCharges: MoneySum
   estimates: MoneySum
+  googleApiEstimates: MoneySum
 }
 
 type MutableGroup = Omit<AnalyticsGroup, 'totals'> & { totals: MutableRollup }
 
 interface ObservationContribution {
   estimate: { amount: number; currency: string } | null
+  googleApiEstimate: { amount: number; currency: string } | null
   pricingCoverage: PricingCoverage | null
 }
 
 function emptyRollup(): MutableRollup {
   const rollup = emptyAnalyticsRollup()
-  return { ...rollup, reportedCharges: new Map(), verifiedCharges: new Map(), estimates: new Map() }
+  return { ...rollup, reportedCharges: new Map(), verifiedCharges: new Map(), estimates: new Map(), googleApiEstimates: new Map() }
 }
 
 function toNano(amount: number): number {
@@ -452,7 +454,7 @@ function moneyTotals(sum: MoneySum): AnalyticsMoneyTotal[] {
 }
 
 function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
-  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), verifiedCharges: moneyTotals(rollup.verifiedCharges), estimates: moneyTotals(rollup.estimates) }
+  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), verifiedCharges: moneyTotals(rollup.verifiedCharges), estimates: moneyTotals(rollup.estimates), googleApiEstimates: moneyTotals(rollup.googleApiEstimates) }
 }
 
 /**
@@ -460,16 +462,19 @@ function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
  * cumulative reported total) is priced. Pre-collection rows are context only and are not priced at all.
  */
 function priceObservation(observation: StoredUsageObservation, catalog?: PricingCatalog): ObservationContribution {
-  if (observation.collection.coverage === 'pre_collection') return { estimate: null, pricingCoverage: null }
+  if (observation.collection.coverage === 'pre_collection') return { estimate: null, googleApiEstimate: null, pricingCoverage: null }
+  const googleComparison = observation.model.provider?.toLowerCase() === 'google' && observation.billingBasis !== 'subscription'
   const result = priceUsage({
     model: observation.model,
     tokens: observation.countedTokens,
-    billingBasis: observation.billingBasis,
+    // Calculate a list-price comparison for Google without claiming it is a provider bill.
+    billingBasis: googleComparison ? 'subscription' : observation.billingBasis,
     observedAt: observation.timestamps.observedAt,
     reportedCharge: observation.countedCharge
   }, catalog)
   return {
-    estimate: result.estimate === null ? null : { amount: result.estimate.amount, currency: result.estimate.currency },
+    estimate: googleComparison || result.estimate === null ? null : { amount: result.estimate.amount, currency: result.estimate.currency },
+    googleApiEstimate: googleComparison && result.estimate !== null ? { amount: result.estimate.amount, currency: result.estimate.currency } : null,
     pricingCoverage: result.coverage
   }
 }
@@ -511,6 +516,9 @@ function addObservation(rollup: MutableRollup, observation: StoredUsageObservati
   if (contribution.pricingCoverage !== null) rollup.costCoverage[contribution.pricingCoverage]++
   if (contribution.estimate !== null) {
     addMoney(rollup.estimates, contribution.estimate.currency, contribution.estimate.amount)
+  }
+  if (contribution.googleApiEstimate !== null) {
+    addMoney(rollup.googleApiEstimates, contribution.googleApiEstimate.currency, contribution.googleApiEstimate.amount)
   }
 }
 
