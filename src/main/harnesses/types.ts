@@ -1,3 +1,5 @@
+import type { LimitReport } from '../../shared/limits'
+import type { HarnessUsageEvent } from './usage'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { Attachment, Permission, SessionEvent } from '../../shared/types'
 
@@ -52,6 +54,13 @@ export interface ExecResult {
 /** Runs the harness binary with `args` (no shell). */
 export type RunBin = (args: string[]) => Promise<ExecResult>
 
+/**
+ * Runs a JSONL request/response harness (one long-lived process) for a bounded, isolated probe: each line
+ * is written after the previous request's response arrives, then stdin is closed and the process is
+ * stopped. Returns every stdout line. Used by limit probes that must not touch a Baton session.
+ */
+export type RunRpc = (args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
+
 export interface Probe {
   version: string | null
   loggedIn: boolean
@@ -61,12 +70,15 @@ export interface Probe {
 }
 
 /**
- * What a harness parser emits: transcript events, plus the harness's own session id
- * (used to resume the session later).
+ * What a harness parser emits: transcript events, usage observations, plus the harness's own session id
+ * (used to resume the session later). Usage is deliberately not a `SessionEvent`: it is accounting data,
+ * not something the user reads in the transcript.
  */
 export type ParsedEvent =
   | SessionEvent
   | { kind: 'session'; id: string }
+  /** A normalized usage observation (tokens, charge, model, semantics) reported by the harness. */
+  | { kind: 'usage'; usage: HarnessUsageEvent }
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
 
@@ -98,6 +110,12 @@ export interface Harness {
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>
+  /**
+   * Optional limit/quota capability. Returns normalized readings (and explicitly unavailable kinds) only;
+   * the refresh service owns availability, `checkedAt` and stale state. Harnesses without a reliable limit
+   * source omit this. `rpc` is for protocols that need a short-lived request/response process.
+   */
+  limits?(run: RunBin, rpc: RunRpc): Promise<LimitReport>
   /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
   sessionArgs(o: SessionOpts): string[]
   /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */

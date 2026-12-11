@@ -1,0 +1,11 @@
+{
+ "is_error": false,
+ "duration_api_ms": 1200,
+ "num_turns": 1,
+ "session_id": "<uuid>",
+ "total_cost_usd": 0.01,
+ "subtype": "success",
+ "result": "I don't have a way to show account usage from this prompt.",
+ "type": "result",
+ "uuid": "<uuid>"
+}

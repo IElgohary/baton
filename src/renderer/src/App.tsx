@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, OverviewItem, OverviewResponse } from '../../shared/types'
 import { call, onPush } from './api'
+import { AnalyticsView } from './AnalyticsView'
 import { Board } from './Board'
 import { EpicDialog } from './EpicDialog'
 import {
@@ -219,6 +220,8 @@ export function App() {
           <Overview overview={overview} harnesses={harnesses} act={act} onOpen={openFromOverview} />
         ) : view === 'settings' ? (
           <Settings harnesses={harnesses} reload={loadHarnesses} act={act} />
+        ) : view === 'analytics' ? (
+          <AnalyticsView boards={boards} act={act} />
         ) : view === 'prs' && data ? (
           <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskId(id); setView('board') }} />
         ) : data ? (

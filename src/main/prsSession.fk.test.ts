@@ -78,6 +78,7 @@ function setup() {
   const worktree = mkdtempSync(join(tmpdir(), 'baton-prs-fk-wt-'))
 
   const api = createApi({
+    limits: {} as never,
     db, runner, harnesses: [fake],
     breakdowns: { stop: () => {} } as never,
     finisher: { cleanup: async () => {} } as never,

@@ -1,5 +1,10 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import {
+  buildPrReviewAttribution,
+  buildTicketChatAttribution,
+  type TicketChatTrigger
+} from '../shared/analytics'
 import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, Run, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
@@ -301,13 +306,13 @@ export function createRunner(d: RunnerDeps) {
   let closing = false // app quitting: start nothing new; queued tasks stay queued for the next launch
   let paused = 0 // boards being torn down: don't start queued work until they are gone (a count: deletes can overlap)
 
-  function enter(taskId: number, resume: boolean, correction = false) {
+  function enter(taskId: number, resume: boolean, correction = false, origin: TicketChatTrigger = 'column_trigger') {
     kill(taskId, 'Card moved while running', false)
     const task = d.db.getTask(taskId)
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger || columnScript(col)) d.db.enqueue(taskId, resume, null, [], correction)
+    if (col?.trigger || columnScript(col)) d.db.enqueue(taskId, resume, null, [], correction, origin)
     else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
       if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
       d.db.setStatus(taskId, 'idle')
@@ -410,7 +415,7 @@ export function createRunner(d: RunnerDeps) {
     return { branch, worktree }
   }
 
-  async function startSingle({ taskId, resume, message, attachmentIds = [], correction = false }: Queued) {
+  async function startSingle({ taskId, resume, message, attachmentIds = [], correction = false, trigger: origin }: Queued) {
     let a: AgentActive | undefined // set once the session's run exists
     let resumeTurnCompleted = false
     const record = (event: SessionEvent) => {
@@ -682,6 +687,22 @@ export function createRunner(d: RunnerDeps) {
       const firstTurnAttachments: HarnessAttachment[] =
         reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
+      const originTrigger: TicketChatTrigger = origin ??
+        (fresh ? 'new_session' : message !== undefined ? 'follow_up' : resume ? 'run_again' : 'column_trigger')
+      const attribution = isPrSession
+        ? buildPrReviewAttribution({
+            boardId: task.board_id,
+            taskId,
+            prNumber: task.pr_number!,
+            prUrl: task.pr_url
+          })
+        : buildTicketChatAttribution({
+            boardId: task.board_id,
+            taskId,
+            epicId: task.epic_id,
+            trigger: originTrigger
+          })
+
       if (resumingCorrection) record({ kind: 'info', text: `Resumed builder session from run #${builder!.id}` })
       else if (correctionStart) record({ kind: 'info', text: `Started a fresh builder: ${correctionReason}` })
       record({ kind: 'info', text: `${reuse || resumingCorrection ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
@@ -704,6 +725,13 @@ export function createRunner(d: RunnerDeps) {
             if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
           }
           changed()
+        },
+        usage: {
+          attribution,
+          runId,
+          requestedModel: trigger.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
       a.stop = session.kill
@@ -765,7 +793,10 @@ export function createRunner(d: RunnerDeps) {
             if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
           }
           changed()
-        }
+        },
+        usage: { attribution, runId: freshRunId, requestedModel: trigger.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) } }
       })
       a.stop = fallbackSession.kill
       a.forceStop = fallbackSession.forceKill
@@ -1030,6 +1061,14 @@ export function createRunner(d: RunnerDeps) {
             if (parsed) d.db.setPrCommentDrafts(taskId, parsed)
           }
           changed()
+        },
+        usage: {
+          attribution: ctx.task.pr_number != null
+            ? buildPrReviewAttribution({ boardId: ctx.task.board_id, taskId, prNumber: ctx.task.pr_number, prUrl: ctx.task.pr_url })
+            : buildTicketChatAttribution({ boardId: ctx.task.board_id, taskId, epicId: ctx.task.epic_id, trigger: answer !== undefined ? 'answer' : resuming ? 'run_again' : 'column_trigger' }),
+          runId: child.runId, requestedModel: child.config.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
       child.stop = session.kill
@@ -1531,7 +1570,7 @@ export function createRunner(d: RunnerDeps) {
         throw new Error('This card is environment-blocked. Use Resume to rerun preflight first.')
       }
       d.db.setTaskState(taskId, { failure_bounces: 0 })
-      enter(taskId, true)
+      enter(taskId, true, false, 'run_again')
     },
     /**
      * Explicitly resume a blocked card: queue it normally (dependencies and concurrency still apply) and let the
@@ -1561,7 +1600,7 @@ export function createRunner(d: RunnerDeps) {
         void resumeFanoutChild(taskId, a, child, text)
         return
       }
-      d.db.enqueue(taskId, true, text, attachmentIds)
+      d.db.enqueue(taskId, true, text, attachmentIds, false, 'answer')
       changed()
       pump()
     },
@@ -1579,7 +1618,7 @@ export function createRunner(d: RunnerDeps) {
       }
       if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Interrupted by follow-up', false)
-      d.db.enqueue(taskId, true, text, attachmentIds)
+      d.db.enqueue(taskId, true, text, attachmentIds, false, 'follow_up')
       changed()
       pump()
     },
@@ -1591,7 +1630,7 @@ export function createRunner(d: RunnerDeps) {
       if (attachmentIds.length && d.attachments) d.attachments.promote(attachmentIds, { kind: 'task', id: taskId })
       if (active.has(taskId)) kill(taskId, 'Replaced by a new session', false)
       d.db.closeOpenRuns(taskId, 'Replaced by a new session')
-      d.db.enqueue(taskId, false, text, attachmentIds)
+      d.db.enqueue(taskId, false, text, attachmentIds, false, 'new_session')
       changed()
       pump()
     },

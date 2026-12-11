@@ -1,3 +1,13 @@
+import {
+  derivedUsageEventId,
+  hasReportedTokens,
+  normalizeHarnessUsage,
+  usageTimestamp
+} from './usage'
+import { normalizeCharge, normalizeTokenCounts } from '../../shared/analytics'
+
+import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits'
+import { numberFrom, unavailable } from './limits-util'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
 /** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
@@ -6,8 +16,33 @@ const MAX_TOOL_OUTPUT = 20_000
 /** Extension dialogs block pi until answered; nobody can answer in a headless session. */
 const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
 
+/** One isolated, session-less RPC process for the model catalog. */
+const RPC_LINES = [JSON.stringify({ id: 'models', type: 'get_available_models' })]
+
 type Content = { type: string; text?: string }
-type AssistantMessage = { role: string; content?: Content[] | string; stopReason?: string; errorMessage?: string }
+type AssistantUsage = {
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
+  cost?: { total?: number }
+}
+type AssistantMessage = {
+  role: string
+  content?: Content[] | string
+  stopReason?: string
+  errorMessage?: string
+  provider?: string
+  model?: string
+  responseModel?: string
+  responseId?: string
+  id?: string
+  sessionId?: string
+  timestamp?: number | string
+  durationMs?: number
+  usage?: AssistantUsage
+}
 
 const textOf = (content: Content[] | string | undefined) =>
   typeof content === 'string' ? content : (content ?? []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('')
@@ -36,6 +71,48 @@ export const pi: Harness = {
     }
   },
 
+  async limits(_run, rpc): Promise<LimitReport> {
+    const exchange = await rpc(['--mode', 'rpc', '--no-session'], RPC_LINES, { timeoutMs: 15_000 })
+    let response: any = null
+    for (const line of exchange.stdout.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const message = JSON.parse(line)
+        if (message?.id === 'models' && message.type === 'response') { response = message; break }
+      } catch { /* a log line or an extension request */ }
+    }
+    if (response === null) {
+      throw new Error(`pi did not answer get_available_models: ${(exchange.stderr || 'no output').trim().slice(0, 200)}`)
+    }
+    if (response.success !== true) {
+      throw new Error(`pi could not list models: ${String(response.error ?? 'request failed').slice(0, 200)}`)
+    }
+
+    const models: any[] = Array.isArray(response.data?.models) ? response.data.models : []
+    const records = models.flatMap((model): ContextWindowLimitReading[] => {
+      const provider = typeof model?.provider === 'string' && model.provider.trim() !== '' ? model.provider.trim() : null
+      const id = typeof model?.id === 'string' && model.id.trim() !== '' ? model.id.trim() : null
+      const maxTokens = numberFrom(model?.contextWindow)
+      if (provider === null || id === null || maxTokens === null || maxTokens <= 0) return []
+      const name = `${provider}/${id}`
+      return [{ schemaVersion: 1, kind: 'context_window', provider, model: name, scope: { kind: 'model', id: name }, maxTokens, usedTokens: null }]
+    })
+    if (records.length === 0) throw new Error('pi reported no models with a context window')
+
+    return {
+      records,
+      // pi's catalog is the only limit source: it has no account-quota read, and a probe's own session
+      // stats would be a fresh empty session, not the user's running one, so nothing session-scoped is claimed.
+      unavailable: [
+        unavailable('quota', 'unsupported', 'pi does not expose an account quota or remaining allowance'),
+        unavailable('remaining_allowance', 'unsupported', 'pi does not expose a remaining allowance or its reset'),
+        unavailable('reset', 'unsupported', 'pi does not expose a quota reset time'),
+        unavailable('api_rate', 'unsupported', 'pi does not expose API request rate limits'),
+        unavailable('spend', 'unsupported', 'pi reports per-session cost, which is not an account spend cap')
+      ]
+    }
+  },
+
   sessionArgs({ model, permission, resume }) {
     return [
       '--mode', 'rpc',
@@ -61,6 +138,7 @@ export const pi: Harness = {
 
   parser() {
     let last: AssistantMessage | undefined // final assistant message of the current turn
+    let sessionId: string | undefined
     return {
       startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
       line(line): ParsedEvent[] {
@@ -68,7 +146,10 @@ export const pi: Harness = {
         try { e = JSON.parse(line) } catch { return [{ kind: 'info', text: line }] }
         switch (e.type) {
           case 'response':
-            if (e.command === 'get_state' && e.success && e.data?.sessionId) return [{ kind: 'session', id: e.data.sessionId }]
+            if (e.command === 'get_state' && e.success && e.data?.sessionId) {
+              sessionId = e.data.sessionId
+              return [{ kind: 'session', id: e.data.sessionId }]
+            }
             if (e.command === 'prompt' && !e.success) return [{ kind: 'turn_end', ok: false, response: '', error: e.error || 'Prompt rejected' }]
             return []
           case 'message_update': {
@@ -78,7 +159,36 @@ export const pi: Harness = {
             return []
           }
           case 'message_end':
-            if (e.message?.role === 'assistant') last = e.message
+            if (e.message?.role === 'assistant') {
+              const message: AssistantMessage = e.message
+              last = message
+              // pi reports one usage block per assistant message; message_update.usage is a cumulative snapshot of
+              // the same response, so only the completed message is an observation (incremental semantics).
+              const tokens = normalizeTokenCounts(message)
+              const charge = normalizeCharge(message)
+              if (!hasReportedTokens(tokens) && charge === null) return []
+              const responseId = message.responseId ?? message.id
+              const eventId = responseId
+                ? `pi:${responseId}`
+                : derivedUsageEventId('pi', [sessionId, message.provider, message.model, message.timestamp, tokens, message.usage?.cost])
+              return [{
+                kind: 'usage',
+                usage: normalizeHarnessUsage(message, {
+                  eventId,
+                  semantics: 'incremental',
+                  sessionId: message.sessionId ?? sessionId ?? null,
+                  observedAt: usageTimestamp(message.timestamp),
+                  durationMs: typeof message.durationMs === 'number' ? message.durationMs : null,
+                  tokens,
+                  charge,
+                  // Prefer the provider's concrete model: a routing provider may answer with a different build.
+                  model: {
+                    provider: message.provider ?? null,
+                    resolvedModel: message.responseModel ?? message.model ?? null
+                  }
+                })
+              }]
+            }
             return []
           case 'tool_execution_start':
             return [{ kind: 'tool', id: e.toolCallId, name: e.toolName, input: e.args, done: false }]

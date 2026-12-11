@@ -76,6 +76,7 @@ function setup(o: {
   harnesses?: Harness[]
 } = {}) {
   const db = createDb(':memory:')
+  db.startUsageCollection()
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
     idleTimeoutMin: 1,
@@ -953,6 +954,185 @@ test('followUp steers a running session on any card: the turn is interrupted and
   expect(db.listRuns(id)[0].summary).toBe('Go left instead')
   expect(db.runEvents(run.id).some((e) => e.kind === 'text' && e.text === `resumed:${run.session_id}`)).toBe(true)
   expect(db.getTask(id).column_id).toBe(backlog.id)
+})
+
+const tokensOf = (input: number | null, output: number | null) =>
+  ({ input, output, cache_read: 0, cache_write: 0, reasoning: null })
+
+test('ticket usage: column trigger attribution carries board, task, epic, run, session and requested model', async () => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usage') })
+  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { epic_id: epic })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+
+  const run = db.listRuns(id)[0]
+  const [observation] = db.usageObservationsForTicket(id)
+  expect(observation).toMatchObject({
+    attribution: { kind: 'ticket_chat', boardId, taskId: id, epicId: epic, trigger: 'column_trigger' },
+    identity: { sessionId: run.session_id, runId: run.id, attempt: 1 },
+    model: { requestedModel: 'usage', resolvedModel: 'fake-model' },
+    tokens: tokensOf(10, 5),
+    countedTokens: tokensOf(10, 5),
+    semantics: 'incremental',
+    harness: { id: 'fake', version: null },
+    collection: { status: 'active', coverage: 'collected' }
+  })
+  expect(observation.timestamps.sessionStartedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+})
+
+test('ticket usage: a PR-linked card is attributed to pr_review, never ticket_chat', async () => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usage') })
+  const id = db.createTask(boardId, plan.id, 'PR card')
+  db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+
+  const [observation] = db.usageObservationsForPr(boardId, 42)
+  expect(observation.attribution).toEqual({
+    kind: 'pr_review', boardId, taskId: id, prNumber: 42, prUrl: 'https://github.com/o/r/pull/42'
+  })
+  expect(observation.identity.runId).toBe(db.listRuns(id)[0].id)
+  expect(db.usageObservationsForTicket(id)).toHaveLength(1) // still finds it by task, but as a PR review
+})
+
+test('ticket usage: "Run again" resumes the session and increments the durable attempt', async () => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usage') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  runner.retry(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 2)
+
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations.map((o) => o.attribution.kind === 'ticket_chat' && o.attribution.trigger))
+    .toEqual(['column_trigger', 'run_again'])
+  expect(observations.map((o) => o.identity.attempt)).toEqual([1, 2])
+  expect(new Set(observations.map((o) => o.identity.sessionId)).size).toBe(1) // same harness session, resumed
+})
+
+test('ticket usage: an answer resumes a cumulative session, counts only the increment, and marks trigger answer', async () => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usagequestion') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  expect(db.usageObservationsForTicket(id)).toMatchObject([{ countedTokens: tokensOf(100, 50), identity: { attempt: 1 } }])
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 2)
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations.map((o) => o.attribution.kind === 'ticket_chat' && o.attribution.trigger))
+    .toEqual(['column_trigger', 'answer'])
+  expect(observations.map((o) => o.identity.attempt)).toEqual([1, 2])
+  expect(observations[1].tokens).toEqual(tokensOf(160, 70))
+  expect(observations[1].countedTokens).toEqual(tokensOf(60, 20)) // the counter continued across the resume
+  expect(observations[1].identity.sessionId).toBe(observations[0].identity.sessionId)
+})
+
+test('ticket usage: new session and follow-up keep their own triggers', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const id = db.createTask(boardId, backlog.id, 'Chat card', 'description')
+  db.updateTask(id, { harness: 'fake', model: 'usage' })
+  runner.newSession(id, 'Start work')
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 1)
+  expect(db.usageObservationsForTicket(id)[0].attribution).toMatchObject({ kind: 'ticket_chat', trigger: 'new_session' })
+
+  runner.followUp(id, 'Keep going')
+  await until(() => db.usageObservationsForTicket(id).length === 2)
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations[1].attribution).toMatchObject({ kind: 'ticket_chat', trigger: 'follow_up' })
+  expect(observations[1].identity.attempt).toBe(2)
+  expect(observations[1].identity.sessionId).toBe(observations[0].identity.sessionId)
+})
+
+test('ticket usage survives a failed turn and a stopped/hanging session', async () => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usagefail') })
+  const failed = db.createTask(boardId, plan.id, 'fails')
+  runner.onEnter(failed)
+  await until(() => db.getTask(failed).status === 'failed')
+  expect(db.usageObservationsForTicket(failed)).toMatchObject([{ tokens: tokensOf(7, 3), countedTokens: tokensOf(7, 3) }])
+
+  db.updateColumn(plan.id, { trigger: trigger('usagehang') })
+  const stopped = db.createTask(boardId, plan.id, 'hangs')
+  runner.onEnter(stopped)
+  await until(() => db.usageObservationsForTicket(stopped).length === 1)
+  runner.stop(stopped)
+  await until(() => db.getTask(stopped).status === 'failed')
+  expect(db.usageObservationsForTicket(stopped)).toMatchObject([{ tokens: tokensOf(9, 4) }])
+}, 15_000)
+
+test('ticket usage: a model change inside a session keeps a separate baseline for each model', async () => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('modelchange') })
+  const id = db.createTask(boardId, plan.id, 'switches model')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 2)
+
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations.map((o) => o.model.resolvedModel)).toEqual(['fake-a', 'fake-b'])
+  expect(observations.map((o) => o.countedTokens)).toEqual([tokensOf(100, 50), tokensOf(40, 20)])
+  const checkpoints = db.listUsageCheckpoints()
+  expect(checkpoints.map((c) => [c.modelKey, c.tokens.input])).toEqual([['fake-a', 100], ['fake-b', 40]])
+})
+
+test('ticket usage: a restart keeps the attempt sequence and resumes with the answer trigger', async () => {
+  const { db, boardId, plan, runner, trigger, restart } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usagequestion') })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting' && db.usageObservationsForTicket(id).length === 1)
+
+  runner.killAll({ force: true })
+  await until(() => runner.activeCount() === 0)
+  db.recover() // a paused question stays open for the answer
+  const runner2 = restart()
+  runner2.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 2)
+
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations.map((o) => o.identity.attempt)).toEqual([1, 2])
+  expect(observations[1].attribution).toMatchObject({ kind: 'ticket_chat', trigger: 'answer' })
+  expect(observations[1].countedTokens).toEqual(tokensOf(60, 20))
+})
+
+test('ticket usage: internal routing to the next ⚡ column is still attributed as column_trigger', async () => {
+  const { db, boardId, plan, build, runner, trigger } = setup()
+  db.updateColumn(plan.id, { trigger: trigger('usage', 'plan', build.id) })
+  db.updateColumn(build.id, { trigger: trigger('usage', 'build') })
+  const id = db.createTask(boardId, plan.id, 'routes')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 2)
+
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations.map((o) => o.attribution.kind === 'ticket_chat' && o.attribution.trigger))
+    .toEqual(['column_trigger', 'column_trigger'])
+  expect(new Set(observations.map((o) => o.identity.runId)).size).toBe(2) // a new session per column
+})
+
+test('ticket usage: a PR follow-up stays attributed to pr_review and resumes the session', async () => {
+  const { db, boardId, backlog, runner } = setup()
+  const id = db.createTask(boardId, backlog.id, 'PR #42: follow up')
+  const worktree = mkdtempSync(join(tmpdir(), 'baton-pr-usage-'))
+  db.setTaskState(id, { pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', branch: 'feat/pr-42', worktree_path: worktree })
+  db.updateTask(id, { harness: 'fake', model: 'usage' })
+  runner.startAdhoc(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.usageObservationsForTicket(id).length === 1)
+
+  runner.followUp(id, 'a bit more')
+  await until(() => db.usageObservationsForTicket(id).length === 2)
+  const observations = db.usageObservationsForTicket(id)
+  expect(observations.map((o) => o.attribution)).toEqual([
+    { kind: 'pr_review', boardId, taskId: id, prNumber: 42, prUrl: 'https://github.com/o/r/pull/42' },
+    { kind: 'pr_review', boardId, taskId: id, prNumber: 42, prUrl: 'https://github.com/o/r/pull/42' }
+  ])
+  expect(observations[1].identity.sessionId).toBe(observations[0].identity.sessionId)
+  expect(observations[1].identity.attempt).toBe(2)
 })
 
 /** A read-only column that runs several fake harness sessions on the same card. */

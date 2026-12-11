@@ -4,6 +4,7 @@ Baton is an Electron app: a React renderer for the board, and a Node main proces
 
 ```
 src/shared/types.ts                 types shared by both sides
+src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
 src/shared/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
@@ -16,11 +17,14 @@ src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides v
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
 src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
-src/main/proc.ts                    exec without a shell, login-shell PATH, which
+src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
+src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
+src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
 src/main/security.ts                isAppUrl(): what counts as the app's own page
-src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, pi, Antigravity)
+src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
 src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
+src/renderer/src/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
 test/                               fake harness and captured CLI output used by the tests
 e2e/                                tests against the real agent CLIs (Claude Code, pi, Antigravity)
 ```
@@ -53,7 +57,7 @@ A harness is driven as a **long-lived session**. Baton spawns the CLI once, writ
 The first turn is the column's rendered prompt, plus the harness's permission note, plus a short **protocol**:
 
 - `[DONE]` or `[FAILED] <reason>` at the end of a reply ends the session.
-- `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--conversation <id>` for Antigravity).
+- `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--session <id>` for pi, `thread/resume` with that id for Codex, `--conversation <id>` for Antigravity).
 - `<artifact name="…">…</artifact>` blocks are saved to the task.
 - If a turn ends without a marker (an early reply, background work, a blocked tool), Baton sends a "continue" turn, up to the max-turns setting.
 
@@ -165,18 +169,219 @@ Finishes are serialized per repository.
 
 - `probe`: version, sign-in state and model list.
 - `sessionArgs`: model, permission (`read` / `full`) and resume id.
-- `startup`: optional stdin lines sent once at start (pi asks `get_state` for its session id).
-- `encodeTurn`: how a user turn is written to stdin.
+- `encodeTurn`: how a user turn is written to stdin, for protocols that need no session state.
 - `promptNote`: harness-specific guidance.
-- `parser`: stdout line → events. It can also emit a `reply` line for the CLI's stdin, e.g. pi extension dialogs, which block until answered and are cancelled because nobody can answer in a headless session.
+- `parser`: one per session process; `startup` lines sent once at start (pi asks `get_state` for its session id; Codex sends `initialize` then `thread/start`), and stdout line → events. It can also emit a `reply` line for the CLI's stdin, e.g. pi extension dialogs, which block until answered and are cancelled because nobody can answer in a headless session.
+- `parser.turn`: optional; how a user turn is written when that depends on state learned from the CLI (Codex needs the thread id before it can send `turn/start`). A parser that does not know the state yet returns `[]` and emits the real line as a `reply` once it does.
+
+- `limits`: optional; returns normalized readings (and the kinds it cannot report) from an isolated, short-lived probe. It never touches a Baton session.
 
 The read-only permission must be **enforced by the harness**, not just requested in the prompt, and must fail closed.
 
 | Harness | Session | Turn ends on | Read-only |
 |---|---|---|---|
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user` (full-auto: `--permission-mode bypassPermissions`) |
+| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, `mcp_servers: {}` and apps, plugins, computer and browser use off (full-auto: `sandbox: 'danger-full-access'`, `approvalPolicy: 'on-request'`, with Codex's dangerous-command approvals accepted) |
 | pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
 | Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+
+## Usage observations
+
+`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
+persistence live in `src/main`, and renderer surfacing is a later step. One `UsageObservation` records token
+counts (input, output, cache read, cache write, reasoning), provider and requested/resolved model identity, an
+optional reported charge, the billing basis (subscription / metered / unknown), and the activity it belongs to.
+
+**Unknown values.** `null` means the harness did not report the value; a reported `0` stays `0`. Empty strings
+normalize to `null`. Unrecognized payload fields are ignored, never surfaced or treated as errors.
+
+**Attribution.** A discriminated union: `ticket_chat` (column trigger, run again, answer, follow-up, new
+session), `epic_session` (brainstorm or breakdown) and `pr_review` (a card with a PR number and its URL).
+`pr_review` wins over `ticket_chat` for a PR card. Factories throw on missing ids; stored rows are parsed with
+`normalizeActivityAttribution`, which rejects an unknown kind instead of guessing. The `ticket` analytics scope
+includes `ticket_chat` and `pr_review` for a card; the `chat` scope includes `ticket_chat` only.
+
+**Cumulative vs incremental.** The observation, not the harness, states its semantics. `cumulative` counts are
+the total since the session baseline, so an observation contributes `current − previous` (`deltaTokens`).
+`incremental` counts cover only that step and are summed. A decrease means the harness restarted its counter
+(`countersReset`): rebuild the baseline and mark the observation `coverage: 'partial'`.
+
+**Resume.** A resumed session keeps the same `sessionId` and the same Baton `runId`, but increments `attempt`.
+The cumulative baseline is keyed by `sessionId` and model, and survives the resume; incremental observations
+are summed across attempts. `attempt` never identifies an observation on its own. The last allocated attempt
+per harness session is durable (`usage_session_attempts`), so a resume after an application restart does not
+start over at 1.
+
+**Duplicates.** The dedupe key is `observationDedupeKey` (`sessionId`, `attempt`, semantics, `eventId`). An exact
+replay (same key) is dropped. A repeated cumulative total for the same session contributes a zero delta and no
+second charge, although it may still be stored for its timestamp. `isDuplicateObservation` answers "must this
+add usage again?" for both cases.
+
+**Collection start.** `startedAt` is when collection began. An observation observed before it is
+`pre_collection` (context only). A cumulative observation whose baseline was observed before `startedAt` is
+`partial`: the earlier part of the session was never collected. Once a new baseline is observed after the
+start, coverage is `collected`. A non-active status (not started, disabled, or usage not reported by the
+harness) also classifies as `pre_collection`; disabled collection records nothing at all. `classifyCoverage`
+applies these rules.
+
+## Usage capture and persistence
+
+Collection starts once during application startup (`db.startUsageCollection()` in `src/main/index.ts`); the
+start timestamp is stored in `usage_collection_state` and later calls keep it. The persisted state, not an
+observation's snapshot, decides `collected`, `partial` or `pre_collection`.
+
+**Harness → session.** A parser emits `{ kind: 'usage' }` events (`HarnessUsageEvent`) alongside transcript
+events. Usage is deliberately not a `SessionEvent`: it never reaches the transcript. Each adapter picks one
+authoritative usage-bearing record and suppresses mirrored duplicates:
+
+| Harness | Authoritative usage | Semantics |
+|---|---|---|
+| Claude Code | `result` (native result `uuid`), or an accumulation of per-message final usage when an older CLI omits the result total | `cumulative` when the result reports a conversation total, otherwise `incremental` |
+| Codex | `thread/tokenUsage/updated`, reported once per completed turn from `tokenUsage.total` (`last` is its per-turn derivative); a resumed thread's replayed snapshot of the previous turn is ignored | `cumulative` |
+| pi | `message_end` for each assistant message (native `responseId`), before `agent_settled` | `incremental` |
+| Antigravity | `result` conversation total (`conversation_id`); per-step usage is mirrored and ignored | `cumulative` |
+
+Codex's breakdown maps to the shared categories as uncached `input` (`inputTokens` minus the cached subset),
+`cache_read` (`cachedInputTokens`), `cache_write` (`cacheWriteInputTokens`), `output` and `reasoning`
+(`reasoningOutputTokens`, included in output as for the other harnesses). Its event stream reports no charge, so
+Codex observations carry `charge: null` and `billingBasis: 'unknown'`: rate-limit percentages, credits and the
+plan type are not a price. Provider and resolved model come from the thread response (`modelProvider`, `model`).
+
+Event ids prefer native message/response/conversation ids; without one they are derived deterministically from
+the session, model, timestamp and normalized payload. A missing timestamp falls back to a stable value, so a
+replayed stream dedupes instead of creating new rows.
+
+**Session enrichment.** `startSession` receives a `usage` context from the entry point: the activity attribution,
+optional Baton `runId`, the requested model, optional harness version, an attempt allocator and a synchronous
+`onObservation` sink. It adds the harness session id (learned from the `session` event, falling back to the id on
+the usage payload), the process `sessionStartedAt`, `collectedAt`, the harness identity and the requested model
+when the harness resolved a different one. The sink is called immediately for every usage event, before a turn
+ends and before the process exits, so failed, stopped and question-paused sessions keep what they already
+reported.
+
+**Attribution entry points.** The ticket runner uses `ticket_chat` with `column_trigger`, `run_again`, `answer`,
+`follow_up` or `new_session`; the trigger is stored on the queued task (`tasks.queued_trigger`) so it survives a
+restart before the session starts. A card with a PR number uses `pr_review` instead, including runner follow-ups
+and `startAdhoc`. Epic brainstorm/breakdown sessions use `epic_session` with `runId: null`. Generated review
+guide sessions also use `pr_review` with `runId: null`. Internal routing to another ⚡ column is attributed as
+`column_trigger`.
+
+**Accounting and durability.** `db.recordUsageObservation` writes the observation, its reported/counted token
+rows, its charge row and any cumulative checkpoint in one transaction. Exact source-event replays are no-ops.
+Repeated cumulative totals are kept for their timestamp but count zero tokens and zero charge. A resume counts
+only the counter increment. Cumulative checkpoints include the model, so a model change starts a separate
+baseline and the first observation under the new model counts in full; a lower counter rebuilds the baseline and
+is marked `partial`. All of this survives closing and reopening the database. Usage rows are intentionally not
+foreign keys to tasks/runs, so history survives archiving, deletion or a removed run.
+
+## Pricing and cost coverage
+
+`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+observation timestamp and an optional reported charge, and returns a result without reading the database or
+mutating its inputs. `db.ts` applies it when building analytics rollups; the renderer only formats the returned
+coverage and estimates.
+
+**Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,
+`output`, `cache_read`, `cache_write` and `reasoning`. A card covers a half-open UTC interval:
+`effectiveFrom <= observedAt < effectiveTo`; `effectiveTo: null` means still current. A price change appends a
+new card and sets the old card's `effectiveTo`; historical cards are never edited. `validatePricingCatalog`
+rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
+overlapping windows for the same provider/model.
+
+The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/pricingCatalog.ts` refreshes flat text-token
+rates from the public Models.dev API for OpenAI, Anthropic, Google and OpenRouter when Analytics opens (at most
+once per day) or on explicit refresh. Requests contain no usage data or credentials. The last valid catalog and
+its refresh timestamp are saved under the application's user-data directory and remain available offline. A failed
+refresh preserves the previous catalog and displays the error. The source supplies current list prices, not
+historical price-change dates, so fetched cards begin at the time Baton observed them; they do not backdate
+prices to cover earlier usage. Changed rates close the previous window at the new observation time; removed or
+tiered entries stop being applied. Models with unsupported tiered prices remain unpriced. The renderer displays
+current rates from the same catalog used by database rollups. Refreshes never rewrite the recorded usage or a
+harness-reported charge.
+
+**Actual API billing.** `src/main/providerBilling.ts` checks the process environment at startup for
+`OPENAI_ADMIN_KEY`, `ANTHROPIC_ADMIN_API_KEY` (or `ANTHROPIC_ADMIN_KEY`) and `OPENROUTER_API_KEY` and exposes
+only availability flags to the renderer. It also checks whether pi's local auth file exists; it reads a literal
+OpenRouter API key from that file only during an explicit refresh, without executing credential commands or reading
+subscription tokens. Baton does not save or display credentials. The provider APIs are called only when the user
+chooses **Refresh actual costs**. OpenAI and Anthropic return organization-wide reports for
+the past 30 days; those reports may include activity outside Baton and are never attributed to individual cards.
+For OpenRouter, only a collected incremental observation with an exact native generation ID is eligible for a
+provider lookup. Verified amounts are stored separately in `verified_usage_charges`, keyed uniquely by generation,
+and included in the relevant rollups without changing the harness-reported amount. Each refresh checks at most 50
+generations and reports failures and remaining work. Other charges, including Google billing, remain unavailable
+unless a trustworthy provider source is added. Pi's own reported cost remains available separately as a Pi-reported amount; it is also
+included in harness-reported totals and must not be added to them or assumed to be an invoice charge. Google usage
+with metered or unknown billing can instead show a
+separate API-rate estimate when a matching dated rate is available; this is not a verified bill and is never added
+to subscription comparisons or verified charges. Users may set billing methods by provider (or by harness when the
+provider is unknown) in Settings; these declarations apply to new observations, not historical usage. A subscription
+API-equivalent figure is a rate-card comparison and not a charge.
+
+**Aliases.** Matching normalizes provider/model case and whitespace, resolves provider-qualified ids such as
+`openrouter/qwen/qwen3-coder`, and prefers an exact canonical model before aliases. Ambiguous aliases are
+unpriced rather than guessed.
+
+**Overlaps.** A rate card can declare `{ category, includedIn }`. The included category's rate covers the
+overlapping tokens and the calculator never adds a second charge. Anthropic cards declare that `reasoning` is
+included in `output`. If an overlap chain is cyclic, the included count is missing, or the charged count is
+smaller than the included total, coverage becomes `partial` instead of silently undercounting.
+
+**Coverage and missing data.** `priced` means every reported category has a rate after overlap rules.
+`partial` means some token detail or needed rate is missing, so the amount may undercount. `unpriced` means no
+applicable card or no priceable token information. A reported `0` is a real zero and prices as zero; a `null`
+token count is never coerced to zero. An unknown model, an observation outside every card window, or an
+unparseable observation date is unpriced.
+
+**Reported charge vs. estimate.** `reportedCharge` is copied from the input unchanged: a harness amount is
+preserved exactly, a reported zero stays zero, and a missing charge stays `null`. A rate-card calculation is
+returned separately as `estimate`, only for `subscription` usage, and is always labelled
+`label: 'api_equivalent'`, `source: 'rate_card'`, USD. It is an API-equivalent comparison, never an incurred
+provider charge. Metered usage keeps its reported amount as the actual charge and produces no estimate. The
+current `usage_charges` table still stores only reported/counted amounts; estimates are not persisted there.
+
+**Rounding.** USD estimates are rounded to nano-dollars (9 decimal places) after summing the unrounded
+per-category amounts, so one-token cache reads remain visible.
+
+## Usage summaries
+
+`src/renderer/src/UsageAnalytics.tsx` is the shared renderer surface for usage. It owns the common filter shape
+(UTC `startDate`/`endDate`, exact `harness`, exact `resolvedModel`), builds the IPC query with
+`groupBy: ['resolved_model']`, and renders `AnalyticsResult`/`AnalyticsRollup` values without recomputing them.
+The same module holds the token/currency formatters, model rows, pricing badges, and the pre-collection notice.
+
+- **Ticket usage** sits in the task dialog's Overview. It calls `getTicketAnalytics(taskId, query)`, so its
+  totals include the ticket chat plus any PR-review usage attributed to that card.
+- **Chat usage** sits in the task dialog's Activity tab. It calls `getChatAnalytics(taskId, query)`, so it
+  includes `ticket_chat` observations only and excludes PR-review usage.
+- Both scopes share one filter state and refresh on the task's `changed` push (when sessions finish or resume).
+  Requests are sequenced so a late reply from an older task or filter cannot overwrite the current summary.
+- Each model row shows its counted contribution and share, every token category, reported charges per currency,
+  API-equivalent estimates (explicitly not incurred charges), and priced/partial/unpriced coverage. Absent token
+  categories and missing charges stay distinct from reported zeros.
+- Observations from before collection began are excluded from tracked totals and shown separately as
+  **not tracked**, using `AnalyticsResult.preCollection` as context only.
+
+The ticket and chat summaries use the same database rollups as the board and global analytics scopes: the board
+total is the sum of ticket-chat, epic-session and PR-review activity, and a ticket total is its chat plus PR-review
+activity.
+
+### Limits
+
+`src/shared/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
+
+A missing field is `null`, never `0` and never "unlimited". A provider that reports only a percentage gets `unit: 'percent'` with an implicit cap of 100; its absolute allowance stays unknown. A kind the source does not expose is listed in `LimitReport.unavailable` with a reason (`unsupported`, `inaccessible`, `unauthenticated`, `unsupported_version`, `malformed`), and a wholly unusable source fails the refresh with a short, credential-free error.
+
+Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
+
+`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
+
+| Harness | Source | Scope | Refresh |
+|---|---|---|---|
+| Claude Code | `claude -p "/usage" --output-format json --no-session-persistence` (stream-json fallback) | account (`auth status` organization); a labelled row such as `(Sonnet only)` is model-scoped | live allowance read, no model turn; an older CLI sends `/usage` to the model and is reported as an unsupported version |
+| Codex | fresh `codex app-server`: `initialize` → `account/rateLimits/read`; `codex debug models` for context | plan windows are account-scoped (`normalModelSlug` is a display alias, not model-exclusive quota); context is per model | live account read in a short-lived app-server; an older app-server or an API-key session keeps the model context and reports the quota as unavailable |
+| pi | `pi --mode rpc --no-session` → `get_available_models` | context capacity is per model; nothing account-scoped | isolated session-less process; account quota, reset, API rate and spend are reported unsupported; a probe's own empty session stats are never used |
+| Antigravity | `agy usage --output-format json` (stream-json fallback) | account, one bucket per model group and window; a group percentage is never split per model or summed across groups | live account-quota refresh; a disabled bucket is unavailable, and API-key sign-in has no account quota |
 
 ## Security model
 

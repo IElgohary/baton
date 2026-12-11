@@ -83,6 +83,7 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
     })
   }
   const api = createApi({
+    limits: {} as never,
     db, git, verification: (taskId) => evaluateTaskVerification({ db, git }, taskId),
     runner: { pump: () => {}, onEnter: () => {} } as never, breakdowns: {} as never, finisher, prs: {} as never,
     harnesses: [], exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,

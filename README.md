@@ -150,6 +150,8 @@ Linux support is new. If something doesn't work, please [open an issue](https://
 
 Boards live in a SQLite database in the app's data folder: `~/Library/Application Support/Baton` on macOS, `~/.config/Baton` on Linux. Worktrees are created under the same folder. `BATON_USER_DATA=/some/dir npm run dev` uses a separate folder, which is handy for experiments.
 
+Usage analytics are captured from all four harnesses. The [provider capability matrix](docs/analytics-provider-capabilities.md) documents what each one reports, which models have verified rate cards, and which limits or prices are explicitly unavailable rather than shown as zero.
+
 ## Releasing
 
 Bump `version` in `package.json` (through a PR), then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The Release workflow builds both DMGs and the AppImage, smoke-tests the packaged apps and creates a **draft** release with them attached. Review it and publish.
@@ -167,11 +169,13 @@ npm run dist:linux # package dist/Baton-<version>-x86_64.AppImage
 npm run icon       # regenerate build/icon.png and build/icon.icns from build/icon.svg
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together and the
+[analytics provider capability matrix](docs/analytics-provider-capabilities.md) for usage, pricing and limit
+coverage per harness.
 
 ### Adding a harness
 
-A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness. Settings, the column dialog and the runner all pick it up from the registry.
+A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts) or [`codex.test.ts`](src/main/harnesses/codex.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness; [`codex.ts`](src/main/harnesses/codex.ts) shows a JSON-RPC one where a turn needs state from an earlier reply. Settings, the column dialog and the runner all pick it up from the registry. A harness can also implement the optional `limits` capability to report per-model or account allowances (and to say which limit kinds it cannot report); see [`src/shared/limits.ts`](src/shared/limits.ts) and `createLimits` in [`src/main/limits.ts`](src/main/limits.ts).
 
 ## License
 

@@ -4,6 +4,7 @@ import type { PushEvent, SessionEvent } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
+import { buildPrReviewAttribution } from '../shared/analytics'
 import type { PrContext, Prs } from './prs'
 import { startSession, type Marker, type Spawn } from './session'
 
@@ -125,6 +126,12 @@ export function createReviewGuides(d: ReviewGuideDeps) {
             if (a.name !== REVIEW_ARTIFACT) return
             if (parseReviewGuide(a.content)) guide = a.content
             else problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+          },
+          usage: {
+            attribution: buildPrReviewAttribution({ boardId, taskId: task.id, prNumber, prUrl: task.pr_url ?? null }),
+            runId, requestedModel: opts.model,
+            allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+            onObservation: (observation) => { d.db.recordUsageObservation(observation) }
           },
           // Models sometimes skip or break the artifact: ask again in the same session.
           onDone: () => guide ? null

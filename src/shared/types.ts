@@ -575,6 +575,8 @@ export interface Settings {
   /** Max automatic onFailure bounces before stopping (0 disables automatic bouncing). */
   maxFailureBounces: number
   binPaths: Record<string, string>
+  /** User-selected payment method by provider; missing entries remain unknown. */
+  billingModes?: Record<string, 'unknown' | 'metered' | 'subscription'>
   notifications: Record<NotifyKind, boolean>
   /** Serve the app to this machine's Tailscale network. */
   remoteAccess: boolean

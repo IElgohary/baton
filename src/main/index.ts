@@ -16,7 +16,11 @@ import { createDb } from './db'
 import { onProcessError } from './crash'
 import { createGit } from './git'
 import { harnesses } from './harnesses'
+import { createLimits } from './limits'
+import { createPricingCatalog } from './pricingCatalog'
+import { createProviderBillingService } from './providerBilling'
 import { adoptLoginShellPath, exec, which } from './proc'
+import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
@@ -84,7 +88,11 @@ async function openTerminal(argv: string[]) {
 app.whenReady().then(async () => {
   await adoptLoginShellPath()
 
-  const db = createDb(join(app.getPath('userData'), 'baton.db'))
+  const pricing = createPricingCatalog(join(app.getPath('userData'), 'pricing-catalog.json'))
+  const db = createDb(join(app.getPath('userData'), 'baton.db'), () => pricing.snapshot().catalog)
+  // Usage collection starts once per installation; the start timestamp is durable, so pre-start usage stays
+  // context-only and later sessions are counted from the first observation after it.
+  db.startUsageCollection()
   db.recover()
   const attachments = createAttachments({ db, rootDir: join(app.getPath('userData'), 'attachments') })
   attachments.cleanupStaged()
@@ -128,8 +136,10 @@ app.whenReady().then(async () => {
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
   const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
+  const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
+  const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, verifier, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({
@@ -167,7 +177,7 @@ app.whenReady().then(async () => {
       checkArgs(name, args) // also rejects names that aren't API methods
       const value = await methods[name](...args)
       if (name === 'saveSettings') await syncRemote()
-      if (!/^(list|get)/.test(name)) push({ type: 'changed' })
+      if (emitsChanged(name)) push({ type: 'changed' })
       return { value }
     } catch (e) {
       return { error: e instanceof Error ? e.message : String(e) }

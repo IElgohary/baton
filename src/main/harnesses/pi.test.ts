@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
+import { isDuplicateObservation, observationDedupeKey } from '../../shared/analytics'
 import { pi } from './pi'
 import type { ParsedEvent } from './types'
 
@@ -67,6 +68,220 @@ test('probe parses the `pi --list-models` table into provider/model ids', async 
     ? { code: 0, stdout: table, stderr: '' }
     : { code: 0, stdout: '1.5.2\n', stderr: '' })
   expect(p).toMatchObject({ version: '1.5.2', loggedIn: true, models: ['litellm/moonshotai.kimi-k3', 'openrouter/qwen/qwen3-coder'] })
+})
+
+const usage = (events: ParsedEvent[]) => events.filter((e) => e.kind === 'usage') as Extract<ParsedEvent, { kind: 'usage' }>[]
+
+test('usage: one incremental observation per assistant message, with the native response id', () => {
+  const events = replay('pi-session-read.jsonl')
+  const observations = usage(events)
+  expect(observations).toHaveLength(2) // one message_end per assistant message, not one per turn
+  expect(observations.map((o) => o.usage.eventId)).toEqual([
+    'pi:gen-1795634551-ZskFekmjHBquzjg5Mmu1',
+    'pi:gen-1795634554-jdHI63PhjdWdfwlY8JyG'
+  ])
+  expect(observations[0].usage).toMatchObject({
+    sessionId: '01a21428-d724-73f0-bf37-c986a6f53b7b',
+    semantics: 'incremental',
+    tokens: { input: 963, output: 114, cache_read: 112, cache_write: 0, reasoning: 59 },
+    charge: { amount: 0.00104969, currency: 'USD', source: 'harness' },
+    model: { provider: 'openrouter', resolvedModel: 'moonshotai/kimi-k2.7-code' },
+    durationMs: 2662
+  })
+  expect(observations[0].usage.observedAt).toBe(new Date(1795634550670).toISOString())
+})
+
+test('usage: one incremental observation per assistant message with provider/model/charge identity', () => {
+  const events = replay('pi-usage-models.jsonl')
+  const observations = usage(events)
+
+  // 3 assistant messages across 2 turns; repeated message_update.usage snapshots are not observations.
+  expect(observations).toHaveLength(3)
+  expect(ends(events)).toHaveLength(2)
+  expect(observations.map((o) => o.usage.eventId)).toEqual(['pi:gen-models-1', 'pi:msg-models-2a', 'pi:msg-models-2b'])
+  expect(observations.map((o) => o.usage.model)).toEqual([
+    { provider: 'openrouter', requestedModel: null, resolvedModel: 'moonshotai/kimi-k2.7-code-20260101' },
+    { provider: 'anthropic', requestedModel: null, resolvedModel: 'claude-opus-4-5-20251101' },
+    { provider: 'anthropic', requestedModel: null, resolvedModel: 'claude-opus-4-5-20251101' }
+  ])
+  expect(observations.map((o) => o.usage.semantics)).toEqual(['incremental', 'incremental', 'incremental'])
+  expect(observations.map((o) => o.usage.tokens)).toEqual([
+    { input: 100, output: 20, cache_read: 10, cache_write: 0, reasoning: 5 },
+    { input: 200, output: 30, cache_read: 0, cache_write: 40, reasoning: null },
+    { input: 250, output: 12, cache_read: 60, cache_write: 0, reasoning: 3 }
+  ])
+  expect(observations.map((o) => o.usage.charge)).toEqual([
+    { amount: 0.00105, currency: 'USD', source: 'harness' },
+    { amount: 0.00234, currency: 'USD', source: 'harness' },
+    { amount: 0, currency: 'USD', source: 'harness' } // a reported zero charge stays zero
+  ])
+  expect(observations[0].usage).toMatchObject({
+    sessionId: 'sess-models-001',
+    observedAt: '2027-01-15T08:00:00.000Z',
+    durationMs: 1200
+  })
+})
+
+test('usage: a resumed session keeps its id but each response is its own incremental observation', () => {
+  const observations = usage(replay('pi-usage-resume.jsonl'))
+
+  expect(observations).toHaveLength(2)
+  expect(observations.map((o) => o.usage.sessionId)).toEqual(['sess-resume-001', 'sess-resume-001'])
+  expect(new Set(observations.map((o) => o.usage.eventId)).size).toBe(2)
+  expect(observations.every((o) => o.usage.semantics === 'incremental')).toBe(true)
+  // Both messages report only their own usage: the resumed message is not a new cumulative total.
+  expect(observations.map((o) => o.usage.tokens)).toEqual([
+    { input: 500, output: 40, cache_read: 0, cache_write: 0, reasoning: 0 },
+    { input: 50, output: 5, cache_read: 200, cache_write: 0, reasoning: null }
+  ])
+  expect(observations.map((o) => o.usage.charge?.amount)).toEqual([0.005, 0.0005])
+})
+
+test('usage: duplicate records keep stable ids and dedupe through the existing observation key', () => {
+  const observations = usage(replay('pi-usage-duplicates.jsonl'))
+
+  expect(observations).toHaveLength(4) // two logical messages, each replayed once
+  expect(observations.slice(0, 2).map((o) => o.usage.eventId)).toEqual(['pi:dup-native-1', 'pi:dup-native-1'])
+  expect(observations[2].usage.eventId).toMatch(/^pi:[a-f0-9]{20}$/) // derived when there is no response id
+  expect(observations[3].usage.eventId).toBe(observations[2].usage.eventId)
+
+  const asObservation = (o: (typeof observations)[number]) => ({
+    identity: { eventId: o.usage.eventId, sessionId: o.usage.sessionId, runId: null, attempt: 1 },
+    semantics: o.usage.semantics,
+    tokens: o.usage.tokens
+  })
+  expect(observationDedupeKey(asObservation(observations[0]))).toBe(observationDedupeKey(asObservation(observations[1])))
+  expect(observationDedupeKey(asObservation(observations[2]))).toBe(observationDedupeKey(asObservation(observations[3])))
+  expect(isDuplicateObservation(asObservation(observations[0]), asObservation(observations[1]))).toBe(true)
+  expect(isDuplicateObservation(asObservation(observations[2]), asObservation(observations[3]))).toBe(true)
+})
+
+test('usage: a message without usage or a usable charge is not an observation', () => {
+  const p = pi.parser({ model: '', permission: 'read' })
+  expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [] } }))).toEqual([])
+  expect(p.line(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], usage: { cost: {} } } }))).toEqual([])
+})
+
+test('usage: reported zero counts are kept and an unusable charge is omitted', () => {
+  const p = pi.parser({ model: '', permission: 'read' })
+  const [event] = p.line(JSON.stringify({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      content: [],
+      provider: 'openrouter',
+      model: 'moonshotai/kimi-k2.7-code',
+      responseModel: 'moonshotai/kimi-k2.7-code-20260101',
+      responseId: 'zero-usage-1',
+      timestamp: 1800000500000,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: { total: null } }
+    }
+  }))
+
+  expect(event).toMatchObject({
+    kind: 'usage',
+    usage: {
+      eventId: 'pi:zero-usage-1',
+      semantics: 'incremental',
+      tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+      charge: null,
+      model: { provider: 'openrouter', requestedModel: null, resolvedModel: 'moonshotai/kimi-k2.7-code-20260101' }
+    }
+  })
+})
+
+test('usage: a reported charge without token categories is still an observation', () => {
+  const p = pi.parser({ model: '', permission: 'read' })
+  const [event] = p.line(JSON.stringify({
+    type: 'message_end',
+    message: { role: 'assistant', content: [], provider: 'openrouter', model: 'm', responseId: 'charge-only-1', usage: { cost: { total: 0.0002 } } }
+  }))
+
+  expect(event).toMatchObject({
+    kind: 'usage',
+    usage: {
+      eventId: 'pi:charge-only-1',
+      tokens: { input: null, output: null, cache_read: null, cache_write: null, reasoning: null },
+      charge: { amount: 0.0002, currency: 'USD', source: 'harness' }
+    }
+  })
+})
+
+test('usage: streaming usage snapshots are not observations on their own', () => {
+  const p = pi.parser({ model: '', permission: 'read' })
+  const out = p.line(JSON.stringify({
+    type: 'message_update',
+    usage: { input: 5, output: 1, cost: { total: 0.0001 } },
+    assistantMessageEvent: { type: 'text_delta', delta: 'streaming' }
+  }))
+
+  expect(out).toEqual([{ kind: 'text', text: 'streaming' }])
+
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Limits
+ * ------------------------------------------------------------------------------------------------------ */
+
+const limitFixture = (name: string) => readFileSync(join(__dirname, '../../../test/fixtures/limits', name), 'utf8')
+const NO_RUN = async () => ({ code: 0, stdout: '', stderr: '' })
+
+test('limits: model context capacities come from the catalog, with provider/model identity', async () => {
+  const rpcCalls: Array<{ args: string[]; lines: string[] }> = []
+  const rpc = async (args: string[], lines: string[]) => {
+    rpcCalls.push({ args, lines })
+    return { code: 0, stdout: limitFixture('pi-models.json'), stderr: '' }
+  }
+
+  const report = await pi.limits!(NO_RUN, rpc)
+
+  // An isolated, session-less process: it can never attach to a running Baton session.
+  expect(rpcCalls[0].args).toEqual(['--mode', 'rpc', '--no-session'])
+  expect(JSON.parse(rpcCalls[0].lines[0])).toEqual({ id: 'models', type: 'get_available_models' })
+
+  const contexts = report.records.filter((r) => r.kind === 'context_window')
+  expect(contexts.map((r) => [r.provider, r.model, r.maxTokens, r.scope])).toEqual([
+    ['openrouter', 'openrouter/~anthropic/claude-fable-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-fable-latest' }],
+    ['openrouter', 'openrouter/~anthropic/claude-haiku-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-haiku-latest' }],
+    ['openrouter', 'openrouter/~anthropic/claude-opus-latest', 1_000_000, { kind: 'model', id: 'openrouter/~anthropic/claude-opus-latest' }]
+  ])
+  // A probe's own empty session must not be reported as the user's context usage.
+  expect(contexts.every((r) => r.usedTokens === null)).toBe(true)
+})
+
+test('limits: pi states that account quota, reset, API rate and spend are unsupported', async () => {
+  const report = await pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limitFixture('pi-models.json'), stderr: '' }))
+
+  expect(report.unavailable).toEqual([
+    { kind: 'quota', reason: 'unsupported', detail: expect.stringContaining('account quota') },
+    { kind: 'remaining_allowance', reason: 'unsupported', detail: expect.stringContaining('remaining allowance') },
+    { kind: 'reset', reason: 'unsupported', detail: expect.stringContaining('reset') },
+    { kind: 'api_rate', reason: 'unsupported', detail: expect.stringContaining('request rate') },
+    { kind: 'spend', reason: 'unsupported', detail: expect.stringContaining('session cost') }
+  ])
+})
+
+test('limits: no models, a failed response, or no answer fails the refresh with the provider error', async () => {
+  const empty = JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: true, data: { models: [] } })
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: empty, stderr: '' })))
+    .rejects.toThrow(/no models with a context window/)
+
+  const rejected = JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: false, error: 'not signed in' })
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: rejected, stderr: '' })))
+    .rejects.toThrow(/could not list models: not signed in/)
+
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 1, stdout: '', stderr: 'rpc exited' })))
+    .rejects.toThrow(/did not answer get_available_models: rpc exited/)
+})
+
+test('limits: a provider 429 with a reset hint is error information, never a remaining allowance', async () => {
+  const limited = JSON.stringify({
+    id: 'models', type: 'response', command: 'get_available_models', success: false,
+    error: '429 rate limited; resets in 3 hours'
+  })
+
+  await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limited, stderr: '' })))
+    .rejects.toThrow(/429 rate limited; resets in 3 hours/)
 })
 
 test('encodeTurn includes base64 images only when magic bytes match and omits misnamed or non-image docs', () => {

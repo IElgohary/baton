@@ -41,6 +41,8 @@ test('valid calls pass', () => {
   expect(() => checkArgs('addPrCommentDraft', [1, { kind: 'inline', path: 'src/a.ts', line: 10, side: 'RIGHT', body: 'Fix', status: 'approved' }])).not.toThrow()
   expect(() => checkArgs('submitPrReview', [1, { event: 'APPROVE' }])).not.toThrow()
   expect(() => checkArgs('submitPrReview', [1, { event: 'REQUEST_CHANGES', body: 'Needs tests' }])).not.toThrow()
+  expect(() => checkArgs('getLimits', [])).not.toThrow()
+  expect(() => checkArgs('refreshLimits', [])).not.toThrow()
   expect(() => checkArgs('runTaskVerification', [1])).not.toThrow()
   expect(() => checkArgs('getTaskVerification', [1])).not.toThrow()
   expect(() => checkArgs('getVerificationOutput', ['verify-1'])).not.toThrow()
@@ -124,6 +126,8 @@ test('malformed calls are rejected before reaching the method', () => {
     ['submitPrReview', [0, { event: 'APPROVE' }]],
     ['submitPrReview', [1, { event: 'MERGE' }]],
     ['submitPrReview', [1, {}]],
+    // limit reads/refreshes take no renderer-supplied arguments at all
+    ['getLimits', ['extra']], ['refreshLimits', [1]], ['refreshLimits', [null]],
     ['addTaskAttachment', [1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==', extra: 1 }]],
     ['addTaskAttachment', [0, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }]],
     ['stageAttachment', ['board', 1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }]],
@@ -134,6 +138,40 @@ test('malformed calls are rejected before reaching the method', () => {
   for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 60)}`).toThrow(/Invalid arguments/)
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)
   expect(() => checkArgs('nope', [])).toThrow(/Unknown method/)
+})
+
+test('analytics IPC checks accept canonical filters and groupings', () => {
+  expect(() => checkArgs('getGlobalAnalytics', [])).not.toThrow()
+  expect(() => checkArgs('getGlobalAnalytics', [{}])).not.toThrow()
+  expect(() => checkArgs('getGlobalAnalytics', [{
+    startDate: '2026-01-01', endDate: '2026-01-31', harness: 'claude', resolvedModel: 'claude-opus-4-5',
+    groupBy: ['day', 'harness', 'resolved_model', 'activity_type', 'ticket', 'epic', 'pr_review']
+  }])).not.toThrow()
+  expect(() => checkArgs('getGlobalAnalytics', [{ groupBy: 'model' }])).not.toThrow()
+  expect(() => checkArgs('getBoardAnalytics', [1])).not.toThrow()
+  expect(() => checkArgs('getBoardAnalytics', [1, { groupBy: ['day', 'ticket'] }])).not.toThrow()
+  expect(() => checkArgs('getTicketAnalytics', [2, { resolvedModel: 'claude-sonnet-4-5' }])).not.toThrow()
+  expect(() => checkArgs('getChatAnalytics', [3, { harness: 'pi' }])).not.toThrow()
+})
+
+test('analytics IPC checks reject malformed ids, dates, filters, groupings and extra arguments', () => {
+  const bad: [string, unknown[]][] = [
+    ['getBoardAnalytics', [0]], ['getBoardAnalytics', ['1']], ['getBoardAnalytics', [1.5]], ['getBoardAnalytics', [-1]],
+    ['getTicketAnalytics', [0, {}]], ['getChatAnalytics', [null]], ['getChatAnalytics', []],
+    ['getGlobalAnalytics', [{ startDate: '2026-02-30' }]],
+    ['getGlobalAnalytics', [{ startDate: '2026-01-02', endDate: '2026-01-01' }]],
+    ['getGlobalAnalytics', [{ startDate: '01/02/2026' }]],
+    ['getGlobalAnalytics', [{ harness: '' }]], ['getGlobalAnalytics', [{ resolvedModel: '  ' }]],
+    ['getGlobalAnalytics', [{ harness: 42 }]], ['getGlobalAnalytics', [{ unknown: true }]],
+    ['getGlobalAnalytics', [{ groupBy: 'bogus' }]], ['getGlobalAnalytics', [{ groupBy: [] }]],
+    ['getGlobalAnalytics', [{ groupBy: ['day', 'nope'] }]], ['getGlobalAnalytics', [{ groupBy: [1] }]],
+    ['getGlobalAnalytics', ['not-an-object']], ['getGlobalAnalytics', [null]],
+    ['getGlobalAnalytics', [{}, 'extra']], ['getBoardAnalytics', [1, {}, 'extra']],
+    ['getTicketAnalytics', [1, {}, 'extra']], ['getChatAnalytics', [1, {}, 'extra']]
+  ]
+  for (const [name, args] of bad) {
+    expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 80)}`).toThrow(/Invalid arguments/)
+  }
 })
 
 const trustedCheck = (patch: Record<string, unknown> = {}) => ({

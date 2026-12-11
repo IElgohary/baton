@@ -3,6 +3,7 @@ import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
+import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
@@ -15,6 +16,9 @@ import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
+import type { Limits } from './limits'
+import type { PricingCatalogService } from './pricingCatalog'
+import type { ProviderBillingService } from './providerBilling'
 import type { Runner } from './runner'
 import { evaluateTaskVerification, type Verifier } from './verify'
 
@@ -30,6 +34,10 @@ export interface ApiDeps {
   reviewGuides?: ReviewGuides
   git: Git
   harnesses: Harness[]
+  /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
+  limits: Limits
+  pricing?: PricingCatalogService
+  billing?: ProviderBillingService
   exec: (bin: string, args: string[]) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
@@ -325,6 +333,19 @@ export function createApi(d: ApiDeps) {
   }
 
   const api = {
+    // analytics (read-only: the get prefix keeps these from pushing a renderer-wide changed event)
+    getGlobalAnalytics: (query: AnalyticsQuery = {}) => d.db.getAnalytics('global', null, query),
+    getBoardAnalytics: (boardId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('board', boardId, query),
+    getTicketAnalytics: (taskId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('ticket', taskId, query),
+    getChatAnalytics: (taskId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('chat', taskId, query),
+    getPricingCatalog: () => d.pricing?.snapshot() ?? null,
+    refreshPricingCatalog: () => d.pricing?.refresh() ?? null,
+    refreshPricingIfStale: () => d.pricing?.refreshIfStale() ?? null,
+    getProviderBillingStatus: () => d.billing?.status() ?? null,
+    refreshProviderBilling: () => d.billing?.refresh() ?? null,
+    // provider limits: `get` reads the in-memory snapshot, `refresh` asks every harness (each independently)
+    getLimits: () => d.limits.snapshot(),
+    refreshLimits: () => d.limits.refreshAll(),
     // boards
     listBoards: () => d.db.listBoards(),
     getBoard: (id: number) => d.db.getBoard(id),
@@ -825,6 +846,7 @@ export function createApi(d: ApiDeps) {
       if (!s || !int(s.maxConcurrency, 1, 16) || !int(s.idleTimeoutMin, 1, 1440) || !int(s.maxTurns, 1, 100)
         || !int(s.maxFailureBounces, 0, 50)
         || typeof s.binPaths !== 'object' || s.binPaths === null || Object.values(s.binPaths).some((v) => typeof v !== 'string')
+        || (s.billingModes !== undefined && (typeof s.billingModes !== 'object' || s.billingModes === null || Array.isArray(s.billingModes) || Object.entries(s.billingModes).some(([k, v]) => !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(k) || !['unknown', 'metered', 'subscription'].includes(v))))
         || typeof s.notifications !== 'object' || s.notifications === null || NOTIFY_KINDS.some((k) => typeof s.notifications[k] !== 'boolean')
         || typeof s.remoteAccess !== 'boolean') {
         throw new Error('Invalid settings')
@@ -832,7 +854,7 @@ export function createApi(d: ApiDeps) {
       const notifications = Object.fromEntries(NOTIFY_KINDS.map((k) => [k, s.notifications[k]])) as Settings['notifications']
       d.db.saveSettings({
         maxConcurrency: s.maxConcurrency, idleTimeoutMin: s.idleTimeoutMin, maxTurns: s.maxTurns,
-        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, notifications, remoteAccess: s.remoteAccess
+        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, billingModes: s.billingModes ?? {}, notifications, remoteAccess: s.remoteAccess
       })
       harnessCache = null
     },

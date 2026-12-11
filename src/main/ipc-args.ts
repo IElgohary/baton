@@ -1,4 +1,5 @@
 import type { Api } from './api'
+import { validateAnalyticsQuery } from '../shared/analytics'
 
 /**
  * Argument checks for every API method, run before the method on each IPC call. Renderer input is untrusted:
@@ -31,6 +32,15 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
   Object.entries(fields).every(([k, c]) => c((v as Record<string, unknown>)[k]))
 
 const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
+/** The shared validator rejects unknown keys, malformed dates, reversed ranges and empty filters. */
+const analyticsQuery: Check = (v) => {
+  try {
+    validateAnalyticsQuery(v)
+    return true
+  } catch {
+    return false
+  }
+}
 const attachmentUpload = shape({ name: str, mimeType: str, dataBase64: base64Str })
 const attachmentIds = opt(arrayOf(id, 50))
 const runnerConfig = shape({ harness: str, model: str, prompt: str })
@@ -102,6 +112,19 @@ const createTaskArgs: Check = (v) => {
 }
 
 export const ARGS: { [K in keyof Api]: Check[] } = {
+  // analytics
+  getGlobalAnalytics: [opt(analyticsQuery)],
+  getBoardAnalytics: [id, opt(analyticsQuery)],
+  getTicketAnalytics: [id, opt(analyticsQuery)],
+  getChatAnalytics: [id, opt(analyticsQuery)],
+  getProviderBillingStatus: [],
+  refreshProviderBilling: [],
+  getPricingCatalog: [],
+  refreshPricingCatalog: [],
+  refreshPricingIfStale: [],
+  // provider limits (no renderer-supplied arguments)
+  getLimits: [],
+  refreshLimits: [],
   // boards
   listBoards: [],
   getBoard: [id],

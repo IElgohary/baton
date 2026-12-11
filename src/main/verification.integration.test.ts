@@ -70,6 +70,7 @@ function setup(o: { dbFile?: string } = {}) {
       isActive: runner.isActive, push: () => {}, notify: notesFn as never, activeWaitMs: 200, verification
     })
     const api = createApi({
+    limits: {} as never,
       db: database, runner, verifier, verification, finisher,
       breakdowns: {} as never, prs: {} as never, git, harnesses: [fake],
       exec: async () => ({ code: 0, stdout: '', stderr: '' }),

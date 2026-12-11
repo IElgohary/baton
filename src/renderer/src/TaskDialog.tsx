@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
 import type {
@@ -23,6 +24,8 @@ import { DiffViewer, type DiffLayout, type DiffNavigationTarget, type DiffViewer
 import type { PrDiffLocation } from './prDiffLocation'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
+import { EMPTY_USAGE_FILTERS, usageQuery, formatMoney, formatTokens } from './UsageAnalytics'
+import { UsageAtGlance } from './UsageAtGlance'
 import { VerificationPanel, VerificationOutputViewer } from './VerificationPanel'
 import { verificationGate } from './status'
 
@@ -45,6 +48,8 @@ interface Props {
   initialDiffLayout?: DiffLayout
   /** Optional initial PR details for synchronous rendering in tests. */
   initialPrDetails?: PrDetailsState
+  ticketUsage?: AnalyticsResult
+  chatUsage?: AnalyticsResult
   busy?: boolean
   act: Act
   onOpenReviewGuide?: (artifactName: string) => void
@@ -135,6 +140,7 @@ export function TaskDialog({
   attachments: initialAttachments,
   artifacts: initialArtifacts,
   runs: initialRuns,
+  ticketUsage: initialTicketUsage,
   initialDiff,
   initialDiffError,
   initialDiffLayout,
@@ -148,6 +154,14 @@ export function TaskDialog({
   const [branch, setBranch] = useState(task.branch ?? '')
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [ticketUsage, setTicketUsage] = useState<AnalyticsResult | null>(initialTicketUsage ?? null)
+  const [usageLoading, setUsageLoading] = useState(false)
+  const [usageError, setUsageError] = useState<string | null>(null)
+  const usageRequest = useRef(0)
+  const usageTask = useRef(task.id)
+  const activeUsageTask = useRef(task.id)
+  activeUsageTask.current = task.id
+  const usageReload = useRef<() => void>(() => {})
   const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
@@ -199,6 +213,38 @@ export function TaskDialog({
   const runsRef = useRef(runs)
   runsRef.current = runs
 
+  /** Load both scopes with the same filters. A late reply from an older task/filter must never overwrite this one. */
+  function loadUsage() {
+    const request = ++usageRequest.current
+    const taskId = task.id
+    setUsageLoading(true)
+    setUsageError(null)
+    const query = { ...usageQuery(EMPTY_USAGE_FILTERS), groupBy: ['resolved_model', 'run'] as const }
+    act(call('getTicketAnalytics', task.id, query)).then((ticket) => {
+      if (request !== usageRequest.current || taskId !== activeUsageTask.current) return
+      if (!ticket) {
+        setUsageError('Usage could not be loaded.')
+        return
+      }
+      setTicketUsage(ticket)
+    }).catch((e: unknown) => {
+      if (request !== usageRequest.current || taskId !== activeUsageTask.current) return
+      setUsageError(e instanceof Error ? e.message : String(e))
+    }).finally(() => {
+      if (request === usageRequest.current && taskId === activeUsageTask.current) setUsageLoading(false)
+    })
+  }
+  usageReload.current = loadUsage
+
+  useEffect(() => {
+    if (usageTask.current !== task.id) {
+      usageTask.current = task.id
+      setTicketUsage(initialTicketUsage ?? null)
+      setUsageError(null)
+    }
+    usageReload.current()
+  }, [task.id, act])
+
   useEffect(() => { if (task.attention) act(call('seenTask', task.id)) }, [task.id, task.attention, act]) // opened: it's been seen
 
   useEffect(() => {
@@ -210,7 +256,7 @@ export function TaskDialog({
     load()
     // Runs are listed without transcripts, so reloading them is cheap; each SessionView loads and streams its own.
     return onPush((e) => {
-      if (e.type === 'changed') load()
+      if (e.type === 'changed') { load(); usageReload.current() }
       if (e.type === 'session' && e.taskId === task.id && !runsRef.current.some((r) => r.id === e.runId)) load() // a new session
     })
   }, [task.id, act])
@@ -435,6 +481,12 @@ export function TaskDialog({
             <Blockers task={task} tasks={tasks} act={act} />
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+
+          <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
+            <h2 className="mb-2 text-sm font-semibold">Usage and cost</h2>
+            <UsageAtGlance rollup={ticketUsage?.totals ?? null} loading={usageLoading} error={usageError} />
+          </div>
+
           <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} />
 
           {task.worktree_path && (
@@ -452,9 +504,11 @@ export function TaskDialog({
           </div>
         </div>
 
-        <div role="tabpanel" hidden={tab !== 'activity'}>
-          {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
-          {runs.map((r, i) => <SessionView key={r.id} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+        <div role="tabpanel" hidden={tab !== 'activity'} className="flex flex-col gap-3">
+          <div>
+            {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
+            {runs.map((r, i) => <SessionView key={r.id} usage={ticketUsage?.groups.find((g) => g.groupBy === 'run' && g.key === String(r.id))?.totals} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+          </div>
         </div>
 
         <div role="tabpanel" hidden={tab !== 'artifacts'}>
@@ -667,7 +721,7 @@ function GenerateGuideBanner({
 }
 
 /** One session. Its transcript is fetched the first time it's expanded, then streamed events are appended. */
-function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Column; cwd: string | null; open: boolean; act: Act }) {
+function SessionView({ run, column, cwd, open, act, usage }: { usage?: AnalyticsRollup; run: Run; column?: Column; cwd: string | null; open: boolean; act: Act }) {
   const live = run.ended_at === null
   const [shown, setShown] = useState(open)
   const [events, setEvents] = useState<SessionEvent[] | null>(null)
@@ -690,6 +744,16 @@ function SessionView({ run, column, cwd, open, act }: { run: Run; column?: Colum
         {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
         <span className="text-xs text-neutral-500">{run.started_at} UTC</span>
       </summary>
+      <div className="border-t border-neutral-200 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">
+        {usage ? <>
+          <span>Usage: {Object.entries(usage.tokens).map(([name, value]) => `${name.replace('_', ' ')} ${usage.tokenCoverage[name as keyof typeof usage.tokenCoverage].observations ? formatTokens(value) : 'not reported'}`).join(' · ')}</span>
+          <span> · Verified API charge: {usage.verifiedCharges.length ? usage.verifiedCharges.map(formatMoney).join(', ') : 'not available'}</span>
+          <span> · Harness-reported cost: {usage.reportedCharges.length ? usage.reportedCharges.map(formatMoney).join(', ') : 'not reported'}</span>
+          {usage.piReportedCosts.length > 0 && <span> · Pi-reported cost (included above): {usage.piReportedCosts.map(formatMoney).join(', ')}</span>}
+          {usage.googleApiEstimates.length > 0 && <span> · Google API-rate estimate (not verified): {usage.googleApiEstimates.map(formatMoney).join(', ')}</span>}
+          <span> · Subscription API-equivalent: {usage.estimates.length ? usage.estimates.map(formatMoney).join(', ') : 'unavailable'}</span>
+        </> : 'Usage and cost not reported for this session.'}
+      </div>
       {run.summary && !live && (
         <div className="border-t border-neutral-200 px-3 py-2 text-sm dark:border-neutral-800">
           <span className="label">Result</span>

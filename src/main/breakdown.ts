@@ -1,5 +1,6 @@
 import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
 import { join } from 'node:path'
+import { buildEpicSessionAttribution } from '../shared/analytics'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
@@ -215,6 +216,13 @@ export function createBreakdowns(d: BreakdownDeps) {
             ? null
             : `The ${DRAFT_ARTIFACT} artifact can't be used: ${s.draftProblem}. Save the complete corrected list again as ` +
               `<artifact name="${DRAFT_ARTIFACT}">…</artifact>, then end with [DONE].`
+        },
+        usage: {
+          attribution: buildEpicSessionAttribution({ boardId: epic.board_id, epicId, mode: s.mode }),
+          runId: null,
+          requestedModel: s.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
     } catch (e) { return fail(epicId, s, e) }
