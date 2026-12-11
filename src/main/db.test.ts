@@ -1263,3 +1263,19 @@ test('chat summaries keep unpriced and partial pricing visible and exclude pre-c
   })
   expect(chat.totals).toEqual(sumRollups(chat.activity))
 })
+
+test('analytics uses the refreshed catalog without changing stored usage', () => {
+  let catalog: import('../shared/pricing').PricingCatalog = { rateCards: [] }
+  const db = createDb(':memory:', () => catalog)
+  db.startUsageCollection('2026-01-01T10:00:00.000Z')
+  db.recordUsageObservation(usageObservation({
+    model: { provider: 'openai', requestedModel: null, resolvedModel: 'test-model' },
+    tokens: usageTokens({ input: 1_000_000, output: 0 }), semantics: 'incremental', charge: null,
+    billingBasis: 'subscription'
+  }))
+  expect(db.getAnalytics('global', null).totals.costCoverage.unpriced).toBe(1)
+  catalog = { rateCards: [{ provider: 'openai', model: 'test-model', aliases: [], effectiveFrom: '2026-01-01T10:00:00.000Z', effectiveTo: null, rates: { input: 2, output: 8 }, source: 'test' }] }
+  expect(db.getAnalytics('global', null).totals.estimates).toEqual([{ amount: 2, currency: 'USD' }])
+  expect(db.listUsageObservations()[0].charge).toBeNull()
+  db.close()
+})

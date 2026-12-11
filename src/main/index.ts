@@ -14,6 +14,7 @@ import { createDb } from './db'
 import { createGit } from './git'
 import { harnesses } from './harnesses'
 import { createLimits } from './limits'
+import { createPricingCatalog } from './pricingCatalog'
 import { adoptLoginShellPath, exec, which } from './proc'
 import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
@@ -55,7 +56,8 @@ async function openTerminal(argv: string[]) {
 app.whenReady().then(async () => {
   await adoptLoginShellPath()
 
-  const db = createDb(join(app.getPath('userData'), 'baton.db'))
+  const pricing = createPricingCatalog(join(app.getPath('userData'), 'pricing-catalog.json'))
+  const db = createDb(join(app.getPath('userData'), 'baton.db'), () => pricing.snapshot().catalog)
   // Usage collection starts once per installation; the start timestamp is durable, so pre-start usage stays
   // context-only and later sessions are counted from the first observation after it.
   db.startUsageCollection()
@@ -99,7 +101,7 @@ app.whenReady().then(async () => {
   // Limits are refreshed explicitly (renderer button): a read never runs a harness command.
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
   const api = createApi({
-    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, limits, exec, resolveBin, openTerminal,
+    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, limits, pricing, exec, resolveBin, openTerminal,
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]

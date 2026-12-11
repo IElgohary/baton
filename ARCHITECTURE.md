@@ -223,11 +223,16 @@ new card and sets the old card's `effectiveTo`; historical cards are never edite
 rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
 overlapping windows for the same provider/model.
 
-The built-in `RATE_CARD_CATALOG` is a version-controlled **seed**, not a complete price book. It contains only
-Claude rates with a documented source and effective date. Known harness models without a verified rate (for
-example `fable`, newer Haiku, and pi's provider-qualified models) live in `KNOWN_MODEL_ALIASES`, so they are
-reported as known-but-unpriced rather than unknown. `priceUsage` accepts a `PricingCatalog`, which is the seam
-for a later database-backed catalog; no SQLite schema changes are needed in this step.
+The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/pricingCatalog.ts` refreshes flat text-token
+rates from the public Models.dev API for OpenAI, Anthropic, Google and OpenRouter when Analytics opens (at most
+once per day) or on explicit refresh. Requests contain no usage data or credentials. The last valid catalog and
+its refresh timestamp are saved under the application's user-data directory and remain available offline. A failed
+refresh preserves the previous catalog and displays the error. The source supplies current list prices, not
+historical price-change dates, so fetched cards begin at the time Baton observed them; they do not backdate
+prices to cover earlier usage. Changed rates close the previous window at the new observation time; removed or
+tiered entries stop being applied. Models with unsupported tiered prices remain unpriced. The renderer displays
+current rates from the same catalog used by database rollups. Refreshes never rewrite the recorded usage or a
+harness-reported charge.
 
 **Aliases.** Matching normalizes provider/model case and whitespace, resolves provider-qualified ids such as
 `openrouter/qwen/qwen3-coder`, and prefers an exact canonical model before aliases. Ambiguous aliases are

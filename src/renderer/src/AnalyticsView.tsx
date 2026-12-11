@@ -1,4 +1,5 @@
 import { RATE_CARD_CATALOG } from '../../shared/pricing'
+import type { PricingSnapshot } from '../../main/pricingCatalog'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
   AnalyticsActivityKind,
@@ -384,6 +385,9 @@ function Section({ title, note, children }: { title: string; note?: string; chil
 
 export interface AnalyticsReportProps {
   initialTab?: 'usage' | 'limits'
+  pricing?: PricingSnapshot | null
+  pricingRefreshing?: boolean
+  onRefreshPricing?: () => void
   boards: BoardSummary[]
   path: AnalyticsPath
   filters: AnalyticsFilters
@@ -406,6 +410,9 @@ export interface AnalyticsReportProps {
 
 export function AnalyticsReport({
   initialTab = 'usage',
+  pricing = null,
+  pricingRefreshing = false,
+  onRefreshPricing,
   boards,
   path,
   filters,
@@ -553,6 +560,13 @@ export function AnalyticsReport({
           )}
         </div>
 
+        <div className="rounded-lg border border-neutral-200 p-3 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">
+          <div className="flex flex-wrap items-center gap-2"><span>Price catalog: {pricing?.checkedAt ? `updated ${pricing.checkedAt}` : 'bundled seed; not yet refreshed'}</span>
+            {onRefreshPricing && <button type="button" className="btn ml-auto" onClick={onRefreshPricing} disabled={pricingRefreshing}>{pricingRefreshing ? 'Refreshing prices…' : 'Refresh prices'}</button>}
+          </div>
+          <p className="mt-1">Source: Models.dev public API rates. Fetched prices apply from the refresh date; earlier usage needs a historical rate. Estimates are comparisons, not charges, and require a known subscription billing basis. Metered and unknown billing may have no estimate even when a rate exists.</p>
+          {pricing?.error && <p role="alert" className="mt-1 text-red-700 dark:text-red-300">Price refresh failed: {pricing.error}. Using the last saved catalog.</p>}
+        </div>
         {!boards.length && (
           <p className="rounded-md bg-neutral-100 px-3 py-2 text-xs text-neutral-600 dark:bg-neutral-900 dark:text-neutral-300">
             No boards available yet. All projects still shows usage from every board.
@@ -649,10 +663,10 @@ export function AnalyticsReport({
                   <GroupList groups={modelGroups} empty="No model usage in this selection."
                     label={(g) => g.key === 'unknown' ? 'Unknown model' : g.key} />
                   {modelGroups.filter((g) => g.key !== 'unknown').map((g) => {
-                    const matches = RATE_CARD_CATALOG.filter((card) => card.effectiveTo === null && card.aliases.some((alias) => alias.toLowerCase() === g.key.toLowerCase()))
+                    const matches = (pricing?.catalog.rateCards ?? RATE_CARD_CATALOG).filter((card) => card.effectiveTo === null && [card.model, ...card.aliases].some((alias) => alias.toLowerCase() === g.key.toLowerCase()))
                     const card = matches.length === 1 ? matches[0] : null
                     return <p key={g.key} className="mt-2 text-xs text-neutral-500">{g.key}: {card
-                      ? `Current API rates per million tokens: input $${card.rates.input}, output $${card.rates.output}, cache read $${card.rates.cache_read}, cache write $${card.rates.cache_write} (since ${card.effectiveFrom.slice(0, 10)}).`
+                      ? `API rates per million tokens: ${Object.entries(card.rates).map(([key, value]) => `${key.replace('_', ' ')} $${value}`).join(', ')} (from ${card.effectiveFrom.slice(0, 10)}).`
                       : 'No verified API rate available.'}</p>
                   })}
                 </Section>
@@ -722,6 +736,9 @@ export function AnalyticsView({
   const [facets, setFacets] = useState<AnalyticsFacetOptions>(() => analyticsFacets(initialResult))
   const [loading, setLoading] = useState(initialResult === null)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [pricing, setPricing] = useState<PricingSnapshot | null>(null)
+  const [pricingRefreshing, setPricingRefreshing] = useState(false)
+  const [pricingRevision, setPricingRevision] = useState(0)
   const [limits, setLimits] = useState<LimitsSnapshot | null>(initialLimits ?? null)
   const [limitsLoading, setLimitsLoading] = useState(initialLimits === undefined)
   const [limitsRefreshing, setLimitsRefreshing] = useState(false)
@@ -775,7 +792,18 @@ export function AnalyticsView({
     }).finally(() => {
       if (n === latest.current) setLoading(false)
     })
-  }, [path, filters, filterError, act])
+  }, [path, filters, filterError, act, pricingRevision])
+
+  const refreshPricing = useCallback((staleOnly = false) => {
+    setPricingRefreshing(true)
+    const pending = staleOnly ? call('refreshPricingIfStale') : call('refreshPricingCatalog')
+    void pending.then((next) => {
+      if (next) { setPricing(next); setPricingRevision((n) => n + 1) }
+    }).catch((error: unknown) => {
+      setPricing((prev) => prev ? { ...prev, error: error instanceof Error ? error.message : String(error) } : null)
+    }).finally(() => setPricingRefreshing(false))
+  }, [])
+  useEffect(() => { refreshPricing(true) }, [refreshPricing])
 
   // Limits are a page-level panel: they load once (a side-effect-free read) and change only on an explicit
   // refresh. A failed refresh keeps the previous snapshot so successful harnesses stay visible.
@@ -810,6 +838,9 @@ export function AnalyticsView({
   return (
     <AnalyticsReport
       boards={boards}
+      pricing={pricing}
+      pricingRefreshing={pricingRefreshing}
+      onRefreshPricing={() => refreshPricing()}
       path={path}
       filters={filters}
       result={result}

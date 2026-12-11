@@ -37,7 +37,7 @@ import {
   type UsageObservation,
   type UsageSemantics
 } from '../shared/analytics'
-import { priceUsage, type PricingCoverage } from '../shared/pricing'
+import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/pricing'
 import { ADHOC_PROMPT } from '../shared/columns'
 import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
@@ -446,7 +446,7 @@ function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
  * Price one observation using its own resolved model and observed date. The counted contribution (never the
  * cumulative reported total) is priced. Pre-collection rows are context only and are not priced at all.
  */
-function priceObservation(observation: StoredUsageObservation): ObservationContribution {
+function priceObservation(observation: StoredUsageObservation, catalog?: PricingCatalog): ObservationContribution {
   if (observation.collection.coverage === 'pre_collection') return { estimate: null, pricingCoverage: null }
   const result = priceUsage({
     model: observation.model,
@@ -454,7 +454,7 @@ function priceObservation(observation: StoredUsageObservation): ObservationContr
     billingBasis: observation.billingBasis,
     observedAt: observation.timestamps.observedAt,
     reportedCharge: observation.countedCharge
-  })
+  }, catalog)
   return {
     estimate: result.estimate === null ? null : { amount: result.estimate.amount, currency: result.estimate.currency },
     pricingCoverage: result.coverage
@@ -548,7 +548,7 @@ function groupDescriptor(
   }
 }
 
-export function createDb(file: string) {
+export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
   const db = new DatabaseSync(file)
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;')
   db.exec(SCHEMA)
@@ -987,7 +987,7 @@ export function createDb(file: string) {
       const preCollectionCharges: MoneySum = new Map()
 
       for (const observation of observations) {
-        const contribution = priceObservation(observation)
+        const contribution = priceObservation(observation, pricingCatalog?.())
         addObservation(totals, observation, contribution)
         addObservation(activities.get(observation.attribution.kind)!, observation, contribution)
 

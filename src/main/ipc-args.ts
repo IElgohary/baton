@@ -46,6 +46,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getBoardAnalytics: [id, opt(analyticsQuery)],
   getTicketAnalytics: [id, opt(analyticsQuery)],
   getChatAnalytics: [id, opt(analyticsQuery)],
+  getPricingCatalog: [],
+  refreshPricingCatalog: [],
+  refreshPricingIfStale: [],
   // provider limits (no renderer-supplied arguments)
   getLimits: [],
   refreshLimits: [],
