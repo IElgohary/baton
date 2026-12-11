@@ -18,6 +18,7 @@ import type { BoardSummary } from '../../shared/types'
 import { call, type Act } from './api'
 import { LimitsSection } from './LimitsSection'
 import { UsageActivityChart } from './UsageActivityChart'
+import { ProviderBillingPanel } from './ProviderBillingPanel'
 
 /* ---------------------------------------------------------------------------------------------------------
  * Navigation
@@ -426,6 +427,7 @@ export interface AnalyticsReportProps {
   pricing?: PricingSnapshot | null
   pricingRefreshing?: boolean
   onRefreshPricing?: () => void
+  onBillingRefreshed?: () => void
   boards: BoardSummary[]
   path: AnalyticsPath
   filters: AnalyticsFilters
@@ -451,6 +453,7 @@ export function AnalyticsReport({
   pricing = null,
   pricingRefreshing = false,
   onRefreshPricing,
+  onBillingRefreshed,
   boards,
   path,
   filters,
@@ -606,6 +609,7 @@ export function AnalyticsReport({
           {pricing?.error && <p role="alert" className="mt-1 text-red-700 dark:text-red-300">Price refresh failed: {pricing.error}. Using the last saved catalog.</p>}
           <ModelPriceLookup cards={pricing?.catalog.rateCards ?? RATE_CARD_CATALOG} />
         </div>
+        {onBillingRefreshed && <ProviderBillingPanel onRefreshed={onBillingRefreshed} />}
         {!boards.length && (
           <p className="rounded-md bg-neutral-100 px-3 py-2 text-xs text-neutral-600 dark:bg-neutral-900 dark:text-neutral-300">
             No boards available yet. All projects still shows usage from every board.
@@ -645,6 +649,11 @@ export function AnalyticsReport({
                   <TokenRows rollup={totals!} />
                 </Section>
 
+                <section aria-label="Verified API charges" className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
+                  <h2 className="font-semibold">Verified API charges for this usage</h2>
+                  <p className="mt-1 text-sm"><MoneyList money={totals!.verifiedCharges} empty="No provider-verified charges available" /></p>
+                  <p className="mt-1 text-xs text-neutral-500">{totals!.verifiedChargeCount} verified observations. Other usage may have unverified or unavailable costs; this is not necessarily the complete bill.</p>
+                </section>
                 <p className="text-xs text-neutral-500">Billing methods: {totals!.billingCounts.metered} API, {totals!.billingCounts.subscription} subscription, {totals!.billingCounts.unknown} unknown. Configure provider billing in Settings for future usage.</p>
                 <div className="grid gap-4 lg:grid-cols-3">
                   <Section title="Harness-reported amounts" note="Amounts reported by the agent; these are not independently verified provider charges.">
@@ -882,6 +891,7 @@ export function AnalyticsView({
       pricing={pricing}
       pricingRefreshing={pricingRefreshing}
       onRefreshPricing={() => refreshPricing()}
+      onBillingRefreshed={() => setPricingRevision((n) => n + 1)}
       path={path}
       filters={filters}
       result={result}

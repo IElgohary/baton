@@ -46,6 +46,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getBoardAnalytics: [id, opt(analyticsQuery)],
   getTicketAnalytics: [id, opt(analyticsQuery)],
   getChatAnalytics: [id, opt(analyticsQuery)],
+  getProviderBillingStatus: [],
+  refreshProviderBilling: [],
   getPricingCatalog: [],
   refreshPricingCatalog: [],
   refreshPricingIfStale: [],

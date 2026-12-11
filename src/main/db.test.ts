@@ -467,12 +467,12 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
   const names = new Set((raw.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')").all() as { name: string }[])
     .map((r) => r.name))
   for (const name of [
-    'usage_observations', 'usage_token_counts', 'usage_charges', 'usage_collection_state', 'usage_cumulative_checkpoints',
+    'usage_observations', 'usage_token_counts', 'usage_charges', 'usage_collection_state', 'usage_cumulative_checkpoints', 'verified_usage_charges',
     'usage_observations_event', 'usage_observations_ticket', 'usage_observations_epic', 'usage_observations_pr',
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(16)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(17)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -817,6 +817,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
   const token = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
   const report = new Map<string, number>()
   const estimate = new Map<string, number>()
+  const verified = new Map<string, number>()
   const result: AnalyticsRollup = {
     observations: 0,
     collectedObservations: 0,
@@ -831,6 +832,8 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
       reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
     },
     reportedCharges: [],
+    verifiedCharges: [],
+    verifiedChargeCount: 0,
     estimates: [],
     billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
@@ -852,6 +855,8 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     for (const money of rollup.reportedCharges) report.set(money.currency, (report.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     for (const money of rollup.estimates) estimate.set(money.currency, (estimate.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
+    for (const entry of rollup.verifiedCharges) verified.set(entry.currency, (verified.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
+    result.verifiedChargeCount += rollup.verifiedChargeCount
     result.chargeCoverage.reported += rollup.chargeCoverage.reported
     result.chargeCoverage.absent += rollup.chargeCoverage.absent
     result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros
@@ -860,6 +865,7 @@ const sumRollups = (rollups: AnalyticsRollup[]): AnalyticsRollup => {
     result.costCoverage.unpriced += rollup.costCoverage.unpriced
   }
   result.reportedCharges = [...report.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
+  result.verifiedCharges = [...verified.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.estimates = [...estimate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   return result
 }
@@ -1299,5 +1305,26 @@ test('records configured billing basis for new observations without reclassifyin
   db.recordUsageObservation({ ...base, identity: { ...base.identity, eventId: 'second' } })
   db.recordUsageObservation({ ...base, identity: { ...base.identity, eventId: 'third' }, model: { ...base.model, provider: null } })
   expect(db.listUsageObservations().map((entry) => entry.billingBasis)).toEqual(['unknown', 'subscription', 'metered'])
+  db.close()
+})
+
+test('verified OpenRouter charges are attributed only once to a matching collected generation', () => {
+  const db = createDb(':memory:')
+  db.startUsageCollection('2026-01-01T00:00:00.000Z')
+  const usage = usageObservation({
+    identity: { eventId: 'pi:gen-test123', sessionId: 's-1', runId: 42, attempt: 1 },
+    model: { provider: 'openrouter', requestedModel: null, resolvedModel: 'provider/model' },
+    semantics: 'incremental', billingBasis: 'metered', charge: null
+  })
+  const first = db.recordUsageObservation(usage).observation
+  const replay = db.recordUsageObservation({ ...usage, identity: { ...usage.identity, sessionId: 's-2' } }).observation
+  expect(() => db.saveVerifiedOpenRouterCharge(first.id, 'gen-wrong', 1)).toThrow(/does not match/)
+  expect(db.saveVerifiedOpenRouterCharge(first.id, 'gen-test123', 0.125)).toBe(true)
+  expect(db.saveVerifiedOpenRouterCharge(replay.id, 'gen-test123', 0.125)).toBe(false)
+  const result = db.getAnalytics('global', null, { groupBy: 'run' })
+  expect(result.totals.verifiedCharges).toEqual([{ currency: 'USD', amount: 0.125 }])
+  expect(result.totals.verifiedChargeCount).toBe(1)
+  expect(result.groups[0].totals.verifiedCharges).toEqual(result.totals.verifiedCharges)
+  expect(db.listUsageObservations()[0].charge).toBeNull()
   db.close()
 })

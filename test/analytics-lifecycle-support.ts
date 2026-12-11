@@ -89,6 +89,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
   const tokens = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
   const reported = new Map<string, number>()
   const estimates = new Map<string, number>()
+  const verified = new Map<string, number>()
   const result: AnalyticsRollup = {
     observations: 0,
     collectedObservations: 0,
@@ -103,6 +104,8 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
       reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
     },
     reportedCharges: [],
+    verifiedCharges: [],
+    verifiedChargeCount: 0,
     estimates: [],
     billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },
@@ -128,6 +131,8 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
       estimates.set(money.currency, (estimates.get(money.currency) ?? 0) + Math.round(money.amount * 1_000_000_000))
     }
     for (const basis of ['subscription', 'metered', 'unknown'] as const) result.billingCounts[basis] += rollup.billingCounts[basis]
+    for (const entry of rollup.verifiedCharges) verified.set(entry.currency, (verified.get(entry.currency) ?? 0) + Math.round(entry.amount * 1_000_000_000))
+    result.verifiedChargeCount += rollup.verifiedChargeCount
     result.chargeCoverage.reported += rollup.chargeCoverage.reported
     result.chargeCoverage.absent += rollup.chargeCoverage.absent
     result.chargeCoverage.reportedZeros += rollup.chargeCoverage.reportedZeros
@@ -139,6 +144,7 @@ export function sumRollups(rollups: AnalyticsRollup[]): AnalyticsRollup {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([currency, amount]) => ({ currency, amount: amount / 1_000_000_000 }))
   result.reportedCharges = money(reported)
+  result.verifiedCharges = money(verified)
   result.estimates = money(estimates)
   return result
 }

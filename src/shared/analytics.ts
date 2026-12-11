@@ -888,6 +888,9 @@ export interface AnalyticsRollup {
   tokenCoverage: AnalyticsTokenCoverage
   /** Counted contribution of charges reported by the harness/rate card, kept per currency. */
   reportedCharges: AnalyticsMoneyTotal[]
+  /** Provider-verified per-request charges, kept separately from harness amounts. */
+  verifiedCharges: AnalyticsMoneyTotal[]
+  verifiedChargeCount: number
   /** API-equivalent estimates (rate-card substitutions), kept per currency. */
   estimates: AnalyticsMoneyTotal[]
   /** Counts of observations by known payment method. */
@@ -951,6 +954,8 @@ export function emptyAnalyticsRollup(): AnalyticsRollup {
       reasoning: { observations: 0, reportedZeros: 0, absent: 0 }
     },
     reportedCharges: [],
+    verifiedCharges: [],
+    verifiedChargeCount: 0,
     estimates: [],
     billingCounts: { subscription: 0, metered: 0, unknown: 0 },
     chargeCoverage: { reported: 0, absent: 0, reportedZeros: 0 },

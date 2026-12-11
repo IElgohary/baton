@@ -14,6 +14,7 @@ import type { Git } from './git'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Limits } from './limits'
 import type { PricingCatalogService } from './pricingCatalog'
+import type { ProviderBillingService } from './providerBilling'
 import type { Runner } from './runner'
 
 export interface ApiDeps {
@@ -28,6 +29,7 @@ export interface ApiDeps {
   /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
   limits: Limits
   pricing?: PricingCatalogService
+  billing?: ProviderBillingService
   exec: (bin: string, args: string[]) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   pickDirectory: () => Promise<string | null>
@@ -87,6 +89,8 @@ export function createApi(d: ApiDeps) {
     getPricingCatalog: () => d.pricing?.snapshot() ?? null,
     refreshPricingCatalog: () => d.pricing?.refresh() ?? null,
     refreshPricingIfStale: () => d.pricing?.refreshIfStale() ?? null,
+    getProviderBillingStatus: () => d.billing?.status() ?? null,
+    refreshProviderBilling: () => d.billing?.refresh() ?? null,
     // provider limits: `get` reads the in-memory snapshot, `refresh` asks every harness (each independently)
     getLimits: () => d.limits.snapshot(),
     refreshLimits: () => d.limits.refreshAll(),

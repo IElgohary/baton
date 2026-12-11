@@ -276,6 +276,17 @@ const STEPS: Step[] = [
       run('UPDATE usage_cumulative_checkpoints SET model_key = ?, scope_key = ? WHERE scope_key = ?',
         model, `${scopeKey}#model:${model ?? ''}`, scopeKey)
     }
+  },
+  // 17: independently verified per-request provider charges, never inferred from token prices.
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS verified_usage_charges (
+      observation_id INTEGER PRIMARY KEY REFERENCES usage_observations(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL,
+      provider_request_id TEXT NOT NULL UNIQUE,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      currency TEXT NOT NULL,
+      verified_at TEXT NOT NULL
+    )`)
   }
 ]
 
@@ -342,6 +353,7 @@ export interface StoredUsageObservation extends UsageObservation {
   countedTokens: TokenCounts
   /** The counted contribution, separate from the harness-reported `charge`. */
   countedCharge: Charge
+  verifiedCharge: { amount: number; currency: string } | null
 }
 
 export interface UsageRecordResult {
@@ -402,8 +414,9 @@ export interface UsageCheckpoint {
 const MONEY_SCALE = 1_000_000_000
 type MoneySum = Map<string, number>
 
-type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'estimates'> & {
+type MutableRollup = Omit<AnalyticsRollup, 'reportedCharges' | 'verifiedCharges' | 'estimates'> & {
   reportedCharges: MoneySum
+  verifiedCharges: MoneySum
   estimates: MoneySum
 }
 
@@ -416,7 +429,7 @@ interface ObservationContribution {
 
 function emptyRollup(): MutableRollup {
   const rollup = emptyAnalyticsRollup()
-  return { ...rollup, reportedCharges: new Map(), estimates: new Map() }
+  return { ...rollup, reportedCharges: new Map(), verifiedCharges: new Map(), estimates: new Map() }
 }
 
 function toNano(amount: number): number {
@@ -439,7 +452,7 @@ function moneyTotals(sum: MoneySum): AnalyticsMoneyTotal[] {
 }
 
 function finalizeRollup(rollup: MutableRollup): AnalyticsRollup {
-  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), estimates: moneyTotals(rollup.estimates) }
+  return { ...rollup, reportedCharges: moneyTotals(rollup.reportedCharges), verifiedCharges: moneyTotals(rollup.verifiedCharges), estimates: moneyTotals(rollup.estimates) }
 }
 
 /**
@@ -482,6 +495,10 @@ function addObservation(rollup: MutableRollup, observation: StoredUsageObservati
   }
 
   rollup.billingCounts[observation.billingBasis]++
+  if (observation.verifiedCharge && observation.collection.coverage === 'collected') {
+    addMoney(rollup.verifiedCharges, observation.verifiedCharge.currency, observation.verifiedCharge.amount)
+    rollup.verifiedChargeCount++
+  }
   const charge = observation.countedCharge
   if (charge === null) {
     rollup.chargeCoverage.absent++
@@ -666,6 +683,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       ? { amount: chargeRow.counted_amount, currency: chargeRow.currency, source: chargeRow.source }
       : null
 
+    const verified = get<{ amount: number; currency: string }>('SELECT amount, currency FROM verified_usage_charges WHERE observation_id = ?', id)
+
     let attribution: ActivityAttribution
     if (r.attribution_kind === 'ticket_chat') {
       attribution = {
@@ -724,7 +743,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       collection: { status: r.collection_status as CollectionStatusKind, coverage: r.coverage as Coverage },
       harness: { id: r.harness_id as string, version: r.harness_version as string | null } satisfies HarnessIdentity,
       countedTokens,
-      countedCharge
+      countedCharge,
+      verifiedCharge: verified ? { amount: verified.amount, currency: verified.currency } : null
     }
   }
   const loadUsageObservation = (id: number) => {
@@ -929,6 +949,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       return readUsageCollectionState()
     },
     listUsageObservations: (filter: UsageObservationFilter = {}) => listUsage(filter),
+    saveVerifiedOpenRouterCharge(observationId: number, generationId: string, amount: number): boolean {
+      if (!Number.isFinite(amount) || amount < 0 || !/^gen-[0-9A-Za-z-]{1,124}$/.test(generationId)) throw new Error('Invalid verified charge')
+      const observation = loadUsageObservation(observationId)
+      if (!observation || observation.model.provider !== 'openrouter' || observation.semantics !== 'incremental' || observation.billingBasis === 'subscription' || observation.collection.coverage !== 'collected' || observation.identity.eventId !== `pi:${generationId}`) throw new Error('Generation does not match a collected OpenRouter observation')
+      return Number(run(`INSERT OR IGNORE INTO verified_usage_charges (observation_id, provider, provider_request_id, amount, currency, verified_at) VALUES (?, 'openrouter', ?, ?, 'USD', ?)`, observationId, generationId, amount, new Date().toISOString()).changes) > 0
+    },
     usageObservationsForTicket: (taskId: number) => listUsage({ taskId }),
     usageObservationsForEpic: (epicId: number) => listUsage({ epicId }),
     usageObservationsForPr: (boardId: number, prNumber: number) => listUsage({ boardId, prNumber }),

@@ -234,6 +234,21 @@ tiered entries stop being applied. Models with unsupported tiered prices remain 
 current rates from the same catalog used by database rollups. Refreshes never rewrite the recorded usage or a
 harness-reported charge.
 
+**Actual API billing.** `src/main/providerBilling.ts` checks the process environment at startup for
+`OPENAI_ADMIN_KEY`, `ANTHROPIC_ADMIN_API_KEY` (or `ANTHROPIC_ADMIN_KEY`) and `OPENROUTER_API_KEY` and exposes
+only availability flags to the renderer. It also checks whether pi's local auth file exists; it reads a literal
+OpenRouter API key from that file only during an explicit refresh, without executing credential commands or reading
+subscription tokens. Baton does not save or display credentials. The provider APIs are called only when the user
+chooses **Refresh actual costs**. OpenAI and Anthropic return organization-wide reports for
+the past 30 days; those reports may include activity outside Baton and are never attributed to individual cards.
+For OpenRouter, only a collected incremental observation with an exact native generation ID is eligible for a
+provider lookup. Verified amounts are stored separately in `verified_usage_charges`, keyed uniquely by generation,
+and included in the relevant rollups without changing the harness-reported amount. Each refresh checks at most 50
+generations and reports failures and remaining work. Other charges, including Google billing, remain unavailable
+unless a trustworthy provider source is added. Users may set billing methods by provider (or by harness when the
+provider is unknown) in Settings; these declarations apply to new observations, not historical usage. A subscription
+API-equivalent figure is a rate-card comparison and not a charge.
+
 **Aliases.** Matching normalizes provider/model case and whitespace, resolves provider-qualified ids such as
 `openrouter/qwen/qwen3-coder`, and prefers an exact canonical model before aliases. Ambiguous aliases are
 unpriced rather than guessed.

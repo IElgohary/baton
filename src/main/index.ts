@@ -15,6 +15,7 @@ import { createGit } from './git'
 import { harnesses } from './harnesses'
 import { createLimits } from './limits'
 import { createPricingCatalog } from './pricingCatalog'
+import { createProviderBillingService } from './providerBilling'
 import { adoptLoginShellPath, exec, which } from './proc'
 import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
@@ -100,8 +101,9 @@ app.whenReady().then(async () => {
   const finisher = createFinisher({ db, git, push, notify, isActive: runner.isActive, gh })
   // Limits are refreshed explicitly (renderer button): a read never runs a harness command.
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
+  const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, limits, pricing, exec, resolveBin, openTerminal,
+    db, runner, breakdowns, finisher, prs, reviewGuides, git, harnesses, limits, pricing, billing, exec, resolveBin, openTerminal,
     pickDirectory: async () => {
       const r = await dialog.showOpenDialog({ properties: ['openDirectory'], message: 'Choose a git repository' })
       return r.canceled ? null : r.filePaths[0]
