@@ -14,6 +14,7 @@ import type { LimitsSnapshot } from '../../shared/limits'
 import {
   ALL_PROJECTS_PATH,
   AnalyticsReport,
+  CardUsageList,
   modelPriceMatches,
   AnalyticsView,
   analyticsFacets,
@@ -459,4 +460,16 @@ it('shows the aggregate graph and card usage together on the all-projects view',
   expect(html).toContain('Usage by card')
   expect(html).toContain('Fix login')
   expect(html).toContain('More usage details')
+})
+
+
+it('keeps the card list to five entries and exposes pagination for the rest', () => {
+  const groups = Array.from({ length: 12 }, (_, index) => group({ groupBy: 'ticket', key: String(index + 1), ticketId: index + 1, ticketTitle: `Card ${index + 1}` }))
+  const html = renderToStaticMarkup(createElement(CardUsageList, { groups, boards, path: boardPath, onNavigate: () => {} }))
+  expect(html).toContain('Card 1')
+  expect(html).toContain('Card 5')
+  expect(html).not.toContain('Card 6')
+  expect(html).toContain('Showing 1–5 of 12 cards')
+  expect(html).toContain('Previous')
+  expect(html).toContain('Next')
 })
