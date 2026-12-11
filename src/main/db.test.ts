@@ -1048,6 +1048,13 @@ test('analytics rollups reconcile across global, board, ticket and chat scopes',
   expect(preActivity.preCollectionObservations).toBe(1)
   expect(preActivity.tokens.input).toBe(1360)
 
+  // The chart uses the same filtered contributions, partitioned by both UTC day and resolved model.
+  const dailyModels = db.getAnalytics('global', null, { ...dates, groupBy: 'model_day' })
+  expect(sumRollups(dailyModels.groups.map((group) => group.totals))).toEqual(dailyModels.totals)
+  const filteredModels = db.getAnalytics('global', null, { ...dates, groupBy: 'model_day', harness: 'pi', resolvedModel: 'claude-opus-4-5' })
+  expect(filteredModels.groups.every((group) => group.resolvedModel === 'claude-opus-4-5' && group.day !== null)).toBe(true)
+  expect(sumRollups(filteredModels.groups.map((group) => group.totals))).toEqual(filteredModels.totals)
+
   // Per-session groupings retain every contribution, including records with no associated run.
   const runs = db.getAnalytics('global', null, { ...dates, groupBy: 'run' })
   expect(sumRollups(runs.groups.map((group) => group.totals))).toEqual(runs.totals)

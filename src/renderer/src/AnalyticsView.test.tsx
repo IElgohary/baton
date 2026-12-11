@@ -220,7 +220,7 @@ describe('analytics queries and API mapping', () => {
       endDate: '2026-01-31',
       harness: 'claude',
       resolvedModel: 'claude-opus-4-5',
-      groupBy: ['harness', 'resolved_model', 'activity_type', 'ticket']
+      groupBy: ['harness', 'resolved_model', 'activity_type', 'model_day', 'ticket']
     })
 
     expect(buildAnalyticsQuery('global', EMPTY_ANALYTICS_FILTERS)).toEqual({
@@ -228,7 +228,7 @@ describe('analytics queries and API mapping', () => {
       endDate: null,
       harness: null,
       resolvedModel: null,
-      groupBy: ['harness', 'resolved_model', 'activity_type']
+      groupBy: ['harness', 'resolved_model', 'activity_type', 'model_day']
     })
     expect(buildAnalyticsQuery('ticket', EMPTY_ANALYTICS_FILTERS).groupBy).not.toContain('ticket')
   })

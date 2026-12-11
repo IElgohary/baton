@@ -499,6 +499,8 @@ function addObservation(rollup: MutableRollup, observation: StoredUsageObservati
 function groupKey(grouping: AnalyticsGrouping, observation: StoredUsageObservation): string {
   const a = observation.attribution
   switch (grouping) {
+    case 'model_day':
+      return JSON.stringify([observation.timestamps.observedAt.slice(0, 10), observation.model.resolvedModel])
     case 'run':
       return observation.identity.runId === null ? 'unknown' : String(observation.identity.runId)
     case 'day':
@@ -535,9 +537,9 @@ function groupDescriptor(
   return {
     groupBy: grouping,
     key: groupKey(grouping, observation),
-    day: grouping === 'day' ? day : null,
+    day: grouping === 'day' || grouping === 'model_day' ? day : null,
     harness: grouping === 'harness' ? (observation.harness.id === '' ? null : observation.harness.id) : null,
-    resolvedModel: grouping === 'resolved_model' ? observation.model.resolvedModel : null,
+    resolvedModel: grouping === 'resolved_model' || grouping === 'model_day' ? observation.model.resolvedModel : null,
     activity: grouping === 'activity_type' ? a.kind : null,
     ticketId: grouping === 'ticket' || grouping === 'pr_review' ? taskId : null,
     ticketTitle: taskId === null ? null : (taskTitles.get(taskId) ?? null),

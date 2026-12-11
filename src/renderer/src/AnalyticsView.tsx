@@ -17,6 +17,7 @@ import type { LimitsSnapshot } from '../../shared/limits'
 import type { BoardSummary } from '../../shared/types'
 import { call, type Act } from './api'
 import { LimitsSection } from './LimitsSection'
+import { UsageActivityChart } from './UsageActivityChart'
 
 /* ---------------------------------------------------------------------------------------------------------
  * Navigation
@@ -132,7 +133,7 @@ export function normalizeAnalyticsFilters(filters: Partial<AnalyticsFilters> = {
 
 /** Board rollups also request the ticket breakdown used for the board -> ticket drill-down. */
 export function analyticsGroupings(scope: AnalyticsScope): AnalyticsGrouping[] {
-  const groupings: AnalyticsGrouping[] = ['harness', 'resolved_model', 'activity_type']
+  const groupings: AnalyticsGrouping[] = ['harness', 'resolved_model', 'activity_type', 'model_day']
   if (scope === 'board') groupings.push('ticket')
   return groupings
 }
@@ -633,6 +634,7 @@ export function AnalyticsReport({
               <div className="py-12 text-center text-sm text-neutral-500">{emptyMessage}</div>
             ) : (
               <>
+                <UsageActivityChart groups={result.groups} />
                 <Section title="Token totals" note="Collected usage only; pre-collection observations are context, below.">
                   <p className="mb-3 text-xs text-neutral-500">
                     {formatCount(totals!.observations)} observation{totals!.observations === 1 ? '' : 's'} ·{' '}

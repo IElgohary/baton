@@ -628,10 +628,11 @@ export type AnalyticsScope = (typeof ANALYTICS_SCOPES)[number]
 
 /**
  * Drill-down dimensions. Each requested grouping is independent: `day` and `resolved_model` produce two
- * separate breakdowns, not a cross-product.
+ * separate breakdowns; `model_day` explicitly groups the two together.
  */
 export const ANALYTICS_GROUPINGS = [
   'day',
+  'model_day',
   'harness',
   'resolved_model',
   'activity_type',
@@ -748,6 +749,7 @@ function optionalCalendarDate(value: unknown, name: string): string | null {
 
 const GROUPING_ALIASES: Record<string, AnalyticsGrouping> = {
   run: 'run',
+  model_day: 'model_day',
   day: 'day',
   utc_day: 'day',
   utcday: 'day',
