@@ -917,6 +917,8 @@ export interface AnalyticsGroup {
   resolvedModel: string | null
   activity: AnalyticsActivityKind | null
   ticketId: number | null
+  /** Board containing a ticket group, if its attribution has one. */
+  boardId?: number | null
   ticketTitle: string | null
   epicId: number | null
   epicTitle: string | null

@@ -570,6 +570,7 @@ function groupDescriptor(
     resolvedModel: grouping === 'resolved_model' || grouping === 'model_day' ? observation.model.resolvedModel : null,
     activity: grouping === 'activity_type' ? a.kind : null,
     ticketId: grouping === 'ticket' || grouping === 'pr_review' ? taskId : null,
+    boardId: (grouping === 'ticket' || grouping === 'pr_review') && taskId !== null ? a.boardId : null,
     ticketTitle: taskId === null ? null : (taskTitles.get(taskId) ?? null),
     epicId: grouping === 'epic' ? epicId : null,
     epicTitle: epicId === null ? null : (epicTitles.get(epicId) ?? null),

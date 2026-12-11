@@ -407,7 +407,7 @@ describe('TaskDialog usage summaries', () => {
     }
   }
 
-  it('renders ticket usage in Overview and chat usage in Activity from supplied scoped results', () => {
+  it('renders a compact usage and cost summary on the card', () => {
     const html = renderToStaticMarkup(
       <TaskDialog
         task={task}
@@ -423,10 +423,10 @@ describe('TaskDialog usage summaries', () => {
       />
     )
 
-    expect(html).toContain('Ticket usage')
-    expect(html).toContain('ticket-model')
+    expect(html).toContain('Usage and cost')
+    expect(html).toContain('Input <b>10</b>')
+    expect(html).toContain('Cost not available')
     expect(html).not.toContain('Usage filters')
     expect(html).not.toContain('Chat usage')
-    expect(html).toContain('Includes PR-review usage')
   })
 })

@@ -8,7 +8,8 @@ import { Transcript } from './Transcript'
 import { DiffView } from './DiffView'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
-import { EMPTY_USAGE_FILTERS, UsageSummary, usageQuery, formatMoney, formatTokens } from './UsageAnalytics'
+import { EMPTY_USAGE_FILTERS, usageQuery, formatMoney, formatTokens } from './UsageAnalytics'
+import { UsageAtGlance } from './UsageAtGlance'
 
 interface Props {
   task: Task
@@ -229,9 +230,8 @@ export function TaskDialog({
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
 
           <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
-            <div className="mt-2">
-              <UsageSummary title="Ticket usage" scope="ticket" result={ticketUsage} loading={usageLoading} error={usageError} />
-            </div>
+            <h2 className="mb-2 text-sm font-semibold">Usage and cost</h2>
+            <UsageAtGlance rollup={ticketUsage?.totals ?? null} loading={usageLoading} error={usageError} />
           </div>
 
           {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (

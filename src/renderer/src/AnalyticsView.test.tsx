@@ -228,7 +228,7 @@ describe('analytics queries and API mapping', () => {
       endDate: null,
       harness: null,
       resolvedModel: null,
-      groupBy: ['harness', 'resolved_model', 'activity_type', 'model_day']
+      groupBy: ['harness', 'resolved_model', 'activity_type', 'model_day', 'ticket']
     })
     expect(buildAnalyticsQuery('ticket', EMPTY_ANALYTICS_FILTERS).groupBy).not.toContain('ticket')
   })
@@ -449,4 +449,14 @@ it('searches current model prices by model, alias, or provider without listing t
   expect(modelPriceMatches(cards, ' OPENAI ')).toEqual([cards[0]])
   expect(modelPriceMatches(cards, 'example')[0].rates).toEqual({ input: 1.5, output: 6 })
   expect(modelPriceMatches(cards, 'missing')).toEqual([])
+})
+
+
+it('shows the aggregate graph and card usage together on the all-projects view', () => {
+  const html = renderReport({ path: ALL_PROJECTS_PATH, result: result('global') })
+  expect(html).toContain('Daily usage by model')
+  expect(html).toContain('All usage and cost')
+  expect(html).toContain('Usage by card')
+  expect(html).toContain('Fix login')
+  expect(html).toContain('More usage details')
 })

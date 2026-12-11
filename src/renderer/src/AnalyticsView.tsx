@@ -19,6 +19,7 @@ import { call, type Act } from './api'
 import { LimitsSection } from './LimitsSection'
 import { UsageActivityChart } from './UsageActivityChart'
 import { ProviderBillingPanel } from './ProviderBillingPanel'
+import { UsageAtGlance } from './UsageAtGlance'
 
 /* ---------------------------------------------------------------------------------------------------------
  * Navigation
@@ -135,7 +136,7 @@ export function normalizeAnalyticsFilters(filters: Partial<AnalyticsFilters> = {
 /** Board rollups also request the ticket breakdown used for the board -> ticket drill-down. */
 export function analyticsGroupings(scope: AnalyticsScope): AnalyticsGrouping[] {
   const groupings: AnalyticsGrouping[] = ['harness', 'resolved_model', 'activity_type', 'model_day']
-  if (scope === 'board') groupings.push('ticket')
+  if (scope === 'board' || scope === 'global') groupings.push('ticket')
   return groupings
 }
 
@@ -560,7 +561,9 @@ export function AnalyticsReport({
         </div>
       ) : (
       <div role="tabpanel" id="analytics-usage-panel" aria-labelledby="analytics-usage-tab" className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
-        <div className="flex flex-wrap items-end gap-3 rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
+        <details className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
+          <summary className="cursor-pointer text-sm font-medium">Filters, pricing and billing</summary>
+        <div className="mt-3 flex flex-wrap items-end gap-3 rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
           <label className="text-xs text-neutral-500">
             <span className="label">Project</span>
             <select aria-label="Project" className="input min-w-44" value={path.boardId ?? ''}
@@ -612,6 +615,7 @@ export function AnalyticsReport({
           <ModelPriceLookup cards={pricing?.catalog.rateCards ?? RATE_CARD_CATALOG} />
         </div>
         {onBillingRefreshed && <ProviderBillingPanel onRefreshed={onBillingRefreshed} />}
+        </details>
         {!boards.length && (
           <p className="rounded-md bg-neutral-100 px-3 py-2 text-xs text-neutral-600 dark:bg-neutral-900 dark:text-neutral-300">
             No boards available yet. All projects still shows usage from every board.
@@ -641,6 +645,22 @@ export function AnalyticsReport({
               <div className="py-12 text-center text-sm text-neutral-500">{emptyMessage}</div>
             ) : (
               <>
+                <Section title="All usage and cost" note="Across the selected activity.">
+                  <UsageAtGlance rollup={totals!} />
+                </Section>
+                {(path.scope === 'global' || path.scope === 'board') && <Section title="Usage by card" note="Usage and cost for each card. Epic sessions are included in the graph and totals above.">
+                  {ticketGroups.filter((group) => group.ticketId !== null).length === 0
+                    ? <p className="text-sm text-neutral-500">No card usage in this selection.</p>
+                    : <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">{ticketGroups.filter((group) => group.ticketId !== null).map((group) => <li key={group.key} className="py-3">
+                      {group.boardId ?? path.boardId ? <button className="mb-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400" onClick={() => onNavigate({ type: 'openTicket', boardId: group.boardId ?? path.boardId, ticketId: group.ticketId!, ticketTitle: group.ticketTitle })}>
+                        {path.scope === 'global' && <span>{boards.find((board) => board.id === group.boardId)?.name ?? `Project #${group.boardId}`} · </span>}{group.ticketTitle ?? `Deleted card #${group.ticketId}`}
+                      </button> : <p className="mb-1 font-medium">{group.ticketTitle ?? `Deleted card #${group.ticketId}`}</p>}
+                      <UsageAtGlance rollup={group.totals} />
+                    </li>)}</ul>}
+                </Section>}
+                <details className="rounded-lg border border-neutral-200 p-4 dark:border-neutral-800">
+                  <summary className="cursor-pointer font-medium">More usage details</summary>
+                  <div className="mt-3 flex flex-col gap-4">
                 <Section title="Token totals" note="Collected usage only; pre-collection observations are context, below.">
                   <p className="mb-3 text-xs text-neutral-500">
                     {formatCount(totals!.observations)} observation{totals!.observations === 1 ? '' : 's'} ·{' '}
@@ -758,6 +778,8 @@ export function AnalyticsReport({
                       canClick={(g) => g.ticketId !== null} />
                   </Section>
                 )}
+                  </div>
+                </details>
               </>
             )}
           </>

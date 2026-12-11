@@ -1012,6 +1012,8 @@ test('analytics rollups reconcile across global, board, ticket and chat scopes',
   // Archived and deleted cards are still queryable by stable ticket id; the deleted title is just absent.
   const ticketGroups = global.groups.filter((g) => g.groupBy === 'ticket')
   const archivedGroup = ticketGroups.find((g) => g.ticketId === archivedTask)
+  expect(ticketGroups.find((g) => g.ticketId === taskA)?.boardId).toBe(boardA)
+  expect(ticketGroups.find((g) => g.ticketId === taskB)?.boardId).toBe(boardB)
   const deletedGroup = ticketGroups.find((g) => g.ticketId === deletedTask)
   expect(archivedGroup).toMatchObject({ ticketTitle: 'archived card', totals: { tokens: { input: 7 } } })
   expect(deletedGroup).toMatchObject({ ticketTitle: null, totals: { tokens: { input: 9 } } })
