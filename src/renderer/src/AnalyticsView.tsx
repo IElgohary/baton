@@ -1,4 +1,4 @@
-import { RATE_CARD_CATALOG } from '../../shared/pricing'
+import { RATE_CARD_CATALOG, type RateCard } from '../../shared/pricing'
 import type { PricingSnapshot } from '../../main/pricingCatalog'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
@@ -383,6 +383,43 @@ function Section({ title, note, children }: { title: string; note?: string; chil
  * The presentational report
  * ------------------------------------------------------------------------------------------------------ */
 
+export function modelPriceMatches(cards: readonly RateCard[], search: string): RateCard[] {
+  const query = search.trim().toLowerCase()
+  return query ? cards.filter((card) => card.effectiveTo === null &&
+    [card.provider, card.model, ...card.aliases].some((value) => value.toLowerCase().includes(query)))
+    .sort((a, b) => `${a.provider}/${a.model}`.localeCompare(`${b.provider}/${b.model}`)) : []
+}
+
+/** Search published current prices without filling the usage report with the entire model catalog. */
+export function ModelPriceLookup({ cards }: { cards: readonly RateCard[] }) {
+  const [search, setSearch] = useState('')
+  const query = search.trim().toLowerCase()
+  const matches = modelPriceMatches(cards, search)
+  return (
+    <div className="mt-3 border-t border-neutral-200 pt-3 dark:border-neutral-800">
+      <label className="block text-xs font-medium">
+        Model pricing
+        <input aria-label="Search model prices" className="input mt-1 max-w-sm" value={search}
+          placeholder="Search model or provider" onChange={(event) => setSearch(event.target.value)} />
+      </label>
+      <p className="mt-1 text-xs text-neutral-500">Current API list prices in USD per million tokens. Search to view models; rates are not subscription charges.</p>
+      {query && (matches.length === 0 ? <p className="mt-2 text-sm text-neutral-500">No matching model prices available.</p> : <>
+        <div className="mt-2 max-h-80 overflow-auto">
+          <table className="w-full text-left text-xs">
+            <thead><tr><th className="py-1">Provider / model</th><th className="py-1 text-right">Input / 1M tokens</th><th className="py-1 text-right">Output / 1M tokens</th></tr></thead>
+            <tbody>{matches.slice(0, 50).map((card) => <tr key={`${card.provider}/${card.model}`} className="border-t border-neutral-200 dark:border-neutral-800">
+              <td className="py-1.5" title={card.source}>{card.provider} / {card.model}</td>
+              <td className="py-1.5 text-right tabular-nums">{card.rates.input === undefined ? 'Not available' : `$${card.rates.input}`}</td>
+              <td className="py-1.5 text-right tabular-nums">{card.rates.output === undefined ? 'Not available' : `$${card.rates.output}`}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        {matches.length > 50 && <p className="mt-1 text-xs text-neutral-500">Showing 50 of {matches.length} matches. Refine your search to see more.</p>}
+      </>)}
+    </div>
+  )
+}
+
 export interface AnalyticsReportProps {
   initialTab?: 'usage' | 'limits'
   pricing?: PricingSnapshot | null
@@ -564,8 +601,9 @@ export function AnalyticsReport({
           <div className="flex flex-wrap items-center gap-2"><span>Price catalog: {pricing?.checkedAt ? `updated ${pricing.checkedAt}` : 'bundled seed; not yet refreshed'}</span>
             {onRefreshPricing && <button type="button" className="btn ml-auto" onClick={onRefreshPricing} disabled={pricingRefreshing}>{pricingRefreshing ? 'Refreshing prices…' : 'Refresh prices'}</button>}
           </div>
-          <p className="mt-1">Source: Models.dev public API rates. Fetched prices apply from the refresh date; earlier usage needs a historical rate. Estimates are comparisons, not charges, and require a known subscription billing basis. Metered and unknown billing may have no estimate even when a rate exists.</p>
+          <p className="mt-1">Source: Models.dev public API rates and bundled seed. Fetched prices apply from the refresh date; earlier usage needs a historical rate. Estimates are comparisons, not charges, and require a known subscription billing basis. Metered and unknown billing may have no estimate even when a rate exists.</p>
           {pricing?.error && <p role="alert" className="mt-1 text-red-700 dark:text-red-300">Price refresh failed: {pricing.error}. Using the last saved catalog.</p>}
+          <ModelPriceLookup cards={pricing?.catalog.rateCards ?? RATE_CARD_CATALOG} />
         </div>
         {!boards.length && (
           <p className="rounded-md bg-neutral-100 px-3 py-2 text-xs text-neutral-600 dark:bg-neutral-900 dark:text-neutral-300">
