@@ -33,6 +33,7 @@ const boards: BoardSummary[] = [
     name: 'Baton',
     repo_path: '/repo/baton',
     base_branch: 'main',
+    verification_required: 0, verification_checks: [],
     finish_mode: 'merge',
     attention: 0,
     questions: 0
@@ -42,6 +43,7 @@ const boards: BoardSummary[] = [
     name: 'Website',
     repo_path: '/repo/site',
     base_branch: 'main',
+    verification_required: 0, verification_checks: [],
     finish_mode: 'pr',
     attention: 2,
     questions: 1
@@ -420,7 +422,7 @@ describe('Analytics page shell', () => {
       boards,
       boardId: 8,
       view: 'analytics',
-      inbox: [],
+      overview: { items: [], boards: [] },
       onSelect: () => {},
       onNewBoard: () => {}
     }))
@@ -431,7 +433,7 @@ describe('Analytics page shell', () => {
       boards,
       boardId: 8,
       view: 'board',
-      inbox: [],
+      overview: { items: [], boards: [] },
       onSelect: () => {},
       onNewBoard: () => {}
     }))

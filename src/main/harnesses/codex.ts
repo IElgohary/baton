@@ -8,8 +8,8 @@ import type {
   QuotaLimitReading
 } from '../../shared/limits'
 import { PERCENT_CAP, isoFromEpochSeconds, numberFrom, unavailable, windowFromMinutes } from './limits-util'
-import type { Harness, ParsedEvent } from './types'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage, usageTimestamp } from './usage'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
 const MAX_TOOL_OUTPUT = 20_000
 /**
@@ -17,6 +17,8 @@ const MAX_TOOL_OUTPUT = 20_000
  * MCP servers, apps, plugins, computer or browser use, which act outside that sandbox.
  */
 const READ_ONLY_CONFIG = { mcp_servers: {}, features: { apps: false, plugins: false, computer_use: false, browser_use: false } }
+/** By its header bytes, not its name. */
+const isImage = (a: HarnessAttachment) => readInlineMedia(a.path, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES) !== null
 /**
  * Full access still has Codex's own "dangerous command" check (e.g. `rm -f`): with approvalPolicy 'never' those are
  * rejected outright, so full sessions ask ('on-request') and these approval requests are accepted here.
@@ -308,8 +310,9 @@ export const codex: Harness = {
           : { id: 'thread', method: 'thread/start', params: settings })
       ],
 
-      turn(text) {
-        const input = [{ type: 'text', text }]
+      turn(text, attachments) {
+        // Images go in as local files Codex reads itself; other attachments are listed by path in the prompt text.
+        const input = [...(attachments ?? []).filter(isImage).map((a) => ({ type: 'localImage', path: a.path })), { type: 'text', text }]
         if (thread) return [turnStart(input)]
         queued.push(input)
         return []

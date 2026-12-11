@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { isDuplicateObservation, observationDedupeKey } from '../../shared/analytics'
@@ -281,4 +282,32 @@ test('limits: a provider 429 with a reset hint is error information, never a rem
 
   await expect(pi.limits!(NO_RUN, async () => ({ code: 0, stdout: limited, stderr: '' })))
     .rejects.toThrow(/429 rate limited; resets in 3 hours/)
+})
+
+test('encodeTurn includes base64 images only when magic bytes match and omits misnamed or non-image docs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baton-pi-att-'))
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const imgPath = join(dir, 'shot.png')
+  const fakePngPath = join(dir, 'fake.png')
+  const txtPath = join(dir, 'spec.md')
+  writeFileSync(imgPath, pngBytes)
+  writeFileSync(fakePngPath, 'not a png')
+  writeFileSync(txtPath, '# spec')
+
+  const withImg = JSON.parse(pi.encodeTurn!('Check image', [
+    { id: 1, name: 'shot.png', mimeType: 'image/png', size: pngBytes.length, path: imgPath },
+    { id: 2, name: 'fake.png', mimeType: 'image/png', size: 9, path: fakePngPath },
+    { id: 3, name: 'spec.md', mimeType: 'text/markdown', size: 6, path: txtPath }
+  ]))
+  expect(withImg).toEqual({
+    type: 'prompt',
+    message: 'Check image',
+    images: [{ type: 'image', data: pngBytes.toString('base64'), mimeType: 'image/png' }]
+  })
+
+  const docOnly = JSON.parse(pi.encodeTurn!('Check doc', [
+    { id: 2, name: 'fake.png', mimeType: 'image/png', size: 9, path: fakePngPath },
+    { id: 3, name: 'spec.md', mimeType: 'text/markdown', size: 6, path: txtPath }
+  ]))
+  expect(docOnly).toEqual({ type: 'prompt', message: 'Check doc' })
 })

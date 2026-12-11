@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import { claude } from './claude'
@@ -394,4 +395,49 @@ test('limits: unreadable JSON and unreadable stream-json fail with the CLI’s o
   const { run } = usageRun('', { onUsage: () => ({ code: 1, stdout: 'not json', stderr: 'usage endpoint unavailable' }) })
 
   await expect(claude.limits!(run, NO_RPC)).rejects.toThrow(/Could not read Claude Code usage: usage endpoint unavailable/)
+})
+
+test('sessionArgs passes --add-dir and encodeTurn embeds base64 images and PDFs only when magic bytes match', () => {
+  const args = claude.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1'] })
+  const idx = args.indexOf('--add-dir')
+  expect(idx).toBeGreaterThan(-1)
+  expect(args[idx + 1]).toBe('/tmp/att-1')
+
+  const dir = mkdtempSync(join(tmpdir(), 'baton-claude-att-'))
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00])
+  const imgPath = join(dir, 'shot.png')
+  const misnamedJpgPath = join(dir, 'cam.png')
+  const heicDisguisedPath = join(dir, 'heic.png')
+  const fakePdfPath = join(dir, 'not-a.pdf')
+  const pdfPath = join(dir, 'spec.pdf')
+  const txtPath = join(dir, 'notes.txt')
+  writeFileSync(imgPath, pngBytes)
+  writeFileSync(misnamedJpgPath, jpgBytes)
+  writeFileSync(heicDisguisedPath, Buffer.from('\x00\x00\x00\x18ftypheic'))
+  writeFileSync(fakePdfPath, 'not actually a pdf')
+  writeFileSync(pdfPath, Buffer.from('%PDF-1.4'))
+  writeFileSync(txtPath, 'hello')
+
+  const payload = JSON.parse(claude.encodeTurn!('Look at these', [
+    { id: 1, name: 'shot.png', mimeType: 'image/png', size: pngBytes.length, path: imgPath },
+    { id: 2, name: 'cam.png', mimeType: 'image/png', size: jpgBytes.length, path: misnamedJpgPath },
+    { id: 3, name: 'heic.png', mimeType: 'image/png', size: 12, path: heicDisguisedPath },
+    { id: 4, name: 'not-a.pdf', mimeType: 'application/pdf', size: 18, path: fakePdfPath },
+    { id: 5, name: 'spec.pdf', mimeType: 'application/pdf', size: 8, path: pdfPath },
+    { id: 6, name: 'notes.txt', mimeType: 'text/plain', size: 5, path: txtPath }
+  ]))
+  expect(payload.message.content).toEqual([
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngBytes.toString('base64') } },
+    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: jpgBytes.toString('base64') } },
+    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: Buffer.from('%PDF-1.4').toString('base64') } },
+    { type: 'text', text: 'Look at these' }
+  ])
+
+  // Misnamed or text-only attachments keep plain string content (no API rejection)
+  const plain = JSON.parse(claude.encodeTurn!('Read notes', [
+    { id: 3, name: 'heic.png', mimeType: 'image/png', size: 12, path: heicDisguisedPath },
+    { id: 6, name: 'notes.txt', mimeType: 'text/plain', size: 5, path: txtPath }
+  ]))
+  expect(plain.message.content).toBe('Read notes')
 })

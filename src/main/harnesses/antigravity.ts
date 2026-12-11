@@ -138,13 +138,14 @@ export const antigravity: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume }) {
+  sessionArgs({ model, permission, resume, addDirs }) {
     return [
       '--print=', // stream mode: the prompt comes from stdin
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',
       ...(model ? ['--model', model] : []),
       ...(resume ? ['--conversation', resume] : []),
+      ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only rules.
       ...(permission === 'full' ? ['--dangerously-skip-permissions'] : ['--settings', READ_ONLY_SETTINGS])
     ]

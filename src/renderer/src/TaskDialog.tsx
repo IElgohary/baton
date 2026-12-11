@@ -1,15 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
+import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Epic, HarnessInfo, Run, SessionEvent, Task } from '../../shared/types'
+import type {
+  Artifact,
+  Attachment,
+  Board,
+  Column,
+  Epic,
+  HarnessInfo,
+  PrDetails,
+  PrInlineComment,
+  Run,
+  SessionEvent,
+  Task,
+  TaskVerification
+} from '../../shared/types'
 import { call, onPush, type Act } from './api'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Pill, StatusBadge } from './StatusBadge'
 import { Transcript } from './Transcript'
-import { DiffView } from './DiffView'
+import { DiffViewer, type DiffLayout, type DiffNavigationTarget, type DiffViewerEntry } from './DiffViewer'
+import type { PrDiffLocation } from './prDiffLocation'
 import { Markdown } from './Markdown'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
 import { EMPTY_USAGE_FILTERS, usageQuery, formatMoney, formatTokens } from './UsageAnalytics'
 import { UsageAtGlance } from './UsageAtGlance'
+import { VerificationPanel, VerificationOutputViewer } from './VerificationPanel'
+import { verificationGate } from './status'
 
 interface Props {
   task: Task
@@ -20,9 +38,16 @@ interface Props {
   epics: Epic[]
   /** For the card's own harness/model picker. */
   harnesses?: HarnessInfo[]
-  /** Optional initial artifacts/runs/usage for synchronous rendering in tests. */
+  /** Optional initial attachments/artifacts/runs for synchronous rendering in tests. */
+  attachments?: Attachment[]
   artifacts?: Artifact[]
   runs?: Run[]
+  /** Optional initial diff state for synchronous rendering in tests. */
+  initialDiff?: string
+  initialDiffError?: string
+  initialDiffLayout?: DiffLayout
+  /** Optional initial PR details for synchronous rendering in tests. */
+  initialPrDetails?: PrDetailsState
   ticketUsage?: AnalyticsResult
   chatUsage?: AnalyticsResult
   busy?: boolean
@@ -42,6 +67,65 @@ export function closesPanel(target: Element | null, panel: Pick<Node, 'contains'
 /** Statuses where the latest session is what you want to see first. */
 const ACTIVITY_FIRST: Task['status'][] = ['queued', 'running', 'waiting', 'failed']
 
+export type DiffState =
+  | { status: 'loading' }
+  | { status: 'loaded'; rawDiff: string }
+  | { status: 'error'; message: string }
+
+export type PrDetailsState =
+  | { status: 'loading' }
+  | { status: 'loaded'; details: PrDetails }
+  | { status: 'error'; message: string }
+
+/** PR context belongs to the Changes tab and only exists for cards linked to a PR. */
+export function shouldLoadPrDetails(tab: Tab, prNumber: number | null | undefined): boolean {
+  return tab === 'changes' && prNumber != null
+}
+
+/** Shared with ReviewGuideViewer so both diff surfaces remember the same layout preference. */
+export const CHANGES_DIFF_LAYOUT_KEY = 'reviewGuide:diffLayout'
+
+export function parseDiffLayout(value: string | null | undefined): DiffLayout {
+  return value === 'split' || value === 'unified' ? value : 'unified'
+}
+
+export function readDiffLayout(): DiffLayout {
+  if (typeof window === 'undefined') return 'unified'
+  try {
+    return parseDiffLayout(window.localStorage.getItem(CHANGES_DIFF_LAYOUT_KEY))
+  } catch {
+    return 'unified'
+  }
+}
+
+export function writeDiffLayout(layout: DiffLayout): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(CHANGES_DIFF_LAYOUT_KEY, layout)
+  } catch {
+    // ignore storage quota or sandbox errors
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+const EMPTY_HIGHLIGHTED_LINES: ReadonlySet<DiffLine> = new Set<DiffLine>()
+
+/** Map parsed diff files to the entries DiffViewer renders. */
+export function buildChangesEntries(rawDiff: string): DiffViewerEntry[] {
+  return parseUnifiedDiff(rawDiff).map((fileDiff: ParsedFileDiff) => ({
+    file: fileDiff.path,
+    fileDiff,
+    visibleHunks: fileDiff.hunks,
+    hiddenHunkCount: 0,
+    highlightedLines: EMPTY_HIGHLIGHTED_LINES,
+    comments: [],
+    defaultCollapsed: false
+  }))
+}
+
 /**
  * A card's details, in a panel beside the board: a header with the one action that matters now, then tabs.
  * Title and description save on blur; everything else saves as you change it.
@@ -53,15 +137,21 @@ export function TaskDialog({
   columns,
   epics,
   harnesses = [],
+  attachments: initialAttachments,
   artifacts: initialArtifacts,
   runs: initialRuns,
   ticketUsage: initialTicketUsage,
+  initialDiff,
+  initialDiffError,
+  initialDiffLayout,
+  initialPrDetails,
   act,
   onOpenReviewGuide,
   onClose
 }: Props) {
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
+  const [branch, setBranch] = useState(task.branch ?? '')
   const [runs, setRuns] = useState<Run[]>(initialRuns ?? [])
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
   const [ticketUsage, setTicketUsage] = useState<AnalyticsResult | null>(initialTicketUsage ?? null)
@@ -72,14 +162,54 @@ export function TaskDialog({
   const activeUsageTask = useRef(task.id)
   activeUsageTask.current = task.id
   const usageReload = useRef<() => void>(() => {})
+  const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
   const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
   const [wide, setWide] = useState(false)
-  const [diff, setDiff] = useState<string | null>(null)
+  const [verification, setVerification] = useState<TaskVerification | null>(null)
+  const [diff, setDiff] = useState<DiffState>(() =>
+    initialDiffError !== undefined
+      ? { status: 'error', message: initialDiffError }
+      : initialDiff !== undefined
+        ? { status: 'loaded', rawDiff: initialDiff }
+        : { status: 'loading' }
+  )
+  const [diffLayout, setDiffLayout] = useState<DiffLayout>(() => initialDiffLayout ?? readDiffLayout())
+  const [viewedFiles, setViewedFiles] = useState<Set<string>>(() => new Set())
+  const [navigationTarget, setNavigationTarget] = useState<DiffNavigationTarget | null>(null)
+  const navigationRequest = useRef(0)
+  const [prDetails, setPrDetails] = useState<PrDetailsState>(() => initialPrDetails ?? { status: 'loading' })
+  const [generatingGuide, setGeneratingGuide] = useState(false)
+  const [guideError, setGuideError] = useState<string | null>(null)
   const guideArtifacts = useMemo(() => findReviewGuideArtifacts(artifacts), [artifacts])
   const primaryGuide = guideArtifacts[0] ?? null
   const column = columns.find((c) => c.id === task.column_id)
+  const defaultGuideHarness = task.harness || column?.trigger?.harness || harnesses.find((h) => h.path)?.id || harnesses[0]?.id || ''
+  const defaultGuideModel = task.model ?? column?.trigger?.model ?? ''
+
+  const generateGuide = async () => {
+    if (task.pr_number == null || generatingGuide) return
+    if (!defaultGuideHarness) {
+      setGuideError('No agent is installed. Check Settings.')
+      return
+    }
+    setGeneratingGuide(true)
+    setGuideError(null)
+    try {
+      await call('startReviewGuide', board.id, task.pr_number, { harness: defaultGuideHarness, model: defaultGuideModel })
+      const updated = await act(call('listArtifacts', task.id))
+      if (updated) setArtifacts(updated)
+    } catch (err) {
+      setGuideError(errorMessage(err))
+    } finally {
+      setGeneratingGuide(false)
+    }
+  }
   const busy = task.status === 'queued' || task.status === 'running' || task.status === 'waiting'
-  const question = task.status === 'waiting' ? runs.find((r) => r.question)?.question : null
+  // Several fan-out runners may ask at once: answer them oldest first, each labelled by its runner.
+  const questionRun = task.status === 'waiting'
+    ? [...runs].filter((r) => r.question).sort((a, b) => a.id - b.id)[0] ?? null
+    : null
+  const question = questionRun?.question ?? null
   const runsRef = useRef(runs)
   runsRef.current = runs
 
@@ -121,6 +251,7 @@ export function TaskDialog({
     const load = () => {
       act(call('listRuns', task.id)).then((r) => r && setRuns(r))
       act(call('listArtifacts', task.id)).then((a) => a && setArtifacts(a))
+      act(call('listTaskAttachments', task.id)).then((a) => a && setAttachments(a))
     }
     load()
     // Runs are listed without transcripts, so reloading them is cheap; each SessionView loads and streams its own.
@@ -130,8 +261,94 @@ export function TaskDialog({
     })
   }, [task.id, act])
 
-  const loadDiff = () => act(call('getChanges', task.id)).then((d) => setDiff(d ?? ''))
-  useEffect(() => { if (tab === 'changes') loadDiff() }, [tab, task.id])
+  const uploadTaskFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addTaskAttachment', task.id, f))
+    if (added.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const pickTaskFiles = async () => {
+    const added = await act(call('pickTaskAttachments', task.id))
+    if (added?.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const removeTaskAttachment = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setAttachments((cur) => cur.filter((x) => x.id !== id))
+  }
+  const overviewDrop = useFileDrop(uploadTaskFiles)
+
+  const diffRequest = useRef(0)
+  const loadDiff = () => {
+    const request = ++diffRequest.current
+    setDiff({ status: 'loading' })
+    act(call('getChanges', task.id)).then(
+      (d) => {
+        if (request !== diffRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from an empty diff.
+        if (d === undefined) setDiff({ status: 'error', message: 'The changes request failed.' })
+        else setDiff({ status: 'loaded', rawDiff: d })
+      },
+      (err) => {
+        if (request !== diffRequest.current) return
+        setDiff({ status: 'error', message: errorMessage(err) })
+      }
+    )
+  }
+  useEffect(() => {
+    if (tab !== 'changes' || !task.branch) return
+    loadDiff()
+    return () => { diffRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id, task.branch])
+
+  const prDetailsRequest = useRef(0)
+  useEffect(() => {
+    if (!shouldLoadPrDetails(tab, task.pr_number)) return
+    const request = ++prDetailsRequest.current
+    setPrDetails({ status: 'loading' })
+    act(call('getPrDetails', task.id)).then(
+      (details) => {
+        if (request !== prDetailsRequest.current) return
+        // `act` resolves undefined when the IPC call failed; keep that distinct from missing details.
+        if (details === undefined) setPrDetails({ status: 'error', message: 'The PR details request failed.' })
+        else setPrDetails({ status: 'loaded', details })
+      },
+      (err) => {
+        if (request !== prDetailsRequest.current) return
+        setPrDetails({ status: 'error', message: errorMessage(err) })
+      }
+    )
+    return () => { prDetailsRequest.current++ } // ignore a response that arrives after the tab or task changed
+  }, [tab, task.id, task.pr_number, act])
+
+  useEffect(() => { setViewedFiles(new Set()) }, [task.id])
+
+  const changeDiffLayout = (next: DiffLayout) => {
+    setDiffLayout(next)
+    writeDiffLayout(next)
+  }
+  const toggleFileViewed = (file: string) => {
+    setViewedFiles((prev) => {
+      const next = new Set(prev)
+      if (next.has(file)) next.delete(file)
+      else next.add(file)
+      return next
+    })
+  }
+
+  /** Jump to an inline draft's line in the Changes tab, expanding and highlighting it there. */
+  const goToFile = (location: PrDiffLocation) => {
+    navigationRequest.current += 1
+    setNavigationTarget({ ...location, requestId: navigationRequest.current })
+    setTab('changes')
+  }
+
+  // Verification evidence is reloaded after every app change (a run, a commit, a moved card, an override).
+  const configuredChecks = (board.scripts ?? board.verification_checks)?.length ?? 0
+  useEffect(() => {
+    if (!configuredChecks) return
+    const load = () => { act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v)) }
+    load()
+    return onPush((e) => { if (e.type === 'changed') load() })
+  }, [task.id, act, configuredChecks])
+  const reloadVerification = () => act(call('getTaskVerification', task.id)).then((v) => v && setVerification(v))
 
   const saveTitle = () => {
     const t = title.trim()
@@ -139,7 +356,12 @@ export function TaskDialog({
     if (t !== task.title) act(call('updateTask', task.id, { title: t }))
   }
   const saveDescription = () => { if (description !== task.description) act(call('updateTask', task.id, { description })) }
-  const close = () => { saveTitle(); saveDescription(); onClose() }
+  const saveBranch = () => {
+    const b = branch.trim()
+    if (task.branch !== null || !b || b === task.branch) return
+    act(call('updateTask', task.id, { branch: b }))
+  }
+  const close = () => { saveTitle(); saveDescription(); saveBranch(); onClose() }
 
   // Escape leaves a field first (which saves it), and closes the panel from anywhere else.
   const panel = useRef<HTMLElement>(null)
@@ -167,11 +389,13 @@ export function TaskDialog({
     if (await act(call('deleteTask', task.id).then(() => true))) onClose()
   }
 
+  const hasPrReviewSection = task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0
+  const hasChangesTab = Boolean(task.branch || hasPrReviewSection || primaryGuide)
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'activity', label: 'Activity', count: runs.length },
     { id: 'artifacts', label: 'Artifacts', count: artifacts.length },
-    ...(task.branch ? [{ id: 'changes' as const, label: 'Changes' }] : [])
+    ...(hasChangesTab ? [{ id: 'changes' as const, label: 'Changes' }] : [])
   ]
 
   return (
@@ -187,6 +411,7 @@ export function TaskDialog({
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-neutral-500">
           <StatusBadge status={task.status} />
+          {task.number != null && <span className="font-medium text-neutral-600 dark:text-neutral-300" title={`${board.name} #${task.number}`}>#{task.number}</span>}
           <span>{column?.name ?? 'Deleted column'}</span>
           {task.branch && <><span>·</span><code className="truncate">{task.branch}</code></>}
           {task.pr_number != null && <>
@@ -197,7 +422,12 @@ export function TaskDialog({
           </>}
         </div>
 
-        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} />
+        <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} verification={verification}
+          guide={task.pr_number != null ? {
+            exists: primaryGuide !== null,
+            harness: task.harness || column?.trigger?.harness || (harnesses.find((h) => h.path) ?? harnesses[0])?.id || '',
+            onStarted: () => setTab('activity')
+          } : undefined} />
 
         <nav className="-mb-px flex gap-4 text-sm" role="tablist">
           {tabs.map((t) => (
@@ -211,11 +441,34 @@ export function TaskDialog({
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
-          <label>
-            <span className="label">Description</span>
-            <textarea className="input h-40" value={description} placeholder="What should the agents do?"
-              onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription} />
-          </label>
+          <div {...overviewDrop.dropProps}
+            className={`flex flex-col gap-2 rounded-md transition-colors ${overviewDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
+            <label>
+              <span className="label">Description</span>
+              <textarea className="input h-40" value={description} placeholder="What should the agents do?"
+                onChange={(e) => setDescription(e.target.value)} onBlur={saveDescription}
+                onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadTaskFiles(files) }} />
+            </label>
+            {task.branch === null && (
+              <label>
+                <span className="label">Branch</span>
+                <input aria-label="Branch" className="input" value={branch} placeholder="Named from the title if empty (e.g. fix-login-bug)"
+                  onChange={(e) => setBranch(e.target.value)} onBlur={saveBranch}
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+                <span className="mt-1 block text-xs text-neutral-500">Must be a free local branch name. It can contain “/”.</span>
+              </label>
+            )}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
+                <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => void pickTaskFiles()}>📎 Attach photo or doc</button>
+              </div>
+              {attachments.length > 0
+                ? <AttachmentList attachments={attachments} onRemove={(id) => void removeTaskAttachment(id)} act={act} />
+                : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
+            </div>
+          </div>
+          <BlockerPanel task={task} act={act} />
           <div className="flex flex-wrap gap-3">
             <label className="w-56">
               <span className="label">Epic</span>
@@ -234,10 +487,7 @@ export function TaskDialog({
             <UsageAtGlance rollup={ticketUsage?.totals ?? null} loading={usageLoading} error={usageError} />
           </div>
 
-          {(task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0) && (
-            <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} />
-          )}
-          {primaryGuide && <GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} />}
+          <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} />
 
           {task.worktree_path && (
             <div>
@@ -269,65 +519,203 @@ export function TaskDialog({
           ))}
         </div>
 
-        {task.branch && (
+        {hasChangesTab && (
           <div role="tabpanel" hidden={tab !== 'changes'} className="flex flex-col gap-3">
-            <FinishPanel task={task} board={board} busy={busy} act={act} />
-            {diff === null ? <p className="text-xs text-neutral-500">Loading…</p> : <DiffView diff={diff} />}
+            <VerificationPanel taskId={task.id} board={board} verification={verification} act={act} reload={reloadVerification} heading="Verification before finishing" />
+            {primaryGuide ? (
+              <GuideBanner
+                guide={primaryGuide}
+                onOpen={onOpenReviewGuide}
+                onGenerate={task.pr_number != null ? () => void generateGuide() : undefined}
+                generating={generatingGuide}
+                error={guideError}
+              />
+            ) : task.pr_number != null ? (
+              <GenerateGuideBanner
+                prNumber={task.pr_number}
+                generating={generatingGuide}
+                error={guideError}
+                onGenerate={() => void generateGuide()}
+              />
+            ) : null}
+            {hasPrReviewSection && (
+              <PrCommentDraftsPanel taskId={task.id} prNumber={task.pr_number} prUrl={task.pr_url} drafts={task.pr_comment_drafts ?? []} act={act} onGoToFile={goToFile} />
+            )}
+            {task.pr_number != null && <PrDetailsSections state={prDetails} />}
+            {task.branch && (
+              <ChangesTab
+                task={task}
+                board={board}
+                busy={busy}
+                act={act}
+                verification={verification}
+                diff={diff}
+                layout={diffLayout}
+                onLayoutChange={changeDiffLayout}
+                viewedFiles={viewedFiles}
+                onToggleViewed={toggleFileViewed}
+                onRetry={loadDiff}
+                onGoToFile={goToFile}
+                navigationTarget={navigationTarget}
+                prInlineComments={prDetails.status === 'loaded' ? prDetails.details.inlineComments : []}
+              />
+            )}
           </div>
         )}
       </div>
 
       <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
-        <Composer task={task} question={question ?? null} hasSession={runs.length > 0}
-          agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
-          act={act} onSent={() => setTab('activity')} />
+        {task.status === 'blocked'
+          ? <p className="text-xs text-amber-700 dark:text-amber-300">This card is environment-blocked. Resolve the blocker, then press Resume above; Resume reruns preflight before continuing.</p>
+          : <Composer task={task} question={question} questionLabel={questionRun?.runner_label ?? null} hasSession={runs.length > 0}
+            agent={harnesses.find((h) => h.id === (task.harness || column?.trigger?.harness))?.name ?? 'the default agent'}
+            act={act} onSent={() => setTab('activity')} />}
       </footer>
     </aside>
   )
 }
 
 /** The buttons that matter for the card right now, under its title. Messages go through the composer below. */
-function PrimaryAction({ task, board, column, busy, act }: {
-  task: Task; board: Board; column?: Column; busy: boolean; act: Act
+function PrimaryAction({ task, board, column, busy, act, verification, guide }: {
+  task: Task; board: Board; column?: Column; busy: boolean; act: Act; verification?: TaskVerification | null
+  /** PR cards: generate (or redo) the review guide with this agent. */
+  guide?: { exists: boolean; harness: string; onStarted: () => void }
 }) {
   const [working, setWorking] = useState(false)
+  const [guiding, setGuiding] = useState(false)
+  async function startGuide() {
+    setGuiding(true)
+    const ok = await act(call('startReviewGuide', board.id, task.pr_number!, { harness: guide!.harness, model: task.model ?? '' }).then(() => true))
+    setGuiding(false)
+    if (ok) guide!.onStarted()
+  }
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
-  const canFinish = !busy && task.branch && task.pr_number == null && canFinishAgain(board, task)
-  const canRun = !busy && column?.trigger
-  if (!busy && !canFinish && !canRun && !task.finish_error) return null
+  const gate = verificationGate(board, verification)
+  const blocked = task.status === 'blocked'
+  const finishCandidate = !busy && !blocked && task.branch && canFinishAgain(board, task)
+  const canRun = !busy && !blocked && column?.trigger
+  if (!busy && !finishCandidate && !canRun && !guide && !task.finish_error && !blocked) return null
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
+        {guide && (
+          <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
+            onClick={() => void startGuide()}>{guiding ? 'Starting…' : guide.exists ? '↻ Regenerate review guide' : '🧭 Generate review guide'}</button>
+        )}
+        {blocked && (
+          <>
+            <span className="flex-1 text-sm text-amber-700 dark:text-amber-300">Environment blocked: the step is paused, not failed.</span>
+            <button className="btn-primary" onClick={() => act(call('resumeBlockedTask', task.id))}
+              title="Rerun preflight first, then continue this step">Resume</button>
+          </>
+        )}
         {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
-        {canFinish && (
-          <button className="btn-primary" disabled={working} onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
+        {finishCandidate && (
+          <button className="btn-primary" disabled={working || !gate.allowed}
+            title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
+            onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
           </button>
         )}
       </div>
+      {finishCandidate && !gate.allowed && gate.blockedReason && (
+        <div className="rounded bg-amber-50 p-2 text-xs whitespace-pre-wrap text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{gate.blockedReason}</div>
+      )}
       {task.finish_error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
   )
 }
 
-function GuideBanner({ guide, onOpen }: { guide: NonNullable<ReturnType<typeof findReviewGuideArtifacts>[number]>; onOpen?: (artifactName: string) => void }) {
+/** A paused environment block: the failing check, bounded evidence, the full persisted output, and Resume. */
+export function BlockerPanel({ task, act }: { task: Task; act: Act }) {
+  const blocker = task.blocker
+  if (!blocker) return null
+  return (
+    <section data-task-blocker={blocker.check_id} className="flex flex-col gap-2 rounded-md border border-amber-300 bg-amber-50/70 p-3 dark:border-amber-800 dark:bg-amber-950/30">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold">Environment blocked</span>
+        <Pill tone="attention" label={blocker.check_name || blocker.check_id} />
+        <span className="text-xs text-neutral-500">{blocker.outcome}{blocker.exit_code === null ? '' : ` · exit ${blocker.exit_code}`}</span>
+        {blocker.commit_sha && <code className="text-xs text-neutral-500">{blocker.commit_sha.slice(0, 12)}</code>}
+        <span className="text-xs text-neutral-500">seen {blocker.occurrence_count}×</span>
+        <div className="flex-1" />
+        <button type="button" className="btn-primary" onClick={() => act(call('resumeBlockedTask', task.id))}
+          title="Rerun preflight first, then continue this step">Resume</button>
+      </div>
+      {blocker.evidence && <pre className="max-h-40 overflow-auto rounded bg-white/70 p-2 text-xs whitespace-pre-wrap dark:bg-neutral-950/60">{blocker.evidence}</pre>}
+      <p className="text-xs"><span className="font-medium">Suggested action:</span> {blocker.suggested_action}</p>
+      <VerificationOutputViewer key={blocker.output_ref ?? blocker.check_id} outputRef={blocker.output_ref} act={act} />
+    </section>
+  )
+}
+
+function GuideBanner({
+  guide,
+  onOpen,
+  onGenerate,
+  generating = false,
+  error = null
+}: {
+  guide: NonNullable<ReturnType<typeof findReviewGuideArtifacts>[number]>
+  onOpen?: (artifactName: string) => void
+  onGenerate?: () => void
+  generating?: boolean
+  error?: string | null
+}) {
   const stats = countComments(guide.guide.steps.flatMap((s) => s.comments))
   const steps = guide.guide.steps.length
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-          <span>Review Guide</span>
-          <Pill tone="neutral" label={`${steps} step${steps === 1 ? '' : 's'}`} />
-          {stats.errors > 0 && <Pill tone="danger" label={`✕ ${stats.errors} issue${stats.errors === 1 ? '' : 's'}`} />}
-          {stats.warnings > 0 && <Pill tone="attention" label={`⚠ ${stats.warnings} warning${stats.warnings === 1 ? '' : 's'}`} />}
-          {stats.infos > 0 && <span className="text-xs font-normal text-neutral-500">{stats.infos} note{stats.infos === 1 ? '' : 's'}</span>}
+    <div className="flex flex-col gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/80 dark:bg-indigo-950/35">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+            <span>Review Guide</span>
+            <Pill tone="neutral" label={`${steps} step${steps === 1 ? '' : 's'}`} />
+            {stats.errors > 0 && <Pill tone="danger" label={`✕ ${stats.errors} issue${stats.errors === 1 ? '' : 's'}`} />}
+            {stats.warnings > 0 && <Pill tone="attention" label={`⚠ ${stats.warnings} warning${stats.warnings === 1 ? '' : 's'}`} />}
+            {stats.infos > 0 && <span className="text-xs font-normal text-neutral-500">{stats.infos} note{stats.infos === 1 ? '' : 's'}</span>}
+          </div>
+          <div className="mt-0.5 truncate text-xs text-neutral-500">{guide.artifact.name}: a step-by-step walkthrough with inline comments</div>
         </div>
-        <div className="mt-0.5 truncate text-xs text-neutral-500">{guide.artifact.name}: a step-by-step walkthrough with inline comments</div>
+        <div className="flex shrink-0 items-center gap-2">
+          {onGenerate && (
+            <button type="button" className="btn" disabled={generating} onClick={onGenerate}>
+              {generating ? 'Generating…' : 'Regenerate'}
+            </button>
+          )}
+          {onOpen && <button type="button" className="btn-primary" onClick={() => onOpen(guide.artifact.name)}>Open Review Guide</button>}
+        </div>
       </div>
-      {onOpen && <button type="button" className="btn-primary shrink-0" onClick={() => onOpen(guide.artifact.name)}>Open Review Guide</button>}
+      {error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{error}</div>}
+    </div>
+  )
+}
+
+function GenerateGuideBanner({
+  prNumber,
+  generating,
+  error,
+  onGenerate
+}: {
+  prNumber: number
+  generating: boolean
+  error: string | null
+  onGenerate: () => void
+}) {
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-neutral-200 bg-neutral-50/80 p-3 dark:border-neutral-800 dark:bg-neutral-900/60">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold">Review Guide</div>
+          <div className="mt-0.5 text-xs text-neutral-500">Generate a step-by-step walkthrough with inline comments for PR #{prNumber}.</div>
+        </div>
+        <button type="button" className="btn-primary shrink-0" disabled={generating} onClick={onGenerate}>
+          {generating ? 'Generating…' : 'Generate review guide'}
+        </button>
+      </div>
+      {error && <div className="rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{error}</div>}
     </div>
   )
 }
@@ -350,6 +738,7 @@ function SessionView({ run, column, cwd, open, act, usage }: { usage?: Analytics
       className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
         <b>{column?.name ?? 'Deleted column'}</b>
+        {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
         <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
         <span className="flex-1" />
         {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
@@ -517,7 +906,7 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
           if (!b) return null
           return (
             <span key={id} className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${b.resolved ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300' : 'bg-neutral-200 dark:bg-neutral-800'}`}>
-              {b.resolved ? '✓' : '🔒'} {b.title}
+              {b.resolved ? '✓' : '🔒'} #{b.number} {b.title}
               <button className="ml-0.5 opacity-60 hover:opacity-100" onClick={() => set(task.blocked_by.filter((x) => x !== id))}>✕</button>
             </span>
           )
@@ -525,7 +914,7 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
         {candidates.length > 0 && (
           <select className="input w-auto text-xs" value="" onChange={(e) => e.target.value && set([...task.blocked_by, Number(e.target.value)])}>
             <option value="">+ Add blocker…</option>
-            {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+            {candidates.map((t) => <option key={t.id} value={t.id}>#{t.number} {t.title}</option>)}
           </select>
         )}
       </div>
@@ -543,20 +932,40 @@ export function composerModes(question: string | null, hasSession: boolean): Com
 
 const MODE_LABEL: Record<ComposerMode, string> = { answer: 'Answer', continue: 'Continue session', new: 'New session' }
 
+/** The existing API call each mode sends through: a waiting question is answered, a session is steered or started. */
+export function composerCall(mode: ComposerMode): 'answerQuestion' | 'newTaskSession' | 'followUpTask' {
+  return mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
+}
+
 /**
  * The one place to talk to the card's agent, pinned under the conversation: the agent's question sits right above
  * it, and a toggle picks between continuing the session (steering it while it runs) and starting a new one.
  */
-export function Composer({ task, question, hasSession, agent, act, onSent }: {
-  task: Task; question: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
+export function Composer({ task, question, questionLabel, hasSession, agent, act, onSent }: {
+  task: Task; question: string | null; questionLabel?: string | null; hasSession: boolean; agent: string; act: Act; onSent?: () => void
 }) {
   const modes = composerModes(question, hasSession)
   const [picked, setPicked] = useState<ComposerMode | null>(null)
   const mode = picked && modes.includes(picked) ? picked : modes[0]
   const [text, setText] = useState('')
+  const [staged, setStaged] = useState<Attachment[]>([])
   const [sending, setSending] = useState(false)
   const running = task.status === 'running' || task.status === 'queued'
   const steer = mode === 'continue' && running
+
+  const stageFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('stageAttachment', 'task', task.id, f))
+    if (added.length) setStaged((cur) => [...cur, ...added])
+  }
+  const pickStaged = async () => {
+    const added = await act(call('pickStagedAttachments', 'task', task.id))
+    if (added?.length) setStaged((cur) => [...cur, ...added])
+  }
+  const removeStaged = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setStaged((cur) => cur.filter((x) => x.id !== id))
+  }
+  const drop = useFileDrop(stageFiles)
 
   const placeholder = mode === 'answer' ? 'Your answer…'
     : mode === 'new' ? `Instructions for a new session with ${agent}…`
@@ -564,22 +973,26 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
         : task.pr_number != null ? 'Ask a follow-up, request draft comments, or refine the review…'
           : 'Follow up on the last session…'
   const button = sending ? 'Sending…' : mode === 'answer' ? 'Answer' : mode === 'new' ? 'Start session' : steer ? 'Steer' : 'Send'
+  const canSend = (text.trim().length > 0 || staged.length > 0) && !sending
 
   async function send() {
     const t = text.trim()
-    if (!t || sending) return
+    if ((!t && staged.length === 0) || sending) return
     setSending(true)
-    const name = mode === 'answer' ? 'answerQuestion' : mode === 'new' ? 'newTaskSession' : 'followUpTask'
-    const ok = await act(call(name, task.id, t).then(() => true))
+    const name = composerCall(mode)
+    const ids = staged.map((a) => a.id)
+    const ok = await act(call(name, task.id, t, ids).then(() => true))
     setSending(false)
-    if (ok) { setText(''); setPicked(null); onSent?.() }
+    if (ok) { setText(''); setStaged([]); setPicked(null); onSent?.() }
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div {...drop.dropProps} className={`flex flex-col gap-2 rounded-md transition-colors ${drop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
       {question && mode === 'answer' && (
         <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-800 dark:bg-amber-950/40">
-          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">The agent asks</div>
+          <div className="mb-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+            {questionLabel ? `${questionLabel} asks` : 'The agent asks'}
+          </div>
           <Markdown text={question} className="max-h-40 overflow-y-auto text-sm" />
         </div>
       )}
@@ -593,11 +1006,16 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
           ))}
         </div>
       )}
+      {staged.length > 0 && (
+        <AttachmentList compact attachments={staged} onRemove={(id) => void removeStaged(id)} act={act} />
+      )}
       <div className="flex items-end gap-2">
+        <button type="button" className="btn px-2" title="Attach photo or document" aria-label="Attach file" onClick={() => void pickStaged()}>📎</button>
         <textarea aria-label="Message" className="input max-h-48 min-h-16 flex-1 resize-y" rows={2} placeholder={`${placeholder} (${IS_MAC ? '⌘↵' : 'Ctrl+Enter'})`}
           value={text} onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => { const files = pastedFiles(e); if (files) void stageFiles(files) }}
           onKeyDown={(e) => { if (e.key === 'Enter' && (IS_MAC ? e.metaKey : e.ctrlKey)) { e.preventDefault(); void send() } }} />
-        <button className="btn-primary" disabled={!text.trim() || sending} onClick={() => void send()}>{button}</button>
+        <button className="btn-primary" disabled={!canSend} onClick={() => void send()}>{button}</button>
       </div>
     </div>
   )
@@ -605,13 +1023,17 @@ export function Composer({ task, question, hasSession, agent, act, onSent }: {
 
 const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
-/** Finished cards don't offer finishing again, except a PR, which can be updated with new commits. */
-export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url'>): boolean {
-  if (board.finish_mode === 'pr') return true
+/**
+ * Finished cards don't offer finishing again, except a PR (updated with new commits) and a card worked on since
+ * (it has a worktree again: finishing saves that work and removes it).
+ */
+export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url' | 'worktree_path'>): boolean {
+  if (board.finish_mode === 'pr' || task.worktree_path) return true
   return !(task.merged_at || task.published_at || task.finished_at)
 }
 
-export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'>): string {
+export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'> & { pr_number?: number | null }): string {
+  if (task.pr_number != null) return '✓ Finish' // following someone's PR: pushing is a Changes-tab action
   switch (board.finish_mode) {
     case 'pr':
       return task.pr_url ? '⇡ Update PR' : '⇡ Open PR'
@@ -620,14 +1042,212 @@ export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branc
     case 'publish':
       return '⇡ Publish branch'
     case 'notify':
-      return '✓ Mark finished'
+      return '✓ Finish'
   }
 }
 
-/** Finishing (merge / PR / publish / notify per the board) and worktree cleanup; the Changes tab shows the diff. */
-export function FinishPanel({ task, board, busy, act }: { task: Task; board: Board; busy: boolean; act: Act }) {
+/** Read-only PR context shown above the diff: the PR description, then its comments and reviews. */
+export function PrDetailsSections({ state }: { state: PrDetailsState }) {
+  const details = state.status === 'loaded' ? state.details : null
+  const status = (loading: string, empty: string) =>
+    state.status === 'loading'
+      ? <p className="text-sm text-neutral-500">{loading}</p>
+      : state.status === 'error'
+        ? <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>
+        : !details
+          ? null
+          : details.body.trim()
+            ? <Markdown text={details.body} className="text-sm" />
+            : <p className="text-sm text-neutral-500">{empty}</p>
+
+  return (
+    <>
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Description</summary>
+        <div className="border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {status('Loading PR description…', 'No description provided.')}
+        </div>
+      </details>
+
+      <details className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-semibold">Conversation</summary>
+        <div className="flex flex-col gap-3 border-t border-neutral-200 px-3 py-2 dark:border-neutral-800">
+          {state.status === 'loading' && <p className="text-sm text-neutral-500">Loading conversation…</p>}
+          {state.status === 'error' && <p className="text-sm whitespace-pre-wrap text-red-700 dark:text-red-300">{state.message}</p>}
+          {details && details.comments.length === 0 && details.reviews.length === 0 && (
+            <p className="text-sm text-neutral-500">No comments or reviews yet.</p>
+          )}
+          {details?.comments.map((comment, i) => (
+            <div key={`comment-${comment.id ?? i}`} className="border-l-2 border-neutral-200 pl-3 dark:border-neutral-700">
+              <div className="text-xs text-neutral-500"><span className="font-medium text-neutral-700 dark:text-neutral-300">{comment.author ? `@${comment.author}` : 'Unknown author'}</span> commented</div>
+              {comment.body.trim()
+                ? <Markdown text={comment.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No comment text.</p>}
+            </div>
+          ))}
+          {details?.reviews.map((review, i) => (
+            <div key={`review-${review.id ?? i}`} className="border-l-2 border-indigo-200 pl-3 dark:border-indigo-800">
+              <div className="text-xs text-neutral-500">
+                <span className="font-medium text-neutral-700 dark:text-neutral-300">{review.author ? `@${review.author}` : 'Unknown author'}</span> reviewed
+                {review.state && <span className="ml-1.5 rounded bg-neutral-100 px-1.5 py-0.5 font-medium text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{review.state}</span>}
+              </div>
+              {review.body.trim()
+                ? <Markdown text={review.body} className="text-sm" />
+                : <p className="text-sm text-neutral-500">No review text.</p>}
+            </div>
+          ))}
+        </div>
+      </details>
+    </>
+  )
+}
+
+/** The Changes tab: finish controls, layout toggle, and the parsed diff with explicit loading/error/empty states. */
+export function ChangesTab({
+  task,
+  board,
+  busy,
+  act,
+  verification,
+  diff,
+  layout,
+  onLayoutChange,
+  viewedFiles,
+  onToggleViewed,
+  onRetry,
+  prInlineComments = [],
+  onGoToFile,
+  navigationTarget = null
+}: {
+  task: Task
+  board: Board
+  busy: boolean
+  act: Act
+  verification?: TaskVerification | null
+  diff: DiffState
+  layout: DiffLayout
+  onLayoutChange: (layout: DiffLayout) => void
+  viewedFiles: ReadonlySet<string>
+  onToggleViewed: (file: string) => void
+  onRetry: () => void
+  /** GitHub inline review comments, anchored to their file/line/side in the diff. */
+  prInlineComments?: readonly PrInlineComment[]
+  /** Jump from an inline draft callout to its file and line. */
+  onGoToFile?: (location: PrDiffLocation) => void
+  /** A requested jump from elsewhere in the dialog, revealed and highlighted by the diff. */
+  navigationTarget?: DiffNavigationTarget | null
+}) {
+  const entries = useMemo(() => (diff.status === 'loaded' ? buildChangesEntries(diff.rawDiff) : []), [diff])
+  // Only inline drafts belong next to their diff line; general ones stay in the PR drafts panel.
+  const inlinePrDrafts = useMemo(
+    () => (task.pr_comment_drafts ?? []).filter((d) => d.kind === 'inline' && d.status !== 'discarded'),
+    [task.pr_comment_drafts]
+  )
+  const canEditPrComments = task.pr_number != null
+  const hasPrCommentContent = inlinePrDrafts.length > 0 || prInlineComments.length > 0
+
+  return (
+    <div className="flex flex-col gap-3">
+      <FinishPanel task={task} board={board} busy={busy} act={act} verification={verification} />
+
+      <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+        role="group" aria-label="Diff layout">
+        {(['unified', 'split'] as const).map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={layout === option}
+            onClick={() => onLayoutChange(option)}
+            className={`rounded px-2.5 py-0.5 font-medium ${layout === option
+              ? 'bg-white text-neutral-900 shadow-2xs dark:bg-neutral-950 dark:text-neutral-100'
+              : 'text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'}`}
+          >
+            {option === 'unified' ? 'Unified' : 'Split'}
+          </button>
+        ))}
+      </div>
+
+      {diff.status === 'loading' && (
+        <div className="rounded-md border border-neutral-200 p-4 text-center text-sm text-neutral-500 dark:border-neutral-800">
+          Loading changes…
+        </div>
+      )}
+
+      {diff.status === 'error' && (
+        <div className="rounded-md border border-red-200 bg-red-50/60 p-3 text-sm dark:border-red-900/70 dark:bg-red-950/30">
+          <div className="font-medium text-red-800 dark:text-red-300">Could not load changes</div>
+          <p className="mt-1 text-xs whitespace-pre-wrap text-red-700 dark:text-red-400">{diff.message}</p>
+          <button type="button" className="btn mt-2 text-xs" onClick={onRetry}>Retry</button>
+        </div>
+      )}
+
+      {diff.status === 'loaded' && entries.length === 0 && !hasPrCommentContent && (
+        <div className="rounded-md border border-dashed border-neutral-300 p-6 text-center text-sm text-neutral-500 dark:border-neutral-800">
+          No changes found for this task.
+        </div>
+      )}
+
+      {diff.status === 'loaded' && (entries.length > 0 || hasPrCommentContent) && (
+        <DiffViewer
+          entries={entries}
+          layout={layout}
+          viewedFiles={viewedFiles}
+          onToggleViewed={onToggleViewed}
+          prDrafts={inlinePrDrafts}
+          prInlineComments={prInlineComments}
+          onUpdatePrDraft={
+            canEditPrComments
+              ? async (draftId, patch) => {
+                  await act(call('updatePrCommentDraft', task.id, draftId, patch))
+                }
+              : undefined
+          }
+          onPostPrDraft={
+            canEditPrComments
+              ? async (draftId) => {
+                  await act(call('postPrComment', task.id, draftId))
+                }
+              : undefined
+          }
+          onOpenExternal={(url) => void act(call('openExternal', url))}
+          onGoToFile={onGoToFile}
+          navigationTarget={navigationTarget}
+          onAddPrComment={
+            canEditPrComments
+              ? async ({ path, line, side, body }) => {
+                  const saved = await act(
+                    call('addPrCommentDraft', task.id, {
+                      kind: 'inline',
+                      path,
+                      line,
+                      side,
+                      body,
+                      status: 'approved'
+                    })
+                  )
+                  // Keep the composer open on failure (act resolves undefined) so the body isn't lost.
+                  if (!saved) throw new Error('Saving the PR comment failed.')
+                }
+              : undefined
+          }
+        />
+      )}
+    </div>
+  )
+}
+
+/** Finishing: deliver per the board (merge / PR / publish / notify), remove the worktree, move to Done. */
+export function FinishPanel({ task, board, busy, act, verification }: {
+  task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
+}) {
   const [working, setWorking] = useState(false)
+  const gate = verificationGate(board, verification)
   const finish = async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }
+  if (task.status === 'blocked') return (
+    <div className="rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+      This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
+    </div>
+  )
   if (!task.branch) return null // never ran: nothing to finish
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
@@ -640,17 +1260,16 @@ export function FinishPanel({ task, board, busy, act }: { task: Task; board: Boa
         {task.published_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ pushed to origin/{task.branch}</span>}
         {task.finished_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ finished</span>}
         <div className="flex-1" />
-        {task.worktree_path && (
-          <button className="btn" disabled={busy} onClick={() => {
-            if (confirm('Remove this task\'s worktree folder? Uncommitted work is committed to its branch first; the branch is kept.')) act(call('removeWorktree', task.id))
-          }}>Remove worktree</button>
-        )}
         {canFinishAgain(board, task) && (
-          <button className="btn-primary" disabled={busy || working} onClick={finish}>
+          <button className="btn-primary" disabled={busy || working || !gate.allowed}
+            title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
             {working ? 'Finishing…' : finishButtonLabel(board, task)}
           </button>
         )}
       </div>
+      {!gate.allowed && gate.blockedReason && (
+        <div className="mt-2 rounded bg-amber-50 p-2 text-xs whitespace-pre-wrap text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">{gate.blockedReason}</div>
+      )}
       {task.finish_error && <div className="mt-2 rounded bg-red-50 p-2 text-xs whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{task.finish_error}</div>}
     </div>
   )

@@ -211,3 +211,8 @@ test('limits: API-key sign-in has no account quota, and older output with no gro
   await expect(antigravity.limits!(async () => ({ code: 0, stdout: limitFixture('agy-usage-old.json'), stderr: '' }), NO_RPC))
     .rejects.toThrow(/no enabled quota buckets/)
 })
+
+test('sessionArgs forwards --add-dir for attachments', () => {
+  const args = antigravity.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1', '/tmp/att-2'] })
+  expect(args).toEqual(expect.arrayContaining(['--add-dir', '/tmp/att-1', '--add-dir', '/tmp/att-2']))
+})

@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { codex } from './codex'
@@ -77,6 +78,16 @@ test('errors: failed turn, failed thread start; server requests are declined', (
   // a rejected turn/start fails the turn instead of hanging the session
   expect(p.line(JSON.stringify({ id: 'turn-1', error: { message: 'thread not found' } })))
     .toEqual([{ kind: 'turn_end', ok: false, response: '', error: 'thread not found' }])
+})
+
+test('image attachments go in as localImage before the text; other files stay in the prompt text', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-att-'))
+  const png = join(dir, 'a.png'); writeFileSync(png, Buffer.from('89504e470d0a1a0a0000', 'hex'))
+  const txt = join(dir, 'b.png'); writeFileSync(txt, 'not an image')
+  const p = codex.parser(READ)
+  p.line(JSON.stringify({ id: 'thread', result: { thread: { id: 't' } } }))
+  const att = (path: string) => ({ id: 1, name: 'x', mimeType: 'image/png', size: 1, path })
+  expect(JSON.parse(p.turn!('look', [att(png), att(txt)])[0]).params.input).toEqual([{ type: 'localImage', path: png }, { type: 'text', text: 'look' }])
 })
 
 test('probe: version, login status, listed models only', async () => {

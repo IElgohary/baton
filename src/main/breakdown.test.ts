@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
+import { createAttachments } from './attachments'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import type { HarnessAttachment } from './harnesses/types'
 
 /** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
 function checkouts(opts: { fail?: string } = {}) {
@@ -130,6 +132,7 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
 
   bd.startBrainstorm(epic, 'fake', 'brainstorm') // allowed with no description yet
   expect(bd.get(epic)).toMatchObject({ running: true, mode: 'brainstorm', question: null })
+  expect(pushes.some((e) => e.type === 'changed')).toBe(true) // starting a live session refreshes the board
 
   await waitFor(() => bd.get(epic).question !== null || !bd.get(epic).running)
   expect(bd.get(epic)).toMatchObject({ running: false, question: 'Which login providers?', error: null, mode: 'brainstorm' })
@@ -138,7 +141,9 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
   expect(pushes.some((e) => e.type === 'breakdown' && e.event.kind === 'question')).toBe(true)
   expect(() => bd.answer(epic, '   ')).toThrow(/answer/)
 
+  const beforeAnswer = pushes.length
   bd.answer(epic, 'GitHub and Google')
+  expect(pushes.slice(beforeAnswer).some((e) => e.type === 'changed')).toBe(true) // resuming refreshes the board
   expect(bd.get(epic)).toMatchObject({ running: true, question: null })
   expect(db.getEpic(epic)?.attention).toBeNull()
 
@@ -160,19 +165,50 @@ test('stopping a brainstorm while it waits on a question clears the question and
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const pushes: PushEvent[] = []
   const bd = createBreakdowns({ ...checkouts(),
-    db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {},
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: (e) => pushes.push(e),
     notify: (kind, title, body) => notices.push({ kind, title, body })
   })
   bd.startBrainstorm(epic, 'fake', 'brainstorm')
   await waitFor(() => bd.get(epic).question !== null)
   expect(db.getEpic(epic)?.attention).toBe('question')
   notices.length = 0
+  pushes.length = 0
   bd.stop(epic)
   expect(bd.get(epic).question).toBeNull()
   expect(db.getEpic(epic)?.attention).toBeNull()
+  expect(pushes).toEqual([{ type: 'changed' }]) // the paused-session indicator and Stop action disappear
   expect(notices).toEqual([])
   expect(() => bd.answer(epic, 'GitHub')).toThrow(/not waiting/)
+})
+
+test('stopping a running session publishes changed immediately, then again when it has stopped', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'Build auth', '#000')
+  const pushes: PushEvent[] = []
+  const bd = createBreakdowns({ ...checkouts(),
+    db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: (e) => pushes.push(e)
+  })
+
+  bd.start(epic, 'fake', 'hang') // never finishes on its own, so it stays live until stopped
+  expect(pushes.some((e) => e.type === 'changed')).toBe(true) // starting shows the running pill and Stop action
+  expect(bd.get(epic).running).toBe(true)
+  // Wait for the launched turn (kill is only available once the checkout and spawn are done).
+  await waitFor(() => pushes.some((e) => e.type === 'breakdown' && e.event.kind === 'user'))
+  pushes.length = 0
+
+  bd.stop(epic)
+  // The stop request is visible at once, but the session stays running until its process is gone.
+  expect(pushes).toEqual([{ type: 'changed' }])
+  expect(bd.get(epic).running).toBe(true)
+
+  await waitFor(() => !bd.get(epic).running)
+  // The next query no longer reports a live session: the running pill, Stop action and running count drop it.
+  expect(bd.get(epic)).toMatchObject({ running: false, question: null })
+  expect(pushes).toContainEqual({ type: 'changed' }) // the transition to stopped refreshed the board too
+  expect(bd.runningCount()).toBe(0)
 })
 
 test('a brainstorm that ends without epic.md keeps the description', async () => {
@@ -315,4 +351,43 @@ test('breakdown usage survives a failed session and a stopped session', async ()
   bd.stop(stoppedEpic)
   await waitFor(() => !bd.get(stoppedEpic).running)
   expect(db.usageObservationsForEpic(stoppedEpic)).toMatchObject([{ tokens: epicUsageTokens(9, 4) }])
+})
+
+test('brainstorm & answer pass epic and message attachments to the harness', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'spy')
+  const epicId = db.createEpic(boardId, 'Auth', 'Spec', '#000')
+  const c = checkouts()
+  const attachments = createAttachments({ db, rootDir: join(c.worktreeRoot, 'att') })
+  const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
+  const spy = {
+    ...fake,
+    id: 'spy',
+    encodeTurn: (text: string, atts?: HarnessAttachment[]) => {
+      encoded.push({ text, attachments: atts })
+      return fake.encodeTurn!(text, atts)
+    }
+  }
+  const bd = createBreakdowns({ ...c, db, harnesses: [spy], attachments, resolveBin: () => process.execPath, spawn, push: () => {} })
+
+  const epicDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'epic', {
+    name: 'flow.png', mimeType: 'image/png',
+    dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=='
+  })
+  bd.startBrainstorm(epicId, 'spy', 'brainstorm')
+  await waitFor(() => bd.get(epicId).question !== null)
+  expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id])
+  expect(encoded[0].text).toContain('flow.png')
+
+  const ansDoc = attachments.saveFromBase64({ kind: 'epic', id: epicId }, 'staged', {
+    name: 'providers.txt', mimeType: 'text/plain', dataBase64: Buffer.from('GitHub').toString('base64')
+  })
+  bd.answer(epicId, '', [ansDoc.id])
+  await waitFor(() => !bd.get(epicId).running)
+  expect(encoded[1].attachments?.map((a) => a.id)).toEqual([ansDoc.id])
+  expect(encoded[1].text).toContain('providers.txt')
+  const userEvents = bd.get(epicId).events.filter((e) => e.kind === 'user')
+  expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['flow.png'])
+  expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['providers.txt'])
 })

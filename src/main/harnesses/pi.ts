@@ -8,7 +8,7 @@ import { normalizeCharge, normalizeTokenCounts } from '../../shared/analytics'
 
 import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits'
 import { numberFrom, unavailable } from './limits-util'
-import type { Harness, ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
 /** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
 const READ_ONLY_ARGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve']
@@ -123,7 +123,14 @@ export const pi: Harness = {
     ]
   },
 
-  encodeTurn: (text) => JSON.stringify({ type: 'prompt', message: text }),
+  encodeTurn(text: string, attachments?: HarnessAttachment[]) {
+    const images: { type: 'image'; data: string; mimeType: string }[] = []
+    for (const a of attachments ?? []) {
+      const img = readInlineMedia(a.path, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES)
+      if (img) images.push({ type: 'image', data: img.data, mimeType: img.mediaType })
+    }
+    return JSON.stringify(images.length > 0 ? { type: 'prompt', message: text, images } : { type: 'prompt', message: text })
+  },
 
   promptNote: (permission) => permission !== 'full'
     ? '\n\n(Read-only session: only the read, grep, find and ls tools are available. You cannot edit files or run commands.)'

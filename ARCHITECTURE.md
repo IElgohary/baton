@@ -5,6 +5,7 @@ Baton is an Electron app: a React renderer for the board, and a Node main proces
 ```
 src/shared/types.ts                 types shared by both sides
 src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
+src/shared/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
@@ -12,8 +13,9 @@ src/main/db.ts                      createDb(path): schema, versioned upgrades, 
 src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
+src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup
+src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
 src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
 src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
@@ -35,14 +37,17 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 
 | Table | Holds |
 |---|---|
-| `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`) |
-| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column) |
-| `tasks` | column, position, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, optional harness/model overriding the column trigger's |
+| `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`), next task number |
+| `workflows` | one lane per board: name and entry column |
+| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
+| `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
-| `runs` | one agent session: column, harness, model, harness session id, result, pending question |
+| `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
+| `fanout_groups` | one parallel read-only execution: expected runners, status, combined summary, and the single route claim |
 | `run_events` | the session transcript, one normalized event per row |
 | `artifacts` | documents agents saved, one per task and name |
+| `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
 
 ## Sessions
@@ -64,27 +69,87 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**
-   - The task's worktree is created on first use. The branch and folder names are picked so they never collide with leftovers.
+   - The task's worktree is created on first use at `<worktreeRoot>/<boardId>/<board-local number>`. A new branch is the title's bare slug (`fix-login-bug`); if that local branch exists, it is tried once more as `<slug>-<board number>`. If both are taken, the card stops with an error naming them instead of inventing a third name. Existing branches are kept verbatim. Old worktree folders keep working because their path is recorded on the card.
    - The blockers' branches are merged into the worktree.
+   - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.
+   - An automatic failure bouncing into a full-auto Build column resumes the builder only when it is still safe: harness, model, session id, worktree, branch and HEAD all match the task's current state. HEAD is checked before blocker branches are merged, and a reviewer is read-only, so any HEAD movement means someone else changed the checkout. A changed card harness/model, a New session, or any other mismatch starts a fresh builder with the normal Build prompt plus a compact handoff (previous summary, commit log, diff stat), never the old transcript. The run records why it started fresh.
+   - If the stored builder session is gone, the resumed correction can fail before completing a turn. That run is finished with a `Could not resume builder session` summary, then exactly one fresh builder starts with the same Build prompt and handoff. This fallback neither routes through `onFailure` nor counts a failure bounce; if the fresh builder also fails, it follows the normal failure path. Stop, card move/delete, or app shutdown during the resume prevents the fallback.
    - A question pauses the card instead (status `waiting`).
 4. **Dependencies resolve.** A blocker is resolved once its latest session succeeded or it sits in a done column.
    - Queued dependents start.
-   - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next ⚡ column.
+   - Dependents flagged *auto-start* (they were given blockers) move from a column without a trigger to the next runnable stage in their own workflow. A card parked in shared Backlog starts at its workflow's entry column, never at another lane's first stage.
 5. **Messages from the user.** The queue entry's message says what to send: an answer (resume, after a question), a follow-up (resume the card's latest session; a running one is interrupted first, which is how steering works), or a new session (`runner.newSession`: no resume, the message is the instruction, full-auto, and the card stays in its column). These run in any column, ⚡ or not.
 6. **After a restart,** interrupted sessions are marked failed. Queued tasks (including answers not yet sent) start again, and sessions paused on a question stay paused.
+
+**Deleting a card or a board.** `api.deleteTask` / `api.deleteBoard` tear a session down before any row disappears: `runner.forget` **detaches** it (late `record` / `onSessionId` / `onArtifact` calls become no-ops), drops a follow-up queued behind it (so the exit doesn't start a fresh session), the process is killed, and the caller waits (bounded by `stopWaitMs`) for it to actually exit. Only then is the worktree removed and the task (or board) row deleted, cascading to `runs` and `run_events`. A running review guide on the card is killed too (`reviewGuides.forget`). `deleteBoard` also pauses the queue first, so a queued task on the board cannot start mid-teardown. `db.appendEvent` is the last line of defence: it drops an event whose run is already gone (returns `false` and warns) instead of letting a racing stdout line trip the `run_events → runs` foreign key.
+
+### Read-only fan-out
+
+A column with `permission: read` may define several runners in its trigger (`runners: [{ harness, model, prompt }]`). One runner is the ordinary single-session path; several runners form one **fan-out group**:
+
+- The worktree, blocker merges and `{{diff}}` are prepared once. Each runner's prompt is rendered against that shared context and every child session starts with `permission: read` (the harness enforces it), all under the global parallel-session limit. A group is admitted only when all of its child slots fit, so it never starts partially.
+- Child runs carry `fanout_group_id`, `runner_index` and a `runner_label`, so the card's Activity tab lists and opens each session separately.
+- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
+- Stop, move and delete cancel every child and mark the group cancelled, so a late completion cannot route. On restart, an interrupted running group becomes `interrupted`/failed and is never routed; a waiting question group stays waiting and resumes only that runner from its pending run.
+- `lastSummary()` returns a completed group's combined summary (success or failure) so `{{prev.summary}}` carries every reviewer's notes into the next column. Full-auto columns are rejected if they define more than one runner, both on save and when persisted triggers are loaded.
+
+## Workflows (lanes)
+
+A board can hold several workflows. A workflow is only a **name + entry column**; there is no graph editor and no per-workflow route table. Routing stays column-level: `trigger.onSuccess` / `trigger.onFailure` and `verify.onSuccess` / `verify.onFailure`.
+
+- **Backlog** and **Done** are shared columns (`shared_role`), used by every lane.
+- Every other column belongs to exactly one workflow (`workflow_id`) and is an exclusive stage.
+- A workflow's entry column must be one of its exclusive stages.
+- A route from an exclusive stage may target another stage in the same lane or a shared column. A route that jumps directly into another lane's exclusive column is rejected, so a misconfigured Quick-fix stage cannot leak into Feature's Review.
+- A card stores its `workflow_id`. Creating without a workflow puts it in shared Backlog with the default workflow; creating with one puts it in that workflow's entry column. Dragging from Backlog onto an exclusive stage assigns the destination's workflow atomically. Moving to shared Done (or shared Backlog) preserves the workflow.
+- The renderer groups columns by lane when a board has more than one workflow, offers an all-lanes view plus a filter per lane, and shows a workflow badge on cards. A single-workflow board keeps the original column order and presentation.
+- Auto-start is workflow-aware: a blocked card in Backlog advances to its own workflow's entry column, not whichever trigger happens to be first by board position.
+
+The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
 
 ## Verify cards
 
 Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
 
+## Review guides
+
+`reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time; deleting the card kills its guide.
+
+The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
+
+## Scripts, script columns and preflight
+
+A board owns trusted, user-supplied **scripts** (the generalized verification checks): executable + argument array, relative cwd, env, timeout, `required` and `preflight` flags. Scripts run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. Every run is bound to the HEAD and worktree state before execution, and its command, cwd, exit code and bounded stdout/stderr are persisted as evidence. The evidence tables keep their verification-era names; a script is the same command/evidence model.
+
+- **Script columns** are deterministic stages: they run the board's preflights, then their selected scripts in board-configured order. `scriptIds` omitted means every non-preflight script (legacy verify behaviour); an explicit subset only judges those scripts. Every selected script runs, so all failing output is available. All exit 0 → `onSuccess`; any non-zero exit → `onFailure` and the normal bounce count.
+- **Preflight scripts** (`preflight: true`) are environment gates, e.g. `docker info` or a database ping. They run first in a script column and before a write-enabled agent column, after the card checkout exists and blocker work is merged. A failed preflight is `environment_blocked` with its command, exit code and output as evidence, and the step stops before any selected script runs or any agent run/session is created. Read-only agent columns do not run preflights. A script may carry a display-only `suggestedAction`; Baton shows it and never executes or repairs anything from it.
+- A spawn/executable-start failure is `environment_blocked` too. Only an explicit `environment_blocked` outcome becomes the paused `blocked` state; a regular `failed` script keeps the existing failure routing and bounce behavior.
+- The command's exit code decides its outcome. A zero-exit script that dirties the worktree or moves HEAD still follows `onSuccess`, but the run records `worktree_dirty` and its evidence is stale for the current clean revision, so it cannot satisfy the finish gate.
+- A preflight never counts as a required regular script, so it can neither satisfy nor weaken the finish gate. The board-wide gate requires every `required` non-preflight script to have current, clean, non-stale passing evidence on the card's current commit, regardless of which lane or script column produced it. A lane without that column cannot bypass it.
+- Existing databases migrate additively: `scripts_json` is seeded from `verification_checks_json`, `script_json` from `verify_json` without `scriptIds`, and the old columns remain for rollback/debugging while runtime reads and writes use the script fields.
+- The stock Build prompt uses `{{script.output}}`; `{{verification.output}}` remains an exact compatibility alias with identical rendered content.
+
+### Environment-blocked cards
+
+An environment block is a pause, not a failure:
+
+- The card stays in its column with status and attention `blocked`; it is not resolved, so dependents stay blocked, and it never follows `onSuccess`/`onFailure`.
+- `failure_bounces` is neither incremented nor reset by blocking, by a Resume attempt, or by cancelling one.
+- The blocker is persisted on the task (`blocker_json`) as a small snapshot: failing check id/name, outcome, checked revision, exit code, verification run id and output reference, a bounded evidence excerpt, the suggested action, detection time, occurrence count, and whether it has notified. The full stdout/stderr remains in `verification_outputs`.
+- A blocker's equivalence key is `(check id, outcome, revision)`. Re-detecting the same key updates the evidence/count but emits no second notification and starts no automatic attempt. A different check, outcome or revision is a new blocker and may notify once.
+- **Resume** is the only automatic way out. It validates the card is blocked, queues it through the normal database queue (so dependencies and the concurrency limit still apply), and preserves the blocker and bounce count. The normal start path reruns the board's current preflights from scratch; only a clean pass clears the blocker and continues the column's step (the existing session in an agent column, or the regular checks in a verification column). A repeated failure leaves the card blocked in place.
+- Generic Run again, follow-up, new-session and finish paths refuse a blocked card. An explicit move to another column clears the stale blocker and follows the normal move semantics.
+- Checkout/preflight work is registered as an active runner operation, so it holds a concurrency slot and Stop/quit can cancel the verifier process group. Stopping a queued or running Resume returns the card to its previous blocked state and evidence without routing or notifying again.
+- A restart keeps blocked cards untouched (`recover` does not start them). If the app closes during a Resume preflight, the persisted blocker makes `recover` restore `blocked` rather than turning the interrupted run into a generic failure. Baton never auto-repairs the environment: no database resets, dependency upgrades or configuration rewrites.
+
 ## Finishing
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
 
-In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification.
+In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification. The card also offers **Finish & remove worktree**, which commits any leftover work to the branch and then deletes the folder. Once every (non-verify) task in an epic is finished, notify mode creates one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic; it is removed from the epic dialog or with the epic.
 
 In `merge`, `pr`, and `publish` modes:
 

@@ -1,9 +1,9 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { ActivityAttribution, UsageObservation } from '../shared/analytics'
 import { normalizeRequestedModel } from '../shared/analytics'
-import type { Permission, SessionEvent } from '../shared/types'
-import type { Harness } from './harnesses/types'
 import type { HarnessUsageEvent } from './harnesses/usage'
+import type { Attachment, Permission, SessionEvent } from '../shared/types'
+import type { Harness, HarnessAttachment } from './harnesses/types'
 
 export type Spawn = (bin: string, args: string[], opts: SpawnOptions) => ChildProcess
 
@@ -85,6 +85,16 @@ export interface SessionUsageContext {
   onObservation: (observation: UsageObservation) => void
 }
 
+/** A caller callback (onEvent/onArtifact/onSessionId/onDone) must never take the process down. */
+const safe = <T>(what: string, fn: () => T, fallback: T): T => {
+  try {
+    return fn()
+  } catch (e) {
+    console.error(`session ${what} callback failed:`, e)
+    return fallback
+  }
+}
+
 export interface SessionSpec {
   harness: Harness
   bin: string
@@ -93,7 +103,11 @@ export interface SessionSpec {
   permission: Permission
   /** Harness session id to continue. */
   resume?: string
+  /** Extra directories the harness may read (e.g. task/epic attachments). */
+  addDirs?: string[]
   firstTurn: string
+  /** Photos and documents sent on the first turn. */
+  firstTurnAttachments?: HarnessAttachment[]
   maxTurns: number
   /** Kill the session after this many minutes without output. */
   idleTimeoutMin: number
@@ -133,6 +147,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     const ctx = s.usage
     if (!ctx) return
     const sessionId = harnessSessionId ?? u.sessionId ?? null
+    try {
     const observation: UsageObservation = {
       schemaVersion: 1,
       event: 'usage_observation',
@@ -162,15 +177,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       collection: UNCLASSIFIED_COLLECTION,
       harness: { id: s.harness.id, version: ctx.harnessVersion ?? null }
     }
-    try {
       ctx.onObservation(observation)
     } catch (e) {
       // Usage accounting must never take down the agent session; the transcript keeps a trace.
-      s.onEvent({ kind: 'info', text: `Could not record usage: ${e instanceof Error ? e.message : String(e)}` })
+      safe('onEvent', () => s.onEvent({ kind: 'info', text: `Could not record usage: ${e instanceof Error ? e.message : String(e)}` }), undefined)
     }
   }
 
-  const opts = { model: s.model, permission: s.permission, resume: s.resume }
+  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs }
   const parser = s.harness.parser(opts)
   const child = s.spawn(s.bin, s.harness.sessionArgs(opts), {
 
@@ -204,20 +218,25 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     idle = setTimeout(() => kill(`No output for ${idleMin} min — killed`), idleMs)
   }
 
+  const toPublic = (a: HarnessAttachment): Attachment => a.attachment ?? {
+    id: a.id, task_id: null, epic_id: null, scope: 'message',
+    name: a.name, mime_type: a.mimeType, size: a.size, created_at: ''
+  }
+
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
   let outcome: Marker | null = null
-  const send = (text: string) => {
+  const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
-    s.onEvent({ kind: 'user', text })
-    for (const l of parser.turn ? parser.turn(text) : [s.harness.encodeTurn!(text)]) child.stdin!.write(l + '\n')
+    safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
+    for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
   }
   const end = (o: Marker) => {
     if (outcome) return
     outcome = o
-    if (o.type === 'question') s.onEvent({ kind: 'question', text: o.text })
+    if (o.type === 'question') safe('onEvent', () => s.onEvent({ kind: 'question', text: o.text }), undefined)
     child.stdin!.end()
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
@@ -226,12 +245,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     // Artifacts may be in streamed messages or only in the final reply: take both, last version per name.
     const saved = new Map(extractArtifacts(turnText + '\n' + e.response).artifacts.map((x) => [x.name, x]))
     for (const x of saved.values()) {
-      s.onArtifact(x)
-      s.onEvent({ kind: 'artifact', name: x.name })
+      safe('onArtifact', () => s.onArtifact(x), undefined)
+      safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
     }
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
-    const fix = m?.type === 'done' && turns < s.maxTurns ? s.onDone?.(m.text) : null
+    const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
+      ? safe('onDone', () => s.onDone!(m.text), null)
+      : null
     if (fix) return send(fix)
     if (m) return end(m)
     if (turns >= s.maxTurns) {
@@ -247,13 +268,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       if (e.kind === 'session') {
         harnessSessionId = e.id
         attemptFor(e.id) // allocate now: the attempt must be durable even if no usage is ever reported
-        s.onSessionId(e.id)
+        safe('onSessionId', () => s.onSessionId(e.id), undefined)
         continue
       }
       if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
       if (e.kind === 'text') turnText += e.text
-      s.onEvent(e)
+      // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
+      safe('onEvent', () => s.onEvent(e), undefined)
       if (e.kind === 'turn_end') onTurnEnd(e)
     }
   }
@@ -268,11 +290,11 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
     touch()
     if (stderr.length < 64_000) stderr += chunk
-    s.onEvent({ kind: 'info', text: chunk.trimEnd() })
+    safe('onEvent', () => s.onEvent({ kind: 'info', text: chunk.trimEnd() }), undefined)
   })
 
   for (const line of parser.startup ?? []) child.stdin!.write(line + '\n')
-  send(s.firstTurn)
+  send(s.firstTurn, s.firstTurnAttachments)
   const result = new Promise<number | null>((resolve) => {
     child.on('error', (e) => { stderr += e.message; resolve(null) })
     child.on('close', (c) => resolve(c))

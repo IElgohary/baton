@@ -16,7 +16,9 @@ import {
 
 import type { LimitReport, QuotaLimitReading } from '../../shared/limits'
 import { PERCENT_CAP, resetFromText, slug, unavailable } from './limits-util'
-import type { Harness, ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_PDF_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+
+const INLINE_PDF_MIMES = new Set(['application/pdf'])
 
 /**
  * Read-only: only Claude Code's built-in read tools exist in the session (Bash, Edit, Write, Agent… are
@@ -226,7 +228,7 @@ export const claude: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume }) {
+  sessionArgs({ model, permission, resume, addDirs }) {
     return [
       '-p',
       '--input-format', 'stream-json',
@@ -237,12 +239,28 @@ export const claude: Harness = {
       '--permission-prompts', 'none',
       ...(model ? ['--model', model] : []),
       ...(resume ? ['--resume', resume] : []),
+      ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set.
       ...(permission === 'full' ? ['--permission-mode', 'bypassPermissions'] : READ_ONLY_ARGS)
     ]
   },
 
-  encodeTurn: (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }),
+  encodeTurn(text: string, attachments?: HarnessAttachment[]) {
+    const blocks: unknown[] = []
+    for (const a of attachments ?? []) {
+      const img = readInlineMedia(a.path, INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES)
+      if (img) {
+        blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } })
+        continue
+      }
+      const pdf = readInlineMedia(a.path, INLINE_PDF_MIMES, MAX_INLINE_PDF_BYTES)
+      if (pdf) {
+        blocks.push({ type: 'document', source: { type: 'base64', media_type: pdf.mediaType, data: pdf.data } })
+      }
+    }
+    const content = blocks.length > 0 ? [...blocks, { type: 'text', text }] : text
+    return JSON.stringify({ type: 'user', message: { role: 'user', content } })
+  },
 
   promptNote: (permission) => permission !== 'full'
     ? '\n\n(Read-only session: only the Read, Grep and Glob tools are available. You cannot edit files or run commands.)'

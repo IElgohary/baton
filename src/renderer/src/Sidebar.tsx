@@ -1,42 +1,60 @@
 import type { ReactNode } from 'react'
-import type { BoardSummary, InboxItem } from '../../shared/types'
+import type { BoardSummary, OverviewResponse } from '../../shared/types'
 import { TONE } from './status'
 
-export type View = 'inbox' | 'board' | 'prs' | 'analytics' | 'settings'
+export type View = 'overview' | 'board' | 'prs' | 'analytics' | 'settings'
 
 /** A count bubble: amber when something waits for an answer, quiet otherwise. */
 function Count({ n, urgent, title }: { n: number; urgent: boolean; title?: string }) {
   if (!n) return null
   return (
-    <span title={title} className={`rounded-full px-1.5 text-[10px] leading-4 font-semibold ${urgent ? `${TONE.attention.dot} text-white` : 'bg-neutral-300 text-neutral-700 dark:bg-neutral-700 dark:text-neutral-200'}`}>
+    <span data-attention-count={n} title={title} className={`rounded-full px-1.5 text-[10px] leading-4 font-semibold ${urgent ? `${TONE.attention.dot} text-white` : 'bg-neutral-300 text-neutral-700 dark:bg-neutral-700 dark:text-neutral-200'}`}>
       {n}
     </span>
   )
 }
 
+/** Quiet play bubble: how much work is moving right now. Hidden when nothing is running. */
+function RunningCount({ n }: { n: number }) {
+  if (!n) return null
+  const label = `${n} running or queued ${n === 1 ? 'card' : 'cards'} or live ${n === 1 ? 'session' : 'sessions'}`
+  return (
+    <span data-running-count={n} title={label} aria-label={label}
+      className="flex items-center gap-0.5 rounded-full bg-neutral-200 px-1.5 text-[10px] leading-4 font-semibold text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
+      <span aria-hidden="true">▶</span>{n}
+    </span>
+  )
+}
+
+/** How many cards are running/queued plus epics whose session is live. */
+export const runningCount = (overview: OverviewResponse) =>
+  overview.items.filter((i) => (i.kind === 'task' ? i.status === 'running' || i.status === 'queued' : i.live)).length
+
 interface Props {
   boards: BoardSummary[]
   boardId: number | null
   view: View
-  inbox: InboxItem[]
+  overview: OverviewResponse
   onSelect: (view: View, boardId?: number) => void
   onNewBoard: () => void
   /** The selected board's epic list, shown under it while on the board view. */
   epics?: ReactNode
 }
 
-/** Inbox, boards (the selected one opens its Board / Pull requests pages), epics, settings. */
-export function Sidebar({ boards, boardId, view, inbox, onSelect, onNewBoard, epics }: Props) {
+/** Overview, boards (the selected one opens its Board / Pull requests pages), epics, settings. */
+export function Sidebar({ boards, boardId, view, overview, onSelect, onNewBoard, epics }: Props) {
   const current = (v: View, id?: number) => (view === v && (id === undefined || id === boardId) ? 'page' : undefined)
-  const questions = inbox.filter((i) => i.attention === 'question').length
+  const attention = overview.items.filter((i) => i.attention !== null).length
+  const questions = overview.items.filter((i) => i.attention === 'question').length
 
   return (
     <aside className="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-neutral-200 bg-neutral-100/60 p-3 dark:border-neutral-800 dark:bg-neutral-900/40">
       <div className="px-2 pt-1 text-sm font-semibold">Baton</div>
 
-      <button className="nav-item" aria-current={current('inbox')} onClick={() => onSelect('inbox')}>
-        <span className="flex-1">Inbox</span>
-        <Count n={inbox.length} urgent={questions > 0} title={questions ? `${questions} waiting for your answer` : undefined} />
+      <button className="nav-item" aria-current={current('overview')} onClick={() => onSelect('overview')}>
+        <span className="flex-1">Overview</span>
+        <Count n={attention} urgent={questions > 0} title={questions ? `${questions} waiting for your answer` : undefined} />
+        <RunningCount n={runningCount(overview)} />
       </button>
 
       <button className="nav-item" aria-current={current('analytics')} onClick={() => onSelect('analytics')}>
