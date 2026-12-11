@@ -607,8 +607,15 @@ export function createApi(d: ApiDeps) {
     retryTask: (id: number) => d.runner.retry(id),
     /** Explicitly resume a paused environment-blocked card: rerun preflight, then continue the step. */
     resumeBlockedTask: (id: number) => d.runner.resumeBlocked(id),
-    /** The user opened the card: clear its attention mark. */
+    /**
+     * The user opened the card: only a finished card stops asking for attention. A card that needs an answer,
+     * that failed, or that is blocked keeps its mark until it is answered, run again, or dismissed.
+     */
     seenTask(id: number) {
+      if (d.db.getTask(id).attention === 'done') d.db.setTaskState(id, { attention: null })
+    },
+    /** The user dismissed the card from the Overview: it stops asking for attention, whatever it needs. */
+    dismissTask(id: number) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
     /** Archive a done column's cards; any worktree they still have is removed in the background. */
@@ -701,6 +708,10 @@ export function createApi(d: ApiDeps) {
     listWorktrees: (boardId: number) => d.finisher.worktrees(boardId, sessionDirInUse),
     /** Delete one of the board's folders that nothing uses. */
     removeUnusedWorktree: (boardId: number, dir: string) => d.finisher.removeUnusedWorktree(boardId, dir, sessionDirInUse),
+    /** Delete a card's worktree (leftover work is committed to its branch; the branch stays). */
+    removeWorktree: (id: number) => d.finisher.cleanup(id),
+    /** Delete the worktrees of the board's finished and archived cards and epics. */
+    purgeWorktrees: (boardId: number) => d.finisher.removeDone(boardId),
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
       const opts = { ignoreWhitespace, maxChars: 1_000_000 }
@@ -777,8 +788,15 @@ export function createApi(d: ApiDeps) {
         })
       }
     },
-    /** The user opened or viewed the epic: clear its attention mark. */
+    /**
+     * The user opened or viewed the epic: only a finished epic stops asking for attention. An epic that needs an
+     * answer or that failed keeps its mark until it is answered, run again, or dismissed.
+     */
     seenEpic(id: number) {
+      if (d.db.getEpic(id)?.attention === 'done') d.db.setEpicState(id, { attention: null })
+    },
+    /** The user dismissed the epic from the Overview: it stops asking for attention, whatever it needs. */
+    dismissEpic(id: number) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })
     },
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),

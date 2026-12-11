@@ -691,6 +691,26 @@ test('removeDone: a card sitting in Done (from an older version) loses its workt
   expect(existsSync(db.getTask(open).worktree_path!)).toBe(true)
 })
 
+test('the board purge sweeps only that board\'s finished worktrees', async () => {
+  const { db, boardId, api, repo, git, task, worktreeRoot } = setup('notify')
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!.id
+  const mine = await task('mine')
+  db.moveTask(mine, done, 0)
+
+  // Another board with its own finished card: the purge must not touch it.
+  const other = db.createBoard('other', repo, 'main', 'h', 'notify')
+  const otherDone = db.getBoard(other).columns.find((c) => c.is_done)!.id
+  const theirs = db.createTask(other, otherDone, 'theirs')
+  const wt = join(worktreeRoot, 'wt-other')
+  await git.ensureWorktree(repo, 'main', 'baton/other-theirs', wt)
+  db.setTaskState(theirs, { worktree_path: wt })
+
+  expect(await api.purgeWorktrees(boardId)).toBe(1)
+  expect(db.getTask(mine).worktree_path).toBeNull()
+  expect(db.getTask(theirs).worktree_path).toBe(wt)
+  expect(existsSync(wt)).toBe(true)
+})
+
 test('removeDone removes an epic\'s combined worktree once all its cards are archived', async () => {
   const { db, boardId, finisher, task } = setup('notify')
   const epic = db.createEpic(boardId, 'E', 'd', '#000')

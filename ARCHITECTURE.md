@@ -96,6 +96,18 @@ A column with `permission: read` may define several runners in its trigger (`run
 - Stop, move and delete cancel every child and mark the group cancelled, so a late completion cannot route. On restart, an interrupted running group becomes `interrupted`/failed and is never routed; a waiting question group stays waiting and resumes only that runner from its pending run.
 - `lastSummary()` returns a completed group's combined summary (success or failure) so `{{prev.summary}}` carries every reviewer's notes into the next column. Full-auto columns are rejected if they define more than one runner, both on save and when persisted triggers are loaded.
 
+## Attention
+
+Cards and epics carry an **attention** mark: `question` (an agent is waiting for an answer), `failed`, `blocked` (the environment is not ready) or `done`. The Overview lists them, grouped into Needs you, Failed and Finished.
+
+A card that needs an answer, that failed, or that is blocked stays in the Overview until the user deals with it:
+
+- **Answer it.** The answer is queued, the session resumes and the mark is cleared.
+- **Run it again.** A failed card is re-queued and the mark is cleared.
+- **Dismiss it.** An explicit dismissal clears the mark, whatever it was.
+
+Opening a card is not one of those: `api.seenTask` and `api.seenEpic` only mark a *finished* card or epic as seen, so a question, a failure or a block keeps asking until it is answered, run again, or dismissed (`api.dismissTask` and `api.dismissEpic`).
+
 ## Workflows (lanes)
 
 A board can hold several workflows. A workflow is only a **name + entry column**; there is no graph editor and no per-workflow route table. Routing stays column-level: `trigger.onSuccess` / `trigger.onFailure` and `verify.onSuccess` / `verify.onFailure`.
@@ -162,6 +174,14 @@ In `merge`, `pr`, and `publish` modes:
 3. **Remove** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
 
 Finishes are serialized per repository.
+
+## Worktrees
+
+Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch), and a notify-mode epic gets one combined checkout of its finished branches (`<worktreeRoot>/<boardId>/epic-<id>-combined`).
+
+**A card keeps its worktree while it may still need it.** Finished and archived cards lose theirs (archiving a done column removes them, and a sweep at startup and every hour removes a Done card's worktree once its branch has landed), as do epics whose cards are all archived and folders nothing points to. Every removal goes through `finisher.cleanup`: leftover work is committed to the branch, the branch is kept, and processes running from the folder are stopped first.
+
+The **Worktrees** view of a board's settings lists what is left: every card's and epic's folder and whose each is, plus folders nothing uses. Each row has a **Remove** button, and **Purge finished** deletes the worktrees of that board's finished and archived cards and epics at once (`api.purgeWorktrees` → `finisher.removeDone(boardId)`, the same rules as the automatic sweep).
 
 ## Harnesses
 

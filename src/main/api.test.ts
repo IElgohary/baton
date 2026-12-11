@@ -207,15 +207,54 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
   expect(db.getSettings().maxFailureBounces).toBe(0)
 })
 
-test('seenTask and seenEpic clear attention marks; discardDraft clears epic attention', () => {
+test('opening a card marks only a finished one seen; a question, a failure or a block keeps asking', () => {
   const { db, api, col, boardId } = setup()
   const id = db.createTask(boardId, col.id, 't')
+
+  // A failure stays in the Overview when the card is opened: it leaves only by being run again or dismissed.
   db.setTaskState(id, { attention: 'failed' })
   api.seenTask(id)
+  expect(db.getTask(id).attention).toBe('failed')
+
+  // A question waits for an answer, and a blocked card waits for the environment: opening must not clear them.
+  db.setTaskState(id, { attention: 'question' })
+  api.seenTask(id)
+  expect(db.getTask(id).attention).toBe('question')
+  db.setTaskState(id, { attention: 'blocked' })
+  api.seenTask(id)
+  expect(db.getTask(id).attention).toBe('blocked')
+
+  // A finished card has nothing left to ask: opening it is enough.
+  db.setTaskState(id, { attention: 'done' })
+  api.seenTask(id)
   expect(db.getTask(id).attention).toBeNull()
+})
+
+test('dismissing a card or an epic clears its attention mark, whatever it asks for', () => {
+  const { db, api, col, boardId } = setup()
+  const id = db.createTask(boardId, col.id, 't')
+  for (const attention of ['question', 'failed', 'blocked', 'done'] as const) {
+    db.setTaskState(id, { attention })
+    api.dismissTask(id)
+    expect(db.getTask(id).attention).toBeNull()
+  }
 
   const epic = db.createEpic(boardId, 'Auth', '', '#000000')
+  for (const attention of ['question', 'failed', 'done'] as const) {
+    db.setEpicState(epic, { attention })
+    api.dismissEpic(epic)
+    expect(db.getEpic(epic)?.attention).toBeNull()
+  }
+  expect(() => api.dismissEpic(9999)).not.toThrow()
+})
+
+test('seenEpic marks only a finished epic seen; discardDraft clears epic attention', () => {
+  const { db, api, boardId } = setup()
+  const epic = db.createEpic(boardId, 'Auth', '', '#000000')
   db.setEpicState(epic, { attention: 'question' })
+  api.seenEpic(epic)
+  expect(db.getEpic(epic)?.attention).toBe('question')
+  db.setEpicState(epic, { attention: 'done' })
   api.seenEpic(epic)
   expect(db.getEpic(epic)?.attention).toBeNull()
   expect(() => api.seenEpic(9999)).not.toThrow()
@@ -803,6 +842,10 @@ test('every Overview action targets an existing, argument-checked API call', () 
     resumeBlockedTask: [1],
     seenTask: [1],
     seenEpic: [1],
+    dismissTask: [1],
+    dismissEpic: [1],
+    removeWorktree: [1],
+    purgeWorktrees: [1],
     answerQuestion: [1, 'Because blue', []],
     answerBreakdown: [1, 'Ship it', []],
     followUpTask: [1, 'Steer it', []],

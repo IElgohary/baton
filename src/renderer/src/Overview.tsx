@@ -23,7 +23,8 @@ export type OverviewAction = 'answer' | 'dismiss' | 'open' | 'retry' | 'resume' 
 /**
  * The existing API call behind an Overview row action, or null when the action never leaves the renderer.
  * A card and an epic answer with their own call, and only a card can be run again; Open is routed through the
- * shell (`resolveOverviewOpen` in App.tsx), so it makes no IPC call at all.
+ * shell (`resolveOverviewOpen` in App.tsx), so it makes no IPC call at all. Dismiss is explicit: it clears the
+ * attention mark whatever it is, unlike merely opening the card.
  */
 export function overviewAction(
   action: OverviewAction,
@@ -35,7 +36,7 @@ export function overviewAction(
   if (action === 'stop') return task ? call('stopTask', item.id) : call('stopBreakdown', item.id)
   if (action === 'resume') return task ? call('resumeBlockedTask', item.id) : null
   if (action === 'retry') return task ? call('retryTask', item.id) : null
-  if (action === 'dismiss') return task ? call('seenTask', item.id) : call('seenEpic', item.id)
+  if (action === 'dismiss') return task ? call('dismissTask', item.id) : call('dismissEpic', item.id)
   if (action === 'answer' && text !== undefined) {
     return task ? call('answerQuestion', item.id, text, ...(attachmentIds ? [attachmentIds] : [])) : call('answerBreakdown', item.id, text, ...(attachmentIds ? [attachmentIds] : []))
   }
@@ -173,7 +174,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                     )}
                     {i.kind === 'task' && i.attention === 'blocked' && <button className="btn-primary" onClick={() => run('resume', i)}>Resume</button>}
                     <button className="btn" onClick={() => run('open', i)}>Open</button>
-                    {i.attention === 'blocked' && <button className="btn-ghost" onClick={() => dismiss(i)}>Dismiss</button>}
+                    <button className="btn-ghost" title="Remove from the Overview" onClick={() => dismiss(i)}>Dismiss</button>
                   </div>
                 </div>
                 {canAnswer && open && (
