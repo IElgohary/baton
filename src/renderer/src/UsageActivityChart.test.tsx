@@ -23,3 +23,23 @@ test('daily chart groups model values by day without counting reasoning twice', 
   expect(html).toContain('2026-02-02 · B: 35 tokens')
   expect(html).toContain('View daily data')
 })
+
+
+test('renders every selected date even when there are no usage observations', () => {
+  const bounds = { startDate: '2026-02-01', endDate: '2026-02-03', today: '2026-02-05' }
+  expect(usageActivityDays([], bounds).map((day) => [day.day, day.total])).toEqual([
+    ['2026-02-01', 0], ['2026-02-02', 0], ['2026-02-03', 0]
+  ])
+  const html = renderToStaticMarkup(createElement(UsageActivityChart, { groups: [], startDate: bounds.startDate, endDate: bounds.endDate }))
+  expect(html).toContain('No collected usage')
+  expect(html).toContain('2026-02-01')
+  expect(html).toContain('2026-02-02')
+  expect(html).toContain('2026-02-03')
+})
+
+test('defaults to the last 30 UTC days with no activity', () => {
+  const days = usageActivityDays([], { startDate: null, endDate: null, today: '2026-02-05' })
+  expect(days).toHaveLength(30)
+  expect(days[0].day).toBe('2026-01-07')
+  expect(days[29].day).toBe('2026-02-05')
+})

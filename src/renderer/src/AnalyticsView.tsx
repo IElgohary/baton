@@ -630,11 +630,11 @@ export function AnalyticsReport({
           <>
             {loading && <div className="text-xs text-neutral-500">Refreshing usage…</div>}
 
+            {!filterError && <UsageActivityChart groups={result.groups} startDate={result.query.startDate} endDate={result.query.endDate} />}
             {emptyMessage ? (
               <div className="py-12 text-center text-sm text-neutral-500">{emptyMessage}</div>
             ) : (
               <>
-                <UsageActivityChart groups={result.groups} />
                 <Section title="Token totals" note="Collected usage only; pre-collection observations are context, below.">
                   <p className="mb-3 text-xs text-neutral-500">
                     {formatCount(totals!.observations)} observation{totals!.observations === 1 ? '' : 's'} ·{' '}
