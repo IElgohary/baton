@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { BoardData, BoardSummary, EpicStatus, HarnessInfo, OverviewItem, OverviewResponse } from '../../shared/types'
 import { call, onPush } from './api'
 import { AnalyticsView } from './AnalyticsView'
-import { Board } from './Board'
+import { Board, type OpenTaskRequest } from './Board'
 import { EpicDialog } from './EpicDialog'
 import {
   EpicStatusFilter,
@@ -20,6 +20,7 @@ import {
 import { Overview } from './Overview'
 import { createOverviewLoader, refetchesOn } from './overviewRefresh'
 import { PrsView } from './PrsView'
+import { SearchModal } from './SearchModal'
 import { Settings } from './Settings'
 import { Sidebar, type View } from './Sidebar'
 
@@ -29,13 +30,14 @@ const store = {
   set: (id: number) => { try { localStorage.setItem(LAST_BOARD, String(id)) } catch { /* ignore */ } }
 }
 
-/** What "Open" on an Overview row asks the shell to show. */
+/** What "Open" on an Overview or Search row asks the shell to show. */
 export interface OverviewOpenTarget {
   kind: OverviewItem['kind']
   id: number
   boardId: number
   /** The item lives on another board, so the shell must select it before opening the dialog. */
   switchesBoard: boolean
+  deepLink?: Omit<OpenTaskRequest, 'taskId'>
 }
 
 /** Overview rows carry their owning board, so Open can route a card or epic across boards. */
@@ -82,9 +84,10 @@ export function App() {
   const [data, setData] = useState<BoardData | null>(null)
   const [view, setView] = useState<View>('board')
   const [overview, setOverview] = useState<OverviewResponse>({ items: [], boards: [] })
-  /** A card or epic to open once its board's data is the one on screen (from the Overview). */
+  /** A card or epic to open once its board's data is the one on screen (from the Overview or Search). */
   const [pendingOpen, setPendingOpen] = useState<OverviewOpenTarget | null>(null)
-  const [openTaskId, setOpenTaskId] = useState<number | null>(null)
+  const [openTaskTarget, setOpenTaskTarget] = useState<OpenTaskRequest | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([])
   const [error, setError] = useState<string | null>(null)
   const [epicFilter, setEpicFilter] = useState<number | null>(null)
@@ -107,7 +110,17 @@ export function App() {
       return next
     })
   }, [])
-  useEffect(() => { setEpicFilter(null); setEditEpic(null); setOpenTaskId(null) }, [boardId])
+  useEffect(() => { setEpicFilter(null); setEditEpic(null); setOpenTaskTarget(null) }, [boardId])
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSearchOpen((o) => !o)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
   // Only route the requested dialog once the owning board is actually loaded. Passing a task id to the old
   // board would make Board consume and clear it before the switch completes.
   useEffect(() => {
@@ -115,7 +128,7 @@ export function App() {
     const result = pendingOverviewOpen(pendingOpen, data)
     if (result.status === 'wait') return
     if (result.status === 'missing') { setPendingOpen(null); return }
-    if (result.kind === 'task') setOpenTaskId(result.id)
+    if (result.kind === 'task') setOpenTaskTarget({ taskId: result.id, ...pendingOpen.deepLink })
     else setEditEpic(result.id)
     setPendingOpen(null)
   }, [data, pendingOpen])
@@ -169,7 +182,7 @@ export function App() {
     const target = resolveOverviewOpen(item, boardId)
     setPendingOpen(target)
     setEditEpic(null)
-    setOpenTaskId(null)
+    setOpenTaskTarget(null)
     setBoardId(target.boardId)
     setView('board')
   }
@@ -177,9 +190,10 @@ export function App() {
   return (
     <div className="flex h-full">
       <Sidebar boards={boards} boardId={boardId} view={view} overview={overview} onNewBoard={newBoard}
+        onSearch={() => setSearchOpen(true)}
         onSelect={(v, id) => {
           setPendingOpen(null)
-          setOpenTaskId(null)
+          setOpenTaskTarget(null)
           if (id !== undefined) setBoardId(id)
           setView(v)
         }}
@@ -223,9 +237,9 @@ export function App() {
         ) : view === 'analytics' ? (
           <AnalyticsView boards={boards} act={act} />
         ) : view === 'prs' && data ? (
-          <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskId(id); setView('board') }} />
+          <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskTarget({ taskId: id }); setView('board') }} />
         ) : data ? (
-          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} initialOpenTask={openTaskId} onInitialOpenTaskHandled={() => setOpenTaskId(null)} />
+          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} initialOpenTask={openTaskTarget} onInitialOpenTaskHandled={() => setOpenTaskTarget(null)} />
         ) : (
           <div className="m-auto text-center text-sm text-neutral-500">
             <p className="mb-3">No boards yet. A board points at a local git repository.</p>
@@ -233,6 +247,58 @@ export function App() {
           </div>
         )}
       </main>
+      {searchOpen && (
+        <SearchModal
+          boardId={boardId}
+          boardName={boards.find((b) => b.id === boardId)?.name ?? null}
+          onClose={() => setSearchOpen(false)}
+          onOpenTask={(target) => {
+            setSearchOpen(false)
+            const deepLink = {
+              tab: target.tab,
+              runId: target.runId,
+              artifactName: target.artifactName,
+              nonce: Date.now()
+            }
+            if (data?.board.id === target.boardId) {
+              setPendingOpen(null)
+              setOpenTaskTarget({ taskId: target.taskId, ...deepLink })
+              setView('board')
+            } else {
+              setPendingOpen({
+                kind: 'task',
+                id: target.taskId,
+                boardId: target.boardId,
+                switchesBoard: true,
+                deepLink
+              })
+              setEditEpic(null)
+              setOpenTaskTarget(null)
+              setBoardId(target.boardId)
+              setView('board')
+            }
+          }}
+          onOpenEpic={(targetBoardId, epicId) => {
+            setSearchOpen(false)
+            if (data?.board.id === targetBoardId && data.epics.some((e) => e.id === epicId)) {
+              setPendingOpen(null)
+              setEditEpic(epicId)
+              setView('board')
+            } else {
+              setPendingOpen({
+                kind: 'epic',
+                id: epicId,
+                boardId: targetBoardId,
+                switchesBoard: targetBoardId !== boardId
+              })
+              setEditEpic(null)
+              setOpenTaskTarget(null)
+              setBoardId(targetBoardId)
+              setView('board')
+            }
+          }}
+        />
+      )}
       {(() => {
         const epic = data?.epics.find((e) => e.id === editEpic)
         return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act} onClose={() => setEditEpic(null)} />

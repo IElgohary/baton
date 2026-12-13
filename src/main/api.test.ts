@@ -1393,3 +1393,19 @@ test('updateBoardScripts accepts legacy field names but stores one canonical scr
   expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 1, verification_checks: scripts })
   expect(db.getBoard(boardId).board).toMatchObject({ scripts_required: 1, scripts })
 })
+
+test('listSearchResults returns grouped ticket, session, artifact, and epic matches', () => {
+  const { api, db, col, boardId } = setup()
+  const taskId = api.createTask(boardId, col.id, 'Implement search', 'Fast trigram lookup')
+  const runId = db.createRun({ task_id: taskId, column_id: col.id, harness: 'fake', model: '' })
+  db.appendEvent(runId, { kind: 'turn_end', ok: true, response: 'Indexed folded conversation turns.\n[DONE]' })
+  db.saveArtifact({ task_id: taskId, run_id: runId, column_id: col.id, name: 'plan.md', content: 'Trigram virtual table design' })
+  const epicId = api.createEpic(boardId, 'Search UX', 'Command palette')
+
+  expect(api.listSearchResults('conversation', { boardId })).toMatchObject([
+    { kind: 'task', taskId, hits: [{ kind: 'session', runId }] }
+  ])
+  expect(api.listSearchResults('Command palette', { boardId })).toMatchObject([
+    { kind: 'epic', epicId }
+  ])
+})

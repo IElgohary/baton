@@ -91,6 +91,14 @@ export function columnDisplayOrder(columns: Column[], workflows: Workflow[], lan
   ]
 }
 
+export interface OpenTaskRequest {
+  taskId: number
+  tab?: 'overview' | 'activity' | 'artifacts'
+  runId?: number
+  artifactName?: string
+  nonce?: number
+}
+
 interface Props {
   data: BoardData
   setData: (d: BoardData) => void
@@ -99,7 +107,7 @@ interface Props {
   /** Show only this epic's tasks (new tasks join it). */
   epicFilter: number | null
   enabledStatuses: readonly EpicStatus[]
-  initialOpenTask?: number | null
+  initialOpenTask?: number | OpenTaskRequest | null
   onInitialOpenTaskHandled?: () => void
 }
 
@@ -117,6 +125,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const [dragging, setDragging] = useState<string | null>(null)
   const [editColumn, setEditColumn] = useState<Column | null>(null)
   const [openTask, setOpenTask] = useState<number | null>(null)
+  const [taskDeepLink, setTaskDeepLink] = useState<Omit<OpenTaskRequest, 'taskId'> | null>(null)
   const [collapsed, setCollapsed] = useState<number[]>(loadCollapsed)
   const toggleCollapsed = (id: number) => setCollapsed((c) => {
     const next = c.includes(id) ? c.filter((x) => x !== id) : [...c, id]
@@ -149,11 +158,18 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   }, [taskIds, act, configuredChecks])
 
   useEffect(() => {
-    if (initialOpenTask != null) {
-      setOpenTask(initialOpenTask)
-      onInitialOpenTaskHandled?.()
-    }
-  }, [initialOpenTask, onInitialOpenTaskHandled])
+    if (initialOpenTask == null) return
+    const req: OpenTaskRequest = typeof initialOpenTask === 'number' ? { taskId: initialOpenTask } : initialOpenTask
+    if (!tasks.some((t) => t.id === req.taskId)) return
+    setOpenTask(req.taskId)
+    setTaskDeepLink(req.tab || req.runId != null || req.artifactName != null ? {
+      tab: req.tab,
+      runId: req.runId,
+      artifactName: req.artifactName,
+      nonce: req.nonce ?? Date.now()
+    } : null)
+    onInitialOpenTaskHandled?.()
+  }, [initialOpenTask, tasks, onInitialOpenTaskHandled])
   const sensors = useSensors(
     useSensor(MouseSensor, MOUSE_SENSOR_OPTIONS),
     useSensor(TouchSensor, TOUCH_SENSOR_OPTIONS)
@@ -202,7 +218,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       workflows={workflows} multi={multi} defaultWorkflowId={defaultWorkflow(workflows, columns)?.id ?? null}
       entry={isEntryColumn(workflows, c)} workflowName={workflowName}
       collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
-      onEdit={() => setEditColumn(c)} onOpenTask={setOpenTask} />
+      onEdit={() => setEditColumn(c)} onOpenTask={(id) => { setTaskDeepLink(null); setOpenTask(id) }} />
   )
 
   return (
@@ -252,12 +268,16 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           columns={columns}
           epics={data.epics}
           harnesses={harnesses}
+          initialTab={taskDeepLink?.tab}
+          focusRunId={taskDeepLink?.runId ?? null}
+          focusArtifactName={taskDeepLink?.artifactName ?? null}
+          focusNonce={taskDeepLink?.nonce ?? 0}
           act={act}
           onOpenReviewGuide={(artifactName) => {
             setOpenTask(null)
             setReviewGuide({ taskId: task.id, artifactName, fromTaskDialog: true })
           }}
-          onClose={() => setOpenTask(null)}
+          onClose={() => { setTaskDeepLink(null); setOpenTask(null) }}
         />
       )}
       </div>
