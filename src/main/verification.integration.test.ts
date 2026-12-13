@@ -114,7 +114,7 @@ function setup(o: { dbFile?: string } = {}) {
 
   const moveToDone = (id: number) => wired.api.moveTask(id, done.id, 0)
   const finishFailed = async (id: number) => {
-    await until(() => db.getTask(id).finish_error !== null)
+    await until(() => !wired.finisher.isFinishing(id) && db.getTask(id).finish_error !== null)
     return db.getTask(id).finish_error!
   }
 
@@ -133,12 +133,12 @@ test('a [DONE] build and an approved read-only review are not verification evide
 
   const id = s.api.createTask(s.boardId, s.backlog.id, 'feat')
   s.api.moveTask(id, s.build.id, 0)
-  await until(() => s.db.getTask(id).status === 'succeeded')
+  await until(() => s.db.getTask(id).status === 'succeeded' && !s.finisher.isFinishing(id))
   expect(s.db.getTask(id).branch).toBeTruthy()
   expect(s.db.getTask(id).worktree_path).toBeTruthy()
 
   s.api.moveTask(id, s.review.id, 0)
-  await until(() => s.db.getTask(id).status === 'succeeded')
+  await until(() => s.db.getTask(id).status === 'succeeded' && !s.finisher.isFinishing(id))
 
   // A successful agent session and a static (read-only) review approval leave no trusted evidence.
   expect(s.db.listVerificationRuns(s.boardId)).toEqual([])
