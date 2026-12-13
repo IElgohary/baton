@@ -25,6 +25,14 @@ describe('Markdown', () => {
     const html = render('```js\nconst x = 1\n```')
     expect(html).toContain('<pre')
     expect(html).toContain('<code')
+    expect(html).not.toContain('Rendering Mermaid diagram')
+  })
+
+  test('renders Mermaid fences through the diagram component and keeps inline code', () => {
+    const html = render('`mermaid`\n\n```mermaid\nflowchart LR\nA --> B\n```')
+    expect(html).toContain('Rendering Mermaid diagram')
+    expect(html).toContain('>mermaid</code>')
+    expect(html).not.toContain('<pre')
   })
 
   test('does not render raw HTML as elements', () => {

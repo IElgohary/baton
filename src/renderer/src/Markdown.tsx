@@ -3,6 +3,7 @@ import rehypeRaw from 'rehype-raw'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import remarkGfm from 'remark-gfm'
 import { call } from './api'
+import { MermaidDiagram } from './MermaidDiagram'
 
 /**
  * GitHub-style HTML sanitization schema: allows safe formatting/structure tags
@@ -50,12 +51,22 @@ const components: Components = {
   del: ({ node: _node, ...props }) => <del className="text-neutral-500 line-through dark:text-neutral-400" {...props} />,
   hr: ({ node: _node, ...props }) => <hr className="my-2 border-neutral-200 dark:border-neutral-800" {...props} />,
   blockquote: ({ node: _node, ...props }) => <blockquote className="my-1.5 border-l-2 border-neutral-300 pl-3 text-neutral-600 dark:border-neutral-700 dark:text-neutral-400" {...props} />,
-  pre: ({ node: _node, ...props }) => (
-    <pre
-      className="my-1.5 overflow-x-auto rounded-md border border-neutral-200 bg-neutral-100 p-2 font-mono text-xs dark:border-neutral-800 dark:bg-neutral-900 [&_code]:rounded-none [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit"
-      {...props}
-    />
-  ),
+  pre: ({ node, ...props }) => {
+    const block = (
+      <pre
+        className="my-1.5 overflow-x-auto rounded-md border border-neutral-200 bg-neutral-100 p-2 font-mono text-xs dark:border-neutral-800 dark:bg-neutral-900 [&_code]:rounded-none [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit"
+        {...props}
+      />
+    )
+    const code = node?.children[0]
+    if (code?.type === 'element' && code.tagName === 'code' &&
+        Array.isArray(code.properties.className) && code.properties.className.includes('language-mermaid')) {
+      const content = code.children[0]
+      const source = content?.type === 'text' ? content.value : ''
+      return <MermaidDiagram key={source} source={source} fallback={block} />
+    }
+    return block
+  },
   code: ({ node: _node, ...props }) => <code className="rounded bg-neutral-200/70 px-1 py-0.5 font-mono text-[0.85em] dark:bg-neutral-800" {...props} />,
   a: ({ node: _node, href, children, ...props }) => {
     const safe = safeHref(href)
@@ -85,7 +96,7 @@ const components: Components = {
   )
 }
 
-/** Shared safe Markdown renderer: CommonMark + GFM + sanitized GitHub HTML with compact Tailwind styling. */
+/** Shared renderer for CommonMark, GFM, sanitized GitHub HTML, and Mermaid diagrams. */
 export function Markdown({ text, className }: { text: string; className?: string }) {
   return (
     <div className={`min-w-0 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ${className ?? ''}`}>
