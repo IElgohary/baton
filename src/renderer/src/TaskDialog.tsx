@@ -51,6 +51,11 @@ interface Props {
   ticketUsage?: AnalyticsResult
   chatUsage?: AnalyticsResult
   busy?: boolean
+  /** Deep-link target from search: initial tab, specific session run, or artifact to expand. */
+  initialTab?: Tab
+  focusRunId?: number | null
+  focusArtifactName?: string | null
+  focusNonce?: number
   act: Act
   onOpenReviewGuide?: (artifactName: string) => void
   onClose: () => void
@@ -145,6 +150,10 @@ export function TaskDialog({
   initialDiffError,
   initialDiffLayout,
   initialPrDetails,
+  initialTab,
+  focusRunId = null,
+  focusArtifactName = null,
+  focusNonce = 0,
   act,
   onOpenReviewGuide,
   onClose
@@ -163,7 +172,11 @@ export function TaskDialog({
   activeUsageTask.current = task.id
   const usageReload = useRef<() => void>(() => {})
   const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
-  const [tab, setTab] = useState<Tab>(ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview')
+  const [tab, setTab] = useState<Tab>(initialTab ?? (ACTIVITY_FIRST.includes(task.status) ? 'activity' : 'overview'))
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab)
+  }, [initialTab, focusNonce])
   const [wide, setWide] = useState(false)
   const [verification, setVerification] = useState<TaskVerification | null>(null)
   const [diff, setDiff] = useState<DiffState>(() =>
@@ -411,6 +424,7 @@ export function TaskDialog({
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-neutral-500">
           <StatusBadge status={task.status} />
+          {task.archived_at && <Pill tone="neutral" label="Archived" />}
           {task.number != null && <span className="font-medium text-neutral-600 dark:text-neutral-300" title={`${board.name} #${task.number}`}>#{task.number}</span>}
           <span>{column?.name ?? 'Deleted column'}</span>
           {task.branch && <><span>·</span><code className="truncate">{task.branch}</code></>}
@@ -507,7 +521,19 @@ export function TaskDialog({
         <div role="tabpanel" hidden={tab !== 'activity'} className="flex flex-col gap-3">
           <div>
             {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
-            {runs.map((r, i) => <SessionView key={r.id} usage={ticketUsage?.groups.find((g) => g.groupBy === 'run' && g.key === String(r.id))?.totals} run={r} column={columns.find((c) => c.id === r.column_id)} cwd={task.worktree_path} open={i === 0} act={act} />)}
+            {runs.map((r, i) => (
+              <SessionView
+                key={r.id}
+                usage={ticketUsage?.groups.find((g) => g.groupBy === 'run' && g.key === String(r.id))?.totals}
+                run={r}
+                column={columns.find((c) => c.id === r.column_id)}
+                cwd={task.worktree_path}
+                open={focusRunId != null ? r.id === focusRunId : i === 0}
+                focused={focusRunId === r.id}
+                focusNonce={focusNonce}
+                act={act}
+              />
+            ))}
           </div>
         </div>
 
@@ -515,7 +541,14 @@ export function TaskDialog({
           {primaryGuide && <div className="mb-3"><GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} /></div>}
           {artifacts.length === 0 && <p className="text-sm text-neutral-500">No artifacts yet. Agents save plans, reviews and other documents here.</p>}
           {artifacts.map((x) => (
-            <ArtifactView key={x.id} artifact={x} column={columns.find((c) => c.id === x.column_id)} onOpenReviewGuide={onOpenReviewGuide} />
+            <ArtifactView
+              key={x.id}
+              artifact={x}
+              column={columns.find((c) => c.id === x.column_id)}
+              focused={focusArtifactName === x.name}
+              focusNonce={focusNonce}
+              onOpenReviewGuide={onOpenReviewGuide}
+            />
           ))}
         </div>
 
@@ -721,10 +754,19 @@ function GenerateGuideBanner({
 }
 
 /** One session. Its transcript is fetched the first time it's expanded, then streamed events are appended. */
-function SessionView({ run, column, cwd, open, act, usage }: { usage?: AnalyticsRollup; run: Run; column?: Column; cwd: string | null; open: boolean; act: Act }) {
+function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, act, usage }: {
+  usage?: AnalyticsRollup; run: Run; column?: Column; cwd: string | null; open: boolean; focused?: boolean; focusNonce?: number; act: Act
+}) {
   const live = run.ended_at === null
   const [shown, setShown] = useState(open)
   const [events, setEvents] = useState<SessionEvent[] | null>(null)
+  const boxRef = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    if (focused) {
+      setShown(true)
+      boxRef.current?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [focused, focusNonce])
   // Pushes before the fetch returns are dropped: replies and pushes arrive in the order the main process sent
   // them, so the fetched transcript already holds those events.
   useEffect(() => onPush((e) => {
@@ -734,8 +776,8 @@ function SessionView({ run, column, cwd, open, act, usage }: { usage?: Analytics
     if (shown && !events) act(call('getRunEvents', run.id)).then((ev) => ev && setEvents(ev))
   }, [shown, run.id])
   return (
-    <details open={shown} onToggle={(e) => setShown(e.currentTarget.open)}
-      className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+    <details ref={boxRef} open={shown} onToggle={(e) => setShown(e.currentTarget.open)}
+      className={`mb-2 overflow-hidden rounded-md border ${focused ? 'border-indigo-400 ring-1 ring-indigo-400/50 dark:border-indigo-600' : 'border-neutral-200 dark:border-neutral-800'}`}>
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
         <b>{column?.name ?? 'Deleted column'}</b>
         {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
@@ -768,22 +810,35 @@ function SessionView({ run, column, cwd, open, act, usage }: { usage?: Analytics
 export function ArtifactView({
   artifact,
   column,
+  focused = false,
+  focusNonce = 0,
   onOpenReviewGuide
 }: {
   artifact: Artifact
   column?: Column
+  focused?: boolean
+  focusNonce?: number
   onOpenReviewGuide?: (artifactName: string) => void
 }) {
   const html = /\.html?$/i.test(artifact.name)
   const markdown = /\.(md|markdown)$/i.test(artifact.name)
   const guide = useMemo(() => (html ? null : parseReviewGuide(artifact.content)), [html, artifact.content])
   const [raw, setRaw] = useState(false)
+  const [shown, setShown] = useState(focused)
+  const boxRef = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    if (focused) {
+      setShown(true)
+      boxRef.current?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [focused, focusNonce])
   const guideStats = useMemo(
     () => (guide ? countComments(guide.steps.flatMap((s) => s.comments)) : null),
     [guide]
   )
   return (
-    <details className="mb-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+    <details ref={boxRef} open={shown} onToggle={(e) => setShown(e.currentTarget.open)}
+      className={`mb-2 overflow-hidden rounded-md border ${focused ? 'border-indigo-400 ring-1 ring-indigo-400/50 dark:border-indigo-600' : 'border-neutral-200 dark:border-neutral-800'}`}>
       <summary className="cursor-pointer px-3 py-2 text-sm">
         📎 <b>{artifact.name}</b>
         {guide && guideStats && (

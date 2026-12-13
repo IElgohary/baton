@@ -5,7 +5,7 @@ import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import type { AttachmentTarget, Attachments } from './attachments'
@@ -892,7 +892,9 @@ export function createApi(d: ApiDeps) {
       const path = resolveBin(id)
       if (!h || !path) throw new Error('Harness is not installed')
       await d.openTerminal([path, ...h.loginArgs])
-    }
+    },
+    // search
+    listSearchResults: (query: string, opts?: SearchOptions) => d.db.search(query, opts)
   }
   return api
 }

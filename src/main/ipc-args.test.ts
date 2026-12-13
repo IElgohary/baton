@@ -68,6 +68,9 @@ test('valid calls pass', () => {
   expect(() => checkArgs('followUpTask', [1, 'steer', [3]])).not.toThrow()
   expect(() => checkArgs('newTaskSession', [1, 'go', [4]])).not.toThrow()
   expect(() => checkArgs('answerBreakdown', [1, 'yes', [5]])).not.toThrow()
+  expect(() => checkArgs('listSearchResults', ['trigram'])).not.toThrow()
+  expect(() => checkArgs('listSearchResults', ['trigram', { boardId: 1, includeArchived: true, limit: 25 }])).not.toThrow()
+  expect(() => checkArgs('listSearchResults', ['trigram', { boardId: null }])).not.toThrow()
 })
 
 test('malformed calls are rejected before reaching the method', () => {
@@ -141,7 +144,12 @@ test('malformed calls are rejected before reaching the method', () => {
     ['stageAttachment', ['board', 1, { name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' }]],
     ['pickStagedAttachments', ['other', 1]],
     ['answerQuestion', [1, 'hi', ['bad']]],
-    ['followUpTask', [1, 'hi', [0]]]
+    ['followUpTask', [1, 'hi', [0]]],
+    ['listSearchResults', [123]],
+    ['listSearchResults', ['x'.repeat(1001)]],
+    ['listSearchResults', ['ok', { boardId: 0 }]],
+    ['listSearchResults', ['ok', { includeArchived: 'yes' }]],
+    ['listSearchResults', ['ok', { extra: true }]]
   ]
   for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args).slice(0, 60)}`).toThrow(/Invalid arguments/)
   expect(() => checkArgs('toString', [])).toThrow(/Unknown method/)

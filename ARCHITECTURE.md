@@ -10,6 +10,7 @@ src/main/index.ts                   composition root: builds every module from r
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
 src/main/db.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
+src/main/search.ts                  conversation folding, query parsing, and snippet highlighting for FTS5 search
 src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
@@ -46,6 +47,8 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
 | `fanout_groups` | one parallel read-only execution: expected runners, status, combined summary, and the single route claim |
 | `run_events` | the session transcript, one normalized event per row |
+| `run_search` | folded human/agent conversation text per session, updated at turn boundaries |
+| `search_fts` | FTS5 `trigram` index over tasks, folded session conversations, artifacts, and epics |
 | `artifacts` | documents agents saved, one per task and name |
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |

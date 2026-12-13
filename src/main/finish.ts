@@ -287,6 +287,7 @@ export function createFinisher(d: FinisherDeps) {
   }
 
   const finisher = {
+    isFinishing: (taskId: number) => inflight.has(taskId),
     /**
      * The one way to finish a card: commit leftover work, deliver it per the board's finish mode, remove the worktree
      * and move the card to Done. Throws with a readable reason (also stored on the task). `auto` = the card entered
@@ -297,6 +298,7 @@ export function createFinisher(d: FinisherDeps) {
       if (running) return running
       const task = d.db.getTask(taskId)
       const repo = d.db.getBoard(task.board_id).board.repo_path
+      if (task.finish_error) d.db.setTaskState(taskId, { finish_error: null })
       const p = withRepoLock(repo, () => run(taskId, auto))
         .then((done) => {
           d.db.setTaskState(taskId, { finish_error: null })
@@ -308,11 +310,9 @@ export function createFinisher(d: FinisherDeps) {
         })
         .catch((e) => {
           const msg = e instanceof Error ? e.message : String(e)
-          d.db.setTaskState(taskId, { finish_error: msg })
-          if (auto) {
-            d.db.setTaskState(taskId, { attention: 'failed' })
-            d.notify?.('finished', `Couldn't finish: ${task.title}`, msg)
-          }
+          const busyNow = d.isActive(taskId) || BUSY.includes(d.db.getTask(taskId).status)
+          d.db.setTaskState(taskId, { finish_error: msg, ...(auto && !busyNow ? { attention: 'failed' as const } : {}) })
+          if (auto && !busyNow) d.notify?.('finished', `Couldn't finish: ${task.title}`, msg)
           throw new Error(msg)
         })
         .finally(() => { inflight.delete(taskId); changed() })

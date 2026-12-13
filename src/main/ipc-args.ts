@@ -10,11 +10,13 @@ import { validateAnalyticsQuery } from '../shared/analytics'
 type Check = (v: unknown) => boolean
 
 const MAX_TEXT = 200_000
+const MAX_QUERY = 1000
 const MAX_ATTACHMENT_BASE64 = 28_000_000
 const id: Check = (v) => Number.isSafeInteger(v) && (v as number) > 0
 const index: Check = (v) => Number.isSafeInteger(v) && (v as number) >= 0
 const flag: Check = (v) => v === 0 || v === 1
 const str: Check = (v) => typeof v === 'string' && v.length <= MAX_TEXT
+const queryStr: Check = (v) => typeof v === 'string' && v.length <= MAX_QUERY
 const base64Str: Check = (v) => typeof v === 'string' && v.length <= MAX_ATTACHMENT_BASE64
 const bool: Check = (v) => typeof v === 'boolean'
 const color: Check = (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
@@ -240,7 +242,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
     (v) =>
       patch({ event: oneOf('APPROVE', 'REQUEST_CHANGES', 'COMMENT'), body: str })(v) &&
       typeof (v as Record<string, unknown>).event === 'string'
-  ]
+  ],
+  // search
+  listSearchResults: [queryStr, opt(patch({ boardId: opt(nullable(id)), includeArchived: opt(bool), limit: opt(id) }))]
 }
 
 /** Throws unless `name` is an API method and `args` pass its checks (no extra arguments). */

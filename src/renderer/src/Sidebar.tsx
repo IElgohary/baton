@@ -37,12 +37,15 @@ interface Props {
   overview: OverviewResponse
   onSelect: (view: View, boardId?: number) => void
   onNewBoard: () => void
+  onSearch?: () => void
   /** The selected board's epic list, shown under it while on the board view. */
   epics?: ReactNode
 }
 
+const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
+
 /** Overview, boards (the selected one opens its Board / Pull requests pages), epics, settings. */
-export function Sidebar({ boards, boardId, view, overview, onSelect, onNewBoard, epics }: Props) {
+export function Sidebar({ boards, boardId, view, overview, onSelect, onNewBoard, onSearch, epics }: Props) {
   const current = (v: View, id?: number) => (view === v && (id === undefined || id === boardId) ? 'page' : undefined)
   const attention = overview.items.filter((i) => i.attention !== null).length
   const questions = overview.items.filter((i) => i.attention === 'question').length
@@ -51,15 +54,23 @@ export function Sidebar({ boards, boardId, view, overview, onSelect, onNewBoard,
     <aside className="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-neutral-200 bg-neutral-100/60 p-3 dark:border-neutral-800 dark:bg-neutral-900/40">
       <div className="px-2 pt-1 text-sm font-semibold">Baton</div>
 
-      <button className="nav-item" aria-current={current('overview')} onClick={() => onSelect('overview')}>
-        <span className="flex-1">Overview</span>
-        <Count n={attention} urgent={questions > 0} title={questions ? `${questions} waiting for your answer` : undefined} />
-        <RunningCount n={runningCount(overview)} />
-      </button>
+      <div className="flex flex-col gap-0.5">
+        {onSearch && (
+          <button type="button" className="nav-item text-neutral-500 dark:text-neutral-400" onClick={onSearch} title={`Search tickets and sessions (${IS_MAC ? '⌘K' : 'Ctrl+K'})`}>
+            <span className="flex-1">Search…</span>
+            <kbd className="rounded border border-neutral-300 px-1 text-[10px] leading-4 text-neutral-500 dark:border-neutral-700">{IS_MAC ? '⌘K' : 'Ctrl+K'}</kbd>
+          </button>
+        )}
+        <button className="nav-item" aria-current={current('overview')} onClick={() => onSelect('overview')}>
+          <span className="flex-1">Overview</span>
+          <Count n={attention} urgent={questions > 0} title={questions ? `${questions} waiting for your answer` : undefined} />
+          <RunningCount n={runningCount(overview)} />
+        </button>
 
-      <button className="nav-item" aria-current={current('analytics')} onClick={() => onSelect('analytics')}>
-        <span className="flex-1">Analytics</span>
-      </button>
+        <button className="nav-item" aria-current={current('analytics')} onClick={() => onSelect('analytics')}>
+          <span className="flex-1">Analytics</span>
+        </button>
+      </div>
 
       <nav className="flex flex-col gap-0.5">
         <div className="nav-heading mb-1">
