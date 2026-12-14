@@ -4,7 +4,7 @@
 
 <p align="center">A kanban board that hands each card from coding agent to coding agent, column by column.</p>
 
-<p align="center"><img src="docs/media/demo.gif" width="900" alt="A card is dragged into Plan; a pi agent session streams live; the card moves through Build and Review on its own and lands merged in Done"></p>
+<p align="center"><img src="docs/media/demo.gif" width="900" alt="A card is dragged into Plan; the agent asks a question; after the answer the card moves through Build and Review on its own and lands merged in Done"></p>
 
 ---
 
@@ -16,30 +16,39 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 - **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. A read-only column can run several reviewers in parallel on the same card.
 - **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. Full-auto columns run exactly one agent.
+- **Workflow templates.** **+ Add workflow** starts a lane blank or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Templates use the board's agent with its default model, and can add the AGENTS.md section their prompts rely on: pick an agent and model, and a card adapts the section to your repository and commits it.
 - **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown, or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
-- **Live agent sessions.** One session per card per column, with the full transcript streamed live: prompts, agent text, and every tool call with its input and output. If the agent stops early, Baton tells it to continue in the same session.
-- **Questions, artifacts and notifications.** Agents can pause and ask you something; your reply continues the same session. Agents can also save documents (plans, review findings) that later columns use as prompt variables. Desktop notifications and unread rings/counts mark cards and boards when an agent asks a question, finishes, or fails.
+- **Live agent sessions.** One session per card per column, with the full transcript streamed live: prompts, agent text, and every tool call with its input and output. If the agent stops early, Baton tells it to continue in the same session. When Review sends a card back, Build resumes its earlier session with the findings instead of starting over.
+- **Questions, artifacts and notifications.** Agents can pause and ask you something; your reply continues the same session. Agents can also save documents (plans, review findings) that later columns use as prompt variables. Artifacts render as Markdown, including Mermaid diagrams, and a link to a local report, image or video opens with a click. Desktop notifications and unread rings/counts mark cards and boards when an agent asks a question, finishes, or fails.
+- **Overview.** One page across all boards: what needs you (questions, failures, blocked cards, which stay until you answer, retry or dismiss them), what's running, and active epics.
+- **Search.** Press **⌘K** to search card titles and descriptions, session conversations, artifacts and epics across boards.
+- **Usage analytics.** Tokens and cost per card, board and harness, a daily activity graph, subscription limits, and API-rate estimates labelled as such.
+- **Attachments.** Attach screenshots and documents to cards, epics, answers and follow-up messages; agents get them with the prompt.
 - **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards.
 - **Dependencies.** A blocked card waits, then moves to the next ⚡ column and starts once all its blockers have succeeded. Its worktree merges in the blockers' branches first.
-- **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. In notify mode a card can be finished in place, or finished while removing its worktree; once all of an epic's tasks are done it gets a single combined worktree with every branch merged. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies.
-- **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable).
+- **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. Finishing (the card's button, or the card entering Done) delivers the work that way, removes the card's worktree and keeps its branch. Once all of an epic's tasks are done it gets a single combined worktree with every branch merged. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies. Worktrees nobody needs any more (archived cards, work already merged) are cleaned up, and the board settings list every worktree, with the card or epic it belongs to, so leftovers can be removed.
+- **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable). Cards are numbered per board (`#12`) and branches are named after the card's title.
 - **Talk to any card's agent.** A composer under each card's conversation answers the agent's question, steers a running session (the current turn stops and it continues with your message), follows up on a finished one, or starts a new session with your instruction, in any column.
 - **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
 - **Remote access over Tailscale.** Turn on **Settings → Remote access** and open the link it shows on your phone or another computer in your tailnet: the whole app runs in the browser, with live updates. Needs the built app (`npm start` or a release), not `npm run dev`.
 
 ## Screenshots
 
-**The board.** Cards run through Plan → Build → Review → Done. One is waiting for an answer, epic tasks start automatically once their blockers are done, and finished work is merged.
+**The board.** Cards run through Plan → Build → Review → Done. One is building, one is waiting for an answer, epic tasks start automatically once their blockers are done, and finished work is merged.
 
 <img src="docs/media/board.png" alt="Board with running, waiting, blocked and merged cards">
 
-**A live session.** Everything the agent does, as it happens: its thinking, every tool call with input and output, and its replies.
+**Workflow templates.** Add a lane from a template, and optionally have an agent add the guidance its prompts rely on to your AGENTS.md.
+
+<img src="docs/media/workflow-templates.png" alt="Add workflow dialog with Blank, Default, Review PR and QA templates and the AGENTS.md option">
+
+**A live session.** Everything the agent does, as it happens: its thinking, every tool call with input and output, and its replies. The composer underneath steers the running session.
 
 <img src="docs/media/live-session.png" alt="Card dialog showing a live Build session with thinking, file reads, edits, npm test and git commit">
 
 **Agents can ask.** The session pauses, the card shows *needs answer*, and your reply continues the same session.
 
-<img src="docs/media/question.png" alt="An agent's question with an answer box">
+<img src="docs/media/question.png" alt="A plan agent's open questions and an answer box">
 
 **Epics.** Describe the work, let an agent break it into tasks with dependencies, edit the draft, then create the cards.
 
@@ -49,9 +58,17 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/column-trigger.png" alt="Column settings: harness, model, read-only or full-auto, prompt template, success and failure routing">
 
-**Finishing.** Review the diff, then finish via pull request (stacked for epics), local merge, publish branch, or notify only, automatically when a card reaches Done. In notify mode you can also finish a card while deleting its worktree, and a finished epic gets one combined worktree with all its branches merged.
+**Finishing.** Review the diff (or the review agent's step-by-step guide), then finish via pull request (stacked for epics), local merge, publish branch, or notify only, automatically when a card reaches Done. Finishing removes the card's worktree, and a finished epic gets one combined worktree with all its branches merged.
 
-<img src="docs/media/finish-diff.png" alt="A merged card with its diff and the review agent's verdict">
+<img src="docs/media/finish-diff.png" alt="A merged card's Changes tab: review guide, finish result and the diff">
+
+**Search.** ⌘K finds cards, session conversations, artifacts and epics.
+
+<img src="docs/media/search.png" alt="Search results for 'export' across an epic, cards, artifacts and sessions">
+
+**Usage analytics.** Tokens and cost per model, card and board, with subscription limits on a second tab.
+
+<img src="docs/media/analytics.png" alt="Analytics page with daily usage by model and usage per card">
 
 ## Install (macOS)
 
