@@ -142,6 +142,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   deleteBoard: [id],
   // workflows
   createWorkflow: [id, str, shape({ name: str })],
+  createWorkflowFromTemplate: [id, queryStr, str, nullable(shape({ harness: queryStr, model: queryStr }))],
   updateWorkflow: [id, patch({ name: str, entry_column_id: id })],
   deleteWorkflow: [id],
   // columns

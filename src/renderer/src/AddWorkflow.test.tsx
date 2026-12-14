@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest'
-import type { BoardData } from '../../shared/types'
-import { BoardHeader } from './Board'
+import type { BoardData, HarnessInfo } from '../../shared/types'
+import { BoardHeader, freeWorkflowName } from './Board'
 import { clickDom, mountDom, typeInto } from './testDom'
 
 const data: BoardData = {
@@ -38,4 +38,55 @@ test('keeps the form and entered names after creation fails', async () => {
   expect(mounted.container.querySelector('[role="dialog"]')).not.toBeNull()
   expect(inputs[0].value).toBe('Quick fix')
   expect(inputs[1].value).toBe('Quick build')
+})
+
+const harnesses: HarnessInfo[] = [
+  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [] },
+  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'] }
+]
+const withQa: BoardData = {
+  ...data,
+  workflows: [{ id: 1, board_id: 1, name: 'QA', entry_column_id: 9 }],
+  columns: [{ id: 5, board_id: 1, name: 'Ad-hoc', position: 4, is_done: 0, finish_on_enter: 0, verify: null,
+    trigger: { harness: 'claude', model: '', prompt: 'x', permission: 'full', onSuccess: null, onFailure: null } }]
+}
+
+async function openTemplate(board: BoardData, id: string) {
+  mounted = await mountDom(<BoardHeader data={board} act={(p) => p} harnesses={harnesses} />)
+  await clickDom([...mounted.container.querySelectorAll('button')].find((b) => b.textContent === '+ Add workflow')!)
+  const dialog = mounted.container.querySelector('[role="dialog"]')!
+  await clickDom(dialog.querySelector(`[data-workflow-template="${id}"]`)!)
+  return dialog
+}
+
+test('a template prefills a free name and adapts AGENTS.md with the chosen agent and model', async () => {
+  const invoke = vi.fn().mockResolvedValue({ workflow: { id: 2 }, agentsMdTask: 7 })
+  window.api = { invoke, on: () => () => {} }
+  const dialog = await openTemplate(withQa, 'qa')
+  const [name, , model] = dialog.querySelectorAll('input')
+  expect(name.value).toBe('QA 2')
+  expect(dialog.textContent).toContain('Write tests → Run & report → QA review')
+  expect(dialog.textContent).toContain('starts in Ad-hoc')
+  expect(dialog.textContent).toContain('## QA browser testing')
+  expect((dialog.querySelector('select') as HTMLSelectElement).value).toBe('claude') // the first signed-in agent
+  await typeInto(model as HTMLInputElement, 'opus')
+  await clickDom(dialog.querySelector('button[type="submit"]')!)
+  expect(invoke).toHaveBeenCalledWith('createWorkflowFromTemplate', 1, 'qa', 'QA 2', { harness: 'claude', model: 'opus' })
+  expect(mounted!.container.querySelector('[role="dialog"]')).toBeNull()
+})
+
+test('unticking AGENTS.md creates only the workflow; without Ad-hoc the card would wait in Backlog', async () => {
+  const invoke = vi.fn().mockResolvedValue({ workflow: { id: 2 }, agentsMdTask: null })
+  window.api = { invoke, on: () => () => {} }
+  const dialog = await openTemplate(data, 'pr-review')
+  expect(dialog.textContent).toContain('in Backlog')
+  expect(dialog.textContent).toContain('Needs 4 parallel sessions')
+  await clickDom(dialog.querySelector('input[type="checkbox"]')!)
+  await clickDom(dialog.querySelector('button[type="submit"]')!)
+  expect(invoke).toHaveBeenCalledWith('createWorkflowFromTemplate', 1, 'pr-review', 'Review PR', null)
+})
+
+test('freeWorkflowName numbers a taken name', () => {
+  expect(freeWorkflowName('QA', [])).toBe('QA')
+  expect(freeWorkflowName('QA', [{ name: 'qa' }, { name: 'QA 2' }])).toBe('QA 3')
 })
