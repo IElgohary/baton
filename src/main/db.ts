@@ -1,3 +1,4 @@
+import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ANALYTICS_ACTIVITY_KINDS,
@@ -656,8 +657,7 @@ export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.descrip
 /** The verification-era stock Build prompt (still recognized and upgraded by the script migration). */
 export const VERIFICATION_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
 
-/** The stock Build prompt, including the latest non-passing script evidence for this card. */
-export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing scripts (empty when the last scripts passed):\n{{script.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+export { STOCK_BUILD_PROMPT }
 
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
@@ -666,16 +666,9 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
     ({ harness, model: '', permission, prompt, onSuccess: null, onFailure: null })
   return [
     { name: 'Backlog', shared_role: 'backlog' },
-    { name: 'Plan', trigger: t('read',
-      'Task: {{task.title}}\n\n{{task.description}}\n\nInvestigate the repository and write a concise, step-by-step implementation plan for this task. Save the full plan as an artifact named plan.md. Ask me if a requirement is unclear.') },
+    { name: 'Plan', trigger: t('read', STOCK_PLAN_PROMPT) },
     { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
-    { name: 'Review', failBack: true, trigger: t('read',
-      'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
-      'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
-      '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
-      'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
-      'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
-      'Do not fail over style nits or optional suggestions.\n\n{{diff}}') },
+    { name: 'Review', failBack: true, trigger: t('read', STOCK_REVIEW_PROMPT) },
     { name: 'Done', is_done: 1, shared_role: 'done' },
     // Where verify cards and one-off tasks wait. Last on purpose: auto-start moves cards to the next ⚡ column to
     // the right of Backlog, which must stay Plan.
@@ -684,6 +677,14 @@ function defaultColumns(harness: string): { name: string; is_done?: number; trig
 }
 
 type Row = Record<string, unknown>
+
+/** One stage of a workflow created in one go: its agent (routes resolved by createWorkflowWithStages) or none. */
+export interface WorkflowStageSpec {
+  name: string
+  trigger: Omit<Trigger, 'onSuccess' | 'onFailure'> | null
+  onSuccess: number | 'done' | null
+  onFailure: number | 'done' | null
+}
 
 export interface StoredAttachment extends Attachment {
   storage_key: string
@@ -1841,6 +1842,37 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         const entryId = Number(run('INSERT INTO columns (board_id, name, position) VALUES (?, ?, ?)', boardId, entryName, pos).lastInsertRowid)
         const id = Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)', boardId, cleanName, entryId).lastInsertRowid)
         run('UPDATE columns SET workflow_id = ?, shared_role = NULL WHERE id = ?', id, entryId)
+        return mustWorkflow(id)
+      })
+    },
+    /**
+     * Create a workflow with all of its stages and their routes atomically (from a template). Stages go in order after
+     * the board's existing columns; the first is the entry. Routes are stage indexes, 'done' (the shared Done column)
+     * or null.
+     */
+    createWorkflowWithStages(boardId: number, name: string, stages: WorkflowStageSpec[]): Workflow {
+      return tx(() => {
+        if (!get('SELECT 1 FROM boards WHERE id = ?', boardId)) throw new Error(`Board ${boardId} not found`)
+        if (!stages.length) throw new Error('A workflow needs at least one stage')
+        const cleanName = workflowName(boardId, name)
+        const done = get<{ id: number }>("SELECT id FROM columns WHERE board_id = ? AND shared_role = 'done'", boardId)?.id ?? null
+        const pos = columnIds(boardId).length
+        const ids = stages.map((st, i) => Number(run('INSERT INTO columns (board_id, name, position) VALUES (?, ?, ?)',
+          boardId, st.name.trim() || `Stage ${i + 1}`, pos + i).lastInsertRowid))
+        const id = Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)', boardId, cleanName, ids[0]).lastInsertRowid)
+        const route = (r: number | 'done' | null) => {
+          if (r === null) return null
+          if (r === 'done') {
+            if (done === null) throw new Error('The board has no shared Done column')
+            return done
+          }
+          if (!Number.isInteger(r) || ids[r] === undefined) throw new Error(`Invalid stage route ${String(r)}`)
+          return ids[r]
+        }
+        stages.forEach((st, i) => {
+          const trigger = st.trigger ? canonicalTrigger(validateTriggerShape({ ...st.trigger, onSuccess: route(st.onSuccess), onFailure: route(st.onFailure) })) : null
+          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, trigger_json = ? WHERE id = ?', id, trigger && JSON.stringify(trigger), ids[i])
+        })
         return mustWorkflow(id)
       })
     },

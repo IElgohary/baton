@@ -9,6 +9,7 @@ import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
+import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -500,6 +501,42 @@ export function createApi(d: ApiDeps) {
       if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
       d.db.getBoard(boardId) // board must exist
       return d.db.createWorkflow(boardId, name, entryColumn?.name ?? name)
+    },
+    /**
+     * Add a built-in workflow template's stages as a new workflow. With `agentsMd`, also add a card that merges the
+     * template's AGENTS.md section into the repository, run by that harness and model: in the board's Ad-hoc ⚡ column
+     * (it starts right away), or in Backlog when the board has none.
+     */
+    createWorkflowFromTemplate(boardId: number, templateId: string, name: string, agentsMd: { harness: string; model: string } | null) {
+      const template = workflowTemplate(templateId)
+      if (!template) throw new Error(`Unknown workflow template "${templateId}"`)
+      const isHarness = (id: string) => d.harnesses.some((h) => h.id === id)
+      if (agentsMd && !isHarness(agentsMd.harness)) throw new Error(`Unknown harness "${agentsMd.harness}"`)
+      const { columns } = d.db.getBoard(boardId)
+      // Everything that can fail is checked before the workflow is written, so a refusal leaves the board unchanged.
+      const target = agentsMd ? columns.find(isVerifyColumn) ?? columns.find((c) => c.shared_role === 'backlog') : undefined
+      if (agentsMd && !target) throw new Error('The board has no Ad-hoc or Backlog column for the AGENTS.md card')
+      const boardHarness = columns.find((c) => c.trigger)?.trigger?.harness
+      const harness = boardHarness && isHarness(boardHarness) ? boardHarness : d.harnesses[0]?.id
+      if (!harness) throw new Error('No agent harness is available for the workflow\'s stages')
+      const maxConcurrency = d.db.getSettings().maxConcurrency
+      const index = (key?: string) => key === undefined ? null : key === 'done' ? 'done' as const : template.stages.findIndex((s) => s.key === key)
+      const stages = template.stages.map((st) => {
+        if (!st.agent) return { name: st.name, trigger: null, onSuccess: null, onFailure: null }
+        const runners = st.agent.runners.map((r) => ({ harness, model: '', prompt: r.prompt })) // '' = the harness's default model
+        const trigger = { ...runners[0], permission: st.agent.permission, ...(runners.length > 1 ? { runners } : {}) }
+        // The same checks as a column edit: known harness, and a parallel group that fits the concurrency setting.
+        validateTriggerShape({ ...trigger, onSuccess: null, onFailure: null }, { isHarness, maxConcurrency })
+        return { name: st.name, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
+      })
+      const workflow = d.db.createWorkflowWithStages(boardId, name, stages)
+      let agentsMdTask: number | null = null
+      if (agentsMd && target) {
+        agentsMdTask = d.db.createTask(boardId, target.id, `Add the ${workflow.name} workflow's guidance to AGENTS.md`, agentsMdTaskDescription(template, workflow.name))
+        d.db.updateTask(agentsMdTask, { harness: agentsMd.harness, model: agentsMd.model.trim() || null })
+        d.runner.onEnter(agentsMdTask)
+      }
+      return { workflow, agentsMdTask }
     },
     updateWorkflow(id: number, patch: { name?: string; entry_column_id?: number }) {
       if (patch.name !== undefined && !patch.name.trim()) throw new Error('A workflow needs a name')
