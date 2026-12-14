@@ -79,7 +79,20 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   }
   const epicDrop = useFileDrop(uploadEpicFiles)
   const savedDraft = JSON.stringify(epic.draft)
-  useEffect(() => setDraft(JSON.parse(savedDraft)), [savedDraft]) // a finished breakdown delivers a new draft; refetches don't reset edits
+  const prevSavedDraft = useRef(savedDraft)
+  const proposedRef = useRef<HTMLElement>(null)
+  const pendingReveal = useRef(false)
+  useEffect(() => {
+    const next: DraftTask[] | null = JSON.parse(savedDraft)
+    setDraft(next) // a finished breakdown delivers a new draft; refetches don't reset edits
+    if (savedDraft !== prevSavedDraft.current && next !== null) pendingReveal.current = true
+    prevSavedDraft.current = savedDraft
+  }, [savedDraft])
+  useEffect(() => {
+    if (!pendingReveal.current || bd.running || !draft) return
+    pendingReveal.current = false
+    proposedRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }, [bd.running, draft])
 
   const save = () => act(call('updateEpic', epic.id, { title, description, color }).then(() => true))
   async function saveAndClose() {
@@ -142,7 +155,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
           className={`flex flex-col gap-2 rounded-md transition-colors ${epicDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
           <label>
             <span className="label">Description</span>
-            <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
+            <textarea className="input h-40 overflow-y-hidden focus:overflow-y-auto" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
               value={description} onChange={(e) => setDescription(e.target.value)}
               onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadEpicFiles(files) }} />
           </label>
@@ -211,7 +224,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
         </section>
 
         {draft && (
-          <section className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
+          <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
             <div className="mb-2 flex items-center">
               <span className="flex-1 text-sm font-semibold">Proposed tasks ({draft.length})</span>
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
@@ -237,8 +250,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                     <input className="input" value={t.title} placeholder="Task title" onChange={(e) => setRow(i, { title: e.target.value })} />
                     <button className="text-neutral-500 hover:text-red-600" title="Remove" onClick={() => removeRow(i)}>✕</button>
                   </div>
-                  <textarea className="input mt-1 h-16 text-xs" value={t.description} placeholder="Description"
-                    onChange={(e) => setRow(i, { description: e.target.value })} />
+                  <DraftTaskDescription value={t.description} onChange={(description) => setRow(i, { description })} />
                   {i > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                       Blocked by:
@@ -258,5 +270,26 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
         )}
       </div>
     </Modal>
+  )
+}
+
+/** Auto-sized task description so proposed-task textareas never capture wheel/touch scroll inside the modal. */
+function DraftTaskDescription({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el || (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content'))) return
+    el.style.height = 'auto'
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`
+  }, [value])
+  return (
+    <textarea
+      ref={ref}
+      rows={3}
+      className="input mt-1 field-sizing-content min-h-16 resize-none overflow-hidden text-xs"
+      value={value}
+      placeholder="Description"
+      onChange={(e) => onChange(e.target.value)}
+    />
   )
 }
