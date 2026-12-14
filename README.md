@@ -113,7 +113,7 @@ Prompts are templates. Available variables:
 
 In a read-only fan-out column, every runner gets its own prompt rendered against the same card, worktree and `{{diff}}`. Each runner is a separate session in the card's Activity tab. The column's success/failure routes run once, after every runner has a terminal result.
 
-Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks.
+Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks. A link to a local file in an artifact or result (`[Report](/abs/path/index.html)` or a `file://` URL) opens with a click, if it is a report, image, video, PDF or text file inside the board's repository or the card's worktree.
 
 ## Scripts, script columns and preflight
 

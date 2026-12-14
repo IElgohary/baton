@@ -1,4 +1,5 @@
-import ReactMarkdown, { type Components } from 'react-markdown'
+import { useMemo, type ComponentProps } from 'react'
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import remarkGfm from 'remark-gfm'
@@ -12,8 +13,23 @@ import { MermaidDiagram } from './MermaidDiagram'
  */
 const sanitizeSchema = {
   ...defaultSchema,
-  tagNames: (defaultSchema.tagNames ?? []).filter((tag) => tag !== 'picture' && tag !== 'source')
+  tagNames: (defaultSchema.tagNames ?? []).filter((tag) => tag !== 'picture' && tag !== 'source'),
+  // file: links survive sanitizing so a task's Markdown can offer them; the main process decides what opens.
+  protocols: { ...defaultSchema.protocols, href: [...(defaultSchema.protocols?.href ?? []), 'file'] }
 }
+
+const urlTransform = (url: string) => (url.startsWith('file:') ? url : defaultUrlTransform(url))
+
+/** The local file an agent linked: an absolute path or a file:// URL. Relative paths have no base, so they aren't. */
+export function localPath(href?: string): string | null {
+  if (!href) return null
+  if (href.startsWith('file://')) {
+    try { return decodeURIComponent(new URL(href).pathname) } catch { return null }
+  }
+  return /^\/(?!\/)/.test(href) || /^[A-Za-z]:[\\/]/.test(href) ? href : null
+}
+
+const linkClass = 'text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300'
 
 const rehypePlugins = [rehypeRaw, [rehypeSanitize, sanitizeSchema] as [typeof rehypeSanitize, typeof sanitizeSchema]]
 
@@ -26,6 +42,25 @@ export function safeHref(url?: string): string | null {
   } catch {
     return null
   }
+}
+
+/** http(s) links open in the browser; anything else renders as plain text. */
+function ExternalLink({ node: _node, href, children, ...props }: ComponentProps<'a'> & { node?: unknown }) {
+  const safe = safeHref(href)
+  if (!safe) return <span {...props}>{children}</span>
+  return (
+    <a
+      href={safe}
+      onClick={(e) => {
+        e.preventDefault()
+        void call('openExternal', safe)
+      }}
+      className={linkClass}
+      {...props}
+    >
+      {children}
+    </a>
+  )
 }
 
 const components: Components = {
@@ -68,23 +103,7 @@ const components: Components = {
     return block
   },
   code: ({ node: _node, ...props }) => <code className="rounded bg-neutral-200/70 px-1 py-0.5 font-mono text-[0.85em] dark:bg-neutral-800" {...props} />,
-  a: ({ node: _node, href, children, ...props }) => {
-    const safe = safeHref(href)
-    if (!safe) return <span {...props}>{children}</span>
-    return (
-      <a
-        href={safe}
-        onClick={(e) => {
-          e.preventDefault()
-          void call('openExternal', safe)
-        }}
-        className="text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
-        {...props}
-      >
-        {children}
-      </a>
-    )
-  },
+  a: ExternalLink,
   details: ({ node: _node, ...props }) => <details className="my-1.5 rounded border border-neutral-200 px-2.5 py-1.5 dark:border-neutral-800" {...props} />,
   summary: ({ node: _node, ...props }) => <summary className="cursor-pointer font-medium text-neutral-800 dark:text-neutral-200" {...props} />,
   sub: ({ node: _node, ...props }) => <sub className="text-xs text-neutral-500 dark:text-neutral-400" {...props} />,
@@ -96,11 +115,38 @@ const components: Components = {
   )
 }
 
-/** Shared renderer for CommonMark, GFM, sanitized GitHub HTML, and Mermaid diagrams. */
-export function Markdown({ text, className }: { text: string; className?: string }) {
+/**
+ * Shared renderer for CommonMark, GFM, sanitized GitHub HTML, and Mermaid diagrams.
+ *
+ * With `openFile`, links to local files (absolute paths, file:// URLs) call it, for the caller to open through the
+ * main process (which only opens viewable files inside the task's checkout or worktree). Without it they're plain text.
+ */
+export function Markdown({ text, className, openFile }: { text: string; className?: string; openFile?: (path: string) => void }) {
+  const withFiles = useMemo<Components>(() => !openFile ? components : {
+    ...components,
+    a: (props) => {
+      const path = localPath(props.href)
+      if (!path) return <ExternalLink {...props} />
+      const { node: _node, href: _href, children, ...rest } = props
+      return (
+        <a
+          href={`file://${encodeURI(path.replace(/\\/g, '/').replace(/^(?=[A-Za-z]:)/, '/'))}`}
+          title={path}
+          onClick={(e) => {
+            e.preventDefault()
+            openFile(path)
+          }}
+          className={linkClass}
+          {...rest}
+        >
+          {children}
+        </a>
+      )
+    }
+  }, [openFile])
   return (
     <div className={`min-w-0 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ${className ?? ''}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={withFiles} urlTransform={urlTransform}>
         {text}
       </ReactMarkdown>
     </div>

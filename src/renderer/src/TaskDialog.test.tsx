@@ -340,6 +340,27 @@ describe('TaskDialog Copy path button', () => {
   })
 })
 
+describe('ArtifactView local file links', () => {
+  it('passes a linked local file to openFile on click', async () => {
+    const { createRoot } = await import('react-dom/client')
+    const { act } = await import('react')
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    const opened: string[] = []
+    const artifact: Artifact = { id: 3, task_id: 10, run_id: 1, column_id: 2, name: 'findings.md', updated_at: '2026-12-14 10:00:00',
+      content: 'Videos: [review page](/repo/storage/verification/runs/b/1/index.html)' }
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    await act(async () => { root.render(<ArtifactView artifact={artifact} openFile={(p) => opened.push(p)} />) })
+    const link = [...host.querySelectorAll('a')].find((a) => a.textContent === 'review page')!
+    expect(link.getAttribute('href')).toBe('file:///repo/storage/verification/runs/b/1/index.html')
+    await act(async () => { link.click() })
+    expect(opened).toEqual(['/repo/storage/verification/runs/b/1/index.html'])
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+})
+
 describe('TaskDialog side panel', () => {
   const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
   const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,

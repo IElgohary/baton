@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
+import { realpath, stat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import type { AnalyticsQuery } from '../shared/analytics'
@@ -117,6 +118,14 @@ function validVerificationCwd(cwd: unknown, repoPath: string): string {
     throw new Error('Verification cwd must stay inside the checkout')
   }
   return cwd
+}
+
+/** Files an agent may link for review (reports, screenshots, videos, logs). Never scripts, apps or other executables. */
+const VIEWABLE = new Set(['.html', '.htm', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.webm', '.mp4', '.mov', '.pdf', '.txt', '.md', '.log', '.json'])
+
+const inside = (root: string, target: string) => {
+  const rel = relative(root, target)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 function validVerificationEnv(env: unknown, checkId: string): Record<string, string> {
@@ -749,6 +758,25 @@ export function createApi(d: ApiDeps) {
       }
       if (protocol !== 'http:' && protocol !== 'https:') throw new Error('Only http(s) links can be opened')
       return d.openExternal(url)
+    },
+    /**
+     * Open a local file linked in a task's artifact or result (e.g. a browser test report). The link is agent text, so
+     * untrusted: the file must exist, be a viewable type, and resolve (symlinks included) inside the board's checkout
+     * or the task's worktree.
+     */
+    async openTaskFile(taskId: number, path: string) {
+      if (!isAbsolute(path) || hasNullByte(path)) throw new Error('Only absolute file paths can be opened')
+      const t = d.db.getTask(taskId)
+      if (!VIEWABLE.has(extname(path).toLowerCase())) throw new Error(`${basename(path)} can't be opened from Baton: only reports, images, videos, PDFs and text files`)
+      let real: string
+      try { real = await realpath(path) } catch { throw new Error(`${path} doesn't exist`) }
+      const roots = await Promise.all([d.db.getBoard(t.board_id).board.repo_path, t.worktree_path]
+        .filter((r): r is string => Boolean(r))
+        .map((r) => realpath(r).catch(() => null)))
+      if (!roots.some((r) => r && inside(r, real))) throw new Error('Only files inside this board\'s repository or the task\'s worktree can be opened')
+      if (!VIEWABLE.has(extname(real).toLowerCase())) throw new Error(`${basename(real)} can't be opened from Baton`)
+      if (!(await stat(real)).isFile()) throw new Error(`${path} is not a file`)
+      return d.openPath(real)
     },
     openWorktree(taskId: number) {
       const p = d.db.getTask(taskId).worktree_path

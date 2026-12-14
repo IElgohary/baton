@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test } from 'vitest'
-import { Markdown, safeHref } from './Markdown'
+import { localPath, Markdown, safeHref } from './Markdown'
 
 const render = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }))
 
@@ -108,4 +108,20 @@ describe('safeHref', () => {
     expect(safeHref('')).toBeNull()
     expect(safeHref(undefined)).toBeNull()
   })
+
+  test('localPath reads absolute paths and file:// URLs, nothing else', () => {
+    expect(localPath('/Users/me/repo/runs/a b/index.html')).toBe('/Users/me/repo/runs/a b/index.html')
+    expect(localPath('file:///Users/me/repo/runs/a%20b/index.html')).toBe('/Users/me/repo/runs/a b/index.html')
+    expect(localPath('C:\\repo\\index.html')).toBe('C:\\repo\\index.html')
+    for (const no of ['https://x/y', 'runs/index.html', '../x.html', '//host/share', 'javascript:alert(1)', '', undefined]) {
+      expect(localPath(no), String(no)).toBeNull()
+    }
+  })
+
+  test('local file links become links only when the caller can open them', () => {
+    const link = '[Review](/repo/runs/index.html)'
+    expect(render(link)).not.toContain('<a')
+    expect(renderToStaticMarkup(createElement(Markdown, { text: link, openFile: () => {} }))).toContain('<a href="file:///repo/runs/index.html"')
+  })
 })
+
