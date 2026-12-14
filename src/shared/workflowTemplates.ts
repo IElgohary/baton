@@ -182,12 +182,7 @@ export const workflowTemplate = (id: string) => WORKFLOW_TEMPLATES.find((t) => t
 export function agentsMdTaskDescription(t: WorkflowTemplate, workflowName: string): string {
   return `This board just added the "${workflowName}" workflow (template: ${t.name}). Its agents rely on the AGENTS.md section below.
 
-Merge the section into this repository's AGENTS.md (create the file if it doesn't exist; if the repository keeps agent
-instructions in CLAUDE.md instead, add it there). Adapt it to this repository: replace every <placeholder> with the real
-commands, paths and conventions you find by reading the repository, drop lines that don't apply, and keep the heading so
-the workflow's prompts can refer to it. Keep the existing content; if a section already covers part of this, extend it
-rather than duplicating it. If something a line describes doesn't exist in this repository yet (for example an isolated
-test runner), say so in the section instead of inventing it.
+Merge the section into this repository's AGENTS.md (create the file if it doesn't exist; if the repository keeps agent instructions in CLAUDE.md instead, add it there). Adapt it to this repository: replace every <placeholder> with the real commands, paths and conventions you find by reading the repository, drop lines that don't apply, and keep the heading so the workflow's prompts can refer to it. Keep the existing content; if a section already covers part of this, extend it rather than duplicating it. If something a line describes doesn't exist in this repository yet (for example an isolated test runner), say so in the section instead of inventing it.
 
 Only change that file. Commit it with a clear message, then summarize what you added and anything left for a human.
 
