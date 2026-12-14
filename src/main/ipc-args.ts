@@ -197,6 +197,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   openPr: [id],
   openExternal: [str],
   openWorktree: [id],
+  openTaskFile: [id, str],
   // epics
   createEpic: [id, str, opt(str), opt(color)],
   updateEpic: [id, patch({ title: str, description: str, color })],

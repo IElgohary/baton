@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -285,6 +285,47 @@ test('openExternal forwards only http(s) links (renderer input is untrusted)', a
     expect(() => api.openExternal(bad), bad).toThrow(/Only http\(s\) links can be opened/)
   }
   expect(opened).toEqual(['http://x', 'https://x/y?z'])
+})
+
+test('openTaskFile opens only viewable files inside the board checkout or the task worktree', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baton-open-'))
+  try {
+    const repo = join(dir, 'repo'), worktree = join(dir, 'wt'), outside = join(dir, 'outside')
+    for (const d of [repo, worktree, outside, join(repo, 'runs'), join(repo, 'folder.html')]) mkdirSync(d, { recursive: true })
+    writeFileSync(join(repo, 'runs', 'index.html'), '<p>run</p>')
+    writeFileSync(join(worktree, 'clip.webm'), '')
+    writeFileSync(join(repo, 'evil.command'), 'rm -rf ~')
+    writeFileSync(join(outside, 'secret.html'), '')
+    symlinkSync(join(outside, 'secret.html'), join(repo, 'link.html'))
+
+    const opened: string[] = []
+    const { db, api } = setup({ openPath: async (p: string) => { opened.push(p) } })
+    const boardId = db.createBoard('real', repo, 'main', 'fake')
+    const task = db.createTask(boardId, db.getBoard(boardId).columns[1].id, 't')
+    db.setTaskState(task, { worktree_path: worktree })
+
+    await api.openTaskFile(task, join(repo, 'runs', 'index.html'))
+    await api.openTaskFile(task, join(worktree, 'clip.webm'))
+    expect(opened).toEqual([realpathSync(join(repo, 'runs', 'index.html')), realpathSync(join(worktree, 'clip.webm'))])
+
+    const refused = [
+      [join(outside, 'secret.html'), /inside this board/],
+      [join(repo, 'link.html'), /inside this board/], // a symlink can't escape
+      [join(repo, 'runs', '..', '..', 'outside', 'secret.html'), /inside this board/],
+      [join(repo, 'evil.command'), /can't be opened/],
+      [join(repo, 'runs'), /can't be opened/],
+      [join(repo, 'folder.html'), /not a file/],
+      [join(repo, 'missing.html'), /doesn't exist/],
+      ['runs/index.html', /absolute/]
+    ] as const
+    for (const [path, error] of refused) await expect(api.openTaskFile(task, path), path).rejects.toThrow(error)
+    expect(opened).toHaveLength(2)
+
+    const other = db.createTask(boardId, db.getBoard(boardId).columns[1].id, 'no worktree')
+    await expect(api.openTaskFile(other, join(worktree, 'clip.webm'))).rejects.toThrow(/inside this board/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('moveTask resets failure_bounces when moving to a different column, preserves it on same-column reorder', () => {
@@ -849,7 +890,8 @@ test('every Overview action targets an existing, argument-checked API call', () 
     answerQuestion: [1, 'Because blue', []],
     answerBreakdown: [1, 'Ship it', []],
     followUpTask: [1, 'Steer it', []],
-    newTaskSession: [1, 'Try another angle', []]
+    newTaskSession: [1, 'Try another angle', []],
+    openTaskFile: [1, '/repo/runs/index.html']
   }
   for (const [name, values] of Object.entries(calls)) {
     expect(typeof (api as Record<string, unknown>)[name], name).toBe('function')

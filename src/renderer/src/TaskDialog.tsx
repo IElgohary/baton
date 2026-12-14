@@ -548,6 +548,7 @@ export function TaskDialog({
               focused={focusArtifactName === x.name}
               focusNonce={focusNonce}
               onOpenReviewGuide={onOpenReviewGuide}
+              openFile={(path) => void act(call('openTaskFile', task.id, path))}
             />
           ))}
         </div>
@@ -799,7 +800,7 @@ function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, 
       {run.summary && !live && (
         <div className="border-t border-neutral-200 px-3 py-2 text-sm dark:border-neutral-800">
           <span className="label">Result</span>
-          <Markdown text={run.summary} />
+          <Markdown text={run.summary} openFile={(path) => void act(call('openTaskFile', run.task_id, path))} />
         </div>
       )}
       <div className="border-t border-neutral-200 dark:border-neutral-800">{events ? <Transcript events={events} live={live} cwd={cwd} /> : <p className="p-3 text-xs text-neutral-500">Loading…</p>}</div>
@@ -812,13 +813,16 @@ export function ArtifactView({
   column,
   focused = false,
   focusNonce = 0,
-  onOpenReviewGuide
+  onOpenReviewGuide,
+  openFile
 }: {
   artifact: Artifact
   column?: Column
   focused?: boolean
   focusNonce?: number
   onOpenReviewGuide?: (artifactName: string) => void
+  /** Opens a local file linked in the artifact (e.g. a test report). */
+  openFile?: (path: string) => void
 }) {
   const html = /\.html?$/i.test(artifact.name)
   const markdown = /\.(md|markdown)$/i.test(artifact.name)
@@ -885,7 +889,7 @@ export function ArtifactView({
             </div>
           )
           : markdown && !raw
-            ? <div className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-900 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100"><Markdown text={artifact.content} /></div>
+            ? <div className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-900 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-100"><Markdown text={artifact.content} openFile={openFile} /></div>
             : <pre className="max-h-96 overflow-auto border-t border-neutral-200 bg-neutral-50 p-3 text-xs whitespace-pre-wrap dark:border-neutral-800 dark:bg-neutral-950">{artifact.content}</pre>}
     </details>
   )
