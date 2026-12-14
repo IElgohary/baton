@@ -6,13 +6,20 @@ export const STOCK_PLAN_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n
 /** The stock Build prompt, including the latest non-passing script evidence for this card. */
 export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing scripts (empty when the last scripts passed):\n{{script.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
 
+/**
+ * For read-only review stages. Without it a reviewer tries to run the test suites itself, fails on the sandbox, and
+ * fails the card back to Build over something Build can't fix.
+ */
+export const NO_COMMANDS = 'You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.'
+
 /** The stock Review prompt: a review guide plus findings; a blocking finding sends the card back to Build. */
 export const STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
   'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
   '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
   'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
   'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
-  'Do not fail over style nits or optional suggestions.\n\n{{diff}}'
+  'Do not fail over style nits or optional suggestions. ' + NO_COMMANDS + '\n\n{{diff}}'
 
 /** One agent of a template stage. It runs on the board's harness with that harness's default model: templates never
  * pick a model, so they work on any machine. */
@@ -68,7 +75,7 @@ const DEFAULT: WorkflowTemplate = {
 - Conventions worth knowing: <the non-obvious rules of this codebase: architecture, naming, where things live>.`
 }
 
-const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\nThe card names a pull request. Read it as AGENTS.md "Reviewing a pull request" describes (title, description, diff and the code around it).\n\n'
+const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\nThe card names a pull request. Read it as AGENTS.md "Reviewing a pull request" describes (title, description, diff and the code around it). ' + NO_COMMANDS + '\n\n'
 
 const PR_REVIEW: WorkflowTemplate = {
   id: 'pr-review',
@@ -100,7 +107,7 @@ const PR_REVIEW: WorkflowTemplate = {
           prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\nCorrectness:\n{{artifact.correctness_review.md}}\n\nConventions:\n{{artifact.conventions_review.md}}\n\nStructure:\n{{artifact.design_review.md}}\n\n' +
             'Check each finding against the code and keep only what is actually blocking or buggy. Save Baton\'s review guide as an artifact named review-guide.json ' +
             '(shape: {"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path"],"hunks":[{"file":"path","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path","line":10,"severity":"info|warning|issue","body":"..."}]}]}), ' +
-            'with the kept findings as draft comments on the lines they concern.'
+            'with the kept findings as draft comments on the lines they concern. ' + NO_COMMANDS
         }]
       }
     },

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { validateTriggerShape } from './columns'
-import { agentsMdTaskDescription, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
+import { agentsMdTaskDescription, NO_COMMANDS, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
 
 test('the built-in templates are Default, Review PR and QA', () => {
   expect(WORKFLOW_TEMPLATES.map((t) => t.name)).toEqual(['Default', 'Review PR', 'QA'])
@@ -35,3 +35,10 @@ for (const t of WORKFLOW_TEMPLATES) {
     expect(agentsMdTaskDescription(t, 'My flow')).toContain(t.agentsMd)
   })
 }
+
+test('read-only review stages are told they cannot run commands, so they never fail a card for it', () => {
+  const reviewers = WORKFLOW_TEMPLATES.flatMap((t) => t.stages)
+    .filter((s) => s.agent?.permission === 'read' && s.key !== 'plan')
+  expect(reviewers.map((s) => s.name)).toEqual(['Review', 'Review', 'Draft comments'])
+  for (const s of reviewers) for (const r of s.agent!.runners) expect(r.prompt).toContain(NO_COMMANDS)
+})
