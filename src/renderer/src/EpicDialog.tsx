@@ -24,6 +24,8 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [workflows, setWorkflows] = useState<Workflow[]>([])
+  const [workflowsLoaded, setWorkflowsLoaded] = useState(false)
+  const [approvalError, setApprovalError] = useState('')
   const [verify, setVerify] = useState(true)
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
   const prevDescription = useRef(epic.description)
@@ -49,13 +51,15 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
     const load = () => act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
     load()
     return onPush((e) => {
-      if (e.type === 'changed') load()
+      if (e.type === 'changed') { load(); void refreshWorkflows() }
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
-  useEffect(() => {
-    act(call('listWorkflows', epic.board_id)).then((rows) => rows && setWorkflows(rows))
-  }, [epic.board_id, act])
+  const refreshWorkflows = async () => {
+    const rows = await act(call('listWorkflows', epic.board_id))
+    if (rows) { setWorkflows(rows); setWorkflowsLoaded(true) }
+  }
+  useEffect(() => { void refreshWorkflows() }, [epic.board_id, act])
   const savedDraft = JSON.stringify(epic.draft)
   useEffect(() => setDraft(JSON.parse(savedDraft)), [savedDraft]) // a finished breakdown delivers a new draft; refetches don't reset edits
 
@@ -81,8 +85,14 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
     if (await ensureVerifyColumn()) await act(call('addVerifyTask', epic.id))
   }
   async function approve() {
+    if (!draft || hasInvalidWorkflow) return
     if (verify && !(await ensureVerifyColumn())) return
-    const ids = await act(call('approveDraft', epic.id, draft!, verify))
+    setApprovalError('')
+    const ids = await act(call('approveDraft', epic.id, draft, verify).catch(async (error: Error) => {
+      setApprovalError(error.message)
+      await refreshWorkflows()
+      return undefined
+    }))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -91,6 +101,18 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
   const workflowValue = (value: unknown) => value === undefined ? '' : typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : 'invalid'
+  const isValidWorkflow = (value: unknown) => {
+    if (value === undefined) return true
+    if (typeof value !== 'number' || !Number.isSafeInteger(value)) return false
+    const workflow = workflows.find((item) => item.id === value)
+    const entry = workflow && columns.find((column) => column.id === workflow.entry_column_id)
+    return !!workflow && workflow.board_id === epic.board_id && !!entry && entry.board_id === epic.board_id && workflow.column_ids.includes(entry.id)
+  }
+  const hasInvalidWorkflow = workflowsLoaded && !!draft?.some((t) => t.title.trim() && !isValidWorkflow(t.workflow))
+  const approvalDefault = (() => {
+    const entry = columns.find((column) => !column.trigger && !column.is_done) ?? columns[0]
+    return entry ? `Default: ${entry.name}` : 'Board default'
+  })()
   const removeRow = (i: number) => setDraft(draft!.filter((_, j) => j !== i).map((t) => ({
     ...t, blockedBy: t.blockedBy.filter((b) => b !== i).map((b) => (b > i ? b - 1 : b)) // keep indexes pointing at the same tasks
   })))
@@ -169,8 +191,9 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
               <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
                 <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
               </label>
-              <button className="btn-primary" onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
+              <button className="btn-primary" disabled={hasInvalidWorkflow} onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
             </div>
+            {approvalError && <div role="alert" className="mb-2 rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{approvalError}. Correct or reset the affected workflow choice, then retry.</div>}
             <ol className="flex flex-col gap-2">
               {draft.map((t, i) => (
                 <li key={i} className="rounded-md border border-neutral-200 p-2 dark:border-neutral-800">
@@ -187,16 +210,17 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
                       const value = e.target.value
                       setRow(i, { workflow: value === '' ? undefined : value === 'invalid' ? t.workflow : Number(value) })
                     }}>
-                      <option value="">Use approval default</option>
+                      <option value="">Inherit approval default ({approvalDefault})</option>
                       {t.workflow !== undefined && workflowValue(t.workflow) === 'invalid' && (
                         <option value="invalid">{typeof t.workflow === 'string' ? `Unresolved: ${t.workflow}` : 'Invalid workflow choice — select or clear'}</option>
                       )}
                       {typeof t.workflow === 'number' && !workflows.some((workflow) => workflow.id === t.workflow) && (
                         <option value={String(t.workflow)}>Unavailable workflow #{t.workflow}</option>
                       )}
-                      {workflows.map((workflow) => <option key={workflow.id} value={String(workflow.id)}>{workflow.name}</option>)}
+                      {workflows.filter((workflow) => workflow.board_id === epic.board_id && columns.some((column) => column.id === workflow.entry_column_id && column.board_id === epic.board_id && workflow.column_ids.includes(column.id))).map((workflow) => <option key={workflow.id} value={String(workflow.id)}>{workflow.name} → {columns.find((column) => column.id === workflow.entry_column_id)?.name}</option>)}
                     </select>
                   </label>
+                  {t.title.trim() && t.workflow !== undefined && workflowsLoaded && !isValidWorkflow(t.workflow) && <div role="alert" className="ml-8 text-xs text-red-600">This workflow is unavailable or has an invalid entry column. Choose a valid workflow or reset to the approval default.</div>}
                   {i > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                       Blocked by:
