@@ -81,9 +81,7 @@ export function parseDraft(text: string): DraftTask[] | null {
       title: typeof r.title === 'string' ? r.title : '',
       description: typeof r.description === 'string' ? r.description : '',
       blockedBy: Array.isArray(r.blockedBy) ? r.blockedBy.filter((b): b is number => Number.isInteger(b)) : [],
-      ...(typeof r.workflow === 'string' || (typeof r.workflow === 'number' && Number.isSafeInteger(r.workflow) && r.workflow > 0)
-        ? { workflow: r.workflow }
-        : {})
+      ...(Object.hasOwn(r, 'workflow') ? { workflow: r.workflow } : {})
     }
   }))
   return tasks.length ? tasks : null

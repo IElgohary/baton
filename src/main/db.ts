@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, Workflow } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -446,6 +446,14 @@ export function createDb(file: string) {
         workflowColumnIds.forEach((columnId, position) => run('INSERT INTO workflow_columns (workflow_id, column_id, position) VALUES (?, ?, ?)', id, columnId, position))
         return id
       })
+    },
+    listWorkflows(boardId: number): Workflow[] {
+      return all<{ id: number; board_id: number; name: string; entry_column_id: number }>(
+        'SELECT id, board_id, name, entry_column_id FROM workflows WHERE board_id = ? ORDER BY id', boardId
+      ).map((w) => ({
+        ...w,
+        column_ids: all<{ column_id: number }>('SELECT column_id FROM workflow_columns WHERE workflow_id = ? ORDER BY position', w.id).map((c) => c.column_id)
+      }))
     },
     setWorkflowEntry(workflowId: number, entryColumnId: number) {
       run('UPDATE workflows SET entry_column_id = ? WHERE id = ?', entryColumnId, workflowId)
