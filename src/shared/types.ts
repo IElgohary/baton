@@ -33,10 +33,19 @@ export interface Column {
   trigger: Trigger | null
 }
 
+export interface Workflow {
+  id: number
+  board_id: number
+  name: string
+  entry_column_id: number
+  column_ids: number[]
+}
+
 export interface Task {
   id: number
   board_id: number
   epic_id: number | null
+  workflow_id?: number | null
   column_id: number
   position: number
   title: string
@@ -148,7 +157,8 @@ export interface DraftTask {
   description: string
   blockedBy: number[]
   /** Stable board workflow ID, or unresolved suggested workflow text. Absent keeps the approval default. */
-  workflow?: number | string
+  /** Persisted choices are validated at approval; unknown malformed values stay visible and editable. */
+  workflow?: unknown
 }
 
 export type EpicStatus = 'created' | 'ready' | 'in_progress' | 'done'

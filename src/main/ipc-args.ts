@@ -35,6 +35,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   // boards
   listBoards: [],
   getBoard: [id],
+  listWorkflows: [id],
   newBoard: [],
   listBranches: [id],
   renameBoard: [id, str],

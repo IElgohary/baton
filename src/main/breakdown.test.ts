@@ -53,6 +53,11 @@ test('workflow choices, including unresolved suggestions, survive parsing and ep
   expect(db.getEpic(epic)?.draft).toEqual(draft)
 })
 
+test('malformed explicit workflow values survive parsing so approval cannot treat them as an omitted choice', () => {
+  const malformed = [{ title: 'A', description: '', blockedBy: [], workflow: null }]
+  expect(parseDraft(JSON.stringify(malformed))).toEqual(malformed)
+})
+
 test('a persisted legacy draft loads and remains valid for approval IPC', () => {
   const db = createDb(':memory:')
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', '', '#000')

@@ -350,6 +350,24 @@ test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the
   expect(api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }])).toHaveLength(1) // verify off by default
 })
 
+test('invalid workflow approval with Verify leaves every card and runner hook untouched', () => {
+  const { db, boardId } = setup()
+  const epic = db.createEpic(boardId, 'Search', '', '#000')
+  const saved = [{ title: 'saved draft', description: '', blockedBy: [] }]
+  db.setEpicDraft(epic, saved)
+  const entered: number[] = []
+  const api = createApi({
+    db, harnesses: [fake], runner: { pump: () => {}, onEnter: (id: number) => entered.push(id) } as never,
+    breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+    git: {} as never, exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+  expect(() => api.approveDraft(epic, [{ title: 'invalid choice', description: '', blockedBy: [], workflow: 'QA' }], true)).toThrow(/invalid choice/)
+  expect(db.getEpic(epic)?.draft).toEqual(saved)
+  expect(db.getBoard(boardId).tasks).toEqual([])
+  expect(entered).toEqual([])
+})
+
 test('listInbox adds the question of a waiting epic session, which lives in memory', () => {
   const { db, api, boardId } = setup({ breakdowns: { get: () => ({ running: false, events: [], error: null, question: 'Which scope?' }) } as never })
   const epic = db.createEpic(boardId, 'E', '', '#000000')
