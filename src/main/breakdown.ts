@@ -62,7 +62,7 @@ export function compactDraft(rows: DraftTask[]): DraftTask[] {
     const me = newIndex.get(i)
     if (me === undefined) return []
     const blockedBy = [...new Set(t.blockedBy.map((b) => newIndex.get(b)).filter((b): b is number => b !== undefined && b < me))]
-    return [{ title: t.title.trim(), description: t.description.trim(), blockedBy }]
+    return [{ title: t.title.trim(), description: t.description.trim(), blockedBy, ...(t.workflow !== undefined ? { workflow: t.workflow } : {}) }]
   })
 }
 
@@ -80,7 +80,10 @@ export function parseDraft(text: string): DraftTask[] | null {
     return {
       title: typeof r.title === 'string' ? r.title : '',
       description: typeof r.description === 'string' ? r.description : '',
-      blockedBy: Array.isArray(r.blockedBy) ? r.blockedBy.filter((b): b is number => Number.isInteger(b)) : []
+      blockedBy: Array.isArray(r.blockedBy) ? r.blockedBy.filter((b): b is number => Number.isInteger(b)) : [],
+      ...(typeof r.workflow === 'string' || (typeof r.workflow === 'number' && Number.isSafeInteger(r.workflow) && r.workflow > 0)
+        ? { workflow: r.workflow }
+        : {})
     }
   }))
   return tasks.length ? tasks : null

@@ -147,6 +147,8 @@ export interface DraftTask {
   title: string
   description: string
   blockedBy: number[]
+  /** Stable board workflow ID, or unresolved suggested workflow text. Absent keeps the approval default. */
+  workflow?: number | string
 }
 
 export type EpicStatus = 'created' | 'ready' | 'in_progress' | 'done'
