@@ -224,7 +224,8 @@ function fakeDb(existingTask?: Task) {
       board: { id: boardId, name: 'App', repo_path: '/repos/my-app', base_branch: 'main', finish_mode: 'pr' as const },
       columns: [{ id: 1, board_id: boardId, name: 'Todo', position: 0, is_done: 0, finish_on_enter: 0, trigger: null }],
       tasks: [...tasks.values()],
-      epics: []
+      epics: [],
+      workflows: []
     }),
     findTaskByPr: (boardId: number, prNumber: number) =>
       [...tasks.values()].find((t) => t.board_id === boardId && t.pr_number === prNumber),

@@ -119,6 +119,25 @@ const STEPS: Step[] = [
         workflow_id INTEGER NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
         column_id INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
         position INTEGER NOT NULL, PRIMARY KEY (workflow_id, column_id));`)
+  },
+  // 14: default workflow options for existing boards
+  ({ exec, addColumn, all }) => {
+    // Also handle databases that already ran the workflow-options version of step 13.
+    if (addColumn('tasks', 'workflow_id', 'INTEGER')) {
+      exec('INSERT INTO workflow_columns (workflow_id, column_id, position) SELECT id, entry_column_id, 0 FROM workflows')
+    }
+    exec('CREATE INDEX IF NOT EXISTS workflows_board ON workflows (board_id)')
+    for (const board of all('SELECT id FROM boards')) {
+      const boardId = Number(board.id)
+      if (all(`SELECT id FROM workflows WHERE board_id = ${boardId}`).length) continue
+      const entry = all(`SELECT id FROM columns WHERE board_id = ${boardId} AND lower(name) = 'plan' ORDER BY position LIMIT 1`)[0]
+        ?? all(`SELECT id FROM columns WHERE board_id = ${boardId} ORDER BY position LIMIT 1`)[0]
+      if (entry) {
+        exec(`INSERT INTO workflows (board_id, name, entry_column_id) VALUES (${boardId}, 'Default', ${Number(entry.id)});
+          INSERT INTO workflow_columns (workflow_id, column_id, position)
+          SELECT last_insert_rowid(), id, position FROM columns WHERE board_id = ${boardId};`)
+      }
+    }
   }
 ]
 
@@ -230,6 +249,14 @@ export function createDb(file: string) {
   }) as Epic
   const blockersOf = (taskId: number) =>
     all<{ blocked_by_id: number }>('SELECT blocked_by_id FROM task_deps WHERE task_id = ?', taskId).map((r) => r.blocked_by_id)
+  function listWorkflows(boardId: number): Workflow[] {
+    return all<{ id: number; board_id: number; name: string; entry_column_id: number }>(
+      'SELECT id, board_id, name, entry_column_id FROM workflows WHERE board_id = ? ORDER BY id', boardId
+    ).map((w) => ({
+      ...w,
+      column_ids: all<{ column_id: number }>('SELECT column_id FROM workflow_columns WHERE workflow_id = ? ORDER BY position', w.id).map((c) => c.column_id)
+    }))
+  }
   const toColumn = ({ trigger_json, ...c }: Row): Column =>
     ({ ...c, trigger: trigger_json ? JSON.parse(trigger_json as string) : null }) as Column
   const renumber = (table: 'columns' | 'tasks', ids: number[]) =>
@@ -287,7 +314,8 @@ export function createDb(file: string) {
         board,
         columns: all<Row>('SELECT * FROM columns WHERE board_id = ? ORDER BY position', id).map(toColumn),
         tasks: all<Row>(`${TASKS} WHERE t.board_id = ? ORDER BY t.column_id, t.position`, id).map(toTask),
-        epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic)
+        epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic),
+        workflows: listWorkflows(id)
       }
     },
     createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
@@ -303,6 +331,11 @@ export function createDb(file: string) {
           if (c.trigger) run('UPDATE columns SET trigger_json = ? WHERE id = ?',
             JSON.stringify({ ...c.trigger, onSuccess: ids[i + 1] ?? null, onFailure: c.failBack ? ids[i - 1] : null }), ids[i])
         })
+        const entryIndex = cols.findIndex((c) => c.name === 'Plan')
+        const workflowId = Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)',
+          id, 'Default', ids[entryIndex >= 0 ? entryIndex : 0]).lastInsertRowid)
+        ids.forEach((columnId, position) => run('INSERT INTO workflow_columns (workflow_id, column_id, position) VALUES (?, ?, ?)',
+          workflowId, columnId, position))
         return id
       })
     },
@@ -334,6 +367,12 @@ export function createDb(file: string) {
       if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
       tx(() => {
         const col = get<{ board_id: number }>('SELECT board_id FROM columns WHERE id = ?', id)
+        for (const workflow of all<{ id: number }>('SELECT id FROM workflows WHERE entry_column_id = ?', id)) {
+          const replacement = get<{ column_id: number }>(
+            'SELECT column_id FROM workflow_columns WHERE workflow_id = ? AND column_id != ? ORDER BY position LIMIT 1', workflow.id, id)
+          if (replacement) run('UPDATE workflows SET entry_column_id = ? WHERE id = ?', replacement.column_id, workflow.id)
+          else run('DELETE FROM workflows WHERE id = ?', workflow.id)
+        }
         run('DELETE FROM columns WHERE id = ?', id)
         if (col) renumber('columns', columnIds(col.board_id))
         clearDanglingRoutes() // other columns may route to the deleted one
@@ -447,14 +486,7 @@ export function createDb(file: string) {
         return id
       })
     },
-    listWorkflows(boardId: number): Workflow[] {
-      return all<{ id: number; board_id: number; name: string; entry_column_id: number }>(
-        'SELECT id, board_id, name, entry_column_id FROM workflows WHERE board_id = ? ORDER BY id', boardId
-      ).map((w) => ({
-        ...w,
-        column_ids: all<{ column_id: number }>('SELECT column_id FROM workflow_columns WHERE workflow_id = ? ORDER BY position', w.id).map((c) => c.column_id)
-      }))
-    },
+    listWorkflows,
     setWorkflowEntry(workflowId: number, entryColumnId: number) {
       run('UPDATE workflows SET entry_column_id = ? WHERE id = ?', entryColumnId, workflowId)
     },

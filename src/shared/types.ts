@@ -228,6 +228,7 @@ export interface BoardData {
   columns: Column[]
   tasks: Task[]
   epics: Epic[]
+  workflows: Workflow[]
 }
 
 export interface HarnessInfo {

@@ -1,4 +1,4 @@
-import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
+import type { Breakdown, DraftTask, NotifyKind, PushEvent, Workflow } from '../shared/types'
 import { join } from 'node:path'
 import type { Db } from './db'
 import type { Git } from './git'
@@ -21,7 +21,10 @@ export interface BreakdownDeps {
 export const DRAFT_ARTIFACT = 'tasks.json'
 export const EPIC_ARTIFACT = 'epic.md'
 
-export function breakdownPrompt(title: string, description: string): string {
+export function breakdownPrompt(title: string, description: string, workflows: Array<Workflow & { entry_column_name: string }> = []): string {
+  const workflowContext = workflows.length
+    ? `Configured workflows for this board:\n${workflows.map((w) => `- ID ${w.id}: ${w.name} (starts at ${w.entry_column_name})`).join('\n')}`
+    : 'This board has no configured workflows. Leave workflow unset for every task.'
   return `Break this epic down into tasks for a kanban board.
 
 Epic: ${title}
@@ -29,7 +32,12 @@ Epic: ${title}
 ${description}
 
 Investigate the repository as needed, then save an artifact named ${DRAFT_ARTIFACT} containing a JSON array of tasks:
-[{"title": "…", "description": "…", "blockedBy": [<0-based indexes of EARLIER tasks in this array that must be finished first>]}]
+[{"title": "…", "description": "…", "blockedBy": [<0-based indexes of EARLIER tasks in this array that must be finished first>], "workflow": <optional workflow ID>}]
+
+${workflowContext}
+
+For each task, set the optional workflow field to the ID of the configured workflow that best fits the described work.
+Each task may use a different workflow. Leave workflow unset when no configured workflow is a clear fit.
 
 Each task must be small enough for one agent to plan, build and review on its own branch. Give each a clear, testable
 description. List tasks in the order they should be done; blockedBy may only point to earlier tasks.`
@@ -279,12 +287,17 @@ export function createBreakdowns(d: BreakdownDeps) {
     const harness = d.harnesses.find((h) => h.id === harnessId)
     if (!harness) throw new Error(`Unknown harness "${harnessId}"`)
     if (!d.resolveBin(harness.id)) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
-    const { board } = d.db.getBoard(epic.board_id)
+    const boardData = d.db.getBoard(epic.board_id)
+    const { board } = boardData
+    const workflowOptions = boardData.workflows.map((w) => ({
+      ...w,
+      entry_column_name: boardData.columns.find((c) => c.id === w.entry_column_id)?.name ?? '(missing column)'
+    }))
 
     const s: EpicSession = {
       running: true, events: [], error: null, question: null, mode,
       sessionId: null, harnessId: harness.id, model,
-      promptBase: mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description),
+      promptBase: mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description, workflowOptions),
       qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null,
       repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`)
     }
