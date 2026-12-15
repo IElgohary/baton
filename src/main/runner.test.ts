@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { PushEvent, Trigger } from '../shared/types'
 import { createDb } from './db'
+import { createApi } from './api'
 import { fake } from '../../test/fake-harness'
 import { createRunner, render, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
@@ -84,6 +85,55 @@ const until = async (cond: () => boolean, ms = 5000) => {
 }
 const userTurns = (db: ReturnType<typeof createDb>, taskId: number) =>
   db.runEvents(db.listRuns(taskId)[0].id).filter((e) => e.kind === 'user').map((e) => (e as { text: string }).text)
+
+test('mixed-workflow approval queues blocked QA tests at Write tests and creates one epic Verify card', async () => {
+  const { db, boardId, backlog, plan, build, runner, trigger } = setup()
+  const board = db.getBoard(boardId)
+  const qa = db.addColumn(boardId, 'Write tests')
+  db.updateColumn(qa, { trigger: trigger('slow', 'test {{task.title}}') })
+  db.updateColumn(board.columns.find((c) => c.name === 'Ad-hoc')!.id, {
+    trigger: trigger('echo', 'verify {{task.title}}')
+  })
+  const defaultWorkflow = db.createWorkflow(boardId, 'Default', backlog.id, [backlog.id, plan.id, build.id])
+  const qaWorkflow = db.createWorkflow(boardId, 'QA', qa, [qa])
+  const epic = db.createEpic(boardId, 'Mixed work', '', '#000000')
+  const api = createApi({
+    db, harnesses: [fake], runner,
+    breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+    git: { assertBranch: async () => {} } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => process.execPath,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+
+  const [implementation, browserTest, verify] = api.approveDraft(epic, [
+    { title: 'Implement feature', description: '', blockedBy: [], workflow: defaultWorkflow },
+    { title: 'Browser test feature', description: '', blockedBy: [0], workflow: qaWorkflow }
+  ], true)
+
+  expect(db.getTask(implementation)).toMatchObject({ column_id: backlog.id, workflow_id: defaultWorkflow })
+  expect(db.getTask(browserTest)).toMatchObject({ column_id: qa, workflow_id: qaWorkflow, status: 'queued', blocked: true })
+  expect(db.getTask(browserTest).blocked_by).toEqual([implementation])
+  expect(db.listRuns(browserTest)).toEqual([])
+  runner.pump()
+  expect(db.getTask(browserTest)).toMatchObject({ column_id: qa, status: 'queued', blocked: true })
+  expect(db.listRuns(browserTest)).toEqual([])
+
+  const verifyColumn = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!
+  expect(verify).not.toBe(browserTest)
+  expect(db.getTask(verify)).toMatchObject({ title: 'Verify: Mixed work', epic_id: epic, column_id: verifyColumn.id, blocked: true })
+  expect(db.getTask(verify).blocked_by.sort()).toEqual([implementation, browserTest].sort())
+
+  db.moveTask(implementation, board.columns.find((c) => c.is_done)!.id, 0)
+  runner.onEnter(implementation)
+  await until(() => db.getTask(browserTest).status === 'running')
+  expect(db.getTask(verify).blocked).toBe(true)
+  await until(() => db.getTask(browserTest).status === 'succeeded')
+  expect(db.getTask(browserTest)).toMatchObject({ column_id: qa, blocked: false })
+  const qaRuns = db.listRuns(browserTest)
+  expect(qaRuns.length).toBeGreaterThan(0)
+  expect(qaRuns.every((run) => run.column_id === qa)).toBe(true)
+  expect(qaRuns.some((run) => run.column_id === plan.id || run.column_id === build.id)).toBe(false)
+})
 
 test('[DONE] routes the card; next column gets a new session with prev.summary', async () => {
   const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
