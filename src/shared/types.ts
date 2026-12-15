@@ -22,6 +22,14 @@ export interface Board {
   finish_mode: FinishMode
 }
 
+/** A named board workflow with a configured entry column. */
+export interface Workflow {
+  id: number
+  board_id: number
+  name: string
+  entry_column_id: number
+}
+
 export interface Column {
   id: number
   board_id: number
@@ -218,6 +226,7 @@ export interface BoardData {
   columns: Column[]
   tasks: Task[]
   epics: Epic[]
+  workflows: Workflow[]
 }
 
 export interface HarnessInfo {

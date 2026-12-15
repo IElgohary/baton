@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { ADHOC_PROMPT } from '../shared/columns'
-import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger } from '../shared/types'
+import type { Artifact, Attention, InboxItem, Board, BoardData, BoardSummary, Column, DraftTask, Epic, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SessionEvent, Settings, Task, TaskStatus, Trigger, Workflow } from '../shared/types'
 import { applyPrCommentDraftPatch } from './prs'
 
 const SCHEMA = `
@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS boards (
 CREATE TABLE IF NOT EXISTS columns (
   id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
   name TEXT NOT NULL, position INTEGER NOT NULL, is_done INTEGER NOT NULL DEFAULT 0, trigger_json TEXT);
+CREATE TABLE IF NOT EXISTS workflows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, entry_column_id INTEGER NOT NULL REFERENCES columns(id));
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
   column_id INTEGER NOT NULL REFERENCES columns(id), position INTEGER NOT NULL, epic_id INTEGER,
@@ -100,6 +103,17 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+  },
+  // 13: named workflows and their configured entry columns
+  ({ exec, all }) => {
+    exec('CREATE INDEX IF NOT EXISTS workflows_board ON workflows (board_id)')
+    for (const board of all('SELECT id FROM boards')) {
+      const boardId = Number(board.id)
+      if (all(`SELECT id FROM workflows WHERE board_id = ${boardId}`).length) continue
+      const entry = all(`SELECT id FROM columns WHERE board_id = ${boardId} AND lower(name) = 'plan' ORDER BY position LIMIT 1`)[0]
+        ?? all(`SELECT id FROM columns WHERE board_id = ${boardId} ORDER BY position LIMIT 1`)[0]
+      if (entry) exec(`INSERT INTO workflows (board_id, name, entry_column_id) VALUES (${boardId}, 'Default', ${Number(entry.id)})`)
+    }
   }
 ]
 
@@ -268,7 +282,8 @@ export function createDb(file: string) {
         board,
         columns: all<Row>('SELECT * FROM columns WHERE board_id = ? ORDER BY position', id).map(toColumn),
         tasks: all<Row>(`${TASKS} WHERE t.board_id = ? ORDER BY t.column_id, t.position`, id).map(toTask),
-        epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic)
+        epics: all<Row>('SELECT * FROM epics WHERE board_id = ? ORDER BY id', id).map(toEpic),
+        workflows: all<Workflow>('SELECT * FROM workflows WHERE board_id = ? ORDER BY id', id)
       }
     },
     createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
@@ -284,12 +299,21 @@ export function createDb(file: string) {
           if (c.trigger) run('UPDATE columns SET trigger_json = ? WHERE id = ?',
             JSON.stringify({ ...c.trigger, onSuccess: ids[i + 1] ?? null, onFailure: c.failBack ? ids[i - 1] : null }), ids[i])
         })
+        const entryIndex = cols.findIndex((c) => c.name === 'Plan')
+        run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)', id, 'Default', ids[entryIndex >= 0 ? entryIndex : 0])
         return id
       })
     },
     renameBoard: (id: number, name: string) => void run('UPDATE boards SET name = ? WHERE id = ?', name, id),
     updateBoardBase: (id: number, branch: string) => void run('UPDATE boards SET base_branch = ? WHERE id = ?', branch, id),
     setFinishMode: (id: number, mode: FinishMode) => void run('UPDATE boards SET finish_mode = ? WHERE id = ?', mode, id),
+    listWorkflows: (boardId: number): Workflow[] => all<Workflow>('SELECT * FROM workflows WHERE board_id = ? ORDER BY id', boardId),
+    /** Create another named workflow with a real entry column on this board. */
+    addWorkflow(boardId: number, name: string, entryColumnId: number): number {
+      const column = get<{ board_id: number }>('SELECT board_id FROM columns WHERE id = ?', entryColumnId)
+      if (!column || Number(column.board_id) !== boardId) throw new Error('Workflow entry column is not on this board')
+      return Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)', boardId, name.trim(), entryColumnId).lastInsertRowid)
+    },
     deleteBoard: (id: number) => tx(() => {
       run('DELETE FROM tasks WHERE board_id = ?', id) // tasks reference columns; delete them first
       run('DELETE FROM boards WHERE id = ?', id)
@@ -315,6 +339,12 @@ export function createDb(file: string) {
       if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
       tx(() => {
         const col = get<{ board_id: number }>('SELECT board_id FROM columns WHERE id = ?', id)
+        const replacement = col && get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND id != ? ORDER BY position LIMIT 1', col.board_id, id)
+        const referenced = get('SELECT 1 FROM workflows WHERE entry_column_id = ?', id)
+        if (referenced) {
+          if (replacement) run('UPDATE workflows SET entry_column_id = ? WHERE entry_column_id = ?', replacement.id, id)
+          else run('DELETE FROM workflows WHERE entry_column_id = ?', id)
+        }
         run('DELETE FROM columns WHERE id = ?', id)
         if (col) renumber('columns', columnIds(col.board_id))
         clearDanglingRoutes() // other columns may route to the deleted one

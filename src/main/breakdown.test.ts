@@ -275,3 +275,53 @@ test('a failed checkout (e.g. fetch) is the epic error, and starting again retri
   await waitFor(() => !bd.get(epic).running)
   expect(c.calls.filter((x) => x.startsWith('checkout'))).toHaveLength(2)
 })
+
+test('breakdown prompt lists only this board workflows and persists different per-task choices', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('main', process.cwd(), 'main', 'fake')
+  const mainBoard = db.getBoard(boardId)
+  const defaultWorkflow = mainBoard.workflows[0]
+  expect(mainBoard.columns.find((c) => c.id === defaultWorkflow.entry_column_id)?.name).toBe('Plan')
+  const qaEntry = db.addColumn(boardId, 'Write tests')
+  const qaWorkflow = db.addWorkflow(boardId, 'QA', qaEntry)
+  const otherBoard = db.createBoard('other', process.cwd(), 'main', 'fake')
+  const otherEntry = db.addColumn(otherBoard, 'Secret stage')
+  const otherWorkflow = db.addWorkflow(otherBoard, 'Secret workflow', otherEntry)
+  const epic = db.createEpic(boardId, 'E', 'Implement an API and browser coverage', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'workflowdraft')
+  await waitFor(() => !bd.get(epic).running)
+  const firstPrompt = bd.get(epic).events.find((e) => e.kind === 'user')
+  expect(firstPrompt?.kind === 'user' && firstPrompt.text).toContain(`ID ${defaultWorkflow.id}: Default (starts at Plan)`)
+  expect(firstPrompt?.kind === 'user' && firstPrompt.text).toContain(`ID ${qaWorkflow}: QA (starts at Write tests)`)
+  expect(firstPrompt?.kind === 'user' && firstPrompt.text).not.toContain(`ID ${otherWorkflow}: Secret workflow`)
+  expect(db.getEpic(epic)?.draft).toEqual([
+    { title: 'Implement workflow API', description: 'Build the backend implementation.', blockedBy: [], workflow: defaultWorkflow.id },
+    { title: 'Add browser tests', description: 'Cover the UI in a browser.', blockedBy: [], workflow: qaWorkflow }
+  ])
+})
+
+test('fallback after a question retains board workflow context when no resumable session ID exists', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('main', process.cwd(), 'main', 'fake')
+  const qaEntry = db.addColumn(boardId, 'Write tests')
+  const qaWorkflow = db.addWorkflow(boardId, 'QA', qaEntry)
+  const otherBoard = db.createBoard('other', process.cwd(), 'main', 'fake')
+  const otherWorkflow = db.addWorkflow(otherBoard, 'Secret workflow', db.addColumn(otherBoard, 'Secret stage'))
+  const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
+  const nonresumable: typeof fake = { ...fake, parser: () => {
+    const parser = fake.parser()
+    return { line: (line) => parser.line(line).filter((event) => event.kind !== 'session') }
+  } }
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [nonresumable], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'ask')
+  await waitFor(() => bd.get(epic).question !== null)
+  bd.answer(epic, 'Continue')
+  await waitFor(() => bd.get(epic).events.filter((e) => e.kind === 'user').length >= 2)
+  const turns = bd.get(epic).events.filter((e) => e.kind === 'user').map((e) => e.kind === 'user' ? e.text : '')
+  expect(turns[1]).toContain(`ID ${qaWorkflow}: QA (starts at Write tests)`)
+  expect(turns[1]).not.toContain(`ID ${otherWorkflow}: Secret workflow`)
+  bd.stop(epic)
+})

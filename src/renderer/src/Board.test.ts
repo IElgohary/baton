@@ -53,7 +53,8 @@ test('BoardSettings renders finish mode options with exact labels and mode-neutr
     },
     columns: [],
     tasks: [],
-    epics: []
+        epics: [],
+        workflows: []
   }
   const act = vi.fn().mockResolvedValue([])
   const html = renderToStaticMarkup(createElement(BoardSettings, { data, act, onClose: () => {} }))
