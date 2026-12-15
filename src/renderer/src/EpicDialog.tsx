@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Breakdown, Column, DraftTask, Epic, HarnessInfo } from '../../shared/types'
+import type { Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { Modal } from './Modal'
@@ -23,6 +23,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
+  const [workflows, setWorkflows] = useState<Workflow[]>([])
   const [verify, setVerify] = useState(true)
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
   const prevDescription = useRef(epic.description)
@@ -52,6 +53,9 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
+  useEffect(() => {
+    act(call('listWorkflows', epic.board_id)).then((rows) => rows && setWorkflows(rows))
+  }, [epic.board_id, act])
   const savedDraft = JSON.stringify(epic.draft)
   useEffect(() => setDraft(JSON.parse(savedDraft)), [savedDraft]) // a finished breakdown delivers a new draft; refetches don't reset edits
 
@@ -86,6 +90,7 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
     if (await act(call('deleteEpic', epic.id).then(() => true))) onClose()
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
+  const workflowValue = (value: unknown) => value === undefined ? '' : typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : 'invalid'
   const removeRow = (i: number) => setDraft(draft!.filter((_, j) => j !== i).map((t) => ({
     ...t, blockedBy: t.blockedBy.filter((b) => b !== i).map((b) => (b > i ? b - 1 : b)) // keep indexes pointing at the same tasks
   })))
@@ -176,6 +181,22 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
                   </div>
                   <textarea className="input mt-1 h-16 text-xs" value={t.description} placeholder="Description"
                     onChange={(e) => setRow(i, { description: e.target.value })} />
+                  <label className="mt-1 flex items-center gap-2 text-xs text-neutral-500">
+                    Workflow
+                    <select className="input max-w-xs" value={workflowValue(t.workflow)} onChange={(e) => {
+                      const value = e.target.value
+                      setRow(i, { workflow: value === '' ? undefined : value === 'invalid' ? t.workflow : Number(value) })
+                    }}>
+                      <option value="">Use approval default</option>
+                      {t.workflow !== undefined && workflowValue(t.workflow) === 'invalid' && (
+                        <option value="invalid">{typeof t.workflow === 'string' ? `Unresolved: ${t.workflow}` : 'Invalid workflow choice — select or clear'}</option>
+                      )}
+                      {typeof t.workflow === 'number' && !workflows.some((workflow) => workflow.id === t.workflow) && (
+                        <option value={String(t.workflow)}>Unavailable workflow #{t.workflow}</option>
+                      )}
+                      {workflows.map((workflow) => <option key={workflow.id} value={String(workflow.id)}>{workflow.name}</option>)}
+                    </select>
+                  </label>
                   {i > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                       Blocked by:

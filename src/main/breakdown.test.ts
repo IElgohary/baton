@@ -6,6 +6,7 @@ import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
+import { checkArgs } from './ipc-args'
 import { fake } from '../../test/fake-harness'
 
 /** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
@@ -37,6 +38,34 @@ test('parseDraft: sanitizes titles and keeps only earlier blockers; accepts fenc
   expect(parseDraft('[]')).toBeNull()
   expect(parseDraft('{"title":"A"}')).toBeNull()
   expect(parseDraft('not json')).toBeNull()
+})
+
+test('workflow choices, including unresolved suggestions, survive parsing and epic draft persistence', () => {
+  const draft = parseDraft('[{"title":"A","workflow":12},{"title":"B","workflow":"Research lane"},{"title":"C"}]')!
+  expect(draft).toEqual([
+    { title: 'A', description: '', blockedBy: [], workflow: 12 },
+    { title: 'B', description: '', blockedBy: [], workflow: 'Research lane' },
+    { title: 'C', description: '', blockedBy: [] }
+  ])
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', '', '#000')
+  db.setEpicDraft(epic, draft)
+  expect(db.getEpic(epic)?.draft).toEqual(draft)
+})
+
+test('malformed explicit workflow values survive parsing so approval cannot treat them as an omitted choice', () => {
+  const malformed = [{ title: 'A', description: '', blockedBy: [], workflow: null }]
+  expect(parseDraft(JSON.stringify(malformed))).toEqual(malformed)
+})
+
+test('a persisted legacy draft loads and remains valid for approval IPC', () => {
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', '', '#000')
+  const legacy = [{ title: 'Old draft task', description: '', blockedBy: [] }]
+  db.setEpicDraft(epic, legacy)
+  const loaded = db.getEpic(epic)!.draft!
+  expect(loaded).toEqual(legacy)
+  expect(() => checkArgs('approveDraft', [epic, loaded])).not.toThrow()
 })
 
 test('a breakdown session stores the tasks.json artifact as the epic draft and notifies', async () => {
@@ -210,9 +239,14 @@ test('brainstormPrompt asks for questions and the epic.md artifact', () => {
 })
 
 test('compactDraft keeps dependencies on the same tasks when blank rows are dropped', () => {
-  const t = (title: string, blockedBy: number[] = []) => ({ title, description: '', blockedBy })
-  expect(compactDraft([t('A'), t(''), t('C'), t('D'), t('E', [2, 3, 1])]).map((x) => [x.title, x.blockedBy]))
-    .toEqual([['A', []], ['C', []], ['D', []], ['E', [1, 2]]])
+  const t = (title: string, blockedBy: number[] = [], workflow?: number | string) => ({ title, description: '', blockedBy, ...(workflow !== undefined ? { workflow } : {}) })
+  expect(compactDraft([t('A', [], 7), t('', [], 'drop me'), t('C', [], 'New lane'), t('D', [], 9), t('E', [2, 3, 1], 'unknown lane')]))
+    .toEqual([
+      { title: 'A', description: '', blockedBy: [], workflow: 7 },
+      { title: 'C', description: '', blockedBy: [], workflow: 'New lane' },
+      { title: 'D', description: '', blockedBy: [], workflow: 9 },
+      { title: 'E', description: '', blockedBy: [1, 2], workflow: 'unknown lane' }
+    ])
   expect(parseDraft('[{"title":"A"},{"title":""},{"title":"C","blockedBy":[0]},{"title":"D","blockedBy":[2]}]')!.map((x) => x.blockedBy))
     .toEqual([[], [0], [1]])
 })
