@@ -165,6 +165,47 @@ test('createTasksFromDraft: first column, in order, only backward dependencies, 
   expect(db.getEpic(e)?.draft).toBeNull()
 })
 
+test('approval applies current workflow entries in draft order and keeps dependencies transactional', () => {
+  const { db, id, cols } = setup()
+  const epic = db.createEpic(id, 'Workflow epic', '', '#000')
+  const qa = db.createWorkflow(id, 'QA', cols[2].id, [cols[2].id, cols[3].id])
+  const existing = db.createTask(id, cols[2].id, 'existing')
+  db.setEpicDraft(epic, [{ title: 'persisted draft', description: '', blockedBy: [] }])
+  db.setWorkflowEntry(qa, cols[3].id) // draft-time entry is stale
+  const ids = db.createTasksFromDraft(epic, [
+    { title: 'review', description: '', blockedBy: [] , workflow: qa },
+    { title: 'legacy', description: '', blockedBy: [0] },
+    { title: 'review followup', description: '', blockedBy: [0], workflow: qa }
+  ])
+  expect(ids.map((taskId) => db.getTask(taskId))).toMatchObject([
+    { title: 'review', column_id: cols[3].id, workflow_id: qa, position: 0, blocked_by: [] },
+    { title: 'legacy', column_id: cols[0].id, workflow_id: null, position: 0, blocked_by: [ids[0]] },
+    { title: 'review followup', column_id: cols[3].id, workflow_id: qa, position: 1, blocked_by: [ids[0]] }
+  ])
+  expect(db.getTask(existing).position).toBe(0)
+  expect(db.getEpic(epic)?.draft).toBeNull()
+})
+
+test('invalid workflow choices report all affected titles and preserve draft and cards', () => {
+  const { db, id, cols } = setup()
+  const epic = db.createEpic(id, 'E', '', '#000')
+  const otherBoard = db.createBoard('other', '/other', 'main', 'antigravity')
+  const foreignWorkflow = db.createWorkflow(otherBoard, 'foreign', db.getBoard(otherBoard).columns[0].id, [db.getBoard(otherBoard).columns[0].id])
+  const workflow = db.createWorkflow(id, 'QA', cols[2].id, [cols[2].id])
+  const existing = db.createTask(id, cols[0].id, 'existing')
+  const saved = [{ title: 'saved', description: '', blockedBy: [] }]
+  db.setEpicDraft(epic, saved)
+  db.setEpicState(epic, { attention: 'question' })
+  db.setWorkflowColumns(workflow, []) // current entry no longer belongs
+  expect(() => db.createTasksFromDraft(epic, [
+    { title: 'unknown title', description: '', blockedBy: [], workflow: 99999 },
+    { title: 'foreign title', description: '', blockedBy: [], workflow: foreignWorkflow },
+    { title: 'stale entry', description: '', blockedBy: [], workflow }
+  ])).toThrow(/unknown title.*foreign title.*stale entry/)
+  expect(db.getEpic(epic)).toMatchObject({ draft: saved, attention: 'question' })
+  expect(db.getBoard(id).tasks.map((t) => t.id)).toEqual([existing])
+})
+
 test('deleting a column resets routes that pointed at it to "stay"', () => {
   const { db, id, cols } = setup()
   const [, plan, build, review, done] = cols

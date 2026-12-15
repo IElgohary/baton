@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
   column_id INTEGER NOT NULL REFERENCES columns(id), position INTEGER NOT NULL, epic_id INTEGER,
   title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  workflow_id INTEGER,
   branch TEXT, worktree_path TEXT, status TEXT NOT NULL DEFAULT 'idle');
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -31,6 +32,13 @@ CREATE TABLE IF NOT EXISTS task_deps (
   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   blocked_by_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   PRIMARY KEY (task_id, blocked_by_id));
+CREATE TABLE IF NOT EXISTS workflows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, entry_column_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_columns (
+  workflow_id INTEGER NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+  column_id INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL, PRIMARY KEY (workflow_id, column_id));
 `
 /**
  * Schema upgrades, applied in order. `PRAGMA user_version` records how many have run; each runs once, in a
@@ -100,6 +108,17 @@ const STEPS: Step[] = [
       body TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+  },
+  // 13: board workflows and task workflow placement
+  ({ exec, addColumn }) => {
+    addColumn('tasks', 'workflow_id', 'INTEGER')
+    exec(`CREATE TABLE IF NOT EXISTS workflows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, entry_column_id INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_columns (
+        workflow_id INTEGER NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        column_id INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, PRIMARY KEY (workflow_id, column_id));`)
   }
 ]
 
@@ -415,7 +434,32 @@ export function createDb(file: string) {
     setEpicState(id: number, patch: { attention?: Attention | null }) {
       if (patch.attention !== undefined) run('UPDATE epics SET attention = ? WHERE id = ?', patch.attention, id)
     },
-    /** Approve a breakdown: create its tasks (first column, in order) with their dependencies. Returns the new ids. */
+    /** Workflow definitions are board scoped; ordered columns define membership and entry is kept separately. */
+    createWorkflow(boardId: number, name: string, entryColumnId: number, workflowColumnIds: number[]): number {
+      return tx(() => {
+        if (!get('SELECT id FROM boards WHERE id = ?', boardId)) throw new Error(`Board ${boardId} not found`)
+        if (!workflowColumnIds.includes(entryColumnId)) throw new Error('Workflow entry column must belong to the workflow')
+        for (const columnId of workflowColumnIds) {
+          if (!get('SELECT id FROM columns WHERE id = ? AND board_id = ?', columnId, boardId)) throw new Error(`Column ${columnId} is not on this board`)
+        }
+        const id = Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)', boardId, name, entryColumnId).lastInsertRowid)
+        workflowColumnIds.forEach((columnId, position) => run('INSERT INTO workflow_columns (workflow_id, column_id, position) VALUES (?, ?, ?)', id, columnId, position))
+        return id
+      })
+    },
+    setWorkflowEntry(workflowId: number, entryColumnId: number) {
+      run('UPDATE workflows SET entry_column_id = ? WHERE id = ?', entryColumnId, workflowId)
+    },
+    setWorkflowColumns(workflowId: number, columnIds: number[]) {
+      tx(() => {
+        const workflow = get<{ board_id: number }>('SELECT board_id FROM workflows WHERE id = ?', workflowId)
+        if (!workflow) throw new Error(`Workflow ${workflowId} not found`)
+        if (columnIds.some((id) => !get('SELECT id FROM columns WHERE id = ? AND board_id = ?', id, workflow.board_id))) throw new Error('Workflow columns must belong to its board')
+        run('DELETE FROM workflow_columns WHERE workflow_id = ?', workflowId)
+        columnIds.forEach((columnId, position) => run('INSERT INTO workflow_columns (workflow_id, column_id, position) VALUES (?, ?, ?)', workflowId, columnId, position))
+      })
+    },
+    /** Approve a breakdown after resolving current workflow placement; creation, numbering and dependencies commit together. */
     createTasksFromDraft(epicId: number, draft: DraftTask[]): number[] {
       /** Draft index `b` is a valid blocker of task `i`: an earlier task in the draft. */
       const earlier = (b: number, i: number) => Number.isInteger(b) && b >= 0 && b < i
@@ -426,16 +470,39 @@ export function createDb(file: string) {
         const first = get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
           epic.board_id)?.id ?? columnIds(epic.board_id)[0]
         if (first === undefined) throw new Error('The board has no columns')
-        const ids = draft.map((t, i) => Number(run(
-          'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          epic.board_id, epicId, first, taskIds(first).length, t.title, t.description,
-          t.blockedBy.some((b) => earlier(b, i)) ? 1 : 0).lastInsertRowid))
+        const workflows = all<{ id: number; board_id: number; entry_column_id: number }>('SELECT id, board_id, entry_column_id FROM workflows WHERE board_id = ?', epic.board_id)
+        const invalid: string[] = []
+        const placements = draft.map((t, i) => {
+          if (t.workflow === undefined) return { columnId: first, workflowId: null }
+          const label = t.title.trim() ? `"${t.title}"` : `row ${i + 1}`
+          if (typeof t.workflow !== 'number') { invalid.push(`${label} (unresolved workflow "${t.workflow}")`); return { columnId: first, workflowId: null } }
+          const workflow = workflows.find((w) => w.id === t.workflow)
+          const entry = workflow && get<{ id: number; board_id: number }>('SELECT id, board_id FROM columns WHERE id = ?', workflow.entry_column_id)
+          const member = workflow && get('SELECT 1 FROM workflow_columns WHERE workflow_id = ? AND column_id = ?', workflow.id, workflow.entry_column_id)
+          if (!workflow || !entry || workflow.board_id !== epic.board_id || entry.board_id !== epic.board_id || !member) {
+            invalid.push(`${label} (workflow ${t.workflow} is unknown, deleted, or has an invalid entry column)`)
+            return { columnId: first, workflowId: null }
+          }
+          return { columnId: workflow.entry_column_id, workflowId: workflow.id }
+        })
+        if (invalid.length) throw new Error(`Invalid workflow choices: ${invalid.join('; ')}`)
+        const positions = new Map<number, number>()
+        const ids = draft.map((t, i) => {
+          const placement = placements[i]
+          const position = positions.get(placement.columnId) ?? taskIds(placement.columnId).length
+          positions.set(placement.columnId, position + 1)
+          return Number(run(
+          'INSERT INTO tasks (board_id, epic_id, column_id, workflow_id, position, title, description, auto_start) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          epic.board_id, epicId, placement.columnId, placement.workflowId, position, t.title, t.description,
+          t.blockedBy.some((b) => earlier(b, i)) ? 1 : 0).lastInsertRowid)
+        })
         draft.forEach((t, i) => {
           for (const b of new Set(t.blockedBy)) {
             if (earlier(b, i)) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], ids[b])
           }
         })
         run('UPDATE epics SET draft_json = NULL WHERE id = ?', epicId)
+        run('UPDATE epics SET attention = NULL WHERE id = ?', epicId)
         return ids
       })
     },

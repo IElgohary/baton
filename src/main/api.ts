@@ -335,7 +335,6 @@ export function createApi(d: ApiDeps) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
       if (verify) verifyColumn(epicId) // refuse before creating anything
-      d.db.setEpicState(epicId, { attention: null })
       const ids = d.db.createTasksFromDraft(epicId, clean)
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids

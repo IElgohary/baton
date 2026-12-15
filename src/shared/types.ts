@@ -37,6 +37,7 @@ export interface Task {
   id: number
   board_id: number
   epic_id: number | null
+  workflow_id?: number | null
   column_id: number
   position: number
   title: string
