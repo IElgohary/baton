@@ -101,13 +101,12 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
   const workflowValue = (value: unknown) => value === undefined ? '' : typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : 'invalid'
-  const isValidWorkflow = (value: unknown) => {
-    if (value === undefined) return true
-    if (typeof value !== 'number' || !Number.isSafeInteger(value)) return false
-    const workflow = workflows.find((item) => item.id === value)
-    const entry = workflow && columns.find((column) => column.id === workflow.entry_column_id)
-    return !!workflow && workflow.board_id === epic.board_id && !!entry && entry.board_id === epic.board_id && workflow.column_ids.includes(entry.id)
-  }
+  const workflowOptions = workflows.flatMap((workflow) => {
+    if (workflow.board_id !== epic.board_id || !workflow.column_ids.includes(workflow.entry_column_id)) return []
+    const entry = columns.find((column) => column.id === workflow.entry_column_id && column.board_id === epic.board_id)
+    return entry ? [{ workflow, entry }] : []
+  })
+  const isValidWorkflow = (value: unknown) => value === undefined || workflowOptions.some(({ workflow }) => workflow.id === value)
   const hasInvalidWorkflow = workflowsLoaded && !!draft?.some((t) => t.title.trim() && !isValidWorkflow(t.workflow))
   const approvalDefault = (() => {
     const entry = columns.find((column) => !column.trigger && !column.is_done) ?? columns[0]
@@ -214,10 +213,10 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
                       {t.workflow !== undefined && workflowValue(t.workflow) === 'invalid' && (
                         <option value="invalid">{typeof t.workflow === 'string' ? `Unresolved: ${t.workflow}` : 'Invalid workflow choice — select or clear'}</option>
                       )}
-                      {typeof t.workflow === 'number' && !workflows.some((workflow) => workflow.id === t.workflow) && (
+                      {typeof t.workflow === 'number' && workflowValue(t.workflow) !== 'invalid' && !isValidWorkflow(t.workflow) && (
                         <option value={String(t.workflow)}>Unavailable workflow #{t.workflow}</option>
                       )}
-                      {workflows.filter((workflow) => workflow.board_id === epic.board_id && columns.some((column) => column.id === workflow.entry_column_id && column.board_id === epic.board_id && workflow.column_ids.includes(column.id))).map((workflow) => <option key={workflow.id} value={String(workflow.id)}>{workflow.name} → {columns.find((column) => column.id === workflow.entry_column_id)?.name}</option>)}
+                      {workflowOptions.map(({ workflow, entry }) => <option key={workflow.id} value={String(workflow.id)}>{workflow.name} → {entry.name}</option>)}
                     </select>
                   </label>
                   {t.title.trim() && t.workflow !== undefined && workflowsLoaded && !isValidWorkflow(t.workflow) && <div role="alert" className="ml-8 text-xs text-red-600">This workflow is unavailable or has an invalid entry column. Choose a valid workflow or reset to the approval default.</div>}

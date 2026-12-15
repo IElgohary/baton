@@ -290,6 +290,8 @@ test('breakdown prompt lists only this board workflows and persists different pe
   expect(mainBoard.columns.find((c) => c.id === defaultWorkflow.entry_column_id)?.name).toBe('Plan')
   const qaEntry = db.addColumn(boardId, 'Write tests')
   const qaWorkflow = db.createWorkflow(boardId, 'QA', qaEntry, [qaEntry])
+  const staleWorkflow = db.createWorkflow(boardId, 'Stale workflow', qaEntry, [qaEntry])
+  db.setWorkflowColumns(staleWorkflow, [])
   const otherBoard = db.createBoard('other', process.cwd(), 'main', 'fake')
   const otherEntry = db.addColumn(otherBoard, 'Secret stage')
   const otherWorkflow = db.createWorkflow(otherBoard, 'Secret workflow', otherEntry, [otherEntry])
@@ -301,6 +303,7 @@ test('breakdown prompt lists only this board workflows and persists different pe
   expect(firstPrompt?.kind === 'user' && firstPrompt.text).toContain(`ID ${defaultWorkflow.id}: Default (starts at Plan)`)
   expect(firstPrompt?.kind === 'user' && firstPrompt.text).toContain(`ID ${qaWorkflow}: QA (starts at Write tests)`)
   expect(firstPrompt?.kind === 'user' && firstPrompt.text).not.toContain(`ID ${otherWorkflow}: Secret workflow`)
+  expect(firstPrompt?.kind === 'user' && firstPrompt.text).not.toContain(`ID ${staleWorkflow}: Stale workflow`)
   expect(db.getEpic(epic)?.draft).toEqual([
     { title: 'Implement workflow API', description: 'Build the backend implementation.', blockedBy: [], workflow: defaultWorkflow.id },
     { title: 'Add browser tests', description: 'Cover the UI in a browser.', blockedBy: [], workflow: qaWorkflow }

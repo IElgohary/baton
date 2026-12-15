@@ -289,10 +289,10 @@ export function createBreakdowns(d: BreakdownDeps) {
     if (!d.resolveBin(harness.id)) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
     const boardData = d.db.getBoard(epic.board_id)
     const { board } = boardData
-    const workflowOptions = boardData.workflows.map((w) => ({
-      ...w,
-      entry_column_name: boardData.columns.find((c) => c.id === w.entry_column_id)?.name ?? '(missing column)'
-    }))
+    const workflowOptions = boardData.workflows.flatMap((w) => {
+      const entry = boardData.columns.find((c) => c.id === w.entry_column_id)
+      return entry && w.column_ids.includes(entry.id) ? [{ ...w, entry_column_name: entry.name }] : []
+    })
 
     const s: EpicSession = {
       running: true, events: [], error: null, question: null, mode,

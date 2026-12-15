@@ -135,7 +135,8 @@ const STEPS: Step[] = [
       if (entry) {
         exec(`INSERT INTO workflows (board_id, name, entry_column_id) VALUES (${boardId}, 'Default', ${Number(entry.id)});
           INSERT INTO workflow_columns (workflow_id, column_id, position)
-          SELECT last_insert_rowid(), id, position FROM columns WHERE board_id = ${boardId};`)
+          SELECT w.id, c.id, c.position FROM columns c JOIN workflows w ON w.board_id = c.board_id
+          WHERE c.board_id = ${boardId};`)
       }
     }
   }

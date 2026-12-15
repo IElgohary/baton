@@ -331,7 +331,7 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    /** Create the (possibly edited) draft's tasks in the first column, plus a verify card if asked. */
+    /** Create the draft's tasks at their workflow entries or the approval default, plus a verify card if asked. */
     approveDraft(epicId: number, draft: DraftTask[], verify = false) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')

@@ -231,6 +231,26 @@ test('upgrade backfills auto_start for tasks that already have blockers', () => 
   expect([db.getTask(a).auto_start, db.getTask(b).auto_start]).toEqual([0, 1])
 })
 
+test('upgrading a board without workflow options creates an approval-ready Default workflow', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
+  let db = createDb(file)
+  const boardId = db.createBoard('b', '/r', 'main', 'h')
+  const { columns } = db.getBoard(boardId)
+  const plan = columns.find((column) => column.name === 'Plan')!
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('DELETE FROM workflows; PRAGMA user_version = 13')
+  raw.close()
+
+  db = createDb(file)
+  const [workflow] = db.getBoard(boardId).workflows
+  expect(workflow).toMatchObject({ name: 'Default', entry_column_id: plan.id, column_ids: columns.map((column) => column.id) })
+  const epic = db.createEpic(boardId, 'E', '', '#000')
+  const [task] = db.createTasksFromDraft(epic, [{ title: 'new task', description: '', blockedBy: [], workflow: workflow.id }])
+  expect(db.getTask(task)).toMatchObject({ column_id: plan.id, workflow_id: workflow.id })
+  db.close()
+})
+
 test('upgrade moves session events from the old text blob into run_events', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
   let db = createDb(file)
