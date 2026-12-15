@@ -8,6 +8,11 @@ test('valid calls pass', () => {
   expect(() => checkArgs('createTask', [1, 2, 'title', '', null])).not.toThrow()
   expect(() => checkArgs('updateColumn', [1, { name: 'x', is_done: 1, trigger: null }])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [] }, { title: 'b', description: 'd', blockedBy: [0] }]])).not.toThrow()
+  expect(() => checkArgs('approveDraft', [1, [
+    { title: 'a', description: '', blockedBy: [], workflow: 42 },
+    { title: 'b', description: '', blockedBy: [0], workflow: 'unresolved suggestion' },
+    { title: 'legacy', description: '', blockedBy: [] }
+  ]])).not.toThrow()
   expect(() => checkArgs('setFinishMode', [1, 'pr'])).not.toThrow()
   for (const mode of ['merge', 'pr', 'publish', 'notify']) expect(() => checkArgs('setFinishMode', [1, mode])).not.toThrow()
   expect(() => checkArgs('startBrainstorm', [1, 'fake', ''])).not.toThrow()
@@ -41,6 +46,10 @@ test('malformed calls are rejected before reaching the method', () => {
     ['updateTask', [1, { epic_id: 'x' }]], ['updateTask', [1, { __proto__: 1, toString: 'x' }]],
     ['createEpic', [1, 'E', '', 'red']], ['setBlockers', [1, [2, 'x']]],
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],
+    ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: null }]]],
+    ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: 0 }]]],
+    ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: {} }]]],
+    ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: 'x', extra: true }]]],
     ['renameBoard', [1, 'x'.repeat(300_000)]],
     ['startBrainstorm', [0, 'fake', '']], ['startBrainstorm', [1, 42, '']], ['startBrainstorm', [1, 'fake', null]],
     ['startBrainstorm', [1, 'fake']], ['startBrainstorm', [1, 'fake', '', 'extra']],
