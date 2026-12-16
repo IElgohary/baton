@@ -40,4 +40,3 @@ export function renderEpicContext(db: Db, epic: Epic, contextCard?: Task): strin
     epicTasksProposalInstructions
   ].filter(Boolean).join('\n\n')
 }
-
