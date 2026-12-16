@@ -290,7 +290,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       )}
       </div>
       {editColumn && (
-        <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} scripts={boardScripts(board)} act={act} onClose={() => setEditColumn(null)} />
+        <ColumnDialog column={editColumn} columns={columns} tasks={tasks} harnesses={harnesses} scripts={boardScripts(board)} act={act} onClose={() => setEditColumn(null)} />
       )}
       {reviewGuide && guideTask && (
         <ReviewGuideViewer

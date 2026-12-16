@@ -2236,6 +2236,32 @@ test('moving a card from shared Backlog into a lane assigns that workflow; movin
   expect(db.nextTriggerColumn(id, cols[0].position, quick.id)?.id).toBe(quick.entry_column_id)
 })
 
+test('deleting an empty final stage preserves cards and history outside the workflow', () => {
+  const { db, id, cols } = setup()
+  const [backlog, plan, , , done] = cols
+  const quick = db.createWorkflow(id, 'Quick Task', 'Quick Task')
+  const finished = db.createTask(id, quick.entry_column_id, 'Finished quick ticket')
+  const run = db.createRun({ task_id: finished, column_id: quick.entry_column_id, harness: 'h', model: '' })
+  db.finishRun(run, true, 'Done')
+  db.moveTask(finished, done.id, 0)
+  db.archiveDone(done.id)
+
+  const parked = db.createTask(id, backlog.id, 'Parked quick ticket', '', quick.id)
+  const other = db.createTask(id, backlog.id, 'Default ticket')
+  db.setBlockers(parked, [other])
+
+  db.deleteColumn(quick.entry_column_id)
+
+  expect(db.getColumn(quick.entry_column_id)).toBeUndefined()
+  expect(db.getWorkflow(quick.id)).toBeUndefined()
+  expect(db.getTask(finished)).toMatchObject({
+    column_id: done.id, archived_at: expect.any(String), workflow_id: null
+  })
+  expect(db.lastSummary(finished)).toBe('Done')
+  expect(db.getTask(parked)).toMatchObject({ column_id: backlog.id, workflow_id: null, blocked_by: [other], auto_start: 0 })
+  expect(db.getTask(other).workflow_id).toBe(plan.workflow_id)
+})
+
 test('migration from version 20 adds one Default workflow without changing columns, routes, tasks or positions', () => {
   const file = fileDb()
   let db = createDb(file)

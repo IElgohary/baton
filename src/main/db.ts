@@ -1983,11 +1983,10 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       }
     },
     deleteColumn(id: number) {
-      if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
-      const shared = get<Row>('SELECT shared_role FROM columns WHERE id = ?', id)
-      if (shared?.shared_role) throw new Error('Backlog and Done are shared by every workflow and cannot be deleted')
       tx(() => {
         const col = get<Row>('SELECT * FROM columns WHERE id = ?', id)
+        if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
+        if (col?.shared_role) throw new Error('Backlog and Done are shared by every workflow and cannot be deleted')
         run('DELETE FROM columns WHERE id = ?', id)
         if (col) {
           const boardId = Number(col.board_id)
@@ -1996,8 +1995,11 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           if (workflow && Number(workflow.entry_column_id) === id) {
             const next = get<Row>('SELECT id FROM columns WHERE workflow_id = ? ORDER BY position, id LIMIT 1', Number(col.workflow_id))
             if (next) run('UPDATE workflows SET entry_column_id = ? WHERE id = ?', Number(next.id), Number(col.workflow_id))
-            else if (!get('SELECT 1 FROM tasks WHERE workflow_id = ?', Number(col.workflow_id))) run('DELETE FROM workflows WHERE id = ?', Number(col.workflow_id))
-            else throw new Error('Move this workflow\'s cards out before deleting its last column')
+            else {
+              // Cards in other columns keep their placement and history. Cancel auto-start for the deleted workflow.
+              run('UPDATE tasks SET workflow_id = NULL, auto_start = 0 WHERE workflow_id = ?', Number(workflow.id))
+              run('DELETE FROM workflows WHERE id = ?', Number(workflow.id))
+            }
           }
         }
         clearDanglingRoutes() // other columns may route to the deleted one
