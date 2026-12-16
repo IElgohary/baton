@@ -155,6 +155,33 @@ test('legacy draft on a single-workflow board goes to Backlog', async ({ page, s
   await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Backlog/`)
 })
 
+test('the epic can add a Verify card after approval and restore its missing Ad-hoc column', async ({ page, saveDraft }) => {
+  await createEpic(page)
+  await saveDraft(epicName, [{ title: 'Implement checkout' }])
+  const epic = await openEpic(page)
+  await epic.getByRole('checkbox', { name: '+ verify card' }).uncheck()
+  await epic.getByRole('button', { name: 'Create 1 task' }).click()
+  await expect(epic.getByText('Proposed tasks (1)')).toBeHidden()
+  await epic.getByRole('button', { name: 'Close' }).click()
+  await deleteColumn(page, 'Ad-hoc')
+
+  await openEpic(page)
+  const prompt = page.waitForEvent('dialog').then(async (dialog) => {
+    const message = dialog.message()
+    await dialog.accept()
+    return message
+  })
+  await epic.getByRole('button', { name: 'Add verify card' }).click()
+  expect(await prompt).toContain('Create one now?')
+  await expect(page.getByRole('button', { name: `${epicName} 0/2` })).toBeVisible()
+  await epic.getByRole('button', { name: 'Close' }).click()
+
+  const verify = await openCard(page, `Verify: ${epicName}`)
+  await expect(verify).toMatchAriaSnapshot(`- text: /#\\d+ Ad-hoc/`)
+  await verify.getByRole('tab', { name: 'Overview' }).click()
+  await expect(verify.getByRole('tabpanel').getByText(/🔒 #\d+ Implement checkout/)).toBeVisible()
+})
+
 test('legacy draft follows the reviewer’s draft-wide workflow', async ({ page, saveDraft }) => {
   await addQAWorkflow(page)
   await createEpic(page)
