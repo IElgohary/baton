@@ -25,7 +25,9 @@ export interface BreakdownDeps {
 export const DRAFT_ARTIFACT = 'tasks.json'
 export const EPIC_ARTIFACT = 'epic.md'
 
-export function breakdownPrompt(title: string, description: string): string {
+/** `workflows`: the board's workflows with the column each starts in. A choice only exists when there are several. */
+export function breakdownPrompt(title: string, description: string, workflows: { id: number; name: string; entry: string }[] = []): string {
+  const choose = workflows.length > 1
   return `Break this epic down into tasks for a kanban board.
 
 Epic: ${title}
@@ -33,8 +35,13 @@ Epic: ${title}
 ${description}
 
 Investigate the repository as needed, then save an artifact named ${DRAFT_ARTIFACT} containing a JSON array of tasks:
-[{"title": "…", "description": "…", "blockedBy": [<0-based indexes of EARLIER tasks in this array that must be finished first>]}]
-
+[{"title": "…", "description": "…", "blockedBy": [<0-based indexes of EARLIER tasks in this array that must be finished first>]${choose ? ', "workflow": <optional workflow ID>' : ''}}]
+${choose ? `
+This board's workflows:
+${workflows.map((w) => `- ID ${w.id}: ${w.name} (starts at ${w.entry})`).join('\n')}
+Set "workflow" to the ID of the workflow that best fits the task's work; tasks may use different ones. Leave it out when
+none is a clear fit.
+` : ''}
 Each task must be small enough for one agent to plan, build and review on its own branch. Give each a clear, testable
 description. List tasks in the order they should be done; blockedBy may only point to earlier tasks.`
 }
@@ -66,7 +73,7 @@ export function compactDraft(rows: DraftTask[]): DraftTask[] {
     const me = newIndex.get(i)
     if (me === undefined) return []
     const blockedBy = [...new Set(t.blockedBy.map((b) => newIndex.get(b)).filter((b): b is number => b !== undefined && b < me))]
-    return [{ title: t.title.trim(), description: t.description.trim(), blockedBy }]
+    return [{ title: t.title.trim(), description: t.description.trim(), blockedBy, ...(t.workflow !== undefined && { workflow: t.workflow }) }]
   })
 }
 
@@ -84,7 +91,8 @@ export function parseDraft(text: string): DraftTask[] | null {
     return {
       title: typeof r.title === 'string' ? r.title : '',
       description: typeof r.description === 'string' ? r.description : '',
-      blockedBy: Array.isArray(r.blockedBy) ? r.blockedBy.filter((b): b is number => Number.isInteger(b)) : []
+      blockedBy: Array.isArray(r.blockedBy) ? r.blockedBy.filter((b): b is number => Number.isInteger(b)) : [],
+      ...((typeof r.workflow === 'number' || (typeof r.workflow === 'string' && r.workflow.trim())) && { workflow: r.workflow })
     }
   }))
   return tasks.length ? tasks : null
@@ -296,10 +304,11 @@ export function createBreakdowns(d: BreakdownDeps) {
     const harness = d.harnesses.find((h) => h.id === harnessId)
     if (!harness) throw new Error(`Unknown harness "${harnessId}"`)
     if (!d.resolveBin(harness.id)) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
-    const { board } = d.db.getBoard(epic.board_id)
+    const { board, columns, workflows = [] } = d.db.getBoard(epic.board_id)
+    const workflowOptions = workflows.map((w) => ({ ...w, entry: columns.find((c) => c.id === w.entry_column_id)?.name ?? '' }))
     const epicAttachments = d.attachments?.resolveEpic(epicId) ?? []
     const attSection = formatAttachmentsSection('Attached files for this epic', epicAttachments)
-    const basePrompt = mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description)
+    const basePrompt = mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description, workflowOptions)
     const promptBase = attSection ? `${basePrompt}\n\n${attSection}` : basePrompt
 
     const s: EpicSession = {

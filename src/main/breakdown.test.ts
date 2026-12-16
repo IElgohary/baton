@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { createAttachments } from './attachments'
-import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
+import { brainstormPrompt, compactDraft, createBreakdowns, breakdownPrompt, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
@@ -39,6 +39,33 @@ test('parseDraft: sanitizes titles and keeps only earlier blockers; accepts fenc
   expect(parseDraft('[]')).toBeNull()
   expect(parseDraft('{"title":"A"}')).toBeNull()
   expect(parseDraft('not json')).toBeNull()
+})
+
+test('parseDraft keeps a workflow choice, even an unusable one for the user to fix, and drops empty ones', () => {
+  const t = (workflow: unknown) => ({ title: 'x', workflow })
+  expect(parseDraft(JSON.stringify([t(2), t('QA'), t(null), t(''), t({})]))?.map((d) => d.workflow)).toEqual([2, 'QA', undefined, undefined, undefined])
+})
+
+test('the breakdown prompt offers workflows only when the board has several', () => {
+  const one = [{ id: 1, name: 'Default', entry: 'Plan' }]
+  expect(breakdownPrompt('E', 'd', one)).not.toMatch(/workflow/i)
+  const both = breakdownPrompt('E', 'd', [...one, { id: 2, name: 'QA', entry: 'Write tests' }])
+  expect(both).toContain('- ID 1: Default (starts at Plan)\n- ID 2: QA (starts at Write tests)')
+})
+
+test('a breakdown session is given only its own board\'s workflows', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.createWorkflow(db.createBoard('other', process.cwd(), 'main', 'fake'), 'Secret', 'Secret stage')
+  const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'draft')
+  await waitFor(() => !bd.get(epic).running)
+  const prompt = JSON.stringify(bd.get(epic).events.find((e) => e.kind === 'user'))
+  expect(prompt).toContain(`ID ${qa.id}: QA (starts at Write tests)`)
+  expect(prompt).not.toContain('Secret')
 })
 
 test('a breakdown session stores the tasks.json artifact as the epic draft and notifies', async () => {

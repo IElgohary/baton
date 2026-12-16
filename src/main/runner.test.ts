@@ -8,6 +8,7 @@ import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
 import type { Harness } from './harnesses/types'
 import { createAttachments } from './attachments'
+import { createApi } from './api'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
@@ -2004,6 +2005,29 @@ test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Pl
   runner.onEnter(blocker)
   await until(() => db.getTask(id).column_id === quick.entry_column_id && db.getTask(id).status === 'succeeded')
   expect(db.getTask(id).column_id).not.toBe(plan.id)
+})
+
+test('a mixed draft: the QA task waits at its own entry for the code task, then runs only there', async () => {
+  const { db, boardId, backlog, plan, build, runner, trigger } = setup()
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'test') })
+  const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
+  const epic = db.createEpic(boardId, 'Mixed', '', '#000000')
+  const [code, tests, verify] = api.approveDraft(epic, [
+    { title: 'code', description: '', blockedBy: [] }, { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
+  ], true)
+  expect(db.getTask(code).column_id).toBe(backlog.id)
+  expect(db.getTask(tests)).toMatchObject({ column_id: qa.entry_column_id, status: 'queued', blocked: true })
+  expect([...db.getTask(verify).blocked_by].sort()).toEqual([code, tests].sort())
+  runner.pump()
+  expect(db.listRuns(tests)).toEqual([])
+  db.moveTask(code, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+  runner.onEnter(code)
+  await until(() => db.getTask(tests).status === 'succeeded')
+  const visited = db.listRuns(tests).map((r) => r.column_id)
+  expect(visited).toEqual([qa.entry_column_id])
+  expect(visited).not.toContain(plan.id)
+  expect(visited).not.toContain(build.id)
 })
 
 test('a script column runs only its selected scripts and routes success', async () => {
