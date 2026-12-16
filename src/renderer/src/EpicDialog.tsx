@@ -125,6 +125,9 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     if (await act(call('deleteEpic', epic.id).then(() => true))) onClose()
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
+  const validWorkflow = (t: DraftTask) => t.workflow === undefined || workflows.some((w) => w.id === t.workflow)
+  const invalidWorkflow = !!draft?.some((t) => t.title.trim() && !validWorkflow(t))
+  const columnName = (id: number) => columns.find((c) => c.id === id)?.name ?? '?'
   const removeRow = (i: number) => setDraft(draft!.filter((_, j) => j !== i).map((t) => ({
     ...t, blockedBy: t.blockedBy.filter((b) => b !== i).map((b) => (b > i ? b - 1 : b)) // keep indexes pointing at the same tasks
   })))
@@ -230,7 +233,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
               {workflows.length > 1 && (
-                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter">
+                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter, unless a task has its own">
                   Workflow
                   <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
                     {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
@@ -240,7 +243,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
               <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
                 <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
               </label>
-              <button className="btn-primary" onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
+              <button className="btn-primary" disabled={invalidWorkflow} onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
             </div>
             <ol className="flex flex-col gap-2">
               {draft.map((t, i) => (
@@ -251,6 +254,18 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                     <button className="text-neutral-500 hover:text-red-600" title="Remove" onClick={() => removeRow(i)}>✕</button>
                   </div>
                   <DraftTaskDescription value={t.description} onChange={(description) => setRow(i, { description })} />
+                  {(workflows.length > 1 || t.workflow !== undefined) && (
+                    <label className="mt-1 flex items-center gap-2 text-xs text-neutral-500">
+                      Workflow
+                      <select className="input w-auto" aria-label={`Task ${i + 1} workflow`} value={t.workflow ?? ''}
+                        onChange={(e) => setRow(i, { workflow: e.target.value ? Number(e.target.value) : undefined })}>
+                        <option value="">Same as above{workflowId !== null ? ` (${workflows.find((w) => w.id === workflowId)?.name ?? '?'})` : ''}</option>
+                        {!validWorkflow(t) && <option value={t.workflow}>Unavailable: {t.workflow}</option>}
+                        {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name} → {columnName(w.entry_column_id)}</option>)}
+                      </select>
+                      {!validWorkflow(t) && <span role="alert" className="text-red-600 dark:text-red-400">This board doesn't have this workflow. Choose another.</span>}
+                    </label>
+                  )}
                   {i > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                       Blocked by:

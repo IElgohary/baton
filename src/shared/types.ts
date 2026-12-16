@@ -376,6 +376,8 @@ export interface DraftTask {
   title: string
   description: string
   blockedBy: number[]
+  /** The workflow this task starts in (its id, or text the agent wrote that isn't one). Absent: the one chosen at approval. */
+  workflow?: number | string
 }
 
 export type EpicStatus = 'created' | 'ready' | 'in_progress' | 'done'

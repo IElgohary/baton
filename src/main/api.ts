@@ -876,7 +876,10 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    /** Create the (possibly edited) draft's tasks in the first column or a chosen workflow's entry, plus a verify card if asked. */
+    /**
+     * Create the (possibly edited) draft's tasks, plus a verify card if asked. A task starts at its own workflow's entry,
+     * else the entry of `workflowId`, else the first column.
+     */
     approveDraft(epicId: number, draft: DraftTask[], verify = false, workflowId?: number | null) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
@@ -887,8 +890,8 @@ export function createApi(d: ApiDeps) {
         if (!workflow || workflow.board_id !== epic.board_id) throw new Error('Workflow is on another board')
       }
       if (verify) verifyColumn(epicId) // refuse before creating anything
-      d.db.setEpicState(epicId, { attention: null })
       const ids = d.db.createTasksFromDraft(epicId, clean, workflowId)
+      d.db.setEpicState(epicId, { attention: null })
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids
     },

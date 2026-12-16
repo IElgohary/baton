@@ -1393,6 +1393,45 @@ test('approveDraft without a workflow keeps Backlog placement; with one it creat
   expect(() => api.approveDraft(epic, [{ title: 'x', description: '', blockedBy: [] }], false, foreign.id)).toThrow(/another board/)
 })
 
+test('approveDraft: a task with its own workflow starts there; the others follow the approval choice', () => {
+  const { api, db, boardId } = setup()
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const fallback = db.getDefaultWorkflow(boardId)!
+  const qa = api.createWorkflow(boardId, 'QA', { name: 'Write tests' })
+  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
+  const ids = api.approveDraft(epic, [
+    { title: 'code', description: '', blockedBy: [] },
+    { title: '', description: 'blank rows are dropped', blockedBy: [], workflow: 999 },
+    { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
+  ])
+  expect(ids.map((id) => db.getTask(id))).toMatchObject([
+    { column_id: backlog.id, workflow_id: fallback.id, blocked_by: [] },
+    { column_id: qa.entry_column_id, workflow_id: qa.id, blocked_by: [ids[0]] }
+  ])
+  const [plain, own] = api.approveDraft(epic, [
+    { title: 'follows', description: '', blockedBy: [] }, { title: 'own', description: '', blockedBy: [], workflow: fallback.id }
+  ], false, qa.id)
+  expect(db.getTask(plain)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
+  expect(db.getTask(own)).toMatchObject({ column_id: fallback.entry_column_id, workflow_id: fallback.id })
+})
+
+test('approveDraft names every task with an unknown workflow and creates nothing', () => {
+  const { api, db, boardId } = setup()
+  const foreign = api.createWorkflow(db.createBoard('o', '/other', 'main', 'fake'), 'Other', { name: 'Other entry' })
+  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
+  const draft = [
+    { title: 'fine', description: '', blockedBy: [] },
+    { title: 'deleted', description: '', blockedBy: [], workflow: 999 },
+    { title: 'other board', description: '', blockedBy: [], workflow: foreign.id },
+    { title: 'a name', description: '', blockedBy: [], workflow: 'QA' }
+  ]
+  db.setEpicDraft(epic, draft)
+  db.setEpicState(epic, { attention: 'done' })
+  expect(() => api.approveDraft(epic, draft, true)).toThrow(/"deleted", "other board", "a name"/)
+  expect(db.getBoard(boardId).tasks).toEqual([])
+  expect(db.getEpic(epic)).toMatchObject({ draft, attention: 'done' })
+})
+
 test('moveTask from Backlog assigns the destination lane; moving to Done preserves it', () => {
   const { api, db, boardId } = setup()
   const cols = db.getBoard(boardId).columns
