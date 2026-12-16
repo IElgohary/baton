@@ -30,6 +30,9 @@ import { createRemoteServer, REMOTE_PORT, tailscaleAddresses, type CallResult } 
 
 // Separate data dir for testing/demo runs: BATON_USER_DATA=/tmp/x npm run dev
 if (process.env.BATON_USER_DATA) app.setPath('userData', process.env.BATON_USER_DATA)
+// Browser tests (qa/): never show a window, a Dock icon or a desktop notification.
+const headless = process.env.BATON_HEADLESS === '1'
+if (headless) app.dock?.hide()
 
 // One instance per data folder: two would recover the same DB and run duplicate agents on the same worktrees.
 if (!app.requestSingleInstanceLock()) app.exit(0)
@@ -98,7 +101,7 @@ app.whenReady().then(async () => {
   attachments.cleanupStaged()
   const activeNotifications = new Set<Notification>()
   const notify = (kind: NotifyKind, title: string, body: string) => {
-    if (!db.getSettings().notifications[kind]) return
+    if (headless || !db.getSettings().notifications[kind]) return
     const n = new Notification({ title, body: body.slice(0, 200) })
     activeNotifications.add(n)
     n.on('click', showWindow)
@@ -233,9 +236,10 @@ app.whenReady().then(async () => {
   win = new BrowserWindow({
     width: 1400,
     height: 900,
+    show: !headless,
     title: 'Baton',
     icon,
-    webPreferences: { preload: join(__dirname, '../preload/index.js'), contextIsolation: true, sandbox: true, nodeIntegration: false }
+    webPreferences: { preload: join(__dirname, '../preload/index.js'), contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: !headless }
   })
   win.on('closed', () => { win = null })
   // Never navigate away (e.g. an HTML file dropped on the window) and never open new windows.

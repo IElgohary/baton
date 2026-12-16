@@ -179,6 +179,7 @@ Bump `version` in `package.json` (through a PR), then push a matching tag: `git 
 npm test           # unit + integration tests (real git, fake agent harness)
 npm run typecheck
 npm run e2e        # real Claude Code, Codex, pi and Antigravity sessions in temp repos: needs `claude`, `codex`, `pi` and `agy`, costs model usage
+npm run qa         # browser tests in a hidden window, with video; results go to qa-runs/ in the main checkout
 npm run smoke      # launch the built app and check it starts (run `npm run build` first; on Linux CI use xvfb-run;
                    # SMOKE_APP=<path to executable> checks a packaged app)
 npm run dist:mac   # package dist/Baton-<version>-{arm64,x64}.dmg

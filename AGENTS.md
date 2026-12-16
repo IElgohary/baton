@@ -5,42 +5,25 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the code fits together and the De
 
 ## QA browser testing
 
-Baton is an Electron app, so test it in its own window. Newer versions (those with **Settings → Remote access**) also
-serve the interface to a normal browser, but the Electron app still has to be running, and always on port 4747. Parallel
-runs would collide there, so leave remote access off in test runs unless the card is about it.
-
-**Not in this repository yet:** a browser test folder, a UI test library with shared helpers, an isolated test runner,
-a headless mode, video recording, and a folder for run output with a review page. Do not assume any of them exist or
-report a run as if they did. If a card needs one, ask the user how to set it up.
+Baton is an Electron app, so "the browser" is its own window, kept hidden during tests.
 
 - Black-box tests: drive the app as a user would and assert on what the user sees. Do not read or change application
   code to make a test pass; a failure that shows a real bug is a finding.
-- Existing tests are not browser tests: `npm test` runs the unit and integration tests in `src/`, and `npm run e2e`
-  runs `e2e/` against the real agent CLIs, which costs model usage. Do not put browser tests in `e2e/`: that command
-  would run them too.
-- The closest starting point is `scripts/smoke.mjs` (`npm run build`, then `npm run smoke`). It launches the built app
-  with a throwaway data folder, drives it through the Chrome DevTools protocol, and deletes the folder afterwards.
-  `SMOKE_SCREENSHOT=<file.png>` saves one screenshot. It only checks that the app starts: it runs no scenarios, seeds
-  no data and records no video.
-- Run every check isolated, so parallel agents never interfere:
-  - Set `BATON_USER_DATA` to a new temporary folder per run. It holds the database (`baton.db`), the browser storage
-    and the card worktrees. Never use the user's own data folder (`~/Library/Application Support/Baton` on macOS,
-    `~/.config/Baton` on Linux).
-  - Give each run its own free `--remote-debugging-port`. The smoke script picks one at random from 9400-9899 without
-    checking that it is free.
-  - Test boards must point at a temporary git repository, never at this checkout or another real one: cards create
-    branches and worktrees in it.
-  - The app finds the agent CLIs installed on the machine, and a card entering a ⚡ column starts a real session that
-    costs model usage. Keep test cards out of ⚡ columns. The fake harness (`test/fake-harness.ts`) is only for the
-    Vitest tests; the app does not register it.
-  - Never use a running `npm run dev`, the user's installed Baton, or the desktop browser.
-- Headless only. Today only Linux can do this, with a virtual display, as CI does:
-  `xvfb-run -a -s "-screen 0 1400x900x24" npm run smoke` (CI also sets `SMOKE_NO_SANDBOX=1`). On macOS the app always
-  opens a visible window, so ask the user before launching it there.
-- Use a fixed window size per check. The app opens at 1400x900; use that by default. No other supported sizes are
-  written down. Remote access is meant for phones too, so ask the user which phone size to use when a card covers it.
-  The interface is English only, so there are no other locales to cover. It follows the system's light or dark setting:
-  cover both when a check is about appearance.
-- Record a video of every scenario and keep screenshots, in a folder that survives the card's worktree being removed.
-  That folder is not chosen yet: ask the user for one outside the worktree, and not in the temporary data folder.
-  Link the run's review page in your artifacts as a Markdown link with its absolute path, so it opens from the card.
+- Tests live in `qa/` as `<feature>.qa.ts` and use Playwright. Import `test` and `expect` from `qa/app.ts`: its `page`
+  is a Baton window that already shows a board named `sample-repo`. `qa/card-panel.qa.ts` is an example. Find elements
+  by role, label or text. Other tests are not browser tests: `npm test` covers `src/`, and `npm run e2e` runs real
+  agent CLIs and costs model usage.
+- Run every check isolated: `npm run qa` builds the app and runs everything; `npm run qa -- card-panel` runs one file.
+  Each test gets its own temporary data folder, home folder and git repository, deleted afterwards, so parallel agents
+  never interfere. Run `npm ci` first in a new worktree. Never use `npm run dev`, the user's installed Baton, the real
+  data folder or the desktop browser.
+- Agent sessions can't be tested yet: the app under test finds no agent CLI and no `gh`, so nothing costs money. A card
+  put in a ⚡ column fails for that reason; that is not an application bug. List such scenarios as not covered.
+- Leave **Settings → Remote access** off: it always uses port 4747, so parallel runs would collide.
+- Headless only (`BATON_HEADLESS=1`, set by `qa/app.ts`). On Linux, run it under `xvfb-run -a`.
+- Desktop only, English only, in a 1400x900 window. Do not test phone sizes. Tests run in light mode; when a check is
+  about appearance, add a dark one with `test.use({ colorScheme: 'dark' })`.
+- Every test records a video and a final screenshot, in `qa-runs/<time>-<branch>-<id>/` in the main checkout (not the
+  worktree), which git ignores and which survives the card's worktree being removed. Videos and screenshots are under
+  `results/`, the review page is `report/index.html`. The command prints the review page's absolute path at the end:
+  link it in your artifacts as a Markdown link with that path, so it opens from the card.
