@@ -373,3 +373,46 @@ test('throwing onSessionId and onArtifact callbacks do not crash the session', a
   expect(err).toHaveBeenCalled()
   err.mockRestore()
 })
+
+test.each([['full', true, 'accept'], ['full', false, 'decline'], ['full', null, 'cancel'], ['read', true, 'blocked']] as const)(
+  'Computer Use replies over the live Codex connection (%s, allow=%s)',
+  async (permission, allow, action) => {
+    const calls: string[] = []
+    const harness: Harness = {
+      ...codex,
+      sessionArgs: () => ['-e', `
+        const id = 'computer:1'
+        require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+          const msg = JSON.parse(line)
+          if (msg.id === 'thread') console.log(JSON.stringify({ id: 'thread', result: { thread: { id: 't' } } }))
+          if (msg.method === 'turn/start') console.log(JSON.stringify({
+            id, method: 'mcpServer/elicitation/request',
+            params: { threadId: 't', serverName: 'cua_repl', mode: 'form',
+              message: 'Allow Computer Use to use "Brave Browser"?',
+              _meta: { connector_id: 'computer-use', codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] }
+            }
+          }))
+          if (msg.id === id) {
+            const result = msg.result
+            if (result?.action === 'accept' && result._meta?.persist !== 'session') process.exit(1)
+            console.log(JSON.stringify({ method: 'item/completed', params: {
+              item: { type: 'agentMessage', text: (result?.action ?? 'blocked') + ' [DONE]' }
+            } }))
+            console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed' } } }))
+          }
+        })
+      `]
+    }
+    const session = startSession({
+      harness, bin: process.execPath, cwd: process.cwd(), model: '', permission, firstTurn: 'go', maxTurns: 1,
+      idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {},
+      approve: async ({ message }) => {
+        calls.push(message)
+        if (allow === null) throw new Error('Dialog unavailable')
+        return allow
+      }
+    })
+    expect(await session.result).toEqual({ type: 'done', text: action })
+    expect(calls).toEqual(permission === 'full' ? ['Allow Computer Use to use "Brave Browser"?'] : [])
+  }
+)

@@ -324,10 +324,28 @@ export const codex: Harness = {
         // A request from the server (an approval, a question): nobody can answer in a headless session.
         if (e.id != null && e.method) {
           if (full && AUTO_ACCEPT[e.method]) return [{ kind: 'reply', line: JSON.stringify({ id: e.id, result: { decision: AUTO_ACCEPT[e.method] } }) }]
+          const params = e.params
+          const meta = params?._meta
+          if (full && thread && params?.threadId === thread && e.method === 'mcpServer/elicitation/request'
+            && params.mode === 'form'
+            && meta?.connector_id === 'computer-use' && meta.codex_approval_kind === 'mcp_tool_call'
+            && Array.isArray(meta.persist) && meta.persist.includes('session')
+            && typeof params.message === 'string' && params.message.trim()) {
+            return [{
+              kind: 'approval', id: e.id, message: params.message.slice(0, 1000),
+              detail: typeof meta.subtitle === 'string' ? meta.subtitle.slice(0, 1000) : undefined,
+              reply: (action) => JSON.stringify({ id: e.id, result: {
+                action, content: null, _meta: action === 'accept' ? { persist: 'session' } : null
+              } })
+            }]
+          }
           return [
             { kind: 'reply', line: JSON.stringify({ id: e.id, error: { code: -32000, message: 'Headless session: no one can answer' } }) },
             { kind: 'info', text: `Codex asked for ${e.method}: declined (no one can answer in a headless session)` }
           ]
+        }
+        if (e.method === 'serverRequest/resolved' && e.params?.threadId === thread) {
+          return [{ kind: 'approval_resolved', id: e.params.requestId }]
         }
         if (e.id === 'thread') {
           if (e.error) return [{ kind: 'turn_end', ok: false, response: '', error: `Could not start the Codex thread: ${e.error.message}` }]

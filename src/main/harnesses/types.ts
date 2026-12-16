@@ -81,6 +81,8 @@ export type ParsedEvent =
   | { kind: 'usage'; usage: HarnessUsageEvent }
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
+  | { kind: 'approval'; id: string | number; message: string; detail?: string; reply: (action: 'accept' | 'decline' | 'cancel') => string }
+  | { kind: 'approval_resolved'; id: string | number }
 
 export interface SessionOpts { model: string; permission: Permission; resume?: string; addDirs?: string[] }
 

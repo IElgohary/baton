@@ -14,7 +14,7 @@ import type { Db } from './db'
 import { renderEpicContext } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { protocol, startSession, type Marker, type Spawn } from './session'
+import { protocol, startSession, type Marker, type SessionSpec, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 import type { Verifier } from './verify'
 
@@ -25,6 +25,7 @@ export interface RunnerDeps {
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
   git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'>
   spawn: Spawn
+  approve?: (taskTitle: string, ...args: Parameters<NonNullable<SessionSpec['approve']>>) => Promise<boolean>
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
   worktreeRoot: string
@@ -721,6 +722,7 @@ export function createRunner(d: RunnerDeps) {
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        approve: d.approve?.bind(null, task.title),
         onEvent: record,
         onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(runId, id) },
         onArtifact: (x) => {
@@ -789,6 +791,7 @@ export function createRunner(d: RunnerDeps) {
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        approve: d.approve?.bind(null, task.title),
         onEvent: record,
         onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(freshRunId, id) },
         onArtifact: (x) => {
