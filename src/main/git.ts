@@ -237,6 +237,12 @@ export function createGit(exec: Exec) {
       return { ok: false, changed: false, conflicts, error: (r.stderr || r.stdout).trim().slice(0, 500) }
     },
     abortMerge: async (dir: string) => void (await git(dir, 'merge', '--abort')),
+    async attachNewBranch(dir: string, branch: string): Promise<void> {
+      const r = await git(dir, 'switch', '-c', branch)
+      if (r.code !== 0) throw new Error(`Could not create ${branch}: ${r.stderr.trim()}`)
+    },
+    removeBranchAt: async (repo: string, branch: string, sha: string): Promise<void> =>
+      void (await git(repo, 'update-ref', '-d', `refs/heads/${branch}`, sha)),
     /** True if a local branch with exactly this name exists (checked as a full ref, so options can't be injected). */
     branchTaken: async (repo: string, name: string): Promise<boolean> =>
       (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`)).code === 0,

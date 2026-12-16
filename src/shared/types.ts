@@ -233,6 +233,8 @@ export interface Task {
   epic_id: number | null
   /** Include the linked epic and its cards in agent sessions. */
   uses_epic_context?: boolean
+  /** Base commit from before the epic branches were combined for this card. */
+  epic_base_sha?: string
   column_id: number
   /** The workflow this card belongs to (metadata; routing still follows the column chain). */
   workflow_id?: number | null
@@ -380,6 +382,8 @@ export interface DraftTask {
   title: string
   description: string
   blockedBy: number[]
+  /** Board-local numbers of existing blocker cards in the same epic. */
+  blockedByCards?: number[]
   /** The workflow this task starts in (its id, or text the agent wrote that isn't one). Absent: the one chosen at approval. */
   workflow?: number | string
 }
@@ -407,7 +411,7 @@ export interface Breakdown {
   error: string | null
   /** Set while the session is paused on a [QUESTION], waiting for `answer()`. */
   question: string | null
-  mode?: 'brainstorm' | 'breakdown'
+  mode?: 'brainstorm' | 'breakdown' | 'chat'
 }
 
 /** A document an agent saved for the user and later steps (plan, report…). Same name = replaced. */

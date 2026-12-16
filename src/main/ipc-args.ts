@@ -33,7 +33,10 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
   obj(v) && Object.keys(v as object).every((k) => Object.hasOwn(fields, k)) &&
   Object.entries(fields).every(([k, c]) => c((v as Record<string, unknown>)[k]))
 
-const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index), workflow: opt((v) => (typeof v === 'number' ? id(v) : str(v))) })
+const draftTask = shape({
+  title: str, description: str, blockedBy: arrayOf(index), blockedByCards: opt(arrayOf(id)),
+  workflow: opt((v) => (typeof v === 'number' ? id(v) : str(v)))
+})
 /** The shared validator rejects unknown keys, malformed dates, reversed ranges and empty filters. */
 const analyticsQuery: Check = (v) => {
   try {
@@ -209,6 +212,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getBreakdown: [id],
   startBreakdown: [id, str, str],
   startBrainstorm: [id, str, str],
+  sendEpicChat: [id, str, str, str],
   answerBreakdown: [id, str, attachmentIds],
   stopBreakdown: [id],
   discardDraft: [id],

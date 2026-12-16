@@ -577,16 +577,11 @@ test('addPrCommentDraft validates input and stores normalized drafts; submitPrRe
   expect(submitted).toEqual([[prTask, { event: 'APPROVE', body: 'LGTM' }]])
 })
 
-test('an epic context card starts idle in shared Backlog and can stage follow-up tasks for approval', () => {
+test('an epic context card can stage follow-up tasks for approval', () => {
   const { api, db, boardId } = setup({ breakdowns: { get: () => ({ running: false, question: null }) } as never })
   const epicId = db.createEpic(boardId, 'Search', 'Find archived cards', '#000')
   const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
-  const cardId = api.createEpicContextTask(epicId)
-  expect(db.getTask(cardId)).toMatchObject({
-    title: 'Epic context: Search', epic_id: epicId, uses_epic_context: true,
-    column_id: backlog.id, status: 'idle', blocked_by: [], auto_start: 0, worktree_path: null
-  })
-  expect(api.createEpicContextTask(epicId)).not.toBe(cardId)
+  const cardId = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epicId)
   expect(() => api.reviewEpicTasksFromCard(cardId)).toThrow(/no usable/)
 
   const proposal = [{ title: 'Test archived search', description: 'Find a hidden card by title', blockedBy: [] }]
@@ -594,7 +589,7 @@ test('an epic context card starts idle in shared Backlog and can stage follow-up
   db.saveArtifact({ task_id: cardId, run_id: runId, column_id: backlog.id, name: 'tasks.json', content: JSON.stringify(proposal) })
   expect(api.reviewEpicTasksFromCard(cardId)).toBe(epicId)
   expect(db.getEpic(epicId)?.draft).toEqual(proposal)
-  expect(db.getBoard(boardId).tasks).toHaveLength(2)
+  expect(db.getBoard(boardId).tasks).toHaveLength(1)
   expect(() => api.reviewEpicTasksFromCard(cardId)).toThrow(/existing epic draft/)
   const [followUp] = api.approveDraft(epicId, db.getEpic(epicId)!.draft!)
   expect(db.getTask(followUp)).toMatchObject({ epic_id: epicId, column_id: backlog.id, title: proposal[0].title })

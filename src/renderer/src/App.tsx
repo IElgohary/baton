@@ -301,7 +301,7 @@ export function App() {
       )}
       {(() => {
         const epic = data?.epics.find((e) => e.id === editEpic)
-        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act}
+        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} tasks={data?.tasks ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act}
           onOpenTask={(taskId) => { setOpenTaskTarget({ taskId }); setView('board') }} onClose={() => setEditEpic(null)} />
       })()}
     </div>

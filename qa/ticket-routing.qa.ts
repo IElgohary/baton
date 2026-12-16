@@ -43,7 +43,7 @@ async function deleteColumn(page: Page, name: string) {
   await expect(dialog).toBeHidden()
 }
 
-test('mixed draft queues QA at its entry and creates a separate Verify card with both blockers', async ({ page, saveDraft }) => {
+test('mixed draft queues QA at its entry until its blocker finishes', async ({ page, saveDraft }) => {
   await addQAWorkflow(page)
   await createEpic(page)
   await saveDraft(epicName, [
@@ -56,7 +56,6 @@ test('mixed draft queues QA at its entry and creates a separate Verify card with
   await expect(draft.getByRole('combobox', { name: 'Task 2 workflow' }).locator('option:checked')).toHaveText('QA → Write tests')
   await expect(draft.getByRole('checkbox', { name: '1. Implement checkout' })).toBeChecked()
   await draft.getByRole('combobox', { name: 'Workflow', exact: true }).selectOption({ label: 'QA' })
-  await draft.getByRole('checkbox', { name: '+ verify card' }).check()
   await draft.getByRole('button', { name: 'Create 2 tasks' }).click()
   await expect(draft.getByText('Proposed tasks (2)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
@@ -75,14 +74,6 @@ test('mixed draft queues QA at its entry and creates a separate Verify card with
   await expect(qa.getByRole('tabpanel').getByText(/🔒 #\d+ Implement checkout/)).toBeVisible()
   await qa.getByRole('button', { name: 'Close' }).click()
 
-  const verify = await openCard(page, `Verify: ${epicName}`)
-  await expect(verify).toMatchAriaSnapshot(`- text: /#\\d+ Ad-hoc/`)
-  await verify.getByRole('tab', { name: 'Overview' }).click()
-  const blockers = verify.getByRole('tabpanel')
-  await expect(blockers.getByText(/🔒 #\d+ Implement checkout/)).toBeVisible()
-  await expect(blockers.getByText(/🔒 #\d+ Browser coverage/)).toBeVisible()
-  await verify.getByRole('button', { name: 'Close' }).click()
-
   await page.getByRole('button', { name: 'Default', exact: true }).click()
   for (const name of ['Backlog', 'Build', 'Review', 'Ad-hoc']) {
     await page.getByRole('main').getByRole('button', { name: new RegExp(`^${name} \\d`) })
@@ -99,7 +90,7 @@ test('mixed draft queues QA at its entry and creates a separate Verify card with
   await page.mouse.up()
   await expect(page.getByRole('button', { name: /^Done 1 ✓/ })).toBeVisible()
 
-  await expect(page.getByRole('button', { name: `${epicName} 1/3` })).toBeVisible()
+  await expect(page.getByRole('button', { name: `${epicName} 1/2` })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('button', { name: /^Browser coverage QA #/ })).toBeVisible()
   const released = await openCard(page, 'Browser coverage')
@@ -125,7 +116,6 @@ test('changed and reset choices use their current workflow entries at approval',
   const draft = await openEpic(page)
   await draft.getByRole('combobox', { name: 'Task 1 workflow' }).selectOption({ label: 'QA → Run & report' })
   await draft.getByRole('combobox', { name: 'Task 2 workflow' }).selectOption({ label: 'Same as above (Default)' })
-  await draft.getByRole('checkbox', { name: '+ verify card' }).uncheck()
   await draft.getByRole('button', { name: 'Create 2 tasks' }).click()
   await expect(draft.getByText('Proposed tasks (2)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
@@ -146,7 +136,6 @@ test('legacy draft on a single-workflow board goes to Backlog', async ({ page, s
 
   const draft = await openEpic(page)
   await expect(draft.getByRole('combobox', { name: 'Task 1 workflow' })).toHaveCount(0)
-  await expect(draft.getByRole('checkbox', { name: '+ verify card' })).not.toBeChecked()
   await draft.getByRole('button', { name: 'Create 1 task' }).click()
   await expect(draft.getByText('Proposed tasks (1)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
@@ -155,43 +144,21 @@ test('legacy draft on a single-workflow board goes to Backlog', async ({ page, s
   await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Backlog/`)
 })
 
-test('the epic can add a Verify card after approval and restore its missing Ad-hoc column', async ({ page, saveDraft }) => {
-  await createEpic(page)
-  await saveDraft(epicName, [{ title: 'Implement checkout' }])
-  const epic = await openEpic(page)
-  await epic.getByRole('checkbox', { name: '+ verify card' }).uncheck()
-  await epic.getByRole('button', { name: 'Create 1 task' }).click()
-  await expect(epic.getByText('Proposed tasks (1)')).toBeHidden()
-  await epic.getByRole('button', { name: 'Close' }).click()
-  await deleteColumn(page, 'Ad-hoc')
-
-  await openEpic(page)
-  const prompt = page.waitForEvent('dialog').then(async (dialog) => {
-    const message = dialog.message()
-    await dialog.accept()
-    return message
-  })
-  await epic.getByRole('button', { name: 'Add verify card' }).click()
-  expect(await prompt).toContain('Create one now?')
-  await expect(page.getByRole('button', { name: `${epicName} 0/2` })).toBeVisible()
-  await epic.getByRole('button', { name: 'Close' }).click()
-
-  const verify = await openCard(page, `Verify: ${epicName}`)
-  await expect(verify).toMatchAriaSnapshot(`- text: /#\\d+ Ad-hoc/`)
-  await verify.getByRole('tab', { name: 'Overview' }).click()
-  await expect(verify.getByRole('tabpanel').getByText(/🔒 #\d+ Implement checkout/)).toBeVisible()
-})
-
-test('an epic context card opens in Backlog and can enter a chosen workflow', async ({ page }) => {
+test('an epic offers chat and can open a combined card in Backlog for QA', async ({ page }) => {
   await addQAWorkflow(page)
   await createEpic(page)
   const epic = await openEpic(page)
-  await epic.getByRole('button', { name: 'New card with epic context' }).click()
+  const message = epic.getByRole('textbox', { name: 'Message to the epic agent' })
+  await message.fill('Which tasks are still open?')
+  await expect(epic.getByRole('button', { name: 'Start epic chat' })).toBeEnabled()
+  await expect(epic.getByRole('button', { name: 'Add verify card' })).toHaveCount(0)
+  await epic.getByRole('button', { name: 'Create combined Backlog card' }).click()
   const title = `Epic context: ${epicName}`
   const card = page.getByRole('dialog', { name: title, exact: true })
   await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Backlog/`)
   await expect(card.getByRole('combobox', { name: 'Epic' })).toHaveValue(/\d+/)
   await expect(card.getByRole('button', { name: 'Start session' })).toBeVisible()
+  await expect(card.getByRole('tab', { name: 'Changes' })).toBeVisible()
   await card.getByRole('button', { name: 'Close' }).click()
 
   await page.getByRole('button', { name: 'QA', exact: true }).click()
@@ -218,7 +185,6 @@ test('legacy draft follows the reviewer’s draft-wide workflow', async ({ page,
   const draft = await openEpic(page)
   await draft.getByRole('combobox', { name: 'Workflow', exact: true }).selectOption({ label: 'QA' })
   await expect(draft.getByRole('combobox', { name: 'Task 1 workflow' }).locator('option:checked')).toHaveText('Same as above (QA)')
-  await draft.getByRole('checkbox', { name: '+ verify card' }).uncheck()
   await draft.getByRole('button', { name: 'Create 1 task' }).click()
   await expect(draft.getByText('Proposed tasks (1)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
@@ -252,7 +218,6 @@ test('unknown proposals block creation until each is changed or reset', async ({
   await expect(create).toBeDisabled()
   await docsRoute.selectOption({ label: 'Same as above (Default)' })
   await expect(draft.getByRole('alert')).toHaveCount(0)
-  await draft.getByRole('checkbox', { name: '+ verify card' }).uncheck()
   await create.click()
   await expect(draft.getByText('Proposed tasks (3)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
@@ -280,7 +245,6 @@ test('removing a selected workflow leaves its saved choice recoverable', async (
   await expect(create).toBeDisabled()
   await expect(page.getByRole('main').getByText('Browser coverage', { exact: true })).toHaveCount(0)
   await draft.getByRole('combobox', { name: 'Task 1 workflow' }).selectOption('')
-  await draft.getByRole('checkbox', { name: '+ verify card' }).uncheck()
   await create.click()
   await expect(draft.getByText('Proposed tasks (1)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()

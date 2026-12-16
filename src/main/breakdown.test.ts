@@ -41,6 +41,38 @@ test('parseDraft: sanitizes titles and keeps only earlier blockers; accepts fenc
   expect(parseDraft('not json')).toBeNull()
 })
 
+test('epic chat can update the spec, append tasks with blockers, and continue with an explanation', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
+  const backlog = db.getBoard(boardId).columns.find((column) => column.shared_role === 'backlog')!
+  const epicId = db.createEpic(boardId, 'Search', 'Find records', '#000')
+  const existing = db.createTask(boardId, backlog.id, 'Index records')
+  db.updateTask(existing, { epic_id: epicId })
+  db.setEpicDraft(epicId, [{ title: 'Keep this proposal', description: '', blockedBy: [] }])
+  const chat = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  chat.chat(epicId, 'fake', 'epic-chat', 'Include archives and propose follow-up tasks')
+  await waitFor(() => !chat.get(epicId).running)
+  expect(chat.get(epicId)).toMatchObject({ error: null, mode: 'chat' })
+  const epic = db.getEpic(epicId)!
+  expect(epic.description).toBe('Include archived results')
+  expect(epic.draft).toMatchObject([
+    { title: 'Keep this proposal' }, { title: 'Archive API', blockedByCards: [1] }, { title: 'Archive QA', blockedBy: [1] }
+  ])
+  expect(db.getBoard(boardId).tasks).toHaveLength(1)
+  const [, archive, qa] = db.createTasksFromDraft(epicId, epic.draft!)
+  expect(db.getTask(archive).blocked_by).toEqual([existing])
+  expect(db.getTask(qa).blocked_by).toEqual([archive])
+
+  chat.chat(epicId, 'fake', 'epic-chat', 'Where is the indexing task?')
+  await waitFor(() => !chat.get(epicId).running)
+  const session = chat.get(epicId)
+  expect(session.error).toBeNull()
+  expect(session.events.filter((e) => e.kind === 'user').map((e) => e.text))
+    .toEqual(['Include archives and propose follow-up tasks', 'Where is the indexing task?'])
+  expect(session.events.some((e) => e.kind === 'text' && e.text.includes('The original indexing task is in Backlog'))).toBe(true)
+  expect(db.getEpic(epicId)?.draft).toBeNull()
+})
+
 test('parseDraft keeps a workflow choice, even an unusable one for the user to fix, and drops empty ones', () => {
   const t = (workflow: unknown) => ({ title: 'x', workflow })
   expect(parseDraft(JSON.stringify([t(2), t('QA'), t(null), t(''), t({})]))?.map((d) => d.workflow)).toEqual([2, 'QA', undefined, undefined, undefined])

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { isVerifyColumn } from '../shared/columns'
@@ -10,7 +11,7 @@ import { evaluateTaskVerification } from './verify'
 
 export interface FinisherDeps {
   db: Db
-  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree' | 'checkoutBase' | 'merge' | 'abortMerge'>
+  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree' | 'checkoutBase' | 'merge' | 'abortMerge' | 'attachNewBranch' | 'removeBranchAt'>
   /** Where task worktrees live; notify-mode combined epic worktrees are created under it too. */
   worktreeRoot: string
   /** The same live verification snapshot the API uses; defaults to evaluating from db + git. */
@@ -38,6 +39,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export function createFinisher(d: FinisherDeps) {
   const inflight = new Map<number, Promise<void>>() // taskId → running finish (a second call joins it)
   const repoLocks = new Map<string, Promise<unknown>>() // one finish at a time per repo (shared main checkout)
+  const preparingCardWorktrees = new Set<string>()
   const changed = () => d.push({ type: 'changed' })
   const verificationSnapshot = (taskId: number) =>
     d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
@@ -288,6 +290,56 @@ export function createFinisher(d: FinisherDeps) {
 
   const finisher = {
     isFinishing: (taskId: number) => inflight.has(taskId),
+    /** Prepare a private snapshot first. Publish the idle card only after every branch has been merged successfully. */
+    async createEpicContextTask(epicId: number): Promise<number> {
+      const epic = d.db.getEpic(epicId)
+      if (!epic) throw new Error(`Epic ${epicId} not found`)
+      const { board, columns, tasks } = d.db.getBoard(epic.board_id)
+      const backlog = columns.find((c) => c.shared_role === 'backlog')
+      if (!backlog) throw new Error('The board has no shared Backlog column')
+      const verifyColumns = new Set(columns.filter(isVerifyColumn).map((c) => c.id))
+      const sourceCards = tasks.filter((t) => t.epic_id === epicId &&
+        !(verifyColumns.has(t.column_id) && t.title.startsWith('Verify: ') && !t.uses_epic_context))
+        .sort((a, b) => a.number - b.number)
+      const ready = (t: Task) => t.resolved && !BUSY.includes(t.status) && !d.isActive(t.id) && !inflight.has(t.id)
+      const unfinished = sourceCards.filter((t) => !t.uses_epic_context && !ready(t))
+      if (unfinished.length) throw new Error(`Finish these epic cards first: ${unfinished.map((t) => `#${t.number} ${t.title}`).join(', ')}`)
+      const branch = `baton/epic-${epicId}-${randomUUID()}`
+      const worktree = join(d.worktreeRoot, String(board.id), branch.slice('baton/'.length))
+      preparingCardWorktrees.add(worktree)
+      let attachedTip: string | undefined
+      try {
+        await d.git.checkoutBase(board.repo_path, board.base_branch, worktree)
+        const base = await d.git.headSha(worktree)
+        for (const card of sourceCards) {
+          if (!card.branch || (card.uses_epic_context && (!card.merge_base || !ready(card)))) continue
+          const sha = await d.git.branchSha(board.repo_path, card.branch)
+          if (card.uses_epic_context && (!sha || sha === card.merge_base)) continue
+          if (card.worktree_path && existsSync(card.worktree_path) && await d.git.isDirty(card.worktree_path)) {
+            throw new Error(`Card #${card.number} has uncommitted changes. Commit them before creating a combined card.`)
+          }
+          if (!sha) {
+            if (card.merged_at) continue
+            throw new Error(`Cannot find branch ${card.branch} for card #${card.number}`)
+          }
+          const merge = await d.git.merge(worktree, sha)
+          if (!merge.ok) {
+            const detail = merge.conflicts.length ? `conflicts in ${merge.conflicts.join(', ')}` : merge.error
+            throw new Error(`Could not combine card #${card.number} (${card.branch}): ${detail}`)
+          }
+        }
+        const tip = await d.git.headSha(worktree)
+        await d.git.attachNewBranch(worktree, branch)
+        attachedTip = tip
+        return d.db.createTask(board.id, backlog.id, `Epic context: ${epic.title}`, '', undefined, epic.id, { branch, worktree, base, tip })
+      } catch (e) {
+        await d.git.removeWorktree(board.repo_path, worktree)
+        if (attachedTip) await d.git.removeBranchAt(board.repo_path, branch, attachedTip)
+        throw e
+      } finally {
+        preparingCardWorktrees.delete(worktree)
+      }
+    },
     /**
      * The one way to finish a card: commit leftover work, deliver it per the board's finish mode, remove the worktree
      * and move the card to Done. Throws with a readable reason (also stored on the task). `auto` = the card entered
@@ -368,7 +420,7 @@ export function createFinisher(d: FinisherDeps) {
       if (existsSync(dir)) {
         for (const e of readdirSync(dir, { withFileTypes: true })) {
           const p = join(dir, e.name)
-          if (e.isDirectory() && !known.has(resolve(p))) out.push({ path: p, ...(inUse(p) ? { session: true } : {}) })
+          if (e.isDirectory() && !known.has(resolve(p))) out.push({ path: p, ...(inUse(p) || preparingCardWorktrees.has(p) ? { session: true } : {}) })
         }
       }
       return out

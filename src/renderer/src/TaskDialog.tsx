@@ -499,7 +499,11 @@ export function TaskDialog({
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
           {task.uses_epic_context && task.epic_id !== null && (
-            <p className="text-xs text-neutral-500">New sessions include the epic’s latest description, attachments, and cards. Chat below or move this card into a workflow.</p>
+            <p className="text-xs text-neutral-500">
+              {task.epic_base_sha
+                ? 'This worktree contains the combined epic changes from when you created the card. Move it into QA or Review to check the whole epic.'
+                : 'New sessions include the epic’s latest description, attachments, and cards.'}
+            </p>
           )}
 
           <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">

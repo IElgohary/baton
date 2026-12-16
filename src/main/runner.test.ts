@@ -2008,9 +2008,9 @@ test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Pl
 })
 
 test('an epic context card gets live epic details in Backlog chat and after entering a workflow', async () => {
-  const { db, boardId, backlog, runner, trigger } = setup()
+  const { db, boardId, backlog, runner, trigger, root, diffs } = setup()
   const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
-  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'Run QA') })
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'Run QA {{diff}}') })
   const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
   const epic = db.createEpic(boardId, 'Search', 'Find archived cards', '#000000')
   const [implementation] = api.approveDraft(epic, [{ title: 'Index archives', description: 'Include archived titles', blockedBy: [] }])
@@ -2018,7 +2018,9 @@ test('an epic context card gets live epic details in Backlog chat and after ente
   const implementationRun = db.createRun({ task_id: implementation, column_id: backlog.id, harness: 'fake', model: 'echo' })
   db.finishRun(implementationRun, true, 'The index handles title prefixes')
   const [outside] = api.approveDraft(db.createEpic(boardId, 'Unrelated', '', '#000000'), [{ title: 'Private to another epic', description: '', blockedBy: [] }])
-  const id = api.createEpicContextTask(epic)
+  const id = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epic, {
+    branch: 'combined-epic', worktree: join(root, 'combined-epic'), base: 'base-before-epic', tip: 'combined-tip'
+  })
   db.updateTask(id, { harness: 'fake', model: 'echo' })
   api.newTaskSession(id, 'What should we test?')
   await until(() => db.getTask(id).status === 'succeeded')
@@ -2036,6 +2038,8 @@ test('an epic context card gets live epic details in Backlog chat and after ente
   const [stage] = db.listRuns(id)
   expect(firstUserTurn(db, stage.id)).toContain('Run QA')
   expect(firstUserTurn(db, stage.id)).toContain('Find archived cards and match accents')
+  expect(firstUserTurn(db, stage.id)).toContain('comparison base is commit base-before-epic')
+  expect(diffs.at(-1)?.from).toBe('base-before-epic')
   expect(db.getTask(id)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
 })
 

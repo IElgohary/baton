@@ -6,12 +6,12 @@ import {
   type TicketChatTrigger
 } from '../shared/analytics'
 import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, Run, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
-import { EPIC_TASKS_ARTIFACT } from '../shared/types'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
+import { renderEpicContext } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
@@ -45,43 +45,6 @@ export function render(template: string, vars: Record<string, string>): string {
 }
 
 export const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'task'
-
-function renderEpicContext(db: Db, task: Task): string {
-  if (!task.uses_epic_context || task.epic_id === null) return ''
-  const epic = db.getEpic(task.epic_id)
-  if (!epic) return ''
-  const { board, columns, tasks, workflows = [] } = db.getBoard(epic.board_id)
-  const cards = tasks.filter((card) => card.epic_id === epic.id && card.id !== task.id).sort((a, b) => a.number - b.number)
-  const cardDetails = cards.map((card) => {
-    const column = columns.find((c) => c.id === card.column_id)
-    const workflow = workflows.find((w) => w.id === card.workflow_id)
-    const blockers = card.blocked_by.map((id) => tasks.find((candidate) => candidate.id === id))
-      .flatMap((blocker) => blocker ? [`#${blocker.number}`] : [])
-    const summary = db.lastSummary(card.id)
-    return [
-      `### #${card.number} ${card.title}`,
-      `Stage: ${column?.name ?? 'Unknown'} · ${card.status}${workflow ? ` · ${workflow.name}` : ''}`,
-      card.branch && `Branch: ${card.branch}`,
-      card.pr_url && `Pull request: ${card.pr_url}`,
-      blockers.length > 0 && `Depends on: ${blockers.join(', ')}`,
-      card.description.trim(),
-      summary.trim() && `Latest handoff: ${summary.trim()}`
-    ].filter(Boolean).join('\n')
-  })
-  const entries = workflows.map((workflow) => {
-    const entry = columns.find((c) => c.id === workflow.entry_column_id)
-    return `- ${workflow.name} (ID ${workflow.id}, starts at ${entry?.name ?? 'Unknown'})`
-  })
-  return [
-    `## Epic: ${epic.title}\n\n${epic.description}`,
-    `Repository: ${board.name}\nBase branch: ${board.base_branch}`,
-    entries.length > 0 && `### Board workflows\n\n${entries.join('\n')}`,
-    cardDetails.length > 0 && `### Existing epic cards\n\n${cardDetails.join('\n\n')}`,
-    epic.draft?.length && `### Pending epic draft\n\n${JSON.stringify(epic.draft, null, 2)}`,
-    'Use the epic specification and the listed card states, branches and PRs as reference for the current task.',
-    `If asked to propose follow-up cards, save an artifact named ${EPIC_TASKS_ARTIFACT} for review in the epic. Use a JSON array of {"title": "...", "description": "...", "blockedBy": []}. Set the optional workflow field to a listed workflow ID to override the draft default. blockedBy contains zero-based indexes of earlier proposals in this array.`
-  ].filter(Boolean).join('\n\n')
-}
 
 /** A compact handoff for a fresh builder: what the previous one did, not its transcript. */
 function renderHandoff(summary: string, log: string, stat: string): string {
@@ -636,6 +599,7 @@ export function createRunner(d: RunnerDeps) {
       // stays out. A baseline that no longer exists / no longer contains this worktree is replaced with the current
       // worktree state, never compared against a moving merge-base (which could expose unrelated changes).
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
@@ -643,7 +607,7 @@ export function createRunner(d: RunnerDeps) {
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
-      const epicContext = renderEpicContext(d.db, task)
+      const epicContext = task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : ''
       // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
       const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
@@ -674,7 +638,7 @@ export function createRunner(d: RunnerDeps) {
           branch,
           base: board.base_branch,
           worktree,
-          diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
+          diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined) : '',
           artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
           ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
         })
@@ -985,19 +949,20 @@ export function createRunner(d: RunnerDeps) {
       })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
       const prevSummary = d.db.lastSummary(taskId)
-      const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
-        ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
+      const diff = task.epic_base_sha || effective.some((c) => c.prompt.includes('{{diff}}'))
+        ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined)
         : ''
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
-        epicContext: renderEpicContext(d.db, task),
+        epicContext: task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : '',
         epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
         addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
@@ -1079,7 +1044,8 @@ export function createRunner(d: RunnerDeps) {
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
-      const prompt = [basePrompt, ctx.epicContext, formatAttachmentsSection('Attached files for this epic', ctx.epicAttachments)].filter(Boolean).join('\n\n')
+      const combinedPatch = ctx.task.epic_base_sha && !child.config.prompt.includes('{{diff}}') ? `## Combined epic changes\n\n${ctx.diff}` : ''
+      const prompt = [basePrompt, ctx.epicContext, combinedPatch, formatAttachmentsSection('Attached files for this epic', ctx.epicAttachments)].filter(Boolean).join('\n\n')
       const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)

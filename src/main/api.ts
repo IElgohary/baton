@@ -766,17 +766,18 @@ export function createApi(d: ApiDeps) {
       const { board } = d.db.getBoard(t.board_id)
       if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
+      const from = t.epic_base_sha ?? t.merge_base
       if (t.worktree_path && existsSync(t.worktree_path)) {
         // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
         // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
-        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
+        diff = await d.git.diff(t.worktree_path, board.base_branch, from ? { ...opts, from } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
         // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
         // one keep the old moving-merge-base fallback).
-        diff = t.merge_base
-          ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
+        diff = from
+          ? await d.git.diffRange(board.repo_path, from, t.branch, opts)
           : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
       }
       return diff
@@ -868,6 +869,7 @@ export function createApi(d: ApiDeps) {
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
+    sendEpicChat: (epicId: number, harness: string, model: string, text: string) => d.breakdowns.chat(epicId, harness, model, text),
     answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.breakdowns.answer(epicId, text.trim(), attachmentIds)
@@ -877,13 +879,7 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    createEpicContextTask(epicId: number) {
-      const epic = d.db.getEpic(epicId)
-      if (!epic) throw new Error(`Epic ${epicId} not found`)
-      const backlog = d.db.getBoard(epic.board_id).columns.find((c) => c.shared_role === 'backlog')
-      if (!backlog) throw new Error('The board has no shared Backlog column')
-      return d.db.createTask(epic.board_id, backlog.id, `Epic context: ${epic.title}`, '', undefined, epic.id)
-    },
+    createEpicContextTask: (epicId: number) => d.finisher.createEpicContextTask(epicId),
     reviewEpicTasksFromCard(taskId: number) {
       const task = d.db.getTask(taskId)
       const epic = task.uses_epic_context && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined
