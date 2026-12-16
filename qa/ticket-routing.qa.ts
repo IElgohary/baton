@@ -38,9 +38,10 @@ async function deleteColumn(page: Page, name: string) {
   await page.getByRole('main').getByRole('button', { name: new RegExp(`^${name} 0 `) })
     .getByRole('button', { name: '⚙' }).click()
   const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: `Column: ${name}` }) })
-  page.once('dialog', (prompt) => prompt.accept())
   await dialog.getByRole('button', { name: 'Delete column' }).click()
-  await expect(dialog).toBeHidden()
+  const confirmation = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Delete column' }) })
+  await confirmation.getByRole('button', { name: 'Delete column' }).click()
+  await expect(confirmation).toBeHidden()
 }
 
 test('mixed draft queues QA at its entry until its blocker finishes', async ({ page, saveDraft }) => {
