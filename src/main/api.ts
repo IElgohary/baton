@@ -11,7 +11,8 @@ import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } 
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
-import { compactDraft, type Breakdowns } from './breakdown'
+import { compactDraft, parseDraft, type Breakdowns } from './breakdown'
+import { EPIC_TASKS_ARTIFACT } from '../shared/types'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
@@ -765,17 +766,18 @@ export function createApi(d: ApiDeps) {
       const { board } = d.db.getBoard(t.board_id)
       if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
+      const from = t.epic_base_sha ?? t.merge_base
       if (t.worktree_path && existsSync(t.worktree_path)) {
         // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
         // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
-        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
+        diff = await d.git.diff(t.worktree_path, board.base_branch, from ? { ...opts, from } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
         // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
         // one keep the old moving-merge-base fallback).
-        diff = t.merge_base
-          ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
+        diff = from
+          ? await d.git.diffRange(board.repo_path, from, t.branch, opts)
           : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
       }
       return diff
@@ -867,6 +869,7 @@ export function createApi(d: ApiDeps) {
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
+    sendEpicChat: (epicId: number, harness: string, model: string, text: string) => d.breakdowns.chat(epicId, harness, model, text),
     answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.breakdowns.answer(epicId, text.trim(), attachmentIds)
@@ -876,7 +879,24 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    /** Create the (possibly edited) draft's tasks in the first column or a chosen workflow's entry, plus a verify card if asked. */
+    createEpicContextTask: (epicId: number) => d.finisher.createEpicContextTask(epicId),
+    reviewEpicTasksFromCard(taskId: number) {
+      const task = d.db.getTask(taskId)
+      const epic = task.uses_epic_context && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined
+      if (!epic) throw new Error('This card is not linked to an epic context')
+      if (epic.draft) throw new Error('Review or discard the existing epic draft before loading another proposal')
+      const session = d.breakdowns.get(epic.id)
+      if (session.running || session.question) throw new Error('Finish the epic’s current session before loading a proposal')
+      const proposal = d.db.listArtifacts(taskId).find((a) => a.name === EPIC_TASKS_ARTIFACT)
+      const draft = proposal && parseDraft(proposal.content)
+      if (!draft) throw new Error('The card has no usable tasks.json proposal')
+      d.db.setEpicDraft(epic.id, draft)
+      return epic.id
+    },
+    /**
+     * Create the (possibly edited) draft's tasks, plus a verify card if asked. A task starts at its own workflow's entry,
+     * else the entry of `workflowId`, else the first column.
+     */
     approveDraft(epicId: number, draft: DraftTask[], verify = false, workflowId?: number | null) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
@@ -887,8 +907,8 @@ export function createApi(d: ApiDeps) {
         if (!workflow || workflow.board_id !== epic.board_id) throw new Error('Workflow is on another board')
       }
       if (verify) verifyColumn(epicId) // refuse before creating anything
-      d.db.setEpicState(epicId, { attention: null })
       const ids = d.db.createTasksFromDraft(epicId, clean, workflowId)
+      d.db.setEpicState(epicId, { attention: null })
       ids.forEach((id) => d.runner.onEnter(id))
       return verify ? [...ids, api.addVerifyTask(epicId)] : ids
     },
@@ -914,8 +934,7 @@ export function createApi(d: ApiDeps) {
       const blockers = tasks.filter((t) => t.epic_id === epicId).map((t) => t.id)
       if (!blockers.length) throw new Error('This epic has no tasks to verify yet')
       const column = verifyColumn(epicId)
-      const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION)
-      d.db.updateTask(id, { epic_id: epicId })
+      const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION, undefined, epic.id)
       d.db.setBlockers(id, blockers)
       d.runner.onEnter(id)
       return id

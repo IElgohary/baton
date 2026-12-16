@@ -8,6 +8,7 @@ import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
 import type { Harness } from './harnesses/types'
 import { createAttachments } from './attachments'
+import { createApi } from './api'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
@@ -2004,6 +2005,65 @@ test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Pl
   runner.onEnter(blocker)
   await until(() => db.getTask(id).column_id === quick.entry_column_id && db.getTask(id).status === 'succeeded')
   expect(db.getTask(id).column_id).not.toBe(plan.id)
+})
+
+test('an epic context card gets live epic details in Backlog chat and after entering a workflow', async () => {
+  const { db, boardId, backlog, runner, trigger, root, diffs } = setup()
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'Run QA {{diff}}') })
+  const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
+  const epic = db.createEpic(boardId, 'Search', 'Find archived cards', '#000000')
+  const [implementation] = api.approveDraft(epic, [{ title: 'Index archives', description: 'Include archived titles', blockedBy: [] }])
+  db.updateTask(implementation, { branch: 'index-archives' })
+  const implementationRun = db.createRun({ task_id: implementation, column_id: backlog.id, harness: 'fake', model: 'echo' })
+  db.finishRun(implementationRun, true, 'The index handles title prefixes')
+  const [outside] = api.approveDraft(db.createEpic(boardId, 'Unrelated', '', '#000000'), [{ title: 'Private to another epic', description: '', blockedBy: [] }])
+  const id = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epic, {
+    branch: 'combined-epic', worktree: join(root, 'combined-epic'), base: 'base-before-epic', tip: 'combined-tip'
+  })
+  db.updateTask(id, { harness: 'fake', model: 'echo' })
+  api.newTaskSession(id, 'What should we test?')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const [chat] = db.listRuns(id)
+  const prompt = firstUserTurn(db, chat.id)
+  for (const expected of ['What should we test?', 'Find archived cards', 'Include archived titles', 'The index handles title prefixes', 'index-archives', 'QA', 'tasks.json']) {
+    expect(prompt).toContain(expected)
+  }
+  expect(prompt).not.toContain(db.getTask(outside).title)
+  expect(db.getTask(id).column_id).toBe(backlog.id)
+
+  db.updateEpic(epic, { description: 'Find archived cards and match accents' })
+  await api.moveTask(id, qa.entry_column_id, 0, qa.id)
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'succeeded')
+  const [stage] = db.listRuns(id)
+  expect(firstUserTurn(db, stage.id)).toContain('Run QA')
+  expect(firstUserTurn(db, stage.id)).toContain('Find archived cards and match accents')
+  expect(firstUserTurn(db, stage.id)).toContain('comparison base is commit base-before-epic')
+  expect(diffs.at(-1)?.from).toBe('base-before-epic')
+  expect(db.getTask(id)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
+})
+
+test('a mixed draft: the QA task waits at its own entry for the code task, then runs only there', async () => {
+  const { db, boardId, backlog, plan, build, runner, trigger } = setup()
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'test') })
+  const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
+  const epic = db.createEpic(boardId, 'Mixed', '', '#000000')
+  const [code, tests, verify] = api.approveDraft(epic, [
+    { title: 'code', description: '', blockedBy: [] }, { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
+  ], true)
+  expect(db.getTask(code).column_id).toBe(backlog.id)
+  expect(db.getTask(tests)).toMatchObject({ column_id: qa.entry_column_id, status: 'queued', blocked: true })
+  expect([...db.getTask(verify).blocked_by].sort()).toEqual([code, tests].sort())
+  runner.pump()
+  expect(db.listRuns(tests)).toEqual([])
+  db.moveTask(code, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+  runner.onEnter(code)
+  await until(() => db.getTask(tests).status === 'succeeded')
+  const visited = db.listRuns(tests).map((r) => r.column_id)
+  expect(visited).toEqual([qa.entry_column_id])
+  expect(visited).not.toContain(plan.id)
+  expect(visited).not.toContain(build.id)
 })
 
 test('a script column runs only its selected scripts and routes success', async () => {

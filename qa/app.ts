@@ -2,20 +2,59 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { _electron, expect, test as base, type Page } from '@playwright/test'
 
 export { expect }
 
 const size = { width: 1400, height: 900 }
 
+type SavedTask = {
+  title: string
+  blockedBy?: number[]
+  workflow?: string
+}
+
 /**
  * `page` is a hidden Baton window of its own, with a board on a new git repository. Everything it touches (data, home
  * folder, repository) is in a temporary folder. It finds no agent CLI and no `gh`, so no test can start a paid session.
  */
-export const test = base.extend<{ page: Page }>({
-  // `colorScheme` is Playwright's own option: test.use({ colorScheme: 'dark' }) for a dark check.
-  page: async ({ colorScheme }, use, info) => {
+export const test = base.extend<{
+  page: Page
+  dataDirectory: string
+  saveDraft: (epic: string, tasks: SavedTask[]) => Promise<void>
+}>({
+  // Load the saved-draft state that an agent would leave. All review and approval actions go through the UI.
+  saveDraft: async ({ page, dataDirectory }, use) => {
+    await use(async (epic, tasks) => {
+      const db = new DatabaseSync(join(dataDirectory, 'baton.db'))
+      try {
+        const workflowForEpic = db.prepare(
+          'SELECT workflows.id FROM workflows JOIN epics USING (board_id) WHERE epics.title = ? AND workflows.name = ?'
+        )
+        const draft = tasks.map((task) => {
+          const route = task.workflow && workflowForEpic.get(epic, task.workflow)
+          return { description: '', blockedBy: [], ...task, workflow: route ? Number(route.id) : task.workflow }
+        })
+        const result = db.prepare('UPDATE epics SET draft_json = ? WHERE title = ?').run(JSON.stringify(draft), epic)
+        expect(result.changes, 'the epic must already exist through the UI').toBe(1)
+      } finally {
+        db.close()
+      }
+      await page.reload()
+    })
+  },
+  dataDirectory: async ({}, use) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'baton-qa-')))
+    try {
+      await use(join(root, 'data'))
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    }
+  },
+  // `colorScheme` is Playwright's own option: test.use({ colorScheme: 'dark' }) for a dark check.
+  page: async ({ colorScheme, dataDirectory }, use, info) => {
+    const root = join(dataDirectory, '..')
     const repo = join(root, 'sample-repo')
     const home = join(root, 'home')
     mkdirSync(repo)
@@ -23,7 +62,7 @@ export const test = base.extend<{ page: Page }>({
     writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = QA\n\temail = qa@example.invalid\n')
     const { ELECTRON_RENDERER_URL: _url, ELECTRON_RUN_AS_NODE: _node, ...inherited } = process.env
     const env = {
-      ...inherited, HOME: home, BATON_USER_DATA: join(root, 'data'), BATON_HEADLESS: '1',
+      ...inherited, HOME: home, BATON_USER_DATA: dataDirectory, BATON_HEADLESS: '1',
       PATH: '/usr/bin:/bin', SHELL: '/usr/bin/false' // the login shell would bring the user's PATH, and their CLIs, back
     } as Record<string, string>
     const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env })
@@ -35,7 +74,7 @@ export const test = base.extend<{ page: Page }>({
     const videos = info.outputPath('video')
     const app = await _electron.launch({
       cwd: join(__dirname, '..'), env, colorScheme, recordVideo: { dir: videos, size },
-      args: ['.', '--use-mock-keychain', ...(process.env.CI && process.platform === 'linux' ? ['--no-sandbox'] : [])]
+      args: ['.', '--use-mock-keychain', '--lang=en-US', ...(process.env.CI && process.platform === 'linux' ? ['--no-sandbox'] : [])]
     })
     try {
       const page = await app.firstWindow()
@@ -62,7 +101,6 @@ export const test = base.extend<{ page: Page }>({
       rmSync(videos, { recursive: true, force: true }) // attach() made its own copy
     } finally {
       await app.close().catch(() => {})
-      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     }
   }
 })

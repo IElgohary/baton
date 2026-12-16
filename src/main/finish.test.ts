@@ -92,6 +92,43 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
   return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, task, git, notes, worktreeRoot, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
 }
 
+test('a combined epic card starts idle in Backlog with both branches in its own worktree', async () => {
+  const { api, db, boardId, repo, task } = setup('pr')
+  const epicId = db.createEpic(boardId, 'Search', 'Find archived cards', '#000')
+  const index = await task('index', { epic: epicId })
+  const views = await task('views', { epic: epicId })
+  const main = sh(repo, 'rev-parse', 'HEAD')
+  const id = await api.createEpicContextTask(epicId)
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const card = db.getTask(id)
+  expect(card).toMatchObject({ epic_id: epicId, uses_epic_context: true, column_id: backlog.id, status: 'idle', blocked_by: [], epic_base_sha: main })
+  expect(sh(card.worktree_path!, 'branch', '--show-current')).toBe(card.branch)
+  expect(readFileSync(join(card.worktree_path!, 'index.txt'), 'utf8')).toBe('index\n')
+  expect(readFileSync(join(card.worktree_path!, 'views.txt'), 'utf8')).toBe('views\n')
+  expect(card.merge_base).toBe(sh(card.worktree_path!, 'rev-parse', 'HEAD'))
+  expect(await api.getChanges(id)).toContain('+++ b/index.txt')
+  expect(await api.getChanges(id)).toContain('+++ b/views.txt')
+  expect(sh(repo, 'rev-parse', 'HEAD')).toBe(main)
+  expect(sh(db.getTask(index).worktree_path!, 'status', '--porcelain')).toBe('')
+  expect(sh(db.getTask(views).worktree_path!, 'status', '--porcelain')).toBe('')
+})
+
+test('a conflicting epic snapshot reports the failed card without creating a partial card', async () => {
+  const { api, db, boardId, git, repo, task, finisher } = setup('pr')
+  const epicId = db.createEpic(boardId, 'Search', '', '#000')
+  const first = await task('index', { epic: epicId, empty: true })
+  const second = await task('views', { epic: epicId, empty: true })
+  for (const [id, text] of [[first, 'one'], [second, 'two']] as const) {
+    const dir = db.getTask(id).worktree_path!
+    writeFileSync(join(dir, 'a.txt'), `${text}\n`)
+    await git.commitAll(dir, text)
+  }
+  await expect(api.createEpicContextTask(epicId)).rejects.toThrow(/#2 .*conflicts in a.txt/)
+  expect(db.getBoard(boardId).tasks.map((t) => t.id).sort()).toEqual([first, second])
+  expect(finisher.worktrees(boardId)).toHaveLength(2)
+  expect(sh(repo, 'branch', '--list', 'baton/epic-*')).toBe('')
+})
+
 test('merge mode: commits leftover work, merges into main, removes the worktree, keeps the branch', async () => {
   const { db, repo, finisher, task } = setup('merge')
   const id = await task('feat', { uncommitted: true })

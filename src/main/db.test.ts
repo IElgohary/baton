@@ -671,6 +671,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     DROP TABLE usage_cumulative_checkpoints;
     DROP TABLE usage_collection_state;
     DROP TABLE usage_observations;
+    ALTER TABLE tasks DROP COLUMN uses_epic_context;
     PRAGMA user_version = 12;`)
   raw.close()
 
@@ -691,11 +692,12 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
-  expect(db.getTask(task).title).toBe('existing card')
+  expect(db.getTask(task)).toMatchObject({ title: 'existing card' })
+  expect(db.getTask(task).uses_epic_context).toBeUndefined()
   expect(db.getUsageCollectionState().status).toBe('not_started')
   expect(db.usageObservationsForBoard(board)).toEqual([])
   db.close()
@@ -2358,6 +2360,6 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
   upgraded.close()
 })

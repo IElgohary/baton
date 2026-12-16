@@ -11,6 +11,7 @@ import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
+import { renderEpicContext } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
@@ -103,6 +104,9 @@ interface FanoutContext {
   notes: string[]
   epicTitle: string
   epicDescription: string
+  epicContext: string
+  epicAttachments: HarnessAttachment[]
+  addDirs?: string[]
   artifacts: { name: string; content: string }[]
   diff: string
   prevSummary: string
@@ -595,6 +599,7 @@ export function createRunner(d: RunnerDeps) {
       // stays out. A baseline that no longer exists / no longer contains this worktree is replaced with the current
       // worktree state, never compared against a moving merge-base (which could expose unrelated changes).
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
@@ -602,6 +607,7 @@ export function createRunner(d: RunnerDeps) {
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      const epicContext = task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : ''
       // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
       const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
@@ -632,20 +638,20 @@ export function createRunner(d: RunnerDeps) {
           branch,
           base: board.base_branch,
           worktree,
-          diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
+          diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined) : '',
           artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
           ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
         })
         if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
-        return prompt
+        return epicContext ? `${prompt}\n\n${epicContext}` : prompt
       }
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const prompt = correctionStart ? '' : await renderPrompt()
       const buildFreshBuilderTurn = async () => `${await renderPrompt()}${rules}\n\n${handoff}`
-      const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
+      const context = formatUserTurn([`Task: ${task.title}\n\n${task.description}`, epicContext].filter(Boolean).join('\n\n'), contextAtts)
       const newContextSection = reuse ? formatAttachmentsSection('Newly attached files', newContextAtts) : ''
       const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
       const userTurnText = newContextSection
@@ -943,18 +949,22 @@ export function createRunner(d: RunnerDeps) {
       })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
       const prevSummary = d.db.lastSummary(taskId)
-      const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
-        ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
+      const diff = task.epic_base_sha || effective.some((c) => c.prompt.includes('{{diff}}'))
+        ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined)
         : ''
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
+        epicContext: task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : '',
+        epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
+        addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
         diff, prevSummary, maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
       }
@@ -1011,7 +1021,7 @@ export function createRunner(d: RunnerDeps) {
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
 
-      const prompt = render(child.config.prompt, {
+      const basePrompt = render(child.config.prompt, {
         'task.title': ctx.task.title,
         'task.description': ctx.task.description,
         'epic.title': ctx.epicTitle,
@@ -1034,6 +1044,8 @@ export function createRunner(d: RunnerDeps) {
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
+      const combinedPatch = ctx.task.epic_base_sha && !child.config.prompt.includes('{{diff}}') ? `## Combined epic changes\n\n${ctx.diff}` : ''
+      const prompt = [basePrompt, ctx.epicContext, combinedPatch, formatAttachmentsSection('Attached files for this epic', ctx.epicAttachments)].filter(Boolean).join('\n\n')
       const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
@@ -1049,6 +1061,8 @@ export function createRunner(d: RunnerDeps) {
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
         firstTurn,
+        firstTurnAttachments: ctx.epicAttachments,
+        addDirs: ctx.addDirs,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,
         spawn: d.spawn,

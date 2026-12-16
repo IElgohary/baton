@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
+import { EPIC_TASKS_ARTIFACT } from '../../shared/types'
 import type {
   Artifact,
   Attachment,
@@ -57,6 +58,7 @@ interface Props {
   focusArtifactName?: string | null
   focusNonce?: number
   act: Act
+  onOpenEpic?: (id: number) => void
   onOpenReviewGuide?: (artifactName: string) => void
   onClose: () => void
 }
@@ -155,6 +157,7 @@ export function TaskDialog({
   focusArtifactName = null,
   focusNonce = 0,
   act,
+  onOpenEpic,
   onOpenReviewGuide,
   onClose
 }: Props) {
@@ -495,6 +498,13 @@ export function TaskDialog({
             <Blockers task={task} tasks={tasks} act={act} />
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+          {task.uses_epic_context && task.epic_id !== null && (
+            <p className="text-xs text-neutral-500">
+              {task.epic_base_sha
+                ? 'This worktree contains the combined epic changes from when you created the card. Move it into QA or Review to check the whole epic.'
+                : 'New sessions include the epic’s latest description, attachments, and cards.'}
+            </p>
+          )}
 
           <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
             <h2 className="mb-2 text-sm font-semibold">Usage and cost</h2>
@@ -539,6 +549,12 @@ export function TaskDialog({
 
         <div role="tabpanel" hidden={tab !== 'artifacts'}>
           {primaryGuide && <div className="mb-3"><GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} /></div>}
+          {task.uses_epic_context && task.epic_id !== null && onOpenEpic && artifacts.some((artifact) => artifact.name === EPIC_TASKS_ARTIFACT) && (
+            <button className="btn mb-3" disabled={busy} onClick={async () => {
+              const epicId = await act(call('reviewEpicTasksFromCard', task.id))
+              if (epicId !== undefined) onOpenEpic(epicId)
+            }}>Review proposed epic tasks</button>
+          )}
           {artifacts.length === 0 && <p className="text-sm text-neutral-500">No artifacts yet. Agents save plans, reviews and other documents here.</p>}
           {artifacts.map((x) => (
             <ArtifactView

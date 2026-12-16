@@ -111,12 +111,13 @@ interface Props {
   enabledStatuses: readonly EpicStatus[]
   initialOpenTask?: number | OpenTaskRequest | null
   onInitialOpenTaskHandled?: () => void
+  onOpenEpic?: (id: number) => void
 }
 
 /** Per-card extras: its epic and its board's name (for the number's tooltip). */
 export type Meta = Map<number, { epic?: Epic; boardName?: string }>
 
-export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
+export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled, onOpenEpic }: Props) {
   const { board, columns, tasks } = data
   const workflows = data.workflows ?? []
   const multi = workflows.length > 1
@@ -275,6 +276,11 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           focusArtifactName={taskDeepLink?.artifactName ?? null}
           focusNonce={taskDeepLink?.nonce ?? 0}
           act={act}
+          onOpenEpic={onOpenEpic && ((id) => {
+            setOpenTask(null)
+            setTaskDeepLink(null)
+            onOpenEpic(id)
+          })}
           onOpenReviewGuide={(artifactName) => {
             setOpenTask(null)
             setReviewGuide({ taskId: task.id, artifactName, fromTaskDialog: true })

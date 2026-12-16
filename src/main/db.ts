@@ -617,7 +617,10 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
-  }
+  },
+  // Epic context cards are ordinary tasks with an opt-in for the expanded agent prompt.
+  ({ addColumn }) => { addColumn('tasks', 'uses_epic_context', 'INTEGER NOT NULL DEFAULT 0') },
+  ({ addColumn }) => { addColumn('tasks', 'epic_base_sha', 'TEXT') }
 ]
 
 /**
@@ -1031,8 +1034,10 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
   })
   const toAttachment = ({ storage_key: _sk, ...a }: StoredAttachment): Attachment => a
   const toStoredAttachment = (r: Row): StoredAttachment => r as unknown as StoredAttachment
-  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, workflow_id, ...r }: Row): Task => ({
+  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, workflow_id, uses_epic_context, epic_base_sha, ...r }: Row): Task => ({
     ...r,
+    ...(uses_epic_context ? { uses_epic_context: true } : {}),
+    ...(epic_base_sha ? { epic_base_sha: String(epic_base_sha) } : {}),
     workflow_id: workflow_id == null ? null : Number(workflow_id),
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
     blocked: !!r.blocked,
@@ -2010,9 +2015,15 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
     // tasks
     getTask: mustTask,
-    createTask(boardId: number, columnId: number, title: string, description = '', workflowId?: number | null): number {
+    createTask(
+      boardId: number, columnId: number, title: string, description = '', workflowId?: number | null, epicContextId?: number,
+      snapshot?: { branch: string; worktree: string; base: string; tip: string }
+    ): number {
       const column = get<Row>('SELECT * FROM columns WHERE id = ?', columnId)
       if (!column || Number(column.board_id) !== boardId) throw new Error('Column is not on this board')
+      if (epicContextId !== undefined && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', epicContextId)?.board_id !== boardId) {
+        throw new Error('Epic is not on this board')
+      }
       let owner = workflowId !== undefined ? workflowId : (column.workflow_id == null ? this.getDefaultWorkflow(boardId)?.id ?? null : Number(column.workflow_id))
       if (owner !== null) {
         const workflow = mustWorkflow(owner)
@@ -2020,8 +2031,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       } else owner = null
       return tx(() => {
         const number = takeNumber(boardId)
-        return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          boardId, columnId, taskIds(columnId).length, title, description, owner, number).lastInsertRowid)
+        return Number(run(`INSERT INTO tasks (
+          board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context,
+          branch, worktree_path, epic_base_sha, merge_base
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        boardId, columnId, taskIds(columnId).length, title, description, owner, number, epicContextId ?? null,
+        Number(epicContextId !== undefined), snapshot?.branch ?? null, snapshot?.worktree ?? null, snapshot?.base ?? null, snapshot?.tip ?? null).lastInsertRowid)
       })
     },
     updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
@@ -2109,7 +2124,10 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       if (patch.attention !== undefined) run('UPDATE epics SET attention = ? WHERE id = ?', patch.attention, id)
       if (patch.worktree_path !== undefined) run('UPDATE epics SET worktree_path = ? WHERE id = ?', patch.worktree_path, id)
     },
-    /** Approve a breakdown: create its tasks (first column or a chosen workflow's entry, in order) with their dependencies. */
+    /**
+     * Approve a breakdown: create its tasks, in order, with their dependencies. A task's own workflow decides where it
+     * starts; the others start at the chosen workflow's entry, or the first column. Any invalid choice creates nothing.
+     */
     createTasksFromDraft(epicId: number, draft: DraftTask[], workflowId?: number | null): number[] {
       /** Draft index `b` is a valid blocker of task `i`: an earlier task in the draft. */
       const earlier = (b: number, i: number) => Number.isInteger(b) && b >= 0 && b < i
@@ -2132,13 +2150,28 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           const col = get<Row>('SELECT workflow_id FROM columns WHERE id = ?', first)
           chosen = col?.workflow_id == null ? this.getDefaultWorkflow(epic.board_id)?.id ?? null : Number(col.workflow_id)
         }
+        const onBoard = new Set<unknown>(all<{ id: number }>('SELECT id FROM workflows WHERE board_id = ?', epic.board_id).map((w) => w.id))
+        const invalid = draft.filter((t) => t.workflow !== undefined && !onBoard.has(t.workflow))
+        if (invalid.length) throw new Error(`These tasks have a workflow this board doesn't have: ${invalid.map((t) => `"${t.title}"`).join(', ')}`)
+        const existing = new Map(all<{ number: number; id: number }>('SELECT number, id FROM tasks WHERE epic_id = ?', epicId)
+          .map((card) => [card.number, card.id]))
+        const existingBlockers = draft.map((task) => [...new Set(task.blockedByCards)].map((number) => {
+          const id = existing.get(number)
+          if (id === undefined) throw new Error(`Blocker #${number} is no longer in this epic`)
+          return id
+        }))
         const firstNumber = draft.length ? takeNumber(epic.board_id) : 0
-        const ids = draft.map((t, i) => Number(run(
-          'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          epic.board_id, epicId, first, taskIds(first).length, t.title, t.description,
-          t.blockedBy.some((b) => earlier(b, i)) ? 1 : 0, chosen, firstNumber + i).lastInsertRowid))
+        const ids = draft.map((t, i) => {
+          const own = t.workflow === undefined ? null : Number(t.workflow)
+          const column = own === null ? first : workflowEntry(own).id
+          return Number(run(
+            'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            epic.board_id, epicId, column, taskIds(column).length, t.title, t.description,
+            t.blockedBy.some((b) => earlier(b, i)) || existingBlockers[i].length ? 1 : 0, own ?? chosen, firstNumber + i).lastInsertRowid)
+        })
         if (draft.length > 0) run('UPDATE boards SET next_task_number = ? WHERE id = ?', firstNumber + draft.length, epic.board_id)
         draft.forEach((t, i) => {
+          for (const id of existingBlockers[i]) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], id)
           for (const b of new Set(t.blockedBy)) {
             if (earlier(b, i)) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], ids[b])
           }
