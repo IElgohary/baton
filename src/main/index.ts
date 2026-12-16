@@ -124,6 +124,19 @@ app.whenReady().then(async () => {
   // for the card's session to stop. The callback runs only after both exist.
   const runner = createRunner({
     db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
+    approve: async (taskTitle, prompt, signal) => {
+      if (!win || win.isDestroyed() || signal.aborted) return false
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        message: prompt.message,
+        detail: [taskTitle, prompt.detail].filter(Boolean).join('\n\n'),
+        buttons: ['Deny', 'Allow for this session'],
+        defaultId: 0,
+        cancelId: 0,
+        signal
+      })
+      return response === 1
+    },
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot

@@ -115,6 +115,7 @@ export interface SessionSpec {
   onEvent: (e: SessionEvent) => void
   onSessionId: (id: string) => void
   onArtifact: (a: { name: string; content: string }) => void
+  approve?: (prompt: { message: string; detail?: string }, signal: AbortSignal) => Promise<boolean>
   /** Before accepting [DONE]: return a message to send back instead (e.g. a required artifact is invalid). */
   onDone?: (summary: string) => string | null
   /** When set, harness usage events are enriched with attribution/identity and persisted immediately. */
@@ -202,9 +203,15 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let killReason: string | null = null
   let exited = false
-  child.on('exit', () => { exited = true })
+  const approvals = new Map<string | number, AbortController>()
+  const closeApprovals = () => {
+    for (const pending of approvals.values()) pending.abort()
+    approvals.clear()
+  }
+  child.on('exit', () => { exited = true; closeApprovals() })
   const kill = (reason: string) => {
     killReason ??= reason
+    closeApprovals()
     if (exited) return // pid may already belong to another process
     killGroup(child.pid, 'SIGTERM')
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGKILL') }, 5000).unref()
@@ -236,12 +243,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   const end = (o: Marker) => {
     if (outcome) return
     outcome = o
+    closeApprovals()
     if (o.type === 'question') safe('onEvent', () => s.onEvent({ kind: 'question', text: o.text }), undefined)
     child.stdin!.end()
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
   const onTurnEnd = (e: Extract<SessionEvent, { kind: 'turn_end' }>) => {
     if (outcome || killReason) return
+    closeApprovals()
     // Artifacts may be in streamed messages or only in the final reply: take both, last version per name.
     const saved = new Map(extractArtifacts(turnText + '\n' + e.response).artifacts.map((x) => [x.name, x]))
     for (const x of saved.values()) {
@@ -273,6 +282,28 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       }
       if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
+      if (e.kind === 'approval_resolved') {
+        approvals.get(e.id)?.abort()
+        approvals.delete(e.id)
+        continue
+      }
+      if (e.kind === 'approval') {
+        if (exited || outcome || killReason || approvals.has(e.id)) continue
+        const pending = new AbortController()
+        approvals.set(e.id, pending)
+        const respond = (action: 'accept' | 'decline' | 'cancel') => {
+          if (pending.signal.aborted) return
+          approvals.delete(e.id)
+          child.stdin!.write(e.reply(action) + '\n')
+          safe('onEvent', () => s.onEvent({ kind: 'info', text: `Computer Use approval: ${action}` }), undefined)
+          touch()
+        }
+        void Promise.resolve().then(async () => {
+          if (pending.signal.aborted || !s.approve) return 'cancel' as const
+          return await s.approve(e, pending.signal) ? 'accept' as const : 'decline' as const
+        }).then(respond, () => respond('cancel'))
+        continue
+      }
       if (e.kind === 'text') turnText += e.text
       // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
       safe('onEvent', () => s.onEvent(e), undefined)
@@ -301,6 +332,8 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     // 'close' waits for every holder of the pipes; a helper the CLI left running can hold them forever.
     child.on('exit', () => setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy() }, 3000).unref())
   }).then((code): Marker => {
+    exited = true
+    closeApprovals()
     clearTimeout(idle)
     onLine(buf)
     return outcome ?? {
@@ -309,6 +342,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     }
   })
   /** SIGKILL right now (app quitting: the delayed SIGKILL in kill() would never fire). */
-  const forceKill = () => { if (!exited) killGroup(child.pid, 'SIGKILL') }
+  const forceKill = () => {
+    closeApprovals()
+    if (!exited) killGroup(child.pid, 'SIGKILL')
+  }
   return { kill, forceKill, result }
 }
