@@ -1,8 +1,10 @@
-import type { Breakdown, DraftTask, NotifyKind, PushEvent, Workflow } from '../shared/types'
+import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
 import { join } from 'node:path'
+import { buildEpicSessionAttribution } from '../shared/analytics'
+import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
-import type { Harness } from './harnesses/types'
+import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 
 export interface BreakdownDeps {
@@ -14,6 +16,8 @@ export interface BreakdownDeps {
   git: Pick<Git, 'checkoutBase' | 'removeWorktree'>
   /** Planning sessions run in `<worktreeRoot>/<board>/epic-<id>`, a checkout of the board's base branch. */
   worktreeRoot: string
+  /** Persistent attachment store (optional in unit tests). */
+  attachments?: Attachments
   /** Desktop notification when an epic session asks a question, finishes, or fails. */
   notify?: (kind: NotifyKind, title: string, body: string) => void
 }
@@ -21,10 +25,9 @@ export interface BreakdownDeps {
 export const DRAFT_ARTIFACT = 'tasks.json'
 export const EPIC_ARTIFACT = 'epic.md'
 
-export function breakdownPrompt(title: string, description: string, workflows: Array<Workflow & { entry_column_name: string }> = []): string {
-  const workflowContext = workflows.length
-    ? `Configured workflows for this board:\n${workflows.map((w) => `- ID ${w.id}: ${w.name} (starts at ${w.entry_column_name})`).join('\n')}`
-    : 'This board has no configured workflows. Leave workflow unset for every task.'
+/** `workflows`: the board's workflows with the column each starts in. A choice only exists when there are several. */
+export function breakdownPrompt(title: string, description: string, workflows: { id: number; name: string; entry: string }[] = []): string {
+  const choose = workflows.length > 1
   return `Break this epic down into tasks for a kanban board.
 
 Epic: ${title}
@@ -32,13 +35,13 @@ Epic: ${title}
 ${description}
 
 Investigate the repository as needed, then save an artifact named ${DRAFT_ARTIFACT} containing a JSON array of tasks:
-[{"title": "…", "description": "…", "blockedBy": [<0-based indexes of EARLIER tasks in this array that must be finished first>], "workflow": <optional workflow ID>}]
-
-${workflowContext}
-
-For each task, set the optional workflow field to the ID of the configured workflow that best fits the described work.
-Each task may use a different workflow. Leave workflow unset when no configured workflow is a clear fit.
-
+[{"title": "…", "description": "…", "blockedBy": [<0-based indexes of EARLIER tasks in this array that must be finished first>]${choose ? ', "workflow": <optional workflow ID>' : ''}}]
+${choose ? `
+This board's workflows:
+${workflows.map((w) => `- ID ${w.id}: ${w.name} (starts at ${w.entry})`).join('\n')}
+Set "workflow" to the ID of the workflow that best fits the task's work; tasks may use different ones. Leave it out when
+none is a clear fit.
+` : ''}
 Each task must be small enough for one agent to plan, build and review on its own branch. Give each a clear, testable
 description. List tasks in the order they should be done; blockedBy may only point to earlier tasks.`
 }
@@ -70,7 +73,7 @@ export function compactDraft(rows: DraftTask[]): DraftTask[] {
     const me = newIndex.get(i)
     if (me === undefined) return []
     const blockedBy = [...new Set(t.blockedBy.map((b) => newIndex.get(b)).filter((b): b is number => b !== undefined && b < me))]
-    return [{ title: t.title.trim(), description: t.description.trim(), blockedBy, ...(t.workflow !== undefined ? { workflow: t.workflow } : {}) }]
+    return [{ title: t.title.trim(), description: t.description.trim(), blockedBy, ...(t.workflow !== undefined && { workflow: t.workflow }) }]
   })
 }
 
@@ -89,7 +92,7 @@ export function parseDraft(text: string): DraftTask[] | null {
       title: typeof r.title === 'string' ? r.title : '',
       description: typeof r.description === 'string' ? r.description : '',
       blockedBy: Array.isArray(r.blockedBy) ? r.blockedBy.filter((b): b is number => Number.isInteger(b)) : [],
-      ...(Object.hasOwn(r, 'workflow') ? { workflow: r.workflow } : {})
+      ...((typeof r.workflow === 'number' || (typeof r.workflow === 'string' && r.workflow.trim())) && { workflow: r.workflow })
     }
   }))
   return tasks.length ? tasks : null
@@ -104,7 +107,7 @@ export function draftProblem(text: string): string {
 }
 
 type Mode = 'breakdown' | 'brainstorm'
-type Qa = { question: string; answer: string }
+type Qa = { question: string; answer: string; attachments: HarnessAttachment[] }
 
 interface EpicSession extends Breakdown {
   mode: Mode
@@ -115,6 +118,8 @@ interface EpicSession extends Breakdown {
   model: string
   /** The prompt sent on the first turn (before the harness note and protocol), reused when no session id exists. */
   promptBase: string
+  /** Attachments present when the session started. */
+  epicAttachments: HarnessAttachment[]
   /** Questions and answers so far, for continuing without a resumable harness session. */
   qaHistory: Qa[]
   /** Latest usable tasks.json content. */
@@ -156,18 +161,21 @@ export function createBreakdowns(d: BreakdownDeps) {
   }
 
   /** Continue a session with the user's answer, falling back to the whole Q&A history when it can't be resumed. */
-  function answerTurn(s: EpicSession, answer: string): string {
-    if (s.sessionId) return answer
+  function answerTurn(s: EpicSession, answer: string, msgAtts: HarnessAttachment[]): { text: string; attachments: HarnessAttachment[] } {
+    if (s.sessionId) return { text: formatUserTurn(answer, msgAtts), attachments: msgAtts }
     const history = s.qaHistory.length
       ? `\n\nHere is the conversation so far:\n${s.qaHistory.map((x, i) =>
-        `Q${i + 1}: ${x.question}\nA${i + 1}: ${x.answer}`).join('\n\n')}`
+        `Q${i + 1}: ${x.question}\nA${i + 1}: ${formatUserTurn(x.answer, x.attachments)}`).join('\n\n')}`
       : ''
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
-    return s.promptBase + history + (harness?.promptNote?.('read') ?? '') + protocol({ questions: true })
+    return {
+      text: s.promptBase + history + (harness?.promptNote?.('read') ?? '') + protocol({ questions: true }),
+      attachments: dedupeAttachments(s.epicAttachments, ...s.qaHistory.map((x) => x.attachments))
+    }
   }
 
   /** Start one read-only turn and route its result back into the epic's session state. */
-  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string) {
+  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[]) {
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
     if (!harness) return fail(epicId, s, new Error(`Unknown harness "${s.harnessId}"`))
     const bin = d.resolveBin(harness.id)
@@ -185,7 +193,9 @@ export function createBreakdowns(d: BreakdownDeps) {
       session = startSession({
         harness, bin, cwd: s.cwd, model: s.model, permission: 'read',
         resume,
+        addDirs: d.attachments?.readDirs(null, epicId),
         firstTurn,
+        firstTurnAttachments,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
@@ -214,6 +224,13 @@ export function createBreakdowns(d: BreakdownDeps) {
             ? null
             : `The ${DRAFT_ARTIFACT} artifact can't be used: ${s.draftProblem}. Save the complete corrected list again as ` +
               `<artifact name="${DRAFT_ARTIFACT}">…</artifact>, then end with [DONE].`
+        },
+        usage: {
+          attribution: buildEpicSessionAttribution({ boardId: epic.board_id, epicId, mode: s.mode }),
+          runId: null,
+          requestedModel: s.model,
+          allocateAttempt: (sessionId) => d.db.allocateUsageAttempt(sessionId),
+          onObservation: (observation) => { d.db.recordUsageObservation(observation) }
         }
       })
     } catch (e) { return fail(epicId, s, e) }
@@ -287,17 +304,17 @@ export function createBreakdowns(d: BreakdownDeps) {
     const harness = d.harnesses.find((h) => h.id === harnessId)
     if (!harness) throw new Error(`Unknown harness "${harnessId}"`)
     if (!d.resolveBin(harness.id)) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
-    const boardData = d.db.getBoard(epic.board_id)
-    const { board } = boardData
-    const workflowOptions = boardData.workflows.flatMap((w) => {
-      const entry = boardData.columns.find((c) => c.id === w.entry_column_id)
-      return entry && w.column_ids.includes(entry.id) ? [{ ...w, entry_column_name: entry.name }] : []
-    })
+    const { board, columns, workflows = [] } = d.db.getBoard(epic.board_id)
+    const workflowOptions = workflows.map((w) => ({ ...w, entry: columns.find((c) => c.id === w.entry_column_id)?.name ?? '' }))
+    const epicAttachments = d.attachments?.resolveEpic(epicId) ?? []
+    const attSection = formatAttachmentsSection('Attached files for this epic', epicAttachments)
+    const basePrompt = mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description, workflowOptions)
+    const promptBase = attSection ? `${basePrompt}\n\n${attSection}` : basePrompt
 
     const s: EpicSession = {
       running: true, events: [], error: null, question: null, mode,
       sessionId: null, harnessId: harness.id, model,
-      promptBase: mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description, workflowOptions),
+      promptBase, epicAttachments,
       qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null,
       repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`)
     }
@@ -308,7 +325,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     d.git.checkoutBase(board.repo_path, board.base_branch, s.cwd).then(() => {
       if (s.stopped) return fail(epicId, s, new Error(s.stopped))
       recordStarted(epicId, s, harness, board.base_branch)
-      launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }))
+      launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }), undefined, s.epicAttachments)
     }, (e) => fail(epicId, s, e))
   }
 
@@ -339,25 +356,29 @@ export function createBreakdowns(d: BreakdownDeps) {
     },
 
     /** Send the user's answer to a session paused on [QUESTION], resuming the same harness session when possible. */
-    answer(epicId: number, text: string) {
+    answer(epicId: number, text: string, attachmentIds: number[] = []) {
       const s = state.get(epicId)
       if (!s) throw new Error('This epic has no session waiting for an answer')
       if (s.running) throw new Error('A session is already running for this epic')
       if (s.question === null) throw new Error('This epic is not waiting for an answer')
       const answer = text.trim()
-      if (!answer) throw new Error('Write an answer first')
+      if (!answer && !attachmentIds.length) throw new Error('Write an answer first')
       // Check before clearing the question, so a failure leaves it there to answer again.
       const harness = d.harnesses.find((h) => h.id === s.harnessId)
       if (!harness) throw new Error(`Unknown harness "${s.harnessId}"`)
       if (!d.resolveBin(harness.id)) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
 
-      s.qaHistory.push({ question: s.question, answer })
+      const msgAtts = attachmentIds.length && d.attachments
+        ? d.attachments.promote(attachmentIds, { kind: 'epic', id: epicId }).harnessItems
+        : []
+      s.qaHistory.push({ question: s.question, answer, attachments: msgAtts })
       s.question = null
       s.error = null
       s.running = true
       d.db.setEpicState(epicId, { attention: null })
       changed()
-      launch(epicId, s, answerTurn(s, answer), s.sessionId ?? undefined)
+      const turn = answerTurn(s, answer, msgAtts)
+      launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments)
     },
 
     stop(epicId: number) {
@@ -366,6 +387,9 @@ export function createBreakdowns(d: BreakdownDeps) {
       if (s.running) {
         if (s.kill) s.kill('Stopped by user')
         else s.stopped = 'Stopped by user' // still checking out the base branch
+        // Publish the stop request at once, though running stays true until the process is gone (a replacement
+        // must not start on the same checkout). The session's result publishes the transition to running = false.
+        changed()
       } else if (s.question !== null) {
         cleanup(s)
         s.question = null

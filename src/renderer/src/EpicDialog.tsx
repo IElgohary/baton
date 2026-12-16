@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
+import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -10,23 +12,27 @@ interface Props {
   epic: Epic
   /** The board's columns: verify cards need a Verify / Ad-hoc ⚡ column. */
   columns: Column[]
+  /** The board's workflows: a breakdown can be created in a chosen lane. */
+  workflows?: Workflow[]
   harnesses: HarnessInfo[]
   act: Act
   onClose: () => void
 }
 
-export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
+export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
   const [color, setColor] = useState(epic.color)
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
+  const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
-  const [workflows, setWorkflows] = useState<Workflow[]>([])
-  const [workflowsLoaded, setWorkflowsLoaded] = useState(false)
-  const [approvalError, setApprovalError] = useState('')
   const [verify, setVerify] = useState(true)
+  const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
+  useEffect(() => {
+    if (workflowId === null && workflows.length > 1) setWorkflowId(defaultWorkflow(workflows, columns)?.id ?? null)
+  }, [workflowId, workflows, columns])
   const dirty = title !== epic.title || description !== epic.description || color !== epic.color
   const prevDescription = useRef(epic.description)
 
@@ -48,20 +54,45 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
   }, [epic.description])
 
   useEffect(() => {
-    const load = () => act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
+    const load = () => {
+      act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
+      act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+    }
     load()
     return onPush((e) => {
-      if (e.type === 'changed') { load(); void refreshWorkflows() }
+      if (e.type === 'changed') load()
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
-  const refreshWorkflows = async () => {
-    const rows = await act(call('listWorkflows', epic.board_id))
-    if (rows) { setWorkflows(rows); setWorkflowsLoaded(true) }
+
+  const uploadEpicFiles = async (files: File[]) => {
+    const added = await uploadFiles(act, files, (f) => call('addEpicAttachment', epic.id, f))
+    if (added.length) setAttachments((cur) => [...cur, ...added])
   }
-  useEffect(() => { void refreshWorkflows() }, [epic.board_id, act])
+  const pickEpicFiles = async () => {
+    const added = await act(call('pickEpicAttachments', epic.id))
+    if (added?.length) setAttachments((cur) => [...cur, ...added])
+  }
+  const removeEpicAttachment = async (id: number) => {
+    const ok = await act(call('deleteAttachment', id).then(() => true))
+    if (ok) setAttachments((cur) => cur.filter((x) => x.id !== id))
+  }
+  const epicDrop = useFileDrop(uploadEpicFiles)
   const savedDraft = JSON.stringify(epic.draft)
-  useEffect(() => setDraft(JSON.parse(savedDraft)), [savedDraft]) // a finished breakdown delivers a new draft; refetches don't reset edits
+  const prevSavedDraft = useRef(savedDraft)
+  const proposedRef = useRef<HTMLElement>(null)
+  const pendingReveal = useRef(false)
+  useEffect(() => {
+    const next: DraftTask[] | null = JSON.parse(savedDraft)
+    setDraft(next) // a finished breakdown delivers a new draft; refetches don't reset edits
+    if (savedDraft !== prevSavedDraft.current && next !== null) pendingReveal.current = true
+    prevSavedDraft.current = savedDraft
+  }, [savedDraft])
+  useEffect(() => {
+    if (!pendingReveal.current || bd.running || !draft) return
+    pendingReveal.current = false
+    proposedRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }, [bd.running, draft])
 
   const save = () => act(call('updateEpic', epic.id, { title, description, color }).then(() => true))
   async function saveAndClose() {
@@ -85,14 +116,8 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
     if (await ensureVerifyColumn()) await act(call('addVerifyTask', epic.id))
   }
   async function approve() {
-    if (!draft || hasInvalidWorkflow) return
     if (verify && !(await ensureVerifyColumn())) return
-    setApprovalError('')
-    const ids = await act(call('approveDraft', epic.id, draft, verify).catch(async (error: Error) => {
-      setApprovalError(error.message)
-      await refreshWorkflows()
-      return undefined
-    }))
+    const ids = await act(call('approveDraft', epic.id, draft!, verify, workflowId))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -100,18 +125,9 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
     if (await act(call('deleteEpic', epic.id).then(() => true))) onClose()
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
-  const workflowValue = (value: unknown) => value === undefined ? '' : typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : 'invalid'
-  const workflowOptions = workflows.flatMap((workflow) => {
-    if (workflow.board_id !== epic.board_id || !workflow.column_ids.includes(workflow.entry_column_id)) return []
-    const entry = columns.find((column) => column.id === workflow.entry_column_id && column.board_id === epic.board_id)
-    return entry ? [{ workflow, entry }] : []
-  })
-  const isValidWorkflow = (value: unknown) => value === undefined || workflowOptions.some(({ workflow }) => workflow.id === value)
-  const hasInvalidWorkflow = workflowsLoaded && !!draft?.some((t) => t.title.trim() && !isValidWorkflow(t.workflow))
-  const approvalDefault = (() => {
-    const entry = columns.find((column) => !column.trigger && !column.is_done) ?? columns[0]
-    return entry ? `Default: ${entry.name}` : 'Board default'
-  })()
+  const validWorkflow = (t: DraftTask) => t.workflow === undefined || workflows.some((w) => w.id === t.workflow)
+  const invalidWorkflow = !!draft?.some((t) => t.title.trim() && !validWorkflow(t))
+  const columnName = (id: number) => columns.find((c) => c.id === id)?.name ?? '?'
   const removeRow = (i: number) => setDraft(draft!.filter((_, j) => j !== i).map((t) => ({
     ...t, blockedBy: t.blockedBy.filter((b) => b !== i).map((b) => (b > i ? b - 1 : b)) // keep indexes pointing at the same tasks
   })))
@@ -138,11 +154,39 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
             <input type="color" className="h-8 w-12 cursor-pointer rounded" value={color} onChange={(e) => setColor(e.target.value)} />
           </label>
         </div>
-        <label>
-          <span className="label">Description</span>
-          <textarea className="input h-40" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
-            value={description} onChange={(e) => setDescription(e.target.value)} />
-        </label>
+        <div {...epicDrop.dropProps}
+          className={`flex flex-col gap-2 rounded-md transition-colors ${epicDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
+          <label>
+            <span className="label">Description</span>
+            <textarea className="input h-40 overflow-y-hidden focus:overflow-y-auto" placeholder="What should this epic achieve? Goals, constraints, acceptance criteria…"
+              value={description} onChange={(e) => setDescription(e.target.value)}
+              onPaste={(e) => { const files = pastedFiles(e); if (files) void uploadEpicFiles(files) }} />
+          </label>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="label mb-0">Attachments {attachments.length > 0 ? `(${attachments.length})` : ''}</span>
+              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => void pickEpicFiles()}>📎 Attach photo or doc</button>
+            </div>
+            {attachments.length > 0
+              ? <AttachmentList attachments={attachments} onRemove={(id) => void removeEpicAttachment(id)} act={act} />
+              : <p className="text-xs text-neutral-400">Drop files here or paste screenshots into Description.</p>}
+          </div>
+        </div>
+
+        {epic.worktree_path && (
+          <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+            <div className="mb-2 text-sm font-semibold">Combined worktree</div>
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <code className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={epic.worktree_path}>{epic.worktree_path}</code>
+              <button className="btn" onClick={() => act(call('openEpicWorktree', epic.id))}>Open worktree</button>
+              <button className="btn" onClick={() => navigator.clipboard.writeText(epic.worktree_path!)}>Copy path</button>
+              <button className="btn" onClick={() => {
+                if (confirm('Remove the combined worktree? The task branches are kept.')) act(call('removeEpicWorktree', epic.id))
+              }}>Remove worktree</button>
+            </div>
+            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Created in notify mode once every task is done.</p>
+          </section>
+        )}
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
@@ -169,7 +213,8 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
           {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
           {bd.question && (
             <div className="mt-2">
-              <AnswerBox question={bd.question} onSend={(text) => act(call('answerBreakdown', epic.id, text).then(() => true))}
+              <AnswerBox question={bd.question} target={{ kind: 'epic', id: epic.id }} act={act}
+                onSend={(text, attachmentIds) => act(call('answerBreakdown', epic.id, text, attachmentIds).then(() => true))}
                 onDiscard={() => act(call('stopBreakdown', epic.id))} />
             </div>
           )}
@@ -182,17 +227,24 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
         </section>
 
         {draft && (
-          <section className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
+          <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
             <div className="mb-2 flex items-center">
               <span className="flex-1 text-sm font-semibold">Proposed tasks ({draft.length})</span>
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
+              {workflows.length > 1 && (
+                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter, unless a task has its own">
+                  Workflow
+                  <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
+                    {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                  </select>
+                </label>
+              )}
               <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
                 <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
               </label>
-              <button className="btn-primary" disabled={hasInvalidWorkflow} onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
+              <button className="btn-primary" disabled={invalidWorkflow} onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
             </div>
-            {approvalError && <div role="alert" className="mb-2 rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{approvalError}. Correct or reset the affected workflow choice, then retry.</div>}
             <ol className="flex flex-col gap-2">
               {draft.map((t, i) => (
                 <li key={i} className="rounded-md border border-neutral-200 p-2 dark:border-neutral-800">
@@ -201,25 +253,19 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
                     <input className="input" value={t.title} placeholder="Task title" onChange={(e) => setRow(i, { title: e.target.value })} />
                     <button className="text-neutral-500 hover:text-red-600" title="Remove" onClick={() => removeRow(i)}>✕</button>
                   </div>
-                  <textarea className="input mt-1 h-16 text-xs" value={t.description} placeholder="Description"
-                    onChange={(e) => setRow(i, { description: e.target.value })} />
-                  <label className="mt-1 flex items-center gap-2 text-xs text-neutral-500">
-                    Workflow
-                    <select className="input max-w-xs" value={workflowValue(t.workflow)} onChange={(e) => {
-                      const value = e.target.value
-                      setRow(i, { workflow: value === '' ? undefined : value === 'invalid' ? t.workflow : Number(value) })
-                    }}>
-                      <option value="">Inherit approval default ({approvalDefault})</option>
-                      {t.workflow !== undefined && workflowValue(t.workflow) === 'invalid' && (
-                        <option value="invalid">{typeof t.workflow === 'string' ? `Unresolved: ${t.workflow}` : 'Invalid workflow choice — select or clear'}</option>
-                      )}
-                      {typeof t.workflow === 'number' && workflowValue(t.workflow) !== 'invalid' && !isValidWorkflow(t.workflow) && (
-                        <option value={String(t.workflow)}>Unavailable workflow #{t.workflow}</option>
-                      )}
-                      {workflowOptions.map(({ workflow, entry }) => <option key={workflow.id} value={String(workflow.id)}>{workflow.name} → {entry.name}</option>)}
-                    </select>
-                  </label>
-                  {t.title.trim() && t.workflow !== undefined && workflowsLoaded && !isValidWorkflow(t.workflow) && <div role="alert" className="ml-8 text-xs text-red-600">This workflow is unavailable or has an invalid entry column. Choose a valid workflow or reset to the approval default.</div>}
+                  <DraftTaskDescription value={t.description} onChange={(description) => setRow(i, { description })} />
+                  {(workflows.length > 1 || t.workflow !== undefined) && (
+                    <label className="mt-1 flex items-center gap-2 text-xs text-neutral-500">
+                      Workflow
+                      <select className="input w-auto" aria-label={`Task ${i + 1} workflow`} value={t.workflow ?? ''}
+                        onChange={(e) => setRow(i, { workflow: e.target.value ? Number(e.target.value) : undefined })}>
+                        <option value="">Same as above{workflowId !== null ? ` (${workflows.find((w) => w.id === workflowId)?.name ?? '?'})` : ''}</option>
+                        {!validWorkflow(t) && <option value={t.workflow}>Unavailable: {t.workflow}</option>}
+                        {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name} → {columnName(w.entry_column_id)}</option>)}
+                      </select>
+                      {!validWorkflow(t) && <span role="alert" className="text-red-600 dark:text-red-400">This board doesn't have this workflow. Choose another.</span>}
+                    </label>
+                  )}
                   {i > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                       Blocked by:
@@ -239,5 +285,26 @@ export function EpicDialog({ epic, columns, harnesses, act, onClose }: Props) {
         )}
       </div>
     </Modal>
+  )
+}
+
+/** Auto-sized task description so proposed-task textareas never capture wheel/touch scroll inside the modal. */
+function DraftTaskDescription({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el || (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content'))) return
+    el.style.height = 'auto'
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`
+  }, [value])
+  return (
+    <textarea
+      ref={ref}
+      rows={3}
+      className="input mt-1 field-sizing-content min-h-16 resize-none overflow-hidden text-xs"
+      value={value}
+      placeholder="Description"
+      onChange={(e) => onChange(e.target.value)}
+    />
   )
 }

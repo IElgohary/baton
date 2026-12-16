@@ -1,6 +1,9 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import type { Permission, SessionEvent } from '../shared/types'
-import type { Harness } from './harnesses/types'
+import type { ActivityAttribution, UsageObservation } from '../shared/analytics'
+import { normalizeRequestedModel } from '../shared/analytics'
+import type { HarnessUsageEvent } from './harnesses/usage'
+import type { Attachment, Permission, SessionEvent } from '../shared/types'
+import type { Harness, HarnessAttachment } from './harnesses/types'
 
 export type Spawn = (bin: string, args: string[], opts: SpawnOptions) => ChildProcess
 
@@ -63,6 +66,35 @@ const killGroup = (pid: number | undefined, signal: NodeJS.Signals) => {
   if (pid) try { process.kill(-pid, signal) } catch { /* already gone */ }
 }
 
+/** Everything a session needs to turn a harness usage event into a persisted, attributed observation. */
+export interface SessionUsageContext {
+  /** Board/activity identity: ticket chat, epic session or PR review. */
+  attribution: ActivityAttribution
+  /** Baton's run row; `null` for epic sessions and review-guide sessions that have none. */
+  runId: number | null
+  /** The model Baton asked for (kept when the harness does not resolve one). */
+  requestedModel: string | null
+  /** Harness version from `probe`, when known. */
+  harnessVersion?: string | null
+  /**
+   * Allocate the durable 1-based attempt for this process. Called once when the harness session id becomes
+   * known (or with `null` when it never does). A resumed session must get the next attempt, not `1` again.
+   */
+  allocateAttempt: (sessionId: string | null) => number
+  /** Persist one observation. Synchronous: usage must not wait for the session/turn to finish. */
+  onObservation: (observation: UsageObservation) => void
+}
+
+/** A caller callback (onEvent/onArtifact/onSessionId/onDone) must never take the process down. */
+const safe = <T>(what: string, fn: () => T, fallback: T): T => {
+  try {
+    return fn()
+  } catch (e) {
+    console.error(`session ${what} callback failed:`, e)
+    return fallback
+  }
+}
+
 export interface SessionSpec {
   harness: Harness
   bin: string
@@ -71,7 +103,11 @@ export interface SessionSpec {
   permission: Permission
   /** Harness session id to continue. */
   resume?: string
+  /** Extra directories the harness may read (e.g. task/epic attachments). */
+  addDirs?: string[]
   firstTurn: string
+  /** Photos and documents sent on the first turn. */
+  firstTurnAttachments?: HarnessAttachment[]
   maxTurns: number
   /** Kill the session after this many minutes without output. */
   idleTimeoutMin: number
@@ -81,7 +117,12 @@ export interface SessionSpec {
   onArtifact: (a: { name: string; content: string }) => void
   /** Before accepting [DONE]: return a message to send back instead (e.g. a required artifact is invalid). */
   onDone?: (summary: string) => string | null
+  /** When set, harness usage events are enriched with attribution/identity and persisted immediately. */
+  usage?: SessionUsageContext
 }
+
+/** A stable collection snapshot for observations handed to a sink; the database replaces it with persisted state. */
+const UNCLASSIFIED_COLLECTION = { status: 'unknown', coverage: 'pre_collection' } as const
 
 /**
  * Drive one harness session: send the first turn, keep it going with CONTINUE_PROMPT until the
@@ -89,13 +130,75 @@ export interface SessionSpec {
  * `result` resolves once the process is gone. A question ends the session too (it's resumable).
  */
 export function startSession(s: SessionSpec): { kill: (reason: string) => void; forceKill: () => void; result: Promise<Marker> } {
-  const child = s.spawn(s.bin, s.harness.sessionArgs({ model: s.model, permission: s.permission, resume: s.resume }), {
+  /** When this process started: used as `sessionStartedAt` and as a stable fallback for an untimestamped event. */
+  const sessionStartedAt = new Date().toISOString()
+  const requestedModel = normalizeRequestedModel(s.usage?.requestedModel)
+  let harnessSessionId: string | undefined = s.resume
+  let attempt: number | undefined
+  let attemptSessionId: string | null | undefined
+  /** Allocate once per session process: a replayed id must not bump the attempt again. */
+  const attemptFor = (sessionId: string | null): number => {
+    if (attempt !== undefined && attemptSessionId === sessionId) return attempt
+    attempt = s.usage?.allocateAttempt(sessionId) ?? 1
+    attemptSessionId = sessionId
+    return attempt
+  }
+  const recordUsage = (u: HarnessUsageEvent) => {
+    const ctx = s.usage
+    if (!ctx) return
+    const sessionId = harnessSessionId ?? u.sessionId ?? null
+    try {
+    const observation: UsageObservation = {
+      schemaVersion: 1,
+      event: 'usage_observation',
+      identity: {
+        eventId: u.eventId,
+        sessionId,
+        runId: ctx.runId,
+        attempt: attemptFor(sessionId)
+      },
+      attribution: ctx.attribution,
+      model: {
+        provider: u.model.provider,
+        requestedModel: u.model.requestedModel ?? requestedModel,
+        resolvedModel: u.model.resolvedModel
+      },
+      tokens: u.tokens,
+      semantics: u.semantics,
+      charge: u.charge,
+      billingBasis: u.billingBasis,
+      timestamps: {
+        // A harness that omits a timestamp gets the process start, not `now()`: a replay stays deduplicable.
+        observedAt: u.observedAt ?? sessionStartedAt,
+        sessionStartedAt,
+        collectedAt: new Date().toISOString(),
+        durationMs: u.durationMs
+      },
+      collection: UNCLASSIFIED_COLLECTION,
+      harness: { id: s.harness.id, version: ctx.harnessVersion ?? null }
+    }
+      ctx.onObservation(observation)
+    } catch (e) {
+      // Usage accounting must never take down the agent session; the transcript keeps a trace.
+      safe('onEvent', () => s.onEvent({ kind: 'info', text: `Could not record usage: ${e instanceof Error ? e.message : String(e)}` }), undefined)
+    }
+  }
+
+  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs }
+  const parser = s.harness.parser(opts)
+  const child = s.spawn(s.bin, s.harness.sessionArgs(opts), {
+
     cwd: s.cwd,
     env: { ...process.env, ...s.harness.env },
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: true // own process group, so kill(-pid) takes its children too
   })
   child.stdin!.on('error', () => { /* process died; 'close' reports it */ })
+  // A resumed process is an attempt even before its harness echoes the session id: persist it now.
+  if (s.usage && s.resume) {
+    attempt = s.usage.allocateAttempt(s.resume)
+    attemptSessionId = s.resume
+  }
 
   let killReason: string | null = null
   let exited = false
@@ -115,20 +218,25 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     idle = setTimeout(() => kill(`No output for ${idleMin} min — killed`), idleMs)
   }
 
+  const toPublic = (a: HarnessAttachment): Attachment => a.attachment ?? {
+    id: a.id, task_id: null, epic_id: null, scope: 'message',
+    name: a.name, mime_type: a.mimeType, size: a.size, created_at: ''
+  }
+
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
   let outcome: Marker | null = null
-  const send = (text: string) => {
+  const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
-    s.onEvent({ kind: 'user', text })
-    child.stdin!.write(s.harness.encodeTurn(text) + '\n')
+    safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
+    for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
   }
   const end = (o: Marker) => {
     if (outcome) return
     outcome = o
-    if (o.type === 'question') s.onEvent({ kind: 'question', text: o.text })
+    if (o.type === 'question') safe('onEvent', () => s.onEvent({ kind: 'question', text: o.text }), undefined)
     child.stdin!.end()
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
@@ -137,12 +245,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     // Artifacts may be in streamed messages or only in the final reply: take both, last version per name.
     const saved = new Map(extractArtifacts(turnText + '\n' + e.response).artifacts.map((x) => [x.name, x]))
     for (const x of saved.values()) {
-      s.onArtifact(x)
-      s.onEvent({ kind: 'artifact', name: x.name })
+      safe('onArtifact', () => s.onArtifact(x), undefined)
+      safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
     }
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
-    const fix = m?.type === 'done' && turns < s.maxTurns ? s.onDone?.(m.text) : null
+    const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
+      ? safe('onDone', () => s.onDone!(m.text), null)
+      : null
     if (fix) return send(fix)
     if (m) return end(m)
     if (turns >= s.maxTurns) {
@@ -151,15 +261,21 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     send(CONTINUE_PROMPT)
   }
 
-  const parser = s.harness.parser()
   let buf = ''
   const onLine = (l: string) => {
     if (!l.trim()) return
     for (const e of parser.line(l)) {
-      if (e.kind === 'session') { s.onSessionId(e.id); continue }
+      if (e.kind === 'session') {
+        harnessSessionId = e.id
+        attemptFor(e.id) // allocate now: the attempt must be durable even if no usage is ever reported
+        safe('onSessionId', () => s.onSessionId(e.id), undefined)
+        continue
+      }
+      if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
       if (e.kind === 'text') turnText += e.text
-      s.onEvent(e)
+      // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
+      safe('onEvent', () => s.onEvent(e), undefined)
       if (e.kind === 'turn_end') onTurnEnd(e)
     }
   }
@@ -174,11 +290,11 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
     touch()
     if (stderr.length < 64_000) stderr += chunk
-    s.onEvent({ kind: 'info', text: chunk.trimEnd() })
+    safe('onEvent', () => s.onEvent({ kind: 'info', text: chunk.trimEnd() }), undefined)
   })
 
-  for (const line of s.harness.startup ?? []) child.stdin!.write(line + '\n')
-  send(s.firstTurn)
+  for (const line of parser.startup ?? []) child.stdin!.write(line + '\n')
+  send(s.firstTurn, s.firstTurnAttachments)
   const result = new Promise<number | null>((resolve) => {
     child.on('error', (e) => { stderr += e.message; resolve(null) })
     child.on('close', (c) => resolve(c))

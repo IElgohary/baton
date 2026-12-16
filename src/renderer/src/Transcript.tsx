@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react'
-import type { SessionEvent } from '../../shared/types'
+import type { Attachment, SessionEvent } from '../../shared/types'
+import { AttachmentList } from './Attachments'
 import { Markdown } from './Markdown'
 
 type Block =
-  | { type: 'user'; text: string }
+  | { type: 'user'; text: string; attachments?: Attachment[] }
   | { type: 'assistant'; text: string }
   | { type: 'thinking'; text: string }
   | { type: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }
@@ -28,7 +29,7 @@ export function fold(events: SessionEvent[]): Block[] {
       const t = tools.get(e.id)
       if (t) Object.assign(t, { input: e.input ?? t.input, output: e.output ?? t.output, done: e.done })
       else { const b = { type: 'tool' as const, ...e }; tools.set(e.id, b); blocks.push(b) }
-    } else if (e.kind === 'user') blocks.push({ type: 'user', text: e.text })
+    } else if (e.kind === 'user') blocks.push({ type: 'user', text: e.text, attachments: e.attachments })
     else if (e.kind === 'info') blocks.push({ type: 'info', text: e.text })
     else if (e.kind === 'question') blocks.push({ type: 'question', text: e.text })
     else if (e.kind === 'artifact') blocks.push({ type: 'artifact', name: e.name })
@@ -63,9 +64,14 @@ export function Transcript({ events, live, cwd }: { events: SessionEvent[]; live
             return (
               <details key={i} open={b.text.length < 400} className="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 dark:border-indigo-900 dark:bg-indigo-950/40">
                 <summary className="cursor-pointer text-xs font-medium text-indigo-700 dark:text-indigo-300">
-                  App → agent {b.text.length >= 400 && <span className="font-normal text-neutral-500">· {b.text.slice(0, 80).replace(/\s+/g, ' ')}…</span>}
+                  App → agent
+                  {b.attachments?.length ? <span className="ml-1.5 font-normal text-neutral-500">· 📎 {b.attachments.length}</span> : null}
+                  {b.text.length >= 400 && <span className="font-normal text-neutral-500"> · {b.text.slice(0, 80).replace(/\s+/g, ' ')}…</span>}
                 </summary>
                 <div className="mt-1 whitespace-pre-wrap">{b.text}</div>
+                {b.attachments && b.attachments.length > 0 && (
+                  <div className="mt-2"><AttachmentList compact attachments={b.attachments} /></div>
+                )}
               </details>
             )
           case 'assistant':

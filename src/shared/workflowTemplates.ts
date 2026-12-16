@@ -1,0 +1,200 @@
+import type { Permission } from './types'
+
+/** The stock Plan prompt (new boards and the Default template). */
+export const STOCK_PLAN_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nInvestigate the repository and write a concise, step-by-step implementation plan for this task. Save the full plan as an artifact named plan.md. Ask me if a requirement is unclear.'
+
+/** The stock Build prompt, including the latest non-passing script evidence for this card. */
+export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing scripts (empty when the last scripts passed):\n{{script.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
+/**
+ * For read-only review stages. Without it a reviewer tries to run the test suites itself, fails on the sandbox, and
+ * fails the card back to Build over something Build can't fix.
+ */
+export const NO_COMMANDS = 'You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.'
+
+/** The stock Review prompt: a review guide plus findings; a blocking finding sends the card back to Build. */
+export const STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. ' + NO_COMMANDS + '\n\n{{diff}}'
+
+/** One agent of a template stage. It runs on the board's harness with that harness's default model: templates never
+ * pick a model, so they work on any machine. */
+export interface TemplateRunner {
+  prompt: string
+}
+
+export interface TemplateStage {
+  /** Stable id within the template, used by routes. */
+  key: string
+  name: string
+  /** Absent: a manual stage (cards wait there for you). */
+  agent?: {
+    permission: Permission
+    /** One runner, or several that run in parallel on the same card. */
+    runners: TemplateRunner[]
+    /** A stage key, 'done' for the board's shared Done column, or absent to stay put. */
+    onSuccess?: string
+    onFailure?: string
+  }
+}
+
+export interface WorkflowTemplate {
+  id: string
+  name: string
+  description: string
+  /** What a card in this workflow is, for the dialog. */
+  cards: string
+  /** Stages in board order; the first is the entry column. */
+  stages: TemplateStage[]
+  /** The section this workflow's agents rely on, merged into the repository's AGENTS.md (adapted by an agent). */
+  agentsMd: string
+}
+
+const DEFAULT: WorkflowTemplate = {
+  id: 'default',
+  name: 'Default',
+  description: 'Plan, build and review a change. A failed review goes back to Build.',
+  cards: 'A change to make: a feature, fix or refactor.',
+  stages: [
+    { key: 'plan', name: 'Plan', agent: { permission: 'read', runners: [{ prompt: STOCK_PLAN_PROMPT }], onSuccess: 'build' } },
+    { key: 'build', name: 'Build', agent: { permission: 'full', runners: [{ prompt: STOCK_BUILD_PROMPT }], onSuccess: 'review' } },
+    { key: 'review', name: 'Review', agent: { permission: 'read', runners: [{ prompt: STOCK_REVIEW_PROMPT }], onSuccess: 'done', onFailure: 'build' } }
+  ],
+  agentsMd: `## Working on a card (Plan → Build → Review)
+
+- Commands: <how to install, build, run the tests, lint and typecheck in this repository>. Run the relevant ones
+  before you finish Build and say which you ran.
+- Plan: read the code the change touches first. Save the plan as \`plan.md\`; ask instead of guessing a requirement.
+- Build: one card, one focused change. Follow the existing patterns in <the main source folders>; do not reformat
+  unrelated code. Commit with a message that says why.
+- Review: block only on bugs, risks, missing tests or broken conventions in this repository, never on style nits.
+- Conventions worth knowing: <the non-obvious rules of this codebase: architecture, naming, where things live>.`
+}
+
+const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\nThe card names a pull request. Read it as AGENTS.md "Reviewing a pull request" describes (title, description, diff and the code around it). ' + NO_COMMANDS + '\n\n'
+
+const PR_REVIEW: WorkflowTemplate = {
+  id: 'pr-review',
+  name: 'Review PR',
+  description: 'Four parallel reviewers (correctness, conventions, structure, explanation), drafted comments, then your manual review.',
+  cards: 'A pull request to review: its link or number in the card.',
+  stages: [
+    {
+      key: 'review',
+      name: 'Review',
+      agent: {
+        permission: 'read',
+        onSuccess: 'draft',
+        runners: [
+          { prompt: REVIEW_SCOPE + '## Correctness review\n\nCompare the code to what the pull request sets out to do: bugs, unhandled cases, broken behavior, missing tests. Save the findings, ranked by severity, as an artifact named correctness_review.md.' },
+          { prompt: REVIEW_SCOPE + '## Conventions review\n\nCheck the pull request against the conventions in AGENTS.md (and CLAUDE.md or other rule files if the repository has them). Save the findings as an artifact named conventions_review.md.' },
+          { prompt: REVIEW_SCOPE + '## Structure review\n\nCheck the pull request against the code and file structure the repository documents (AGENTS.md, ARCHITECTURE.md or similar): layering, module boundaries, where code lives. Save the findings as an artifact named design_review.md.' },
+          { prompt: REVIEW_SCOPE + '## Explanation\n\nExplain briefly what the pull request does, then draw the flows it implements as Mermaid diagrams. Save it as an artifact named explanation.md.' }
+        ]
+      }
+    },
+    {
+      key: 'draft',
+      name: 'Draft comments',
+      agent: {
+        permission: 'read',
+        onSuccess: 'manual',
+        runners: [{
+          prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\nCorrectness:\n{{artifact.correctness_review.md}}\n\nConventions:\n{{artifact.conventions_review.md}}\n\nStructure:\n{{artifact.design_review.md}}\n\n' +
+            'Check each finding against the code and keep only what is actually blocking or buggy. Save Baton\'s review guide as an artifact named review-guide.json ' +
+            '(shape: {"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path"],"hunks":[{"file":"path","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path","line":10,"severity":"info|warning|issue","body":"..."}]}]}), ' +
+            'with the kept findings as draft comments on the lines they concern. ' + NO_COMMANDS
+        }]
+      }
+    },
+    { key: 'manual', name: 'Manual review' }
+  ],
+  agentsMd: `## Reviewing a pull request
+
+- Read the pull request with \`gh pr view <number>\` and \`gh pr diff <number>\` from the card's worktree; read the
+  surrounding code in the worktree, which is on <the base branch>.
+- Conventions and structure: <where this repository documents them: AGENTS.md sections, CLAUDE.md, rule files,
+  ARCHITECTURE.md>. Review against those, not personal taste.
+- Severity: blocking (bug, data loss, security, broken contract), should fix (missing test, convention break), nit.
+  Draft comments only for blocking and should-fix findings, each on the line it concerns, with a concrete suggestion.
+- Never push, approve or comment on GitHub yourself; the human posts the review.`
+}
+
+const QA: WorkflowTemplate = {
+  id: 'qa',
+  name: 'QA',
+  description: 'Write black-box browser tests for a feature, run them isolated with video, and report the findings for you to review.',
+  cards: 'A feature to test: what a user can do, with the locales and viewports that matter (or put the spec in the epic).',
+  stages: [
+    {
+      key: 'write',
+      name: 'Write tests',
+      agent: {
+        permission: 'full',
+        onSuccess: 'run',
+        runners: [{
+          prompt: 'Write browser tests for: {{task.title}}\n\n{{task.description}}\n\nEpic (may be empty): {{epic.title}}\n{{epic.description}}\n\n' +
+            'Report from the last run (empty on the first pass; if it names test bugs, fix those tests):\n{{artifact.findings.md}}\n\n' +
+            'Follow AGENTS.md "QA browser testing". List the scenarios first, each with its viewport and locale, then write them as black-box tests: ' +
+            'what a user can do and every edge case they can reach, without reading the implementation. Reuse tests that already cover this feature. ' +
+            'Run the tests the way AGENTS.md says until they execute end to end. A failing assertion that shows a real application bug is fine. Do not change application code.\n\n' +
+            'Save an artifact named scenarios.md with one line per scenario: name, viewport, locale, what it proves, and its test file.'
+        }]
+      }
+    },
+    {
+      key: 'run',
+      name: 'Run & report',
+      agent: {
+        permission: 'full',
+        onSuccess: 'review',
+        onFailure: 'write',
+        runners: [{
+          prompt: 'Run the browser tests written for this card and report the findings.\n\nScenarios:\n{{artifact.scenarios.md}}\n\n' +
+            'Run them as AGENTS.md "QA browser testing" describes: isolated, headless, recording video. Do not edit the tests or application code. ' +
+            'For each failure, look at its screenshots and the last frames of its video, and classify it: application bug, test bug, or environment problem.\n\n' +
+            'Save an artifact named findings.md: first a Markdown link to the run\'s review page with its absolute path ([Review page](/absolute/path/index.html)), ' +
+            'then a table of scenario | pass/fail | classification | video file | one-line evidence, then each application bug with steps to reproduce.\n\n' +
+            'Failing scenarios caused by real application bugs are findings: end with [DONE]. End with [FAILED] and a one-line reason only if a test bug or an ' +
+            'environment problem stopped the run; the card then goes back to Write tests with this report.'
+        }]
+      }
+    },
+    { key: 'review', name: 'QA review' }
+  ],
+  agentsMd: `## QA browser testing
+
+- Black-box tests: drive the app as a user would and assert on what the user sees. Do not read or change application
+  code to make a test pass; a failure that shows a real bug is a finding.
+- Tests live in <the browser test folder> and use <the test library and shared helpers, e.g. a harness and fixtures>.
+- Run every check isolated, with its own database, port and storage, so parallel agents never interfere:
+  <the exact command, e.g. a runner script that seeds data, serves the app on a free port and cleans up>.
+  Never use a shared dev server, the shared database, or the desktop browser.
+- Headless only, with a fixed viewport per check. Cover <the locales and viewports this product supports>.
+- Record a video of every scenario and keep screenshots, in a folder that survives the card's worktree being
+  removed: <where runs are written>. Link the run's review page in your artifacts as a Markdown link with its
+  absolute path, so it opens from the card.`
+}
+
+/** Built-in workflow templates, in the order the Add workflow dialog offers them. */
+export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [DEFAULT, PR_REVIEW, QA]
+
+export const workflowTemplate = (id: string) => WORKFLOW_TEMPLATES.find((t) => t.id === id)
+
+/** The instruction for the card that merges a template's AGENTS.md section into the repository. */
+export function agentsMdTaskDescription(t: WorkflowTemplate, workflowName: string): string {
+  return `This board just added the "${workflowName}" workflow (template: ${t.name}). Its agents rely on the AGENTS.md section below.
+
+Merge the section into this repository's AGENTS.md (create the file if it doesn't exist; if the repository keeps agent instructions in CLAUDE.md instead, add it there). Adapt it to this repository: replace every <placeholder> with the real commands, paths and conventions you find by reading the repository, drop lines that don't apply, and keep the heading so the workflow's prompts can refer to it. Keep the existing content; if a section already covers part of this, extend it rather than duplicating it. If something a line describes doesn't exist in this repository yet (for example an isolated test runner), say so in the section instead of inventing it.
+
+Only change that file. Commit it with a clear message, then summarize what you added and anything left for a human.
+
+---
+
+${t.agentsMd}
+`
+}

@@ -1,0 +1,52 @@
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AddressInfo } from 'node:net'
+import { expect, test } from 'vitest'
+import { createRemoteServer, isAllowedPeer } from './remote'
+
+test('isAllowedPeer: Tailscale and loopback only', () => {
+  for (const a of ['100.64.0.1', '100.101.102.103', '100.127.255.255', '::ffff:100.80.1.2', '127.0.0.1', '::1', 'fd7a:115c:a1e0::1'])
+    expect(isAllowedPeer(a), a).toBe(true)
+  for (const a of ['100.63.0.1', '100.128.0.1', '192.168.1.5', '10.0.0.2', '::ffff:192.168.1.5', 'fe80::1', undefined])
+    expect(isAllowedPeer(a), String(a)).toBe(false)
+})
+
+test('remote server: token → cookie, then files, API calls and push events; nothing without the cookie', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baton-remote-'))
+  writeFileSync(join(dir, 'index.html'), '<h1>Baton</h1>')
+  writeFileSync(join(tmpdir(), 'secret.txt'), 'nope')
+  const calls: unknown[] = []
+  const r = createRemoteServer({ token: 'tok', rendererDir: dir, call: async (name, args) => { calls.push([name, args]); return { value: 42 } } })
+  await new Promise<void>((res) => r.server.listen(0, '127.0.0.1', res))
+  const base = `http://127.0.0.1:${(r.server.address() as AddressInfo).port}`
+  try {
+    expect((await fetch(base + '/')).status).toBe(401)
+    expect((await fetch(base + '/?token=wrong', { redirect: 'manual' })).status).toBe(403)
+    const login = await fetch(base + '/?token=tok', { redirect: 'manual' })
+    expect(login.status).toBe(302)
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]
+    const headers = { cookie }
+
+    expect(await (await fetch(base + '/', { headers })).text()).toBe('<h1>Baton</h1>')
+    expect((await fetch(base + '/..%2fsecret.txt', { headers })).status).toBe(404)
+
+    const post = (body: string, type = 'application/json') =>
+      fetch(base + '/api/getBoard', { method: 'POST', headers: { ...headers, 'content-type': type }, body })
+    expect(await (await post('[7]')).json()).toEqual({ value: 42 })
+    expect(calls).toEqual([['getBoard', [7]]])
+    expect((await post('[7]', 'text/plain')).status).toBe(400) // a cross-site form can't send JSON
+    expect((await post('{}')).status).toBe(400)
+    expect((await fetch(base + '/api/getBoard', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '[7]' })).status).toBe(401)
+
+    const events = await fetch(base + '/events', { headers })
+    const reader = events.body!.getReader()
+    const read = async () => new TextDecoder().decode((await reader.read()).value)
+    expect(await read()).toContain('"changed"')
+    r.push({ type: 'changed' })
+    expect(await read()).toBe('data: {"type":"changed"}\n\n')
+    await reader.cancel()
+  } finally {
+    r.close()
+  }
+})

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { PrCommentDraft, PrCommentDraftKind, PrCommentDraftSide, PrCommentDraftStatus } from '../../shared/types'
 import { call, type Act } from './api'
 import { PrReviewForm } from './PrReviewModal'
+import { draftLocation, type PrDiffLocation } from './prDiffLocation'
 
 interface Props {
   taskId: number
@@ -9,6 +10,8 @@ interface Props {
   prUrl?: string | null
   drafts: PrCommentDraft[]
   act: Act
+  /** Jump to an inline draft's file and line in the Changes diff. */
+  onGoToFile?: (location: PrDiffLocation) => void
 }
 
 const STATUS_STYLES: Record<PrCommentDraftStatus, string> = {
@@ -18,7 +21,7 @@ const STATUS_STYLES: Record<PrCommentDraftStatus, string> = {
   discarded: 'bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-300'
 }
 
-export function PrCommentDraftsPanel({ taskId, prNumber, prUrl, drafts, act }: Props) {
+export function PrCommentDraftsPanel({ taskId, prNumber, prUrl, drafts, act, onGoToFile }: Props) {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editBody, setEditBody] = useState('')
   const [postingId, setPostingId] = useState<string | null>(null)
@@ -102,7 +105,10 @@ export function PrCommentDraftsPanel({ taskId, prNumber, prUrl, drafts, act }: P
   }
 
   return (
-    <div className="mt-4 rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-700 dark:bg-zinc-800/50">
+    <div
+      data-pr-comment-drafts-panel=""
+      className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-700 dark:bg-zinc-800/50"
+    >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-300">
           PR Comment Drafts ({drafts.length})
@@ -234,6 +240,7 @@ export function PrCommentDraftsPanel({ taskId, prNumber, prUrl, drafts, act }: P
             const canApprove = draft.status === 'draft'
             const canDiscard = draft.status === 'draft' || draft.status === 'approved'
             const isPosted = draft.status === 'posted'
+            const location = draftLocation(draft)
 
             return (
               <div
@@ -254,6 +261,16 @@ export function PrCommentDraftsPanel({ taskId, prNumber, prUrl, drafts, act }: P
                     <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${STATUS_STYLES[draft.status]}`}>
                       {draft.status}
                     </span>
+                    {onGoToFile && location && (
+                      <button
+                        type="button"
+                        data-go-to-file=""
+                        onClick={() => onGoToFile(location)}
+                        className="rounded border border-zinc-300 px-2 py-0.5 text-[11px] text-zinc-700 hover:bg-zinc-100 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        Go to file
+                      </button>
+                    )}
                   </div>
 
                   {!isPosted && !isEditing && (

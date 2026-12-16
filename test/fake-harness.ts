@@ -11,6 +11,8 @@ const [scenario, resume] = process.argv.slice(1)
 // Before any output: the runner may signal as soon as it sees the session id.
 if (scenario === 'stubborn') process.on('SIGTERM', () => {})
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const tokens = (input, output, over) => Object.assign({ input, output, cache_read: 0, cache_write: 0, reasoning: null }, over || {})
+const usage = (id, input, output, o) => out({ t: 'usage', id, tokens: tokens(input, output, o && o.tokens), semantics: (o && o.semantics) || 'incremental', model: (o && o.model) || 'fake-model', charge: o && o.charge, at: o && o.at, ms: o && o.ms })
 out({ t: 'session', v: resume || 'sess-' + process.pid })
 if (resume) out({ t: 'text', v: 'resumed:' + resume })
 let turn = 0, buf = ''
@@ -20,11 +22,49 @@ process.stdin.on('data', (c) => {
     turn++
     const msg = JSON.parse(l).text
     const first = msg.split('\\n')[0]
-    if (scenario === 'draft') out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([
-      { title: 'Schema', description: 'db', blockedBy: [] }, { title: 'API', blockedBy: [0, 5] }, { title: '' }]) + '\\n</artifact>\\n[DONE]' })
-    if (scenario === 'workflowdraft') out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([
-      { title: 'Implement workflow API', description: 'Build the backend implementation.', blockedBy: [], workflow: 1 },
-      { title: 'Add browser tests', description: 'Cover the UI in a browser.', blockedBy: [], workflow: 2 }]) + '\\n</artifact>\\n[DONE]' })
+    if (scenario === 'usage') {
+      usage('usage-' + turn, 10 * turn, 5 * turn, { charge: { amount: 0.01, currency: 'USD', source: 'harness' } })
+      out({ t: 'end', v: 'ok\\n[DONE]' })
+    }
+    if (scenario === 'cumulative') {
+      if (resume) usage('cum-resume-' + turn, 160, 70, { semantics: 'cumulative' })
+      else {
+        usage('cum-1', 100, 50, { semantics: 'cumulative' })
+        usage('cum-1-repeat', 100, 50, { semantics: 'cumulative' }) // the same total, a different source event
+      }
+      out({ t: 'end', v: 'ok\\n[DONE]' })
+    }
+    if (scenario === 'cumulativefail') {
+      usage('cum-fail-1', 100, 50, { semantics: 'cumulative' })
+      out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
+    }
+    if (scenario === 'cumulativehang') {
+      usage('cum-hang-1', 100, 50, { semantics: 'cumulative' })
+      continue // no turn_end: the session stays running until killed
+    }
+    if (scenario === 'usagehang') {
+      usage('uh-1', 9, 4)
+      continue // no turn_end: the session stays running until killed
+    }
+    if (scenario === 'modelchange') {
+      usage('mc-a', 100, 50, { semantics: 'cumulative', model: 'fake-a' })
+      usage('mc-b', 40, 20, { semantics: 'cumulative', model: 'fake-b' })
+      out({ t: 'end', v: 'ok\\n[DONE]' })
+    }
+    if (scenario === 'usagefail') {
+      usage('uf-1', 7, 3)
+      out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
+    }
+    if (scenario === 'usagequestion') {
+      if (resume) usage('uq-2', 160, 70, { semantics: 'cumulative' })
+      else usage('uq-1', 100, 50, { semantics: 'cumulative' })
+    }
+    if (scenario === 'usageerror') usage('ue-1', 9, 4)
+    if (scenario === 'draft') {
+      usage('draft-1', 100, 50, { semantics: 'cumulative' })
+      out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([
+        { title: 'Schema', description: 'db', blockedBy: [] }, { title: 'API', blockedBy: [0, 5] }, { title: '' }]) + '\\n</artifact>\\n[DONE]' })
+    }
     if (scenario === 'baddraft') out({ t: 'end', v: msg.includes('not valid JSON')
       ? '<artifact name="tasks.json">\\n[{"title": "Fixed", "description": "show a \\\\"hint\\\\""}]\\n</artifact>\\n[DONE]'
       : '<artifact name="tasks.json">\\n[{"title": "Broken", "description": "show a "hint""}]\\n</artifact>\\n[DONE]' })
@@ -33,15 +73,50 @@ process.stdin.on('data', (c) => {
     if (scenario === 'ask') out({ t: 'end', v: resume
       ? 'Using ' + first + '\\n<artifact name="choice.md">\\ncolor: ' + first + '\\n</artifact>\\n[DONE]'
       : 'Need input.\\n[QUESTION] Which color?' })
-    if (scenario === 'brainstorm') out({ t: 'end', v: resume
-      ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
-      : 'I need a detail first.\\n[QUESTION] Which login providers?' })
+    if (scenario === 'usagequestion') out({ t: 'end', v: resume
+      ? 'Using ' + first + '\\n[DONE]'
+      : 'Need input.\\n[QUESTION] Which color?' })
+    if (scenario === 'brainstorm') {
+      usage('brainstorm-' + (resume ? 2 : 1), resume ? 160 : 100, resume ? 70 : 50, { semantics: 'cumulative' })
+      out({ t: 'end', v: resume
+        ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
+        : 'I need a detail first.\\n[QUESTION] Which login providers?' })
+    }
+    if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })
+    if (scenario === 'guidelate') out({ t: 'end', v: msg.includes('review-guide.json artifact') ? '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' : 'I looked at the diff.\\n[DONE]' })
     if (scenario === 'chatty') out({ t: 'end', v: 'All set!\\n[DONE]' })
+    // A resumed builder keeps working; a fresh builder finishes immediately.
+    if (scenario === 'resumehang' && !resume) out({ t: 'end', v: 'builder done\\n[DONE]' })
+    // A resumed builder asks a question before doing the correction; the answer finishes the same session.
+    if (scenario === 'resumeask') out(resume
+      ? msg.includes('Fix the findings listed above')
+        ? { t: 'end', v: 'Need a decision.\\n[QUESTION] Keep the old plan?' }
+        : { t: 'end', v: 'answered: ' + first + '\\n[DONE]' }
+      : { t: 'end', v: 'builder done\\n[DONE]' })
     if (scenario === 'continue') out({ t: 'end', v: turn < 2 ? 'Launched a subagent, waiting.' : 'Finished.\\n[DONE]' })
     if (scenario === 'never') out({ t: 'end', v: 'still going' })
     if (scenario === 'fail') out({ t: 'end', v: 'boom\\n[FAILED] cannot' })
+    if (scenario === 'failslow') setTimeout(() => out({ t: 'end', v: 'boom\\n[FAILED] cannot' }), 300)
     if (scenario === 'error') out({ t: 'end', v: '', error: 'model not found' })
+    if (scenario === 'usageerror') out({ t: 'end', v: '', error: 'model not found' })
+    // A stored session that is gone: resuming fails, a fresh session works. The fallback-only failure also fails
+    // once the prompt carries a handoff, i.e. on the fresh builder after a resume failed.
+    if (scenario === 'nosession') out(resume
+      ? { t: 'end', v: '', error: 'No conversation found' }
+      : { t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionfail') out(resume
+      ? { t: 'end', v: '', error: 'No conversation found' }
+      : msg.includes('Handoff from the previous builder')
+        ? { t: 'end', v: '', error: 'fresh builder failed' }
+        : { t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionhang' && !resume) out({ t: 'end', v: 'fresh builder\\n[DONE]' })
+    if (scenario === 'nosessionfallbackhang') {
+      if (resume) out({ t: 'end', v: '', error: 'No conversation found' })
+      else if (!msg.includes('Handoff from the previous builder')) out({ t: 'end', v: 'fresh builder\\n[DONE]' })
+      // the fallback builder (it carries the handoff) hangs
+    }
     if (scenario === 'slow') setTimeout(() => out({ t: 'end', v: 'ok [DONE]' }), 300)
+    if (scenario === 'slowfail') setTimeout(() => out({ t: 'end', v: 'slow boom\\n[FAILED] slow cannot' }), 300)
     if (scenario === 'helper') {
       require('child_process').spawn('sleep', ['8'], { stdio: ['ignore', 'inherit', 'ignore'] }) // holds stdout open
       out({ t: 'end', v: 'ok\\n[DONE]' })
@@ -62,7 +137,31 @@ export const fake: Harness = {
       const e = JSON.parse(l)
       if (e.t === 'session') return [{ kind: 'session', id: e.v }]
       if (e.t === 'text') return [{ kind: 'text', text: e.v }]
+      if (e.t === 'usage') {
+        const t = e.tokens ?? {}
+        return [{
+          kind: 'usage',
+          usage: {
+            eventId: e.id,
+            sessionId: e.sessionId ?? null,
+            observedAt: e.at ?? null,
+            durationMs: typeof e.ms === 'number' ? e.ms : null,
+            tokens: {
+              input: t.input ?? null,
+              output: t.output ?? null,
+              cache_read: t.cache_read ?? null,
+              cache_write: t.cache_write ?? null,
+              reasoning: t.reasoning ?? null
+            },
+            charge: e.charge ?? null,
+            model: { provider: e.provider ?? 'fake', requestedModel: null, resolvedModel: e.model ?? null },
+            semantics: e.semantics === 'cumulative' ? 'cumulative' : 'incremental',
+            billingBasis: 'unknown'
+          }
+        }]
+      }
       return [{ kind: 'turn_end', ok: !e.error, response: e.v, error: e.error }]
     }
   })
 }
+
