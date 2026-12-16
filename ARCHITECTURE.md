@@ -125,6 +125,10 @@ A board can hold several workflows. A workflow is only a **name + entry column**
 
 The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
 
+## Epic context cards
+
+**New card with epic context** creates an idle, linked card in the shared Backlog. The user can start a chat on the card or move it into a workflow. When a session starts, the runner includes the current epic specification, attachments, board workflows, pending draft, and sibling cards with their descriptions, statuses, dependencies, branches, PRs, and latest handoffs. The card uses the normal task worktree and dependency rules. If the agent saves a `tasks.json` artifact, the user can load it into the epic's draft and approve the proposed tasks there.
+
 ## Verify cards
 
 Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger, or to the entry column of the workflow chosen at approval; a task with its own workflow (proposed by the agent, editable in the draft) starts at that one's entry. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.

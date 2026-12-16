@@ -16,10 +16,11 @@ interface Props {
   workflows?: Workflow[]
   harnesses: HarnessInfo[]
   act: Act
+  onOpenTask?: (id: number) => void
   onClose: () => void
 }
 
-export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onClose }: Props) {
+export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onOpenTask, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
   const [color, setColor] = useState(epic.color)
@@ -28,7 +29,8 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
-  const [verify, setVerify] = useState(true)
+  const [verify, setVerify] = useState(false)
+  const [creatingContextTask, setCreatingContextTask] = useState(false)
   const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
   useEffect(() => {
     if (workflowId === null && workflows.length > 1) setWorkflowId(defaultWorkflow(workflows, columns)?.id ?? null)
@@ -98,6 +100,19 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   async function saveAndClose() {
     if (await save()) onClose()
   }
+  async function createContextTask() {
+    setCreatingContextTask(true)
+    try {
+      if (dirty && !(await save())) return
+      const id = await act(call('createEpicContextTask', epic.id))
+      if (id !== undefined) {
+        onClose()
+        onOpenTask?.(id)
+      }
+    } finally {
+      setCreatingContextTask(false)
+    }
+  }
   async function breakDown() {
     if (dirty) await save() // the agent reads the saved description
     await act(call('startBreakdown', epic.id, harness, model))
@@ -139,6 +154,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       footer={<>
         <button className="btn-danger" onClick={remove}>Delete epic</button>
         <div className="flex-1" />
+        <button className="btn" disabled={creatingContextTask} onClick={() => void createContextTask()}>New card with epic context</button>
         <button className="btn" title="A card that runs once every task in this epic is done: builds, tests, and asks you to check"
           onClick={addVerify}>✓ Add verify card</button>
         <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>

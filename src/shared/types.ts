@@ -231,6 +231,8 @@ export interface Task {
   /** Board-local, user-facing number (#1, #2…): assigned on creation and never reused. */
   number: number
   epic_id: number | null
+  /** Include the linked epic and its cards in agent sessions. */
+  uses_epic_context?: boolean
   column_id: number
   /** The workflow this card belongs to (metadata; routing still follows the column chain). */
   workflow_id?: number | null
@@ -371,7 +373,9 @@ export interface InboxItem {
   detail: string | null
 }
 
-/** A task proposed by "Break down", before the user approves it. `blockedBy` = indexes into the draft. */
+export const EPIC_TASKS_ARTIFACT = 'tasks.json'
+
+/** A proposed epic task before approval. `blockedBy` = indexes into the draft. */
 export interface DraftTask {
   title: string
   description: string

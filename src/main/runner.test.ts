@@ -2007,6 +2007,38 @@ test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Pl
   expect(db.getTask(id).column_id).not.toBe(plan.id)
 })
 
+test('an epic context card gets live epic details in Backlog chat and after entering a workflow', async () => {
+  const { db, boardId, backlog, runner, trigger } = setup()
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'Run QA') })
+  const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
+  const epic = db.createEpic(boardId, 'Search', 'Find archived cards', '#000000')
+  const [implementation] = api.approveDraft(epic, [{ title: 'Index archives', description: 'Include archived titles', blockedBy: [] }])
+  db.updateTask(implementation, { branch: 'index-archives' })
+  const implementationRun = db.createRun({ task_id: implementation, column_id: backlog.id, harness: 'fake', model: 'echo' })
+  db.finishRun(implementationRun, true, 'The index handles title prefixes')
+  const [outside] = api.approveDraft(db.createEpic(boardId, 'Unrelated', '', '#000000'), [{ title: 'Private to another epic', description: '', blockedBy: [] }])
+  const id = api.createEpicContextTask(epic)
+  db.updateTask(id, { harness: 'fake', model: 'echo' })
+  api.newTaskSession(id, 'What should we test?')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const [chat] = db.listRuns(id)
+  const prompt = firstUserTurn(db, chat.id)
+  for (const expected of ['What should we test?', 'Find archived cards', 'Include archived titles', 'The index handles title prefixes', 'index-archives', 'QA', 'tasks.json']) {
+    expect(prompt).toContain(expected)
+  }
+  expect(prompt).not.toContain(db.getTask(outside).title)
+  expect(db.getTask(id).column_id).toBe(backlog.id)
+
+  db.updateEpic(epic, { description: 'Find archived cards and match accents' })
+  await api.moveTask(id, qa.entry_column_id, 0, qa.id)
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'succeeded')
+  const [stage] = db.listRuns(id)
+  expect(firstUserTurn(db, stage.id)).toContain('Run QA')
+  expect(firstUserTurn(db, stage.id)).toContain('Find archived cards and match accents')
+  expect(db.getTask(id)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
+})
+
 test('a mixed draft: the QA task waits at its own entry for the code task, then runs only there', async () => {
   const { db, boardId, backlog, plan, build, runner, trigger } = setup()
   const qa = db.createWorkflow(boardId, 'QA', 'Write tests')

@@ -617,7 +617,9 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
-  }
+  },
+  // Epic context cards are ordinary tasks with an opt-in for the expanded agent prompt.
+  ({ addColumn }) => { addColumn('tasks', 'uses_epic_context', 'INTEGER NOT NULL DEFAULT 0') }
 ]
 
 /**
@@ -1031,8 +1033,9 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
   })
   const toAttachment = ({ storage_key: _sk, ...a }: StoredAttachment): Attachment => a
   const toStoredAttachment = (r: Row): StoredAttachment => r as unknown as StoredAttachment
-  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, workflow_id, ...r }: Row): Task => ({
+  const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, workflow_id, uses_epic_context, ...r }: Row): Task => ({
     ...r,
+    ...(uses_epic_context ? { uses_epic_context: true } : {}),
     workflow_id: workflow_id == null ? null : Number(workflow_id),
     blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
     blocked: !!r.blocked,
@@ -2010,9 +2013,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
     // tasks
     getTask: mustTask,
-    createTask(boardId: number, columnId: number, title: string, description = '', workflowId?: number | null): number {
+    createTask(boardId: number, columnId: number, title: string, description = '', workflowId?: number | null, epicContextId?: number): number {
       const column = get<Row>('SELECT * FROM columns WHERE id = ?', columnId)
       if (!column || Number(column.board_id) !== boardId) throw new Error('Column is not on this board')
+      if (epicContextId !== undefined && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', epicContextId)?.board_id !== boardId) {
+        throw new Error('Epic is not on this board')
+      }
       let owner = workflowId !== undefined ? workflowId : (column.workflow_id == null ? this.getDefaultWorkflow(boardId)?.id ?? null : Number(column.workflow_id))
       if (owner !== null) {
         const workflow = mustWorkflow(owner)
@@ -2020,8 +2026,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       } else owner = null
       return tx(() => {
         const number = takeNumber(boardId)
-        return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          boardId, columnId, taskIds(columnId).length, title, description, owner, number).lastInsertRowid)
+        return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          boardId, columnId, taskIds(columnId).length, title, description, owner, number, epicContextId ?? null, Number(epicContextId !== undefined)).lastInsertRowid)
       })
     },
     updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {

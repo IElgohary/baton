@@ -11,7 +11,8 @@ import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } 
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
-import { compactDraft, type Breakdowns } from './breakdown'
+import { compactDraft, parseDraft, type Breakdowns } from './breakdown'
+import { EPIC_TASKS_ARTIFACT } from '../shared/types'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
@@ -876,6 +877,26 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
+    createEpicContextTask(epicId: number) {
+      const epic = d.db.getEpic(epicId)
+      if (!epic) throw new Error(`Epic ${epicId} not found`)
+      const backlog = d.db.getBoard(epic.board_id).columns.find((c) => c.shared_role === 'backlog')
+      if (!backlog) throw new Error('The board has no shared Backlog column')
+      return d.db.createTask(epic.board_id, backlog.id, `Epic context: ${epic.title}`, '', undefined, epic.id)
+    },
+    reviewEpicTasksFromCard(taskId: number) {
+      const task = d.db.getTask(taskId)
+      const epic = task.uses_epic_context && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined
+      if (!epic) throw new Error('This card is not linked to an epic context')
+      if (epic.draft) throw new Error('Review or discard the existing epic draft before loading another proposal')
+      const session = d.breakdowns.get(epic.id)
+      if (session.running || session.question) throw new Error('Finish the epic’s current session before loading a proposal')
+      const proposal = d.db.listArtifacts(taskId).find((a) => a.name === EPIC_TASKS_ARTIFACT)
+      const draft = proposal && parseDraft(proposal.content)
+      if (!draft) throw new Error('The card has no usable tasks.json proposal')
+      d.db.setEpicDraft(epic.id, draft)
+      return epic.id
+    },
     /**
      * Create the (possibly edited) draft's tasks, plus a verify card if asked. A task starts at its own workflow's entry,
      * else the entry of `workflowId`, else the first column.
@@ -917,8 +938,7 @@ export function createApi(d: ApiDeps) {
       const blockers = tasks.filter((t) => t.epic_id === epicId).map((t) => t.id)
       if (!blockers.length) throw new Error('This epic has no tasks to verify yet')
       const column = verifyColumn(epicId)
-      const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION)
-      d.db.updateTask(id, { epic_id: epicId })
+      const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION, undefined, epic.id)
       d.db.setBlockers(id, blockers)
       d.runner.onEnter(id)
       return id

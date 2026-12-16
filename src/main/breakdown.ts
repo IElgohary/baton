@@ -1,4 +1,4 @@
-import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
+import { EPIC_TASKS_ARTIFACT as DRAFT_ARTIFACT, type Breakdown, type DraftTask, type NotifyKind, type PushEvent } from '../shared/types'
 import { join } from 'node:path'
 import { buildEpicSessionAttribution } from '../shared/analytics'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
@@ -22,7 +22,6 @@ export interface BreakdownDeps {
   notify?: (kind: NotifyKind, title: string, body: string) => void
 }
 
-export const DRAFT_ARTIFACT = 'tasks.json'
 export const EPIC_ARTIFACT = 'epic.md'
 
 /** `workflows`: the board's workflows with the column each starts in. A choice only exists when there are several. */

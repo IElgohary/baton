@@ -146,7 +146,7 @@ test('legacy draft on a single-workflow board goes to Backlog', async ({ page, s
 
   const draft = await openEpic(page)
   await expect(draft.getByRole('combobox', { name: 'Task 1 workflow' })).toHaveCount(0)
-  await draft.getByRole('checkbox', { name: '+ verify card' }).uncheck()
+  await expect(draft.getByRole('checkbox', { name: '+ verify card' })).not.toBeChecked()
   await draft.getByRole('button', { name: 'Create 1 task' }).click()
   await expect(draft.getByText('Proposed tasks (1)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
@@ -180,6 +180,34 @@ test('the epic can add a Verify card after approval and restore its missing Ad-h
   await expect(verify).toMatchAriaSnapshot(`- text: /#\\d+ Ad-hoc/`)
   await verify.getByRole('tab', { name: 'Overview' }).click()
   await expect(verify.getByRole('tabpanel').getByText(/🔒 #\d+ Implement checkout/)).toBeVisible()
+})
+
+test('an epic context card opens in Backlog and can enter a chosen workflow', async ({ page }) => {
+  await addQAWorkflow(page)
+  await createEpic(page)
+  const epic = await openEpic(page)
+  await epic.getByRole('button', { name: 'New card with epic context' }).click()
+  const title = `Epic context: ${epicName}`
+  const card = page.getByRole('dialog', { name: title, exact: true })
+  await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Backlog/`)
+  await expect(card.getByRole('combobox', { name: 'Epic' })).toHaveValue(/\d+/)
+  await expect(card.getByRole('button', { name: 'Start session' })).toBeVisible()
+  await card.getByRole('button', { name: 'Close' }).click()
+
+  await page.getByRole('button', { name: 'QA', exact: true }).click()
+  const source = page.getByRole('main').getByRole('button', { name: /^Epic context: Checkout routing/ })
+  const destination = page.getByRole('main').getByRole('button', { name: /^Write tests 0 ▸ entry/ })
+  const from = await source.boundingBox()
+  const to = await destination.boundingBox()
+  if (!from || !to) throw new Error('The Backlog card and QA entry must be visible to drag')
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height, { steps: 16 })
+  await page.mouse.up()
+  await expect(page.getByRole('main').getByRole('button', { name: /^Write tests 1 ▸ entry/ })).toBeVisible()
+  await page.reload()
+  await openCard(page, title)
+  await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Write tests/`)
 })
 
 test('legacy draft follows the reviewer’s draft-wide workflow', async ({ page, saveDraft }) => {
