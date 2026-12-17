@@ -684,7 +684,7 @@ export function createRunner(d: RunnerDeps) {
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
-      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
+      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: col.build_role ?? null })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
@@ -918,7 +918,7 @@ export function createRunner(d: RunnerDeps) {
       // The failed resume belongs to the same step: record it without routing the card or counting a bounce.
       d.db.finishRun(resumeActive.runId, false, resumeSummary, identity ?? undefined)
       // One fresh builder, never a resume, so it cannot trigger this fallback again. Its own failure routes normally.
-      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
+      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: col.build_role ?? null })
       a = { kind: 'agent', detached: false, stop: null, forceStop: null, runId: freshRunId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
       active.set(taskId, a)
       record({ kind: 'info', text: `${resumeSummary}. Started a fresh builder instead.` })
@@ -1065,7 +1065,7 @@ export function createRunner(d: RunnerDeps) {
         for (const child of children) {
           child.runId = d.db.createRun({
             task_id: taskId, column_id: col.id, harness: child.config.harness, model: child.config.model,
-            fanout_group_id: groupId, runner_index: child.index, runner_label: child.label
+            fanout_group_id: groupId, runner_index: child.index, runner_label: child.label, build_role: col.build_role ?? null
           })
         }
       }
@@ -1622,11 +1622,9 @@ export function createRunner(d: RunnerDeps) {
 
   async function reviewEvidenceFor(taskId: number, worktree: string, board: Board): Promise<string> {
     let currentSha = ''
-    let isDirty = false
-    try {
-      currentSha = await d.git.headSha(worktree)
-      isDirty = await d.git.isDirty(worktree)
-    } catch { /* unknown checkout identity remains visible to the reviewer */ }
+    let isDirty: boolean | null = null
+    try { currentSha = await d.git.headSha(worktree) } catch { /* unknown checkout identity remains visible */ }
+    try { isDirty = await d.git.isDirty(worktree) } catch { /* cleanliness remains unknown */ }
     const gaps: string[] = []
     let scripts = [] as ReturnType<typeof scriptsOf>
     let evidence = [] as ReturnType<Db['listTaskVerificationEvidence']>
@@ -1635,8 +1633,7 @@ export function createRunner(d: RunnerDeps) {
     try { scripts = scriptsOf(board) } catch (e) { gaps.push(`Script definitions unavailable: ${String(e)}`) }
     try { evidence = d.db.listTaskVerificationEvidence(taskId) } catch (e) { gaps.push(`Recorded Script results unavailable: ${String(e)}`) }
     try {
-      const buildColumnIds = new Set(d.db.getBoard(board.id).columns.filter((column) => /build/i.test(column.name)).map((column) => column.id))
-      buildRuns = d.db.listRuns(taskId).filter((run) => buildColumnIds.has(run.column_id))
+      buildRuns = d.db.listRuns(taskId).filter((run) => run.build_role === 'build')
     } catch (e) { gaps.push(`Build run summaries unavailable: ${String(e)}`) }
     try { buildArtifacts = d.db.listArtifacts(taskId) } catch (e) { gaps.push(`Build artifacts unavailable: ${String(e)}`) }
     return [collectReviewEvidence({ scripts, evidence, currentSha, isDirty, buildRuns, buildArtifacts }), ...gaps].join('\n\n')
@@ -1696,8 +1693,10 @@ export function createRunner(d: RunnerDeps) {
 
     if (column.review_role !== 'pr-review') {
       try {
-        const currentSha = await d.git.headSha(worktree)
-        const dirty = await d.git.isDirty(worktree)
+        let currentSha = ''
+        let dirty: boolean | null = null
+        try { currentSha = await d.git.headSha(worktree) } catch { /* revision is unknown */ }
+        try { dirty = await d.git.isDirty(worktree) } catch { /* cleanliness is unknown */ }
         const localEvidence = reviewEvidenceFor(taskId, worktree, board)
         let diffSection: string
         if (!baseline) diffSection = '### Baseline-scoped diff\nUnavailable: no valid checkout baseline was recorded; an unrelated base-branch diff was not substituted.'
@@ -1707,10 +1706,10 @@ export function createRunner(d: RunnerDeps) {
             reviewDiff = diff
             const boundedDiff = boundReviewText(diff, 18_000, 'Local diff')
             reviewDiff = boundedDiff
-            diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty ? 'dirty worktree; diff may include uncommitted changes' : 'checkout clean'}\n${/diff truncated/i.test(diff) ? 'Notice: local diff was truncated by Git.\n' : ''}${boundedDiff || '(no changes since baseline)'}`
+            diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty === true ? 'dirty worktree; diff may include uncommitted changes' : dirty === false ? 'checkout clean' : 'unknown (worktree cleanliness unavailable)'}\n${/diff truncated/i.test(diff) ? 'Notice: local diff was truncated by Git.\n' : ''}${boundedDiff || '(no changes since baseline)'}`
           } catch (error) { diffSection = `### Baseline-scoped diff\nUnavailable: ${error instanceof Error ? error.message : String(error)}` }
         }
-        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty ? 'dirty' : 'clean'}\n\n${diffSection}\n\n${await localEvidence}`)
+        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${diffSection}\n\n${await localEvidence}`)
       } catch (error) {
         sections.push(`## Local checkout evidence\nUnavailable: local evidence retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
       }

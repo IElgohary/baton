@@ -4,14 +4,17 @@ import { evaluateVerification } from './verification'
 export const REVIEW_EVIDENCE_ENTRY_LIMIT = 2_000
 export const REVIEW_EVIDENCE_TOTAL_LIMIT = 16_000
 
-const bounded = (value: string, max = REVIEW_EVIDENCE_ENTRY_LIMIT) => value.length <= max ? value : value.slice(0, max - 24) + '\n… (truncated)'
+export const bounded = (value: string, max = REVIEW_EVIDENCE_ENTRY_LIMIT) => {
+  const limit = Math.max(0, max)
+  return value.length <= limit ? value : limit === 0 ? '' : value.slice(0, Math.max(0, limit - 24)) + '\n… (truncated)'.slice(0, Math.min(24, limit))
+}
 
 /** Build a task-local, provenance-labelled evidence snapshot for Review. */
 export function collectReviewEvidence(input: {
   scripts: BoardScript[]
   evidence: VerificationEvidence[]
   currentSha: string
-  isDirty: boolean
+  isDirty: boolean | null
   buildRuns: Run[]
   buildArtifacts: Artifact[]
 }): string {
@@ -22,7 +25,7 @@ export function collectReviewEvidence(input: {
   const checks = evaluateVerification({
     checks: [...input.scripts, ...historical],
     runs: input.evidence.map((e) => e.run),
-    overrides: [], currentSha: input.currentSha, isDirty: input.isDirty
+    overrides: [], currentSha: input.currentSha, isDirty: input.isDirty === true
   })
   const outputByRun = new Map(input.evidence.map((e) => [e.run.id, e.output]))
   const sections = ['## Baton-recorded Script results']
@@ -30,7 +33,8 @@ export function collectReviewEvidence(input: {
     const run = item.run
     const outcome = item.outcome === 'environment_blocked' ? 'unavailable (environment_blocked)' : item.outcome
     const revision = run?.commit_sha || 'unknown revision'
-    const freshness = run ? (item.stale ? 'stale' : 'current') : 'not applicable'
+    const knownStale = run && (!!run.worktree_dirty || (!!input.currentSha && run.commit_sha !== input.currentSha) || input.isDirty === true)
+    const freshness = run ? (knownStale ? 'stale' : input.currentSha && input.isDirty === false ? 'current' : 'unknown (checkout state unavailable)') : 'not applicable'
     const output = run ? outputByRun.get(run.id) : null
     sections.push([
       `Script: ${item.check.name} (${item.check.id})`, `Outcome: ${outcome}`, `Source: Baton-recorded`,
@@ -43,14 +47,14 @@ export function collectReviewEvidence(input: {
   }
 
   sections.push('## Agent-reported Build evidence')
-  const orderedRuns = input.buildRuns.filter((r) => r.ended_at !== null).sort((a, b) => a.id - b.id)
+  const orderedRuns = input.buildRuns.filter((r) => r.ended_at !== null).sort((a, b) => b.id - a.id)
   const reportArtifacts = input.buildArtifacts.filter((a) => orderedRuns.some((r) => r.id === a.run_id) && /check|test|report|verify|build/i.test(a.name))
   for (const run of orderedRuns) {
     const revision = run.head_sha || 'unknown revision'
     const revisionNote = run.head_sha ? `session finished at ${run.head_sha}` : 'unknown revision'
     if (run.summary?.trim()) sections.push([
       `Build run ${run.id} summary (agent-reported; not a check result)`, `Source: agent summary`, `Revision: ${revisionNote}`,
-      'Freshness: unknown (Build run cleanliness was not recorded)', `Report:\n${bounded(run.summary.trim())}`
+      `Freshness: ${input.currentSha && run.head_sha && input.currentSha !== run.head_sha ? `mismatched (current ${input.currentSha})` : 'unknown (Build run cleanliness was not recorded)'}`, `Report:\n${bounded(run.summary.trim())}`
     ].join('\n'))
   }
   for (const artifact of reportArtifacts) {
