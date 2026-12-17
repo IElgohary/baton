@@ -10,7 +10,35 @@ import { claude } from './harnesses/claude'
 import { antigravity } from './harnesses/antigravity'
 import { pi } from './harnesses/pi'
 import type { Harness, ParsedEvent } from './harnesses/types'
-import { startSession } from './session'
+import { markerOf, startSession } from './session'
+
+test('markerOf accepts terminal outcomes and keeps inconclusive explanation on both sides', () => {
+  expect(markerOf('Ready\n[DONE]')).toEqual({ type: 'done', text: 'Ready' })
+  expect(markerOf('Broken [FAILED] reason')).toEqual({ type: 'failed', text: 'Broken\nreason' })
+  expect(markerOf('Choose one\n[QUESTION]\nWhich?')).toEqual({ type: 'question', text: 'Which?' })
+  expect(markerOf('Before [INCONCLUSIVE] missing access\nneeded for verdict')).toEqual({ type: 'inconclusive', text: 'Before\nmissing access\nneeded for verdict' })
+  expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[FAILED] actual defect')).toEqual({ type: 'failed', text: 'The [INCONCLUSIVE] marker is mentioned.\nactual defect' })
+  expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[QUESTION]\nNeed a choice?')).toEqual({ type: 'question', text: 'Need a choice?' })
+  expect(markerOf('Quoted: "[DONE]"')).toBeNull()
+  expect(markerOf('Use [FAILED] to report a problem.')).toBeNull()
+  expect(markerOf('No marker here.')).toBeNull()
+})
+
+test('bare inconclusive retries stop at maxTurns with a clear failure', async () => {
+  const h: Harness = {
+    id: 'bare', name: 'Bare', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `const rl=require('node:readline').createInterface({input:process.stdin}); rl.on('line',()=>console.log('[INCONCLUSIVE]'))`],
+    encodeTurn: (t) => t,
+    parser: () => ({ line: (l) => [{ kind: 'turn_end', ok: true, response: l }] })
+  }
+  const sent: string[] = []
+  const s = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'review', maxTurns: 2,
+    idleTimeoutMin: 1, spawn, onEvent: (e) => { if (e.kind === 'user') sent.push(e.text) }, onSessionId: () => {}, onArtifact: () => {} })
+  const outcome = await s.result
+  expect(sent).toHaveLength(2)
+  expect(outcome).toEqual({ type: 'failed', text: 'Missing-evidence explanation was not provided within the 2-turn limit.' })
+})
 
 test("a harness's env reaches the session process", async () => {
   const h: Harness = {
