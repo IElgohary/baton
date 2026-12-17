@@ -55,6 +55,10 @@ export function createGit(exec: Exec) {
     if (r.code === 0 || !/tell me who you are|empty ident/i.test(r.stderr)) return r
     return git(cwd, '-c', 'user.name=Baton', '-c', 'user.email=baton@localhost', ...args)
   }
+  const remoteUrl = async (repo: string): Promise<string | null> => {
+    const result = await git(repo, 'remote', 'get-url', 'origin')
+    return result.code === 0 && result.stdout.trim() ? result.stdout.trim() : null
+  }
 
   // One fetch per repo at a time: cards started together would otherwise race on the ref lock
   // ("cannot lock ref 'refs/remotes/origin/main'") and all but one fail.
@@ -149,6 +153,7 @@ export function createGit(exec: Exec) {
   }
 
   return {
+    remoteUrl,
     /** Top-level dir of the repo containing `dir`, or null if it isn't a git repo. */
     async root(dir: string): Promise<string | null> {
       const r = await git(dir, 'rev-parse', '--show-toplevel')
