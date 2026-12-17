@@ -81,6 +81,7 @@ test('parseDraft keeps a workflow choice, even an unusable one for the user to f
 test('the breakdown prompt offers workflows only when the board has several', () => {
   const one = [{ id: 1, name: 'Default', entry: 'Plan' }]
   expect(breakdownPrompt('E', 'd', one)).not.toMatch(/workflow/i)
+  expect(breakdownPrompt('E', 'd')).toContain('an agent that sees only that card can do the work')
   const both = breakdownPrompt('E', 'd', [...one, { id: 2, name: 'QA', entry: 'Write tests' }])
   expect(both).toContain('- ID 1: Default (starts at Plan)\n- ID 2: QA (starts at Write tests)')
 })

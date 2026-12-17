@@ -313,6 +313,52 @@ test.each(['single', 'parallel'])('custom steps need no stage setting: a %s revi
   expect(turn).not.toContain('Plan chat')
 })
 
+test.each(['single', 'parallel'])('an epic card gets bounded background and its scope, not other cards\' content (%s)', async (mode) => {
+  const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
+  const epic = db.createEpic(boardId, 'Search', `Use trigram matching. ${'detail '.repeat(3_000)}`, '#000000')
+  const id = db.createTask(boardId, plan.id, 'Index the cards')
+  db.updateTask(id, { epic_id: epic })
+  for (let i = 0; i < 200; i++) db.updateTask(db.createTask(boardId, backlog.id, `Sibling ${i}`, 'SIBLING DETAILS'), { epic_id: epic })
+  db.createTask(boardId, backlog.id, 'Outside the epic')
+  db.updateColumn(plan.id, { trigger: mode === 'single' ? trigger('echo', 'My own prompt')
+    : fanoutTrigger([{ model: 'echo', prompt: 'My own prompt' }, { model: 'echo', prompt: 'My own prompt' }]) })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  for (const run of db.listRuns(id)) {
+    const turn = firstUserTurn(db, run.id)
+    expect(turn).toContain('My own prompt')
+    expect(turn).toContain('Use trigram matching.')
+    expect(turn).toContain('Sibling 0')
+    expect(turn).toMatch(/… and \d+ more/)
+    expect(turn).toContain('## Before you start')
+    expect(turn).not.toContain('SIBLING DETAILS')
+    expect(turn).not.toContain('Outside the epic')
+    expect(turn.length).toBeLessThan(12_000)
+  }
+
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Epic: {{epic.description}}', null, build.id) })
+  db.moveTask(id, review.id, 0)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].column_id === review.id)
+  const reviewTurn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(reviewTurn.match(/Use trigram matching/g)).toHaveLength(1)
+  expect(reviewTurn).toContain('## Scope of this review')
+  expect(reviewTurn).not.toContain('## Before you start')
+})
+
+test('a card without an epic gets the scope check and no background; a PR review gets neither', async () => {
+  const { db, boardId, plan, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'Plan it') })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review it') })
+  const ids = [db.createTask(boardId, plan.id, 'Alone'), db.createTask(boardId, review.id, 'PR #51')]
+  ids.forEach((id) => runner.onEnter(id))
+  await until(() => ids.every((id) => db.getTask(id).status === 'succeeded'))
+  const [alone, pr] = ids.map((id) => userTurns(db, id)[0])
+  expect(alone).toContain('## Before you start')
+  expect(alone).not.toContain('## Background')
+  expect(pr).not.toMatch(/## (Before you start|Scope of this review|Background)/)
+})
+
 test('stock Default Review keeps evidence gaps inconclusive and routes confirmed defects to Build', async () => {
   const { db, boardId, review, build, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'] })
   db.updateColumn(build.id, { trigger: null })

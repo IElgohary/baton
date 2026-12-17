@@ -136,6 +136,16 @@ The workflows migration creates one `Default` workflow per existing board, marks
 
 Existing Verify cards continue through their assigned columns. Breakdown tasks go to the first column without a trigger, or to the entry column of the workflow chosen at approval. A task with its own workflow starts at that workflow's entry.
 
+## Card context
+
+Cards are isolated first and given context second.
+
+1. **Cards stand alone.** Breakdown and epic chat must write descriptions that work without the epic or the conversation, and list a blocker for anything a card needs from another (`SELF_CONTAINED_CARDS`).
+2. **Background.** An ordinary epic card's session also gets the current epic description and the titles of the epic's other cards, marked as not its work. Both are bounded (`renderEpicBackground`). Content from other cards comes only from direct blockers.
+3. **Check first.** Automatic steps are told to look for missing context in the code, background and blocker references, and to ask with `[QUESTION]` when a gap would change the result. Reviews judge the card's own scope.
+
+The runner appends 2 and 3 when a session starts, so saved prompts stay untouched. PR review steps and combined cards skip the scope check; combined cards get the full epic context instead.
+
 ## Review guides
 
 `reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time; deleting the card kills its guide.

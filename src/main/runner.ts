@@ -13,7 +13,7 @@ import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import { LEGACY_STOCK_REVIEW_PROMPT, PREVIOUS_STOCK_REVIEW_PROMPT, type Db } from './db'
-import { renderEpicContext } from './epicContext'
+import { renderEpicBackground, renderEpicContext, REVIEW_SCOPE_CHECK, SCOPE_CHECK } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
 import { CONTINUE_PROMPT, protocol, startSession, type Marker, type SessionSpec, type Spawn } from './session'
@@ -61,6 +61,12 @@ function isBuildWork(column: Column, permission: 'read' | 'full'): boolean {
 function reviewPrompt(column: Column, prompt: string): string {
   return isReviewStage(column) && (prompt === LEGACY_STOCK_REVIEW_PROMPT || prompt === PREVIOUS_STOCK_REVIEW_PROMPT)
     ? STOCK_REVIEW_PROMPT : prompt
+}
+
+/** PR reviews are about someone's PR and combined cards about the whole epic, so neither is held to one card's scope. */
+function scopeCheck(column: Column, task: Task): string {
+  if (!column.trigger || column.review_role === 'pr-review' || task.uses_epic_context) return ''
+  return isReviewStage(column) ? REVIEW_SCOPE_CHECK : SCOPE_CHECK
 }
 
 type PrReference = { number: number | null; repo: string | null; source: string; reason?: string }
@@ -308,6 +314,14 @@ export function createRunner(d: RunnerDeps) {
   const idleWaiters = new Map<number, Set<(idle: boolean) => void>>() // taskId → waiters for its session to exit
 
   const changed = () => d.push({ type: 'changed' })
+
+  /** Combined cards get the whole epic; every other epic card gets its background, minus what its prompts already show. */
+  function epicContextFor(task: Task, prompts: string[]): string {
+    const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
+    if (!epic) return ''
+    return task.uses_epic_context ? renderEpicContext(d.db, epic, task)
+      : renderEpicBackground(d.db, epic, task, !prompts.every((p) => /{{\s*epic\.description\s*}}/.test(p)))
+  }
 
   /** A column with its purpose worked out: a read-only step that sends failures back to a full-auto step is a Review. */
   function stageOf(columnId: number): Column | undefined {
@@ -795,7 +809,7 @@ export function createRunner(d: RunnerDeps) {
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
-      const epicContext = task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : ''
+      const epicContext = epicContextFor(task, [trigger.prompt])
       // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
       const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
@@ -839,7 +853,7 @@ export function createRunner(d: RunnerDeps) {
         if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
         const combinedPatch = task.epic_base_sha && !combining && !reviewSnapshot && !usesDiff ? `## Combined epic changes\n\n${diff}` : ''
-        return [prompt, epicContext, combinedPatch].filter(Boolean).join('\n\n')
+        return [prompt, epicContext, scopeCheck(col, task), combinedPatch].filter(Boolean).join('\n\n')
       }
       const singleReview = !combining && Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && isReviewStage(col))
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview })
@@ -1184,7 +1198,7 @@ export function createRunner(d: RunnerDeps) {
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
-        epicContext: task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : '',
+        epicContext: [epicContextFor(task, effective.map((c) => c.prompt)), scopeCheck(col, task)].filter(Boolean).join('\n\n'),
         epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
         addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
