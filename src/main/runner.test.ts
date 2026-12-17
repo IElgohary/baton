@@ -13,6 +13,7 @@ import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, slug, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
+import type { PrReviewEvidence } from './prs'
 
 const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
 
@@ -22,6 +23,8 @@ test('render fills known vars and blanks unknown ones', () => {
 
 test('markerOf reads [DONE] / [FAILED] / [QUESTION] at the end of a reply', () => {
   expect(markerOf('All good.\n[DONE]')).toEqual({ type: 'done', text: 'All good.' })
+  expect(markerOf('Could not verify the behavior. [INCONCLUSIVE] missing staging access, so production behavior cannot be checked.')).toEqual({ type: 'inconclusive', text: 'Could not verify the behavior.\nmissing staging access, so production behavior cannot be checked.' })
+  expect(markerOf('[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
   expect(markerOf('All good. **[DONE]**\n')).toEqual({ type: 'done', text: 'All good.' })
   expect(markerOf('Tried.\n[FAILED] no access')).toEqual({ type: 'failed', text: 'Tried.\nno access' })
   expect(markerOf('Two options.\n[QUESTION]\nPostgres or SQLite?\nI recommend SQLite.'))
@@ -74,6 +77,7 @@ function setup(o: {
   log?: string
   stat?: string
   harnesses?: Harness[]
+  collectPrReviewEvidence?: RunnerDeps['collectPrReviewEvidence']
 } = {}) {
   const db = createDb(':memory:')
   db.startUsageCollection()
@@ -96,6 +100,7 @@ function setup(o: {
   const branches = new Set<string>() // local branches the fake repo already has
   const deps: RunnerDeps = {
     db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
+    collectPrReviewEvidence: o.collectPrReviewEvidence,
     git: {
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async (_r, name) => branches.has(name),
@@ -108,6 +113,7 @@ function setup(o: {
       logOneline: async () => o.log ?? 'abc123 Build the widget',
       diffStat: async () => o.stat ?? ' src/x.ts | 2 +-',
       isAncestor: async (_repo, a, b) => a === b,
+      remoteUrl: async () => 'https://github.com/acme/widget.git',
       ...o.git
     },
     resolveBin: () => process.execPath,
@@ -140,6 +146,165 @@ const firstUserTurn = (db: ReturnType<typeof createDb>, runId: number) =>
   (db.runEvents(runId).find((e) => e.kind === 'user') as { text: string } | undefined)?.text ?? ''
 const runWithInfo = (db: ReturnType<typeof createDb>, taskId: number, prefix: string) =>
   db.listRuns(taskId).find((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith(prefix)))
+
+const passingPrEvidence = (number: number): PrReviewEvidence => ({
+  requestedNumber: number, source: 'GitHub',
+  identity: { available: true, value: { number, url: `https://github.com/acme/widget/pull/${number}` } },
+  metadata: { available: true, value: { title: 'PR title', description: 'PR body', headRefName: 'feature', baseRefName: 'main', headRefOid: 'head-1' } },
+  changedFiles: { available: true, value: ['src/feature.ts'] },
+  diff: { available: true, value: 'PR-DIFF-DETAIL' }, diffTruncated: false,
+  checks: { available: true, value: [{ name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+  revision: { status: 'verified', headRefOid: 'head-1' }
+})
+
+test('saved single Review prompt receives local and GitHub evidence without placeholders', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger, diffs } = setup({
+    diffs: ['BASELINE-DIFF'],
+    git: { isDirty: async () => true },
+    collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) }
+  })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Previously saved reviewer instructions. No new placeholders.') })
+  const id = db.createTask(boardId, review.id, 'Review this change')
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://github.com/acme/widget/pull/7' })
+  db.setScriptConfig(boardId, { scripts_required: 0, scripts: [{ id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '.', env: {}, required: true, timeoutSeconds: 60 }] })
+  const outputRef = 'review-script-output'
+  db.saveVerificationRun({ board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'old-revision', cmd: 'npm', args: ['test'], cwd: '.', worktree_dirty: 0, outcome: 'passed', exit_code: 0, output_ref: outputRef })
+  db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: 'all tests passed' })
+  const buildRun = db.createRun({ task_id: id, column_id: db.getBoard(boardId).columns.find((c) => c.name === 'Build')!.id, harness: 'fake', model: 'echo' })
+  db.finishRun(buildRun, true, 'Build agent reports compilation passed.', { worktree: '/repo/build', branch: 'feature', head_sha: 'old-revision' })
+  db.saveArtifact({ task_id: id, run_id: buildRun, column_id: db.getBoard(boardId).columns.find((c) => c.name === 'Build')!.id, name: 'test-report.md', content: 'Agent-reported test summary.' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('Previously saved reviewer instructions')
+  expect(turn).toContain('## Runtime review evidence')
+  expect(turn).toContain('BASELINE-DIFF')
+  expect(turn).toContain('PR-DIFF-DETAIL')
+  expect(turn).toContain('CI: SUCCESS')
+  expect(turn).toContain('src/feature.ts')
+  expect(turn).toContain('Unit tests (unit)')
+  expect(turn).toContain('Outcome: passed')
+  expect(turn).toContain('Freshness: stale')
+  expect(turn).toContain('Current worktree: dirty')
+  expect(turn).toContain('all tests passed')
+  expect(turn).toContain('agent-reported; not a check result')
+  expect(turn).toContain('Agent-reported test summary.')
+  expect(diffs).toHaveLength(1)
+  expect(diffs[0]?.from).toMatch(/^sha:/)
+  expect(collections).toBe(1)
+})
+
+test('parallel reviewers share one PR evidence snapshot, including missing components', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { trigger: {
+    ...trigger('echo', 'saved base prompt'),
+    runners: [{ harness: 'fake', model: 'echo', prompt: 'Reviewer A saved prompt' }, { harness: 'fake', model: 'echo', prompt: 'Reviewer B saved prompt' }]
+  } })
+  const id = db.createTask(boardId, review.id, 'Review this change')
+  db.setTaskState(id, { pr_number: 8, pr_url: 'https://github.com/acme/widget/pull/8' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turns = db.listRuns(id).map((run) => firstUserTurn(db, run.id))
+  expect(turns).toHaveLength(2)
+  expect(turns.some((turn) => turn.includes('Reviewer A saved prompt'))).toBe(true)
+  expect(turns.some((turn) => turn.includes('Reviewer B saved prompt'))).toBe(true)
+  for (const turn of turns) {
+    expect(turn).toContain('PR-DIFF-DETAIL')
+    expect(turn).toContain('CI: SUCCESS')
+    expect(turn).toContain('src/feature.ts')
+  }
+  expect(turns[0]?.match(/## Runtime review evidence/g)).toHaveLength(1)
+  expect(turns[1]?.match(/## Runtime review evidence/g)).toHaveLength(1)
+  expect(collections).toBe(1)
+})
+
+test('conflicting PR references produce a reason and do not issue a GitHub lookup', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, review.id, 'Review PR #9', 'PR: #10')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(userTurns(db, id)[0]).toContain('conflicting PR references were found (#9, #10)')
+  expect(collections).toBe(0)
+})
+
+test('a PR URL for another repository is rejected before lookup', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, review.id, 'https://github.com/other/project/pull/17')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('does not match this board')
+  expect(turn).toContain('no PR lookup was made')
+  expect(collections).toBe(0)
+})
+
+test('Review eligibility survives renaming and a different stage named Review stays ineligible', async () => {
+  const { db, boardId, review, runner, trigger, diffCalls } = setup()
+  db.updateColumn(review.id, { name: 'Audit', trigger: trigger('echo', 'Saved instructions without evidence placeholders') })
+  const eligible = db.createTask(boardId, review.id, 'Eligible')
+  runner.onEnter(eligible)
+  await until(() => db.getTask(eligible).status === 'succeeded')
+  expect(userTurns(db, eligible)[0]).toContain('## Runtime review evidence')
+  expect(diffCalls()).toBe(1)
+
+  const unmarked = db.addColumn(boardId, 'Review')
+  db.updateColumn(unmarked, { trigger: trigger('echo', 'A read-only stage with a similar name') })
+  const ordinary = db.createTask(boardId, unmarked, 'Ordinary')
+  runner.onEnter(ordinary)
+  await until(() => db.getTask(ordinary).status === 'succeeded')
+  expect(userTurns(db, ordinary)[0]).not.toContain('Runtime review evidence')
+  expect(diffCalls()).toBe(1)
+})
+
+test('Review resolves PR URLs in the card and reports partial and truncated GitHub evidence', async () => {
+  let requested = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => {
+    requested = number
+    const evidence = passingPrEvidence(number)
+    return {
+      ...evidence,
+      changedFiles: { available: false, reason: 'GitHub returned an invalid files list.' },
+      diff: { available: false, reason: 'GitHub diff endpoint was unavailable.' },
+      diffTruncated: true,
+      revision: { status: 'changed', headRefOid: 'head-old', observedHeadRefOid: 'head-new', reason: 'The PR head changed during collection.' }
+    }
+  } })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Review this saved prompt') })
+  const id = db.createTask(boardId, review.id, 'Review https://github.com/acme/widget/pull/22')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(requested).toBe(22)
+  expect(turn).toContain('Changed files\nUnavailable: GitHub returned an invalid files list.')
+  expect(turn).toContain('Diff\nUnavailable: GitHub diff endpoint was unavailable.')
+  expect(turn).toContain('GitHub diff was truncated')
+  expect(turn).toContain('Head revision: changed')
+  expect(turn).toContain('head-new')
+})
+
+test('a resumed Review gets one fresh evidence snapshot appended to its answer turn', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { trigger: trigger('ask', 'Saved reviewer prompt without evidence placeholders') })
+  const id = db.createTask(boardId, review.id, 'Review this change')
+  db.setTaskState(id, { pr_number: 24 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  runner.answer(id, 'continue with the available evidence')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turns = userTurns(db, id)
+  expect(turns[0]).toContain('## Runtime review evidence')
+  expect(turns[1]).toContain('continue with the available evidence')
+  expect(turns[1]).toContain('## Runtime review evidence')
+  expect(turns[1]?.match(/## Runtime review evidence/g)).toHaveLength(1)
+  expect(collections).toBe(2)
+})
 
 test('[DONE] routes the card; next column gets a new session with prev.summary', async () => {
   const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
@@ -529,6 +694,56 @@ test('a blocked task stays queued until its blocker reaches a done column', asyn
   db.moveTask(blocker, done.id, 0)
   runner.onEnter(blocker) // reaching Done re-checks the queue
   await until(() => db.getTask(id).status === 'succeeded')
+})
+
+test('dependent prompts include attributed direct blocker references in single and fan-out runs', async () => {
+  const { db, boardId, backlog, plan, runner, trigger, merges } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const transitive = db.createTask(boardId, done.id, 'transitive-only')
+  const first = db.createTask(boardId, done.id, 'first-source')
+  const second = db.createTask(boardId, done.id, 'second-source')
+  for (const [id, summary, artifact, branch] of [
+    [first, 'first summary', 'first artifact', 'branch-first'],
+    [second, 'second summary', 'second artifact', 'branch-second']
+  ] as const) {
+    const run = db.createRun({ task_id: id, column_id: done.id, harness: 'fake', model: 'echo' })
+    db.finishRun(run, true, summary)
+    db.upsertArtifact(id, `${summary}.md`, artifact)
+    db.setTaskState(id, { branch })
+    db.setStatus(id, 'queued')
+    db.setStatus(id, 'running')
+    db.setStatus(id, 'succeeded')
+  }
+  db.setBlockers(first, [transitive])
+
+  const single = db.createTask(boardId, backlog.id, 'single-dependent')
+  db.setBlockers(single, [first, second])
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'single prompt') })
+  runner.onEnter(single)
+  await until(() => db.getTask(single).status === 'succeeded')
+  const singleTurn = firstUserTurn(db, db.listRuns(single)[0].id)
+  expect(singleTurn).toContain(`Source card #${db.getTask(first).number}: first-source`)
+  expect(singleTurn).toContain('Summary from card #')
+  expect(singleTurn).toContain('first summary')
+  expect(singleTurn).toContain('first artifact')
+  expect(singleTurn).toContain('second summary')
+  expect(singleTurn).toContain('second artifact')
+  expect(singleTurn).not.toContain('transitive-only')
+  expect(merges.filter(([dir]) => dir.endsWith(`/${single}`)).map(([, branch]) => branch)).toEqual(['branch-first', 'branch-second'])
+
+  const fan = db.createTask(boardId, backlog.id, 'fan-dependent')
+  db.setBlockers(fan, [first, second])
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'echo', prompt: 'child one' }, { model: 'echo', prompt: 'child two' }]) })
+  runner.onEnter(fan)
+  await until(() => db.getTask(fan).status === 'succeeded')
+  for (const run of db.listRuns(fan)) {
+    const turn = firstUserTurn(db, run.id)
+    expect(turn).toContain('first summary')
+    expect(turn).toContain('second summary')
+    expect(turn).toContain('first artifact')
+    expect(turn).toContain('second artifact')
+    expect(turn).not.toContain('transitive-only')
+  }
 })
 
 test('when a blocker succeeds, a parked dependent moves to the next ⚡ column, runs, and gets the blocker branch merged', async () => {

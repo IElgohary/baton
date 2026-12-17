@@ -522,12 +522,12 @@ export function createApi(d: ApiDeps) {
       const maxConcurrency = d.db.getSettings().maxConcurrency
       const index = (key?: string) => key === undefined ? null : key === 'done' ? 'done' as const : template.stages.findIndex((s) => s.key === key)
       const stages = template.stages.map((st) => {
-        if (!st.agent) return { name: st.name, trigger: null, onSuccess: null, onFailure: null }
+        if (!st.agent) return { name: st.name, role: st.role, trigger: null, onSuccess: null, onFailure: null }
         const runners = st.agent.runners.map((r) => ({ harness, model: '', prompt: r.prompt })) // '' = the harness's default model
         const trigger = { ...runners[0], permission: st.agent.permission, ...(runners.length > 1 ? { runners } : {}) }
         // The same checks as a column edit: known harness, and a parallel group that fits the concurrency setting.
         validateTriggerShape({ ...trigger, onSuccess: null, onFailure: null }, { isHarness, maxConcurrency })
-        return { name: st.name, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
+        return { name: st.name, role: st.role, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
       })
       const workflow = d.db.createWorkflowWithStages(boardId, name, stages)
       let agentsMdTask: number | null = null
