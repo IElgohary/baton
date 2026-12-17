@@ -508,6 +508,15 @@ export function createPrs(d: {
         checks: unavailable('Check results were unavailable.'),
         revision: { status: 'unverified', reason: 'The PR head revision could not be verified.' }
       }
+      if (!Number.isSafeInteger(number) || number <= 0) {
+        evidence.identity = unavailable(`Invalid PR number ${String(number)}; a positive integer is required.`)
+        evidence.metadata = unavailable('PR metadata was not requested because the PR number is invalid.')
+        evidence.changedFiles = unavailable('Changed files were not requested because the PR number is invalid.')
+        evidence.diff = unavailable('Diff was not requested because the PR number is invalid.')
+        evidence.checks = unavailable('Check results were not requested because the PR number is invalid.')
+        evidence.revision = { status: 'unverified', reason: 'The PR number is invalid.' }
+        return evidence
+      }
       let initialHead: string | undefined
       let initialFailure: string | undefined
       try {
@@ -515,7 +524,7 @@ export function createPrs(d: {
         if (r.code !== 0) throw mapGhError(r)
         const raw = JSON.parse(r.stdout) as Record<string, unknown>
         const validNumber = typeof raw.number === 'number' ? raw.number : undefined
-        if (validNumber !== undefined && typeof raw.url === 'string') evidence.identity = { available: true, value: { number: validNumber, url: raw.url } }
+        if (validNumber !== undefined && Number.isSafeInteger(validNumber) && validNumber > 0 && typeof raw.url === 'string') evidence.identity = { available: true, value: { number: validNumber, url: raw.url } }
         else evidence.identity = unavailable('GitHub response was missing a usable PR number or URL.')
         const title = typeof raw.title === 'string' ? raw.title : undefined
         const description = typeof raw.body === 'string' ? raw.body : raw.body === null ? '' : undefined

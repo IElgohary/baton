@@ -41,7 +41,7 @@ export function markerOf(response: string): Marker | null {
   const t = trimEnd(response.trim())
   if (t.endsWith('[DONE]')) return { type: 'done', text: trimEnd(t.slice(0, -6)).trim() }
   const i = t.lastIndexOf('[INCONCLUSIVE]')
-  if (i >= 0) return { type: 'inconclusive', text: t.slice(i + 14).replace(/^[\s:*`_]+/, '').trim() }
+  if (i >= 0) return { type: 'inconclusive', text: [t.slice(0, i).trim(), t.slice(i + 14).replace(/^[\s:*`_]+/, '').trim()].filter(Boolean).join('\n') }
   const f = t.lastIndexOf('[FAILED]')
   if (f >= 0 && !t.slice(f).includes('\n')) {
     return { type: 'failed', text: [t.slice(0, f).trim(), t.slice(f + 8).trim()].filter(Boolean).join('\n') || 'Agent reported failure' }

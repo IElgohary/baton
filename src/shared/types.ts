@@ -223,6 +223,8 @@ export interface Column {
   workflow_id?: number | null
   /** Set on the board's shared Backlog/Done columns; null on workflow-owned stages. */
   shared_role?: SharedColumnRole | null
+  /** Stable stage purpose; survives renames and prompt customization. */
+  review_role?: 'review' | 'pr-review' | null
 }
 
 export interface Task {

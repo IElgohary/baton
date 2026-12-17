@@ -16,14 +16,16 @@ import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
 import { CONTINUE_PROMPT, protocol, startSession, type Marker, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
+import type { PrReviewEvidence } from './prs'
 import type { Verifier } from './verify'
+import { STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
 
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
   /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
-  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'>
+  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'> & Partial<Pick<Git, 'remoteUrl'>>
   spawn: Spawn
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
@@ -37,6 +39,72 @@ export interface RunnerDeps {
   onFinishColumn?: (taskId: number) => void
   /** Hard cap on how long `waitForIdle` waits for a killed session to actually exit. */
   stopWaitMs?: number
+  /** Read-only GitHub evidence collector. Optional for isolated runner tests. */
+  collectPrReviewEvidence?: (repoPath: string, number: number) => Promise<PrReviewEvidence>
+}
+
+function isReviewStage(column: Column): boolean {
+  if (column.review_role === 'review') return true
+  // Compatibility for pre-role workflows with the uncustomized stock Review prompt.
+  return column.trigger?.prompt === STOCK_REVIEW_PROMPT
+}
+
+type PrReference = { number: number | null; repo: string | null; source: string; reason?: string }
+function prReferences(task: Task): PrReference[] {
+  const found: PrReference[] = []
+  const parseUrl = (url: string, source: string) => {
+    const m = url.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i)
+    if (m) {
+      const number = Number(m[2])
+      if (Number.isSafeInteger(number) && number > 0) found.push({ repo: m[1].toLowerCase().replace(/\.git$/, ''), number, source })
+      else found.push({ repo: null, number: null, source, reason: 'PR URL must contain a positive safe integer number.' })
+    } else if (source === 'linked PR URL') found.push({ repo: null, number: null, source, reason: 'The linked PR URL is not a supported GitHub pull request URL.' })
+  }
+  if (task.pr_number != null) {
+    if (Number.isSafeInteger(task.pr_number) && task.pr_number > 0) found.push({ number: task.pr_number, repo: null, source: 'linked PR number' })
+    else return [{ number: null, repo: null, source: 'linked PR number', reason: 'The linked PR number is not a positive safe integer.' }]
+  }
+  if (task.pr_url) parseUrl(task.pr_url, 'linked PR URL')
+  const text = `${task.title}\n${task.description}`
+  for (const m of text.matchAll(/https?:\/\/github\.com\/[^\s<>"')]+/gi)) parseUrl(m[0].replace(/[.,;]+$/, ''), 'card PR URL')
+  for (const m of task.title.matchAll(/(?:^|\s)#?(\d+)(?=\s|$|[:.,])/g)) {
+    const number = Number(m[1]); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card title number' })
+  }
+  for (const m of task.description.matchAll(/(?:^|\n)\s*(?:PR|pull request)(?:\s*(?:number|#))?\s*[:#]?\s*(\d+)\s*$/gim)) {
+    const number = Number(m[1]); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card description number' })
+  }
+  for (const m of task.description.matchAll(/(?:^|\s)#(\d+)(?=\s|$|[,.)])/g)) {
+    const number = Number(m[1]); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card description number' })
+  }
+  // A description consisting only of a positive number is also a supported template input.
+  const desc = task.description.trim()
+  if (/^#?\d+$/.test(desc)) { const number = Number(desc.replace('#', '')); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card description number' }) }
+  return found
+}
+
+function githubRepoFromRemote(remote: string): string | null {
+  const match = remote.trim().match(/^(?:(?:https?|ssh):\/\/github\.com\/|git@github\.com:)([^/]+\/[^/]+?)(?:\.git)?\/?$/i)
+  return match?.[1]?.toLowerCase() ?? null
+}
+
+function boundReviewText(value: string, max: number, label: string): string {
+  if (value.length <= max) return value
+  return `${value.slice(0, max)}\n\n[${label} truncated; ${value.length - max} characters omitted.]`
+}
+
+function renderPrEvidence(e: PrReviewEvidence): string {
+  const part = <T,>(name: string, value: { available: true; value: T } | { available: false; reason: string }, render: (v: T) => string, cap = 8_000) =>
+    value.available ? `### ${name}\n${boundReviewText(render(value.value), cap, `GitHub ${name.toLowerCase()}`)}` : `### ${name}\nUnavailable: ${value.reason}`
+  return [
+    `Source: GitHub PR #${e.requestedNumber}`,
+    part('Identity', e.identity, (v) => `PR #${v.number}${v.url ? ` — ${v.url}` : ''}`),
+    part('Metadata', e.metadata, (v) => `Title: ${v.title}\nBase: ${v.baseRefName}\nHead: ${v.headRefName}\nDescription:\n${v.description || '(empty)'}`),
+    part('Changed files', e.changedFiles, (v) => v.length ? v.map((f) => `- ${f}`).join('\n') : '(none)', 5_000),
+    part('Checks', e.checks, (v) => v.length ? v.map((c) => `- ${c.name ?? '(unnamed)'}: ${c.conclusion ?? c.state ?? c.status ?? 'unknown'}${c.url ? ` — ${c.url}` : ''}`).join('\n') : '(no checks reported)', 5_000),
+    part('Diff', e.diff, (v) => v || '(empty diff)', 18_000),
+    `Head revision: ${e.revision.status}${e.revision.headRefOid ? ` (${e.revision.headRefOid})` : ''}${e.revision.observedHeadRefOid ? `; observed ${e.revision.observedHeadRefOid}` : ''}${e.revision.reason ? `; ${e.revision.reason}` : ''}`,
+    e.diffTruncated ? 'Notice: GitHub diff was truncated by the collector.' : ''
+  ].filter(Boolean).join('\n\n')
 }
 
 /** Fills `{{a.b}}` placeholders; unknown ones become ''. */
@@ -145,6 +213,7 @@ interface FanoutContext {
   prevSummary: string
   blockerReferences: string
   reviewEvidence: string
+  scriptOutput: string
   maxTurns: number
   idleTimeoutMin: number
 }
@@ -637,7 +706,8 @@ export function createRunner(d: RunnerDeps) {
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
-      const reviewEvidence = trigger.prompt.includes('{{review.evidence}}') ? await reviewEvidenceFor(taskId, worktree, board) : ''
+      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, task, col, worktree, board, baseline) : null
+      const reviewEvidence = reviewSnapshot?.text ?? ''
       const taskAtts = d.attachments?.resolveTask(taskId) ?? []
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
@@ -657,7 +727,7 @@ export function createRunner(d: RunnerDeps) {
           'epic.description': epic?.description ?? '',
           'epic.attachments': epicAttSection,
           'prev.summary': d.db.lastSummary(taskId),
-          'review.evidence': reviewEvidence,
+          'review.evidence': reviewEvidence ? `## Runtime review evidence\n\n${reviewEvidence}` : '',
           // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
           'script.output': formatScriptOutput({
             checks: scriptsOf(board),
@@ -673,7 +743,7 @@ export function createRunner(d: RunnerDeps) {
           branch,
           base: board.base_branch,
           worktree,
-          diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
+          diff: isReviewStage(col) ? '' : trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
           artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
           ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
         })
@@ -681,7 +751,7 @@ export function createRunner(d: RunnerDeps) {
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
         return prompt
       }
-      const singleReview = Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && col.name.toLowerCase() === 'review')
+      const singleReview = Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && isReviewStage(col))
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
@@ -728,6 +798,7 @@ export function createRunner(d: RunnerDeps) {
       }
       const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
       if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
+      if (reviewEvidence && !trigger.prompt.includes('{{review.evidence}}')) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
       const firstTurnAttachments: HarnessAttachment[] =
         reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
@@ -992,7 +1063,8 @@ export function createRunner(d: RunnerDeps) {
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
       const prevSummary = d.db.lastSummary(taskId)
-      const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
+      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, d.db.getTask(taskId), col, worktree, board, baseline) : null
+      const diff = reviewSnapshot ? '' : effective.some((c) => c.prompt.includes('{{diff}}'))
         ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
         : ''
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
@@ -1002,7 +1074,8 @@ export function createRunner(d: RunnerDeps) {
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
         diff, prevSummary, blockerReferences: renderBlockerReferences(d.db, d.db.getTask(taskId)),
-        reviewEvidence: effective.some((c) => c.prompt.includes('{{review.evidence}}')) ? await reviewEvidenceFor(taskId, worktree, board) : '',
+        reviewEvidence: reviewSnapshot?.text ?? '',
+        scriptOutput: formatScriptOutput({ checks: scriptsOf(board), evidence: d.db.listTaskVerificationEvidence(taskId) }),
         maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
       }
 
@@ -1064,15 +1137,9 @@ export function createRunner(d: RunnerDeps) {
         'epic.title': ctx.epicTitle,
         'epic.description': ctx.epicDescription,
         'prev.summary': ctx.prevSummary,
-        'review.evidence': ctx.reviewEvidence,
-        'script.output': formatScriptOutput({
-          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
-          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
-        }),
-        'verification.output': formatScriptOutput({
-          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
-          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
-        }),
+        'review.evidence': ctx.reviewEvidence ? `## Runtime review evidence\n\n${ctx.reviewEvidence}` : '',
+        'script.output': ctx.scriptOutput,
+        'verification.output': ctx.scriptOutput,
         'column.name': ctx.column.name,
         'board.name': ctx.boardName,
         branch: ctx.branch,
@@ -1082,7 +1149,7 @@ export function createRunner(d: RunnerDeps) {
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
-      const reviewGroup = ctx.column.name.toLowerCase() === 'review'
+      const reviewGroup = isReviewStage(ctx.column)
       const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: reviewGroup })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
@@ -1092,6 +1159,9 @@ export function createRunner(d: RunnerDeps) {
       const withBlockerReferences = ctx.blockerReferences
         ? `${firstTurn}\n\n${ctx.blockerReferences}`
         : firstTurn
+      const withEvidence = ctx.reviewEvidence && !withBlockerReferences.includes('## Runtime review evidence')
+        ? `${withBlockerReferences}\n\n## Runtime review evidence\n\n${ctx.reviewEvidence}`
+        : withBlockerReferences
 
       recordFanout(taskId, child, {
         kind: 'info',
@@ -1100,7 +1170,7 @@ export function createRunner(d: RunnerDeps) {
       const session = startSession({
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
-        firstTurn: withBlockerReferences,
+        firstTurn: withEvidence,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,
         continuePrompt: reviewGroup ? `${CONTINUE_PROMPT} If you cannot reach a verdict because evidence is missing, end with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict.` : undefined,
@@ -1522,13 +1592,101 @@ export function createRunner(d: RunnerDeps) {
       currentSha = await d.git.headSha(worktree)
       isDirty = await d.git.isDirty(worktree)
     } catch { /* unknown checkout identity remains visible to the reviewer */ }
-    const boardData = d.db.getBoard(board.id)
-    const buildColumnIds = new Set(boardData.columns.filter((column) => /build/i.test(column.name)).map((column) => column.id))
-    const buildRuns = d.db.listRuns(taskId).filter((run) => buildColumnIds.has(run.column_id))
-    return collectReviewEvidence({
-      scripts: scriptsOf(board), evidence: d.db.listTaskVerificationEvidence(taskId), currentSha, isDirty,
-      buildRuns, buildArtifacts: d.db.listArtifacts(taskId)
-    })
+    const gaps: string[] = []
+    let scripts = [] as ReturnType<typeof scriptsOf>
+    let evidence = [] as ReturnType<Db['listTaskVerificationEvidence']>
+    let buildRuns: Run[] = []
+    let buildArtifacts: ReturnType<Db['listArtifacts']> = []
+    try { scripts = scriptsOf(board) } catch (e) { gaps.push(`Script definitions unavailable: ${String(e)}`) }
+    try { evidence = d.db.listTaskVerificationEvidence(taskId) } catch (e) { gaps.push(`Recorded Script results unavailable: ${String(e)}`) }
+    try {
+      const buildColumnIds = new Set(d.db.getBoard(board.id).columns.filter((column) => /build/i.test(column.name)).map((column) => column.id))
+      buildRuns = d.db.listRuns(taskId).filter((run) => buildColumnIds.has(run.column_id))
+    } catch (e) { gaps.push(`Build run summaries unavailable: ${String(e)}`) }
+    try { buildArtifacts = d.db.listArtifacts(taskId) } catch (e) { gaps.push(`Build artifacts unavailable: ${String(e)}`) }
+    return [collectReviewEvidence({ scripts, evidence, currentSha, isDirty, buildRuns, buildArtifacts }), ...gaps].join('\n\n')
+  }
+
+  async function collectReviewSnapshot(taskId: number, task: Task, column: Column, worktree: string, board: Board, baseline: string | null): Promise<{ text: string; diff: string }> {
+    const activeRun = active.get(taskId)
+    if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
+    const sections: string[] = []
+    let reviewDiff = ''
+    const refs = prReferences(task)
+    const invalidRefs = refs.filter((r) => r.reason)
+    const numbers = [...new Set(refs.map((r) => r.number).filter((n): n is number => n !== null))]
+    const repos = [...new Set(refs.map((r) => r.repo).filter((r): r is string => !!r))]
+    if (invalidRefs.length) {
+      sections.push(`## GitHub PR evidence\nUnavailable: ${invalidRefs.map((r) => r.reason).join(' ')}`)
+    } else if (numbers.length > 1) {
+      sections.push(`## GitHub PR evidence\nUnavailable: conflicting PR references were found (${numbers.map((n) => `#${n}`).join(', ')}).`)
+    } else if (repos.length > 1) {
+      sections.push(`## GitHub PR evidence\nUnavailable: PR URLs refer to different repositories (${repos.join(', ')}).`)
+    } else if (numbers.length === 1 && d.collectPrReviewEvidence) {
+      const num = numbers[0]
+      try {
+        let canLookup = true
+        if (repos.length === 1) {
+          const remote = await d.git.remoteUrl?.(board.repo_path)
+          const boardRepo = remote ? githubRepoFromRemote(remote) : null
+          if (!boardRepo) {
+            sections.push(`## GitHub PR evidence\nUnavailable: could not verify that PR URL repository ${repos[0]} matches this board's GitHub remote; no PR lookup was made.`)
+            canLookup = false
+          } else if (boardRepo !== repos[0]) {
+            sections.push(`## GitHub PR evidence\nUnavailable: PR URL repository ${repos[0]} does not match this board's repository ${boardRepo}; no PR lookup was made.`)
+            canLookup = false
+          }
+        }
+        if (!canLookup) { /* retain local evidence below */ }
+        else {
+        const evidence = await d.collectPrReviewEvidence(board.repo_path, num)
+        if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
+        const identity = evidence.identity.available ? evidence.identity.value : null
+        const identityUrl = identity?.url
+        const responseRepo = identityUrl?.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/i)
+        const mismatch = identity !== null && (identity.number !== num || (responseRepo != null && Number(responseRepo[2]) !== num))
+        const repoMismatch = repos.length === 1 && (!responseRepo || repos[0] !== responseRepo?.[1]?.toLowerCase().replace(/\.git$/, ''))
+        if (!mismatch && !repoMismatch && evidence.diff.available) reviewDiff = evidence.diff.value
+        sections.push(`## GitHub PR evidence\n${mismatch ? `Unavailable: GitHub returned PR identity ${identity?.number ?? '(missing)'} for requested #${num}.` : repoMismatch ? responseRepo?.[1] ? `Unavailable: URL refers to ${repos[0]} but GitHub returned ${responseRepo?.[1]}.` : `Unavailable: GitHub did not return a verifiable repository URL for requested ${repos[0]}.` : renderPrEvidence(evidence)}`)
+        }
+      } catch (error) {
+        if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw error
+        sections.push(`## GitHub PR evidence\nUnavailable: retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } else if (numbers.length === 1 && !d.collectPrReviewEvidence) {
+      sections.push('## GitHub PR evidence\nUnavailable: the GitHub PR evidence collector is not configured.')
+    } else if (column.review_role === 'pr-review') {
+      sections.push(`## GitHub PR evidence\nUnavailable: no unambiguous PR identity was found. Add a GitHub PR URL or a positive PR number to the card title or description, or link the card to a PR.`)
+    }
+
+    if (column.review_role !== 'pr-review') {
+      try {
+        const currentSha = await d.git.headSha(worktree)
+        const dirty = await d.git.isDirty(worktree)
+        const localEvidence = reviewEvidenceFor(taskId, worktree, board)
+        let diffSection: string
+        if (!baseline) diffSection = '### Baseline-scoped diff\nUnavailable: no valid checkout baseline was recorded; an unrelated base-branch diff was not substituted.'
+        else {
+          try {
+            const diff = await d.git.diff(worktree, board.base_branch, { from: baseline })
+            reviewDiff = diff
+            const boundedDiff = boundReviewText(diff, 18_000, 'Local diff')
+            reviewDiff = boundedDiff
+            diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty ? 'dirty worktree; diff may include uncommitted changes' : 'checkout clean'}\n${/diff truncated/i.test(diff) ? 'Notice: local diff was truncated by Git.\n' : ''}${boundedDiff || '(no changes since baseline)'}`
+          } catch (error) { diffSection = `### Baseline-scoped diff\nUnavailable: ${error instanceof Error ? error.message : String(error)}` }
+        }
+        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty ? 'dirty' : 'clean'}\n\n${diffSection}\n\n${await localEvidence}`)
+      } catch (error) {
+        sections.push(`## Local checkout evidence\nUnavailable: local evidence retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return finishReviewSnapshot(sections, reviewDiff)
+  }
+
+  function finishReviewSnapshot(sections: string[], diff: string): { text: string; diff: string } {
+    const body = sections.length ? sections.join('\n\n') : 'No review evidence sources were available.'
+    const cap = 75_000
+    return { text: body.length <= cap ? body : `${body.slice(0, cap)}\n\n[Review evidence truncated: remaining content omitted to fit the prompt limit.]`, diff }
   }
 
   async function checkCorrectionCompatibility(

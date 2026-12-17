@@ -32,6 +32,8 @@ export interface TemplateStage {
   /** Stable id within the template, used by routes. */
   key: string
   name: string
+  /** Marks this stage as a Review independently of its editable display name. */
+  role?: 'review' | 'pr-review'
   /** Absent: a manual stage (cards wait there for you). */
   agent?: {
     permission: Permission
@@ -63,7 +65,7 @@ const DEFAULT: WorkflowTemplate = {
   stages: [
     { key: 'plan', name: 'Plan', agent: { permission: 'read', runners: [{ prompt: STOCK_PLAN_PROMPT }], onSuccess: 'build' } },
     { key: 'build', name: 'Build', agent: { permission: 'full', runners: [{ prompt: STOCK_BUILD_PROMPT }], onSuccess: 'review' } },
-    { key: 'review', name: 'Review', agent: { permission: 'read', runners: [{ prompt: STOCK_REVIEW_PROMPT }], onSuccess: 'done', onFailure: 'build' } }
+    { key: 'review', name: 'Review', role: 'review', agent: { permission: 'read', runners: [{ prompt: STOCK_REVIEW_PROMPT }], onSuccess: 'done', onFailure: 'build' } }
   ],
   agentsMd: `## Working on a card (Plan → Build → Review)
 
@@ -87,6 +89,7 @@ const PR_REVIEW: WorkflowTemplate = {
     {
       key: 'review',
       name: 'Review',
+      role: 'pr-review',
       agent: {
         permission: 'read',
         onSuccess: 'draft',

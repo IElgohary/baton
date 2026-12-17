@@ -120,21 +120,22 @@ app.whenReady().then(async () => {
     const h = harnesses.find((x) => x.id === id)
     return h ? which(db.getSettings().binPaths[id] || h.bin) : null
   }
-  // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
-  // for the card's session to stop. The callback runs only after both exist.
-  const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
-    onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
-    notify,
-    worktreeRoot
-  })
-  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot })
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.' }
     return exec(bin, args, { cwd, timeoutMs: 120_000 })
   }
   const prs = createPrs({ gh, db, git })
+  // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
+  // for the card's session to stop. The callback runs only after both exist.
+  const runner = createRunner({
+    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
+    collectPrReviewEvidence: (repoPath, number) => prs.collectReviewEvidence(repoPath, number),
+    onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
+    notify,
+    worktreeRoot
+  })
+  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot })
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)

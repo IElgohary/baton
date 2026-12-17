@@ -628,6 +628,21 @@ const STEPS: Step[] = [
       run('UPDATE columns SET trigger_json = ? WHERE id = ?',
         JSON.stringify({ ...trigger, prompt: STOCK_REVIEW_PROMPT }), Number(row.id))
     }
+  },
+  // 35: persist Review purpose independently of the mutable stage name.
+  ({ addColumn, all, run }) => {
+    addColumn('columns', 'review_role', 'TEXT')
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      // Compatibility for stock workflows saved before stage roles existed; never infer from the display name.
+      if (trigger.prompt === STOCK_REVIEW_PROMPT || trigger.prompt === LEGACY_STOCK_REVIEW_PROMPT) {
+        run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+      } else if (trigger.prompt.includes('The card names a pull request.') &&
+        (trigger.runners?.length ?? 0) > 1 && trigger.runners?.every((r) => r.prompt.includes('The card names a pull request.'))) {
+        run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+      }
+    }
   }
 ]
 
@@ -680,14 +695,14 @@ export { STOCK_BUILD_PROMPT }
 
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
-function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true; shared_role?: SharedColumnRole }[] {
+function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true; shared_role?: SharedColumnRole; review_role?: 'review' | 'pr-review' }[] {
   const t = (permission: Trigger['permission'], prompt: string): Trigger =>
     ({ harness, model: '', permission, prompt, onSuccess: null, onFailure: null })
   return [
     { name: 'Backlog', shared_role: 'backlog' },
     { name: 'Plan', trigger: t('read', STOCK_PLAN_PROMPT) },
     { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
-    { name: 'Review', failBack: true, trigger: t('read', STOCK_REVIEW_PROMPT) },
+    { name: 'Review', failBack: true, review_role: 'review', trigger: t('read', STOCK_REVIEW_PROMPT) },
     { name: 'Done', is_done: 1, shared_role: 'done' },
     // Where verify cards and one-off tasks wait. Last on purpose: auto-start moves cards to the next ⚡ column to
     // the right of Backlog, which must stay Plan.
@@ -700,6 +715,7 @@ type Row = Record<string, unknown>
 /** One stage of a workflow created in one go: its agent (routes resolved by createWorkflowWithStages) or none. */
 export interface WorkflowStageSpec {
   name: string
+  role?: 'review' | 'pr-review'
   trigger: Omit<Trigger, 'onSuccess' | 'onFailure'> | null
   onSuccess: number | 'done' | null
   onFailure: number | 'done' | null
@@ -1074,6 +1090,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       ...c,
       workflow_id: workflow_id == null ? null : Number(workflow_id),
       shared_role: (shared_role as SharedColumnRole | null) ?? null,
+      review_role: (c.review_role as 'review' | 'pr-review' | null) ?? null,
       // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
       // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
       trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,
@@ -1782,8 +1799,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           name, repoPath, baseBranch, finishMode).lastInsertRowid)
         const cols = defaultColumns(defaultHarness)
         // The done column finishes cards that reach it.
-        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role) VALUES (?, ?, ?, ?, ?, ?)',
-          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null).lastInsertRowid))
+        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role, review_role) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null, c.review_role ?? null).lastInsertRowid))
         // One default workflow owns every non-shared stage; its entry is Plan (or the first exclusive column).
         const planIndex = cols.findIndex((c) => !c.shared_role && c.name === 'Plan')
         const entryIndex = planIndex >= 0 ? planIndex : Math.max(0, cols.findIndex((c) => !c.shared_role))
@@ -1890,7 +1907,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         }
         stages.forEach((st, i) => {
           const trigger = st.trigger ? canonicalTrigger(validateTriggerShape({ ...st.trigger, onSuccess: route(st.onSuccess), onFailure: route(st.onFailure) })) : null
-          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, trigger_json = ? WHERE id = ?', id, trigger && JSON.stringify(trigger), ids[i])
+          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, review_role = ?, trigger_json = ? WHERE id = ?', id, st.role ?? null, trigger && JSON.stringify(trigger), ids[i])
         })
         return mustWorkflow(id)
       })
@@ -1948,12 +1965,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         const ids = columnIds(source.board_id)
         const index = ids.indexOf(id)
         const script = source.script ?? source.verify
-        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
+        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role, review_role)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
           source.trigger ? JSON.stringify(source.trigger) : null,
           script ? JSON.stringify({ onSuccess: script.onSuccess, onFailure: script.onFailure }) : null,
           script ? JSON.stringify(script) : null,
-          source.workflow_id ?? null, null).lastInsertRowid)
+          source.workflow_id ?? null, null, source.review_role ?? null).lastInsertRowid)
         ids.splice(index + 1, 0, newId)
         renumber('columns', ids)
         return newId
