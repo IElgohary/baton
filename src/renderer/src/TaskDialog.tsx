@@ -643,7 +643,7 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
   const gate = verificationGate(board, verification)
   const blocked = task.status === 'blocked'
   const combining = task.uses_epic_context && !task.merge_base
-  const finishCandidate = !busy && !blocked && !combining && task.branch && canFinishAgain(board, task)
+  const finishCandidate = !busy && !blocked && !combining && task.branch && canFinishAgain(task)
   const canRun = !busy && !blocked && (combining ? !column?.is_done : column?.trigger)
   if (!busy && !finishCandidate && !canRun && !guide && !task.finish_error && !blocked) return null
   const queueMessage = combining && task.blocked ? 'Waiting for the epic tasks to finish…' : 'Waiting for a free slot…'
@@ -668,7 +668,7 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
           <button className="btn-primary" disabled={working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
             onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
-            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+            {working ? 'Finishing…' : '✓ Finish'}
           </button>
         )}
       </div>
@@ -1100,27 +1100,9 @@ export function Composer({ task, question, questionLabel, hasSession, agent, act
 
 const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
-/**
- * Finished cards don't offer finishing again, except a PR (updated with new commits) and a card worked on since
- * (it has a worktree again: finishing saves that work and removes it).
- */
-export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url' | 'worktree_path'>): boolean {
-  if (board.finish_mode === 'pr' || task.worktree_path) return true
-  return !(task.merged_at || task.published_at || task.finished_at)
-}
-
-export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'> & { pr_number?: number | null }): string {
-  if (task.pr_number != null) return '✓ Finish' // following someone's PR: pushing is a Changes-tab action
-  switch (board.finish_mode) {
-    case 'pr':
-      return task.pr_url ? '⇡ Update PR' : '⇡ Open PR'
-    case 'merge':
-      return `⇡ Merge into ${board.base_branch}`
-    case 'publish':
-      return '⇡ Publish branch'
-    case 'notify':
-      return '✓ Finish'
-  }
+/** A finished card only offers finishing again once it was worked on since (it has a worktree again). */
+export function canFinishAgain(task: Pick<Task, 'finished_at' | 'worktree_path'>): boolean {
+  return !task.finished_at || !!task.worktree_path
 }
 
 /** Read-only PR context shown above the diff: the PR description, then its comments and reviews. */
@@ -1313,7 +1295,7 @@ export function ChangesTab({
   )
 }
 
-/** Finishing: deliver per the board (merge / PR / publish / notify), remove the worktree, move to Done. */
+/** Finishing: commit leftover work to the branch, remove the worktree, move to Done. */
 export function FinishPanel({ task, board, busy, act, verification }: {
   task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
 }) {
@@ -1330,17 +1312,15 @@ export function FinishPanel({ task, board, busy, act, verification }: {
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold">Finish</span>
-        {task.merged_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ merged into {board.base_branch}</span>}
         {task.pr_url && (
           <button className="text-xs text-purple-700 underline dark:text-purple-300" onClick={() => act(call('openPr', task.id))}>{task.pr_url}</button>
         )}
-        {task.published_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ pushed to origin/{task.branch}</span>}
         {task.finished_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ finished</span>}
         <div className="flex-1" />
-        {canFinishAgain(board, task) && (
+        {canFinishAgain(task) && (
           <button className="btn-primary" disabled={busy || working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
-            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+            {working ? 'Finishing…' : '✓ Finish'}
           </button>
         )}
       </div>

@@ -16,8 +16,8 @@ src/main/runner.ts                  createRunner(deps): queue, per-task sessions
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
 src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
-src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
+src/main/finish.ts                  createFinisher(deps): commit leftovers, keep the branch, worktree cleanup, combined epic worktree
+src/main/git.ts                     createGit(exec): worktrees, merges, diffs
 src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
 src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
 src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
@@ -38,7 +38,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 
 | Table | Holds |
 |---|---|
-| `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`), next task number |
+| `boards` | repository path, base branch, next task number |
 | `workflows` | one lane per board: name and entry column |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
 | `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
@@ -183,23 +183,21 @@ An environment block is a pause, not a failure:
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
 
-In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification. The card also offers **Finish & remove worktree**, which commits any leftover work to the branch and then deletes the folder. Once every (non-verify) task in an epic is finished, notify mode creates one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic; it is removed from the epic dialog or with the epic.
+Baton never merges into the base branch, pushes, or opens a pull request: getting a finished branch into the base branch is up to the user. Finishing:
 
-In `merge`, `pr`, and `publish` modes:
+1. **Commits** leftover changes in the worktree to the card's branch.
+2. **Removes** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
+3. Records `finished_at`, moves the card to Done and, when the card finished automatically, sends a desktop notification.
 
-1. **Commit** leftover changes in the worktree.
-2. **Execute the finish action**, depending on the board's finish mode:
-   - `merge`: a `--no-ff` merge into the base branch in the user's main checkout, refused unless clean and on the base branch.
-   - `pr`: push the branch, then reuse an open PR or run `gh pr create`. Epic tasks with unmerged blockers get **stacked PRs**: the PR targets the branch that holds the blockers' work, until that work reaches base.
-   - `publish`: push the branch to `origin` without opening a pull request.
-   - In `pr` and `publish` modes, a branch with no work of its own beyond base and its blockers' branches (the agent changed nothing, worked on another branch, or only holds its blockers' clean merges) is only recorded as finished: nothing is pushed and no PR is opened. A merge that resolved conflicts counts as its own work.
-3. **Remove** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
+Users often merge and then delete a finished branch. Dependents and combined cards then use the last commit recorded for the card's sessions (`runs.head_sha`).
+
+Once every (non-verify) task in an epic is finished, the epic gets one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with the epic's branches merged; a branch that conflicts is skipped. It is removed from the epic dialog or with the epic.
 
 Finishes are serialized per repository.
 
 ## Worktrees
 
-Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch), and a notify-mode epic gets one combined checkout of its finished branches (`<worktreeRoot>/<boardId>/epic-<id>-combined`).
+Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch), and an epic gets one combined checkout of its finished branches (`<worktreeRoot>/<boardId>/epic-<id>-combined`).
 
 **A card keeps its worktree while it may still need it.** Finished and archived cards lose theirs (archiving a done column removes them, and a sweep at startup and every hour removes a Done card's worktree once its branch has landed), as do epics whose cards are all archived and folders nothing points to. Every removal goes through `finisher.cleanup`: leftover work is committed to the branch, the branch is kept, and processes running from the folder are stopped first.
 

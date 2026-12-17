@@ -9,7 +9,6 @@ const board: Board = {
   name: 'Mobile App',
   repo_path: '/repo',
   base_branch: 'main',
-  finish_mode: 'pr',
   verification_required: 0,
   verification_checks: []
 }
@@ -42,10 +41,8 @@ const task: Task = {
   blocked: false,
   resolved: true,
   auto_start: 0,
-  merged_at: null,
   merge_base: null,
   pr_url: null,
-  published_at: null,
   finished_at: null,
   harness: null,
   model: null,

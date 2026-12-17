@@ -753,9 +753,9 @@ export function createRunner(d: RunnerDeps) {
       a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: !combining && (Boolean(col.trigger) || fresh), updateStatus: true, move: !combining && Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
-      // New work isn't merged yet; auto-start has done its job once a session runs. The card's diff baseline
+      // New work isn't finished yet; auto-start has done its job once a session runs. The card's diff baseline
       // (`merge_base`) is deliberately kept: it is the immutable point its own changes are measured from.
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0 })
+      d.db.setTaskState(taskId, { finished_at: null, auto_start: 0 })
       changed()
 
       const harness = d.harnesses.find((h) => h.id === trigger.harness)
@@ -1131,7 +1131,7 @@ export function createRunner(d: RunnerDeps) {
         groupId, children, outcomes: new Map(), cancelled: false, killReason: null, context: null
       }
       active.set(taskId, a)
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0, attention: null })
+      d.db.setTaskState(taskId, { finished_at: null, auto_start: 0, attention: null })
       changed()
 
       if (resuming) {
@@ -1540,10 +1540,13 @@ export function createRunner(d: RunnerDeps) {
     for (const id of task.blocked_by) {
       const card = d.db.getTask(id)
       if (!card.branch) continue // completed manual card with no code
-      const sha = await d.git.branchSha(board.repo_path, card.branch)
-      if (!sha) {
-        if (card.merged_at) continue
-        throw new Error(`Card #${card.number} has no local branch ${card.branch}.`)
+      let sha = await d.git.branchSha(board.repo_path, card.branch)
+      if (!sha) { // merged and deleted, usually: its last commit is then already in base
+        sha = d.db.lastHeadSha(card.id, card.branch) ?? ''
+        if (!sha || !(await d.git.hasRef(board.repo_path, `${sha}^{commit}`))) {
+          throw new Error(`Card #${card.number}'s branch ${card.branch} is gone and its commits can't be found. Restore the branch, or remove the card from this card's blockers if its work is already in ${board.base_branch}.`)
+        }
+        record({ kind: 'info', text: `Branch ${card.branch} is gone: using card #${card.number}'s last recorded commit ${sha.slice(0, 12)}.` })
       }
       if (card.worktree_path && existsSync(card.worktree_path) && await d.git.isDirty(card.worktree_path)) {
         throw new Error(`Commit the outstanding changes on card #${card.number} before combining its branch.`)
@@ -1591,7 +1594,11 @@ export function createRunner(d: RunnerDeps) {
         await d.git.commitAll(b.worktree_path, `Baton: uncommitted work from "${b.title}"`)
           .catch((e) => record({ kind: 'info', text: `Could not commit ${b.branch}'s leftover changes: ${e.message}` }))
       }
-      const r = await d.git.merge(worktree, b.branch)
+      let r = await d.git.merge(worktree, b.branch)
+      if (!r.ok && !r.conflicts.length) { // the user may have merged and deleted the branch
+        const sha = d.db.lastHeadSha(b.id, b.branch)
+        if (sha) r = await d.git.merge(worktree, sha)
+      }
       if (r.ok) {
         if (r.changed) record({ kind: 'info', text: `Merged blocker branch ${b.branch} ("${b.title}")` })
       } else if (r.conflicts.length && canResolve) {

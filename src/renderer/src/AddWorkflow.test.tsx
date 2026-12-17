@@ -5,7 +5,7 @@ import { BoardHeader, freeWorkflowName } from './Board'
 import { clickDom, mountDom, typeInto } from './testDom'
 
 const data: BoardData = {
-  board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', finish_mode: 'notify', verification_required: 0, verification_checks: [] },
+  board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', verification_required: 0, verification_checks: [] },
   columns: [], tasks: [], epics: [], workflows: []
 }
 let mounted: Awaited<ReturnType<typeof mountDom>> | undefined

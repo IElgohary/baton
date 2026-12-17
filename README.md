@@ -26,7 +26,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 - **Attachments.** Attach screenshots and documents to cards, epics, answers and follow-up messages; agents get them with the prompt.
 - **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards.
 - **Dependencies.** A blocked card waits, then moves to the next ⚡ column and starts once all its blockers have succeeded. Its worktree merges in the blockers' branches first.
-- **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. Finishing (the card's button, or the card entering Done) delivers the work that way, removes the card's worktree and keeps its branch. Once all of an epic's tasks are done it gets a single combined worktree with every branch merged. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies. Worktrees nobody needs any more (archived cards, work already merged) are cleaned up, and the board settings list every worktree, with the card or epic it belongs to, so leftovers can be removed.
+- **Finishing and archiving.** Finishing (the card's button, or the card entering Done) commits leftover work, removes the card's worktree, keeps its branch and notifies you. Baton never merges into your base branch, pushes or opens a pull request: you decide what happens to the branch. Once all of an epic's tasks are done it gets a single combined worktree with every branch merged. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies. Worktrees nobody needs any more (archived cards, work already merged) are cleaned up, and the board settings list every worktree, with the card or epic it belongs to, so leftovers can be removed.
 - **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable). Cards are numbered per board (`#12`) and branches are named after the card's title.
 - **Talk to any card's agent.** A composer under each card's conversation answers the agent's question, steers a running session (the current turn stops and it continues with your message), follows up on a finished one, or starts a new session with your instruction, in any column.
 - **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
@@ -58,9 +58,9 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/column-trigger.png" alt="Column settings: harness, model, read-only or full-auto, prompt template, success and failure routing">
 
-**Finishing.** Review the diff (or the review agent's step-by-step guide), then finish via pull request (stacked for epics), local merge, publish branch, or notify only, automatically when a card reaches Done. Finishing removes the card's worktree, and a finished epic gets one combined worktree with all its branches merged.
+**Finishing.** Review the diff (or the review agent's step-by-step guide), then finish, automatically when a card reaches Done. Finishing commits leftover work and removes the card's worktree; the branch stays for you to merge or push, and a finished epic gets one combined worktree with all its branches merged.
 
-<img src="docs/media/finish-diff.png" alt="A merged card's Changes tab: review guide, finish result and the diff">
+<img src="docs/media/finish-diff.png" alt="A merged card's Changes tab: review guide, the diff">
 
 **Search.** ⌘K finds cards, session conversations, artifacts and epics.
 
@@ -92,7 +92,7 @@ You still need an agent harness installed and signed in (see below). Baton finds
 - macOS, or Linux with a desktop session (experimental)
 - git
 - At least one agent harness, signed in: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [pi](https://pi.dev) (`pi`) or the [Antigravity CLI](https://antigravity.google) (`agy`)
-- For pull requests: the [GitHub CLI](https://cli.github.com) (`gh`), signed in
+- To review pull requests: the [GitHub CLI](https://cli.github.com) (`gh`), signed in
 
 ## Getting started
 
@@ -146,7 +146,7 @@ The finish gate is unchanged: when **Require scripts for this board** is on, eve
 
 - **Full-auto columns run agents without permission prompts.** They can edit files and run any command. The worktree isolates git state, not your machine. Use full-auto only for repositories and prompts you trust.
 - **Read-only columns are enforced by the harness.** For Claude Code, only the `Read`, `Grep` and `Glob` tools are loaded (no Bash, edits or subagents), with no MCP servers and no settings or hooks from the repository's `.claude/` folder. For Codex, sessions run in its read-only sandbox (shell commands can read but not write or reach the network) with MCP servers, apps, plugins, computer use and browser use turned off. For pi, only the `read`, `grep`, `find` and `ls` tools are enabled, with no MCP tools and no project extensions. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
-- **Local merges** only run when your main checkout is clean and on the base branch, and are aborted on conflict.
+- **Finishing never touches your base branch, main checkout or remote.** A finished card's work stays on its own branch.
 - **PR sessions are comment-only and gated.** Agents in PR sessions never push or post directly to GitHub; proposed comments are saved as drafts and require explicit user approval before posting.
 - **Remote access is off by default.** When on, Baton listens on port 4747 but only answers Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and loopback addresses. Every request also needs the secret from the Settings link (kept as a cookie after the first visit). Anyone with that link can run agents on your machine, so open it only on your own devices. To revoke it, delete `remote-token` from the data folder and restart.
 - **Quitting** stops all agent sessions. Anything still running after a short grace period is killed.

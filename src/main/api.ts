@@ -6,7 +6,7 @@ import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
@@ -438,9 +438,7 @@ export function createApi(d: ApiDeps) {
       if (!dir) return null
       const root = await d.git.root(dir)
       if (!root) throw new Error(`${dir} is not inside a git repository`)
-      // PRs need a remote: default to them when there is one, local merges otherwise.
-      const mode: FinishMode = (await d.git.hasRemote(root)) ? 'pr' : 'merge'
-      return d.db.createBoard(basename(root), root, await d.git.defaultBranch(root), d.harnesses[0]?.id ?? '', mode)
+      return d.db.createBoard(basename(root), root, await d.git.defaultBranch(root), d.harnesses[0]?.id ?? '')
     },
     listBranches: (id: number) => d.git.branches(d.db.getBoard(id).board.repo_path),
     renameBoard: (id: number, name: string) => d.db.renameBoard(id, name.trim() || 'Untitled'),
@@ -448,10 +446,6 @@ export function createApi(d: ApiDeps) {
       const name = String(branch).trim()
       await d.git.assertBranch(d.db.getBoard(id).board.repo_path, name) // passed to git later: must be a real branch
       d.db.updateBoardBase(id, name)
-    },
-    setFinishMode(id: number, mode: FinishMode) {
-      if (!['merge', 'pr', 'publish', 'notify'].includes(mode)) throw new Error(`Unknown finish mode "${mode}"`)
-      d.db.setFinishMode(id, mode)
     },
     /** Explicit user-only mutation: agent text, artifacts and transcripts may never become trusted commands. */
     updateBoardVerification(boardId: number, config: BoardVerificationConfig): BoardVerificationConfig {
@@ -487,7 +481,7 @@ export function createApi(d: ApiDeps) {
         tasks.forEach((t) => { d.runner.forget(t.id); d.reviewGuides?.forget(t.id) }) // detach + kill every session before any row is deleted
         await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id))) // bounded: a stuck harness can't hang the delete
         await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id).catch(() => {}))) // best-effort; refuses fast if still active
-        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // notify-mode combined epic worktrees
+        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // combined epic worktrees
         tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
         epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
         d.db.deleteBoard(id)
@@ -778,7 +772,7 @@ export function createApi(d: ApiDeps) {
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
-        // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
+        // Once the branch is merged, base...branch is empty: diff from the recorded baseline instead (legacy cards without
         // one keep the old moving-merge-base fallback).
         diff = from
           ? await d.git.diffRange(board.repo_path, from, t.branch, opts)
@@ -831,7 +825,7 @@ export function createApi(d: ApiDeps) {
     createEpic: (boardId: number, title: string, description = '', color = '#6366f1') =>
       d.db.createEpic(boardId, title.trim() || 'Untitled epic', description, color),
     updateEpic: (id: number, patch: { title?: string; description?: string; color?: string }) => d.db.updateEpic(id, patch),
-    /** Open a notify-mode epic's combined worktree (all finished task branches merged). */
+    /** Open an epic's combined worktree (all finished task branches merged). */
     openEpicWorktree(epicId: number) {
       const p = d.db.getEpic(epicId)?.worktree_path
       if (!p) throw new Error('This epic has no combined worktree')

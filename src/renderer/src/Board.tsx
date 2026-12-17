@@ -5,7 +5,7 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
+import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/workflowTemplates'
@@ -315,13 +315,6 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   )
 }
 
-const FINISH_MODES: { value: FinishMode; label: string }[] = [
-  { value: 'pr', label: 'pull request (stacked for epics)' },
-  { value: 'merge', label: 'local merge' },
-  { value: 'publish', label: 'publish branch' },
-  { value: 'notify', label: 'notify only' }
-]
-
 export const MAX_VERIFICATION_CHECKS = 100
 export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -473,7 +466,6 @@ export function BoardHeader({ data, act, harnesses = [], laneFilter = null, onLa
   const workflows = data.workflows ?? []
   const [settings, setSettings] = useState(false)
   const [addingWorkflow, setAddingWorkflow] = useState(false)
-  const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
   const checkCount = boardScripts(board).length
   const scriptsRequired = (board.scripts_required ?? board.verification_required) === 1
   const gate = scriptsRequired || checkCount > 0
@@ -501,8 +493,8 @@ export function BoardHeader({ data, act, harnesses = [], laneFilter = null, onLa
         </span>
       )}
       <button className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
-        title="Board settings: base branch, finish mode, scripts, delete" onClick={() => setSettings(true)}>
-        <code>{board.base_branch}</code><span>·</span><span>{mode}</span><span className="text-sm">⚙</span>
+        title="Board settings: base branch, scripts, delete" onClick={() => setSettings(true)}>
+        <code>{board.base_branch}</code><span className="text-sm">⚙</span>
       </button>
       {settings && <BoardSettings data={data} act={act} onClose={() => setSettings(false)} />}
       {addingWorkflow && <AddWorkflowDialog boardId={board.id} act={act} harnesses={harnesses} workflows={workflows} columns={data.columns} onClose={() => setAddingWorkflow(false)} />}
@@ -665,7 +657,7 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
       </nav>
       {view === 'worktrees' ? <BoardWorktrees boardId={board.id} act={act} /> : (
       <div className="flex flex-col gap-4">
-        <label title="Branch tasks start from (and merge or target PRs into)">
+        <label title="Branch tasks start from">
           <span className="label">Base branch</span>
           <select className="input font-mono" value={board.base_branch} onFocus={loadBranches}
             onChange={(e) => act(call('updateBaseBranch', board.id, e.target.value))}>
@@ -674,14 +666,6 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
           </select>
           <span className="mt-1 block text-xs text-neutral-500">New tasks and epic planning start from the latest <code>origin/{board.base_branch}</code>.</span>
         </label>
-        <label title="What happens when a task enters a finish column">
-          <span className="label">When a card is finished</span>
-          <select className="input" value={board.finish_mode}
-            onChange={(e) => act(call('setFinishMode', board.id, e.target.value as FinishMode))}>
-            {FINISH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </label>
-
         <section data-script-settings="true" data-verification-settings className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800" aria-labelledby="verification-settings-title">
           <div className="flex items-start gap-3">
             <input id="verification-required" type="checkbox" className="mt-0.5" checked={verification.scripts_required === 1}
@@ -920,7 +904,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         <div className="flex items-center gap-2">
           <InlineEdit value={column.name} className="text-sm font-semibold" onSave={(v) => act(call('updateColumn', column.id, { name: v }))} />
           <span className="text-xs text-neutral-500">{tasks.length}</span>
-          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done: cards that enter are finished (per the board's finish mode) and their worktrees removed">✓</span> : null}
+          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done: cards that enter are finished: their work is committed to their branch and the worktree removed">✓</span> : null}
           {entry ? <span className="text-xs text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸ entry</span> : null}
           {script ? <VerificationColumnIndicator /> : null}
           <div className="flex-1" />
@@ -990,11 +974,9 @@ const RING: Record<NonNullable<Task['attention']>, string> = {
   blocked: 'ring-2 ring-amber-400'
 }
 
-/** Where the card's work went, if it has been finished: one pill. */
+/** The card's pull request, or that it has been finished: one pill. */
 function finishState(task: Task): string | null {
-  if (task.merged_at) return 'Merged'
   if (task.pr_number != null || task.pr_url) return task.pr_number != null ? `PR #${task.pr_number}` : 'PR'
-  if (task.published_at) return 'Published'
   if (task.finished_at) return 'Finished'
   return null
 }
