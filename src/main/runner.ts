@@ -640,7 +640,7 @@ export function createRunner(d: RunnerDeps) {
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
         return prompt
       }
-      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
+      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const prompt = correctionStart ? '' : await renderPrompt()
@@ -1034,7 +1034,7 @@ export function createRunner(d: RunnerDeps) {
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
-      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
         : resuming && reuse

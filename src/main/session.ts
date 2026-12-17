@@ -294,7 +294,8 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   })
 
   for (const line of parser.startup ?? []) child.stdin!.write(line + '\n')
-  send(s.firstTurn, s.firstTurnAttachments)
+  const permissionNote = s.harness.promptNote?.(s.permission) ?? ''
+  send(permissionNote ? `${permissionNote.trim()}\n\n${s.firstTurn}` : s.firstTurn, s.firstTurnAttachments)
   const result = new Promise<number | null>((resolve) => {
     child.on('error', (e) => { stderr += e.message; resolve(null) })
     child.on('close', (c) => resolve(c))
