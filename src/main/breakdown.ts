@@ -44,7 +44,12 @@ none is a clear fit.
 ` : ''}
 Each task must be small enough for one agent to plan, build and review on its own branch. List tasks in the order they should be done; blockedBy may only point to earlier tasks.
 
-${SELF_CONTAINED_CARDS}`
+${SELF_CONTAINED_CARDS}
+
+Once approved, the cards run without the user. If the epic leaves a product decision open that would change the cards or
+their result (what a feature means, who it is for, what happens to existing data), ask every such question in one
+[QUESTION] before saving the draft. Don't ask about anything the code answers or a sensible default covers: state that
+assumption in the cards it affects.`
 }
 
 export function brainstormPrompt(title: string, description: string): string {

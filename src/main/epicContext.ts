@@ -20,7 +20,7 @@ const EPIC_SIBLINGS_LIMIT = 2_000
 /** The safety net for an ordinary epic card: the epic's own text and which work belongs to other cards. Bounded. */
 export function renderEpicBackground(db: Db, epic: Epic, task: Task, withDescription: boolean): string {
   const others = db.getBoard(epic.board_id).tasks
-    .filter((card) => card.epic_id === epic.id && card.id !== task.id)
+    .filter((card) => card.epic_id === epic.id && card.id !== task.id && !card.uses_epic_context)
     .sort((a, b) => a.number - b.number)
     .map((card) => `- #${card.number} ${bounded(card.title, 120)}${task.blocked_by.includes(card.id) ? ' (this card builds on it)' : ''}`)
   let kept = others.length

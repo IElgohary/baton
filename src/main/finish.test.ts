@@ -82,6 +82,14 @@ function setup(o: { dbFile?: string } = {}) {
   return { db, boardId, repo, origin, finisher, makeFinisher, task, git, notes, worktreeRoot, api: makeApi(), makeApi, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
 }
 
+/** A combined worktree as older versions made it. */
+async function legacyEpicWorktree({ db, git, repo, worktreeRoot, boardId }: ReturnType<typeof setup>, epicId: number) {
+  const dir = join(worktreeRoot, String(boardId), `epic-${epicId}-combined`)
+  await git.checkoutBase(repo, 'main', dir)
+  db.setEpicState(epicId, { worktree_path: dir })
+  return dir
+}
+
 function combinedRunner(env: ReturnType<typeof setup>, model: string, spawnAgent: RunnerDeps['spawn'] = spawn) {
   const harness = { ...fake, sessionArgs: (options: Parameters<typeof fake.sessionArgs>[0]) =>
     fake.sessionArgs({ ...options, model }) }
@@ -359,6 +367,41 @@ async function finishAndDeleteBranch(env: ReturnType<typeof setup>, id: number, 
   return head_sha
 }
 
+test('an approved epic runs by itself: parallel cards that conflict end on one branch, announced once', async () => {
+  const { db, boardId, git, repo, worktreeRoot, makeApi, notes } = setup()
+  for (const c of db.getBoard(boardId).columns) if (c.trigger) db.updateColumn(c.id, { trigger: { ...c.trigger, harness: 'fake', model: 'ok' } })
+  // The "agent": its first session in a card's checkout edits the same line; in a conflicted checkout it keeps both.
+  const edited = new Set<string>()
+  const agent: RunnerDeps['spawn'] = (bin, args, options) => {
+    const dir = String(options.cwd)
+    if (existsSync(dir) && sh(dir, 'diff', '--name-only', '--diff-filter=U')) {
+      writeFileSync(join(dir, 'a.txt'), 'one and two\n')
+      sh(dir, 'commit', '-qam', 'Keep both')
+    } else if (!edited.has(dir) && sh(dir, 'branch', '--show-current').match(/^(one|two)$/)) {
+      edited.add(dir)
+      writeFileSync(join(dir, 'a.txt'), `${sh(dir, 'branch', '--show-current')}\n`) // left uncommitted
+    }
+    return spawn(bin, args, options)
+  }
+  const runner = createRunner({
+    db, git, worktreeRoot, harnesses: [{ ...fake, sessionArgs: (o) => fake.sessionArgs({ ...o, model: 'ok' }) }], resolveBin: () => process.execPath, spawn: agent, push: () => {},
+    notify: (kind, title, body) => notes.push(`${kind}: ${title} | ${body}`),
+    isFinishing: (id) => finisher.isFinishing(id), onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch(() => {}) }
+  })
+  const finisher = createFinisher({ db, git, worktreeRoot, push: () => {}, isActive: runner.isActive, onSettled: runner.pump })
+  const epic = db.createEpic(boardId, 'Both', '', '#000')
+  const ids = makeApi(runner).approveDraft(epic, ['one', 'two'].map((title) => ({ title, description: '', blockedBy: [] })), true)
+
+  const combined = db.getBoard(boardId).tasks.find((t) => t.uses_epic_context)!.id
+  await vi.waitFor(() => expect(db.getTask(combined).status).toBe('succeeded'), 30_000)
+  for (const id of ids) expect(db.getTask(id)).toMatchObject({ finished_at: expect.any(String), finish_error: null })
+  const { branch } = db.getTask(combined)
+  expect(sh(repo, 'show', `${branch}:a.txt`)).toBe('one and two')
+  for (const id of ids) expect(await git.isAncestor(repo, db.getTask(id).branch!, branch!)).toBe(true)
+  expect(notes.filter((n) => n.startsWith('epic: '))).toEqual([expect.stringContaining(`Epic ready: Both | All its work is on ${branch}.`)])
+  expect(sh(repo, 'show', 'main:a.txt')).toBe('base')
+}, 40_000)
+
 test('a combined card still includes cards whose branch was deleted, merged or not', async () => {
   const env = setup()
   const { db, boardId, git, repo, task } = env
@@ -398,39 +441,13 @@ test('a dependent card still gets the work of a blocker whose branch was deleted
   expect(existsSync(join(db.getTask(id).worktree_path!, 'blocker.txt'))).toBe(true)
 })
 
-test('finishing the last epic task creates one combined worktree with every branch merged', async () => {
-  const { db, boardId, finisher, task, worktreeRoot } = setup()
-  const epic = db.createEpic(boardId, 'E', 'd', '#000')
-  const a = await task('a', { epic })
-  const b = await task('b', { epic, blockers: [a] })
-  await finisher.finish(a)
-  expect(db.getEpic(epic)!.worktree_path).toBeNull() // b is still open
-  await finisher.finish(b)
-  const combined = db.getEpic(epic)!.worktree_path!
-  expect(combined).toBe(join(worktreeRoot, String(boardId), `epic-${epic}-combined`))
-  expect(existsSync(join(combined, 'a.txt'))).toBe(true)
-  expect(existsSync(join(combined, 'b.txt'))).toBe(true)
-})
-
-test('a verify card does not block the combined epic worktree', async () => {
-  const { db, boardId, finisher, task } = setup()
-  const epic = db.createEpic(boardId, 'E', 'd', '#000')
-  const a = await task('a', { epic })
-  const adhoc = db.addColumn(boardId, 'Ad-hoc')
-  db.updateColumn(adhoc, { trigger: { harness: 'h', model: '', permission: 'full', prompt: 'x', onSuccess: null, onFailure: null } })
-  const verify = db.createTask(boardId, adhoc, 'Verify: E')
-  db.updateTask(verify, { epic_id: epic })
-  db.setBlockers(verify, [a])
-  await finisher.finish(a)
-  expect(db.getEpic(epic)!.worktree_path).not.toBeNull()
-})
-
 test('removeEpicWorktree deletes the combined folder and clears the epic path', async () => {
-  const { db, boardId, finisher, task } = setup()
+  const env = setup()
+  const { db, boardId, finisher, task } = env
   const epic = db.createEpic(boardId, 'E', 'd', '#000')
   const a = await task('a', { epic })
   await finisher.finish(a)
-  const combined = db.getEpic(epic)!.worktree_path!
+  const combined = await legacyEpicWorktree(env, epic)
   expect(existsSync(combined)).toBe(true)
   await finisher.removeEpicWorktree(epic)
   expect(existsSync(combined)).toBe(false)
@@ -669,11 +686,12 @@ test('the board purge sweeps only that board\'s finished worktrees', async () =>
 })
 
 test('removeDone removes an epic\'s combined worktree once all its cards are archived', async () => {
-  const { db, boardId, finisher, task } = setup()
+  const env = setup()
+  const { db, boardId, finisher, task } = env
   const epic = db.createEpic(boardId, 'E', 'd', '#000')
   const a = await task('a', { epic })
   await finisher.finish(a)
-  const combined = db.getEpic(epic)!.worktree_path!
+  const combined = await legacyEpicWorktree(env, epic)
   await finisher.removeDone()
   expect(existsSync(combined)).toBe(true) // card not archived yet
   db.archiveDone(db.getTask(a).column_id)

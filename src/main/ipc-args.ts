@@ -218,10 +218,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   stopBreakdown: [id],
   discardDraft: [id],
   approveDraft: [id, arrayOf(draftTask), opt(bool), opt(nullable(id))],
-  addVerifyTask: [id],
   createEpicContextTask: [id],
   reviewEpicTasksFromCard: [id],
-  addAdhocColumn: [id],
   openEpicWorktree: [id],
   removeEpicWorktree: [id],
   // settings & harnesses

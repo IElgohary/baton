@@ -211,7 +211,6 @@ describe('EpicDialog per-task workflow', () => {
   const open = async (draft: DraftTask[], lanes = workflows) => {
     const invoke = vi.fn(async (channel: string, ..._args: unknown[]) => {
       if (channel === 'getBreakdown') return { running: false, events: [], error: null, question: null } satisfies Breakdown
-      if (channel === 'addAdhocColumn') return 30
       return channel === 'listEpicAttachments' || channel === 'approveDraft' ? [] : undefined
     })
     window.api = { invoke, on: () => () => {} }
@@ -245,6 +244,17 @@ describe('EpicDialog per-task workflow', () => {
     const call = invoke.mock.calls.find(([channel]) => channel === 'approveDraft')!
     expect((call[2] as DraftTask[]).map((t) => t.workflow)).toEqual([2, undefined])
     expect((call[2] as DraftTask[])[1].blockedBy).toEqual([0])
+  })
+
+  it('starts the tasks, or parks them in Backlog', async () => {
+    for (const [label, start] of [['Create & start 1 task', true], ['Create in Backlog', false]] as const) {
+      const { invoke } = await open([{ title: 'code', description: '', blockedBy: [] }], workflows.slice(0, 1))
+      const button = [...mounted!.container.querySelectorAll('button')].find((b) => b.textContent === label)!
+      await act(async () => button.click())
+      await flushDom()
+      expect(invoke.mock.calls.find(([channel]) => channel === 'approveDraft')![3]).toBe(start)
+      await mounted!.unmount()
+    }
   })
 
   it('flags an unavailable workflow and blocks creation until it is changed', async () => {

@@ -1,6 +1,5 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { isVerifyColumn } from '../shared/columns'
 import type { Board, BoardWorktree, PushEvent, Task, TaskVerification } from '../shared/types'
 import { requiredChecksPass, requiredRegularChecks } from '../shared/verification'
 import type { Db } from './db'
@@ -9,8 +8,8 @@ import { evaluateTaskVerification } from './verify'
 
 export interface FinisherDeps {
   db: Db
-  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'removeWorktree' | 'checkoutBase' | 'merge' | 'abortMerge'>
-  /** Where task worktrees live; combined epic worktrees are created under it too. */
+  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'removeWorktree'>
+  /** Where task worktrees live. */
   worktreeRoot: string
   /** The same live verification snapshot the API uses; defaults to evaluating from db + git. */
   verification?: (taskId: number) => Promise<TaskVerification>
@@ -29,7 +28,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /**
  * Finishing a task: commit leftover work to its branch, remove the worktree, keep the branch and notify. Getting the
- * branch into the base branch is up to the user. Once every task of an epic is finished, it gets one combined worktree.
+ * branch into the base branch is up to the user.
  */
 export function createFinisher(d: FinisherDeps) {
   const inflight = new Map<number, Promise<void>>() // taskId → running finish (a second call joins it)
@@ -75,36 +74,6 @@ export function createFinisher(d: FinisherDeps) {
     const next = (repoLocks.get(repo) ?? Promise.resolve()).catch(() => {}).then(fn)
     repoLocks.set(repo, next)
     return next
-  }
-
-  /**
-   * Once every non-verify task of an epic is finished, create one worktree at
-   * `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic.
-   * Created once; the user removes it (or it goes with the epic). Failures here never fail the finish itself.
-   */
-  async function ensureEpicWorktree(epicId: number): Promise<void> {
-    try {
-      const epic = d.db.getEpic(epicId)
-      if (!epic || epic.worktree_path) return
-      const { board, columns, tasks } = d.db.getBoard(epic.board_id)
-      const epicTasks = tasks.filter((t) => t.epic_id === epicId)
-      const verifyColumns = new Set(columns.filter(isVerifyColumn).map((c) => c.id))
-      const doneColumns = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
-      const real = epicTasks.filter((t) => !verifyColumns.has(t.column_id))
-      const finished = (t: Task) => !t.finish_error && (t.finished_at != null || doneColumns.has(t.column_id))
-      if (!real.length || !real.every(finished)) return
-      const branches = epicTasks.map((t) => t.branch).filter((b): b is string => !!b)
-      if (!branches.length) return
-      const dir = join(d.worktreeRoot, String(board.id), `epic-${epicId}-combined`)
-      await d.git.checkoutBase(board.repo_path, board.base_branch, dir)
-      for (const branch of branches) {
-        const r = await d.git.merge(dir, branch)
-        if (!r.ok && r.conflicts.length) await d.git.abortMerge(dir) // a conflicting branch is skipped, the rest still merge
-      }
-      d.db.setEpicState(epicId, { worktree_path: dir })
-    } catch (e) {
-      console.error('combined epic worktree failed', e)
-    }
   }
 
   /**
@@ -167,7 +136,6 @@ export function createFinisher(d: FinisherDeps) {
       d.db.setTaskState(taskId, { worktree_path: null })
     }
     d.db.setTaskState(taskId, { finished_at: new Date().toISOString() })
-    if (t.epic_id) await ensureEpicWorktree(t.epic_id)
     return `Finished: ${t.branch} kept`
   }
 
@@ -220,7 +188,7 @@ export function createFinisher(d: FinisherDeps) {
       changed()
     },
 
-    /** Delete an epic's combined worktree (the task branches are kept). */
+    /** Delete an epic's combined worktree, made by an older version (the task branches are kept). */
     async removeEpicWorktree(epicId: number) {
       const epic = d.db.getEpic(epicId)
       if (!epic?.worktree_path) return

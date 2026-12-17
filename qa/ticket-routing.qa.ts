@@ -57,7 +57,7 @@ test('mixed draft queues QA at its entry until its blocker finishes', async ({ p
   await expect(draft.getByRole('combobox', { name: 'Task 2 workflow' }).locator('option:checked')).toHaveText('QA → Write tests')
   await expect(draft.getByRole('checkbox', { name: '1. Implement checkout' })).toBeChecked()
   await draft.getByRole('combobox', { name: 'Workflow', exact: true }).selectOption({ label: 'QA' })
-  await draft.getByRole('button', { name: 'Create 2 tasks' }).click()
+  await draft.getByRole('button', { name: 'Create & start 2 tasks' }).click()
   await expect(draft.getByText('Proposed tasks (2)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
 
@@ -91,7 +91,7 @@ test('mixed draft queues QA at its entry until its blocker finishes', async ({ p
   await page.mouse.up()
   await expect(page.getByRole('button', { name: /^Done 1 ✓/ })).toBeVisible()
 
-  await expect(page.getByRole('button', { name: `${epicName} 1/2` })).toBeVisible()
+  await expect(page.getByRole('button', { name: `${epicName} 1/3` })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('button', { name: /^Browser coverage QA #/ })).toBeVisible()
   const released = await openCard(page, 'Browser coverage')
@@ -117,7 +117,7 @@ test('changed and reset choices use their current workflow entries at approval',
   const draft = await openEpic(page)
   await draft.getByRole('combobox', { name: 'Task 1 workflow' }).selectOption({ label: 'QA → Run & report' })
   await draft.getByRole('combobox', { name: 'Task 2 workflow' }).selectOption({ label: 'Same as above (Default)' })
-  await draft.getByRole('button', { name: 'Create 2 tasks' }).click()
+  await draft.getByRole('button', { name: 'Create & start 2 tasks' }).click()
   await expect(draft.getByText('Proposed tasks (2)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
 
@@ -131,13 +131,13 @@ test('changed and reset choices use their current workflow entries at approval',
   await expect(page.getByRole('main').getByText(`Verify: ${epicName}`, { exact: true })).toHaveCount(0)
 })
 
-test('legacy draft on a single-workflow board goes to Backlog', async ({ page, saveDraft }) => {
+test('a draft can wait in Backlog instead of starting', async ({ page, saveDraft }) => {
   await createEpic(page)
   await saveDraft(epicName, [{ title: 'Legacy checkout ticket' }])
 
   const draft = await openEpic(page)
   await expect(draft.getByRole('combobox', { name: 'Task 1 workflow' })).toHaveCount(0)
-  await draft.getByRole('button', { name: 'Create 1 task' }).click()
+  await draft.getByRole('button', { name: 'Create in Backlog' }).click()
   await expect(draft.getByText('Proposed tasks (1)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
 
@@ -149,12 +149,12 @@ test('one combined card queues behind the epic tasks and leaves epic chat availa
   await createEpic(page)
   await saveDraft(epicName, [{ title: 'Pending implementation' }, { title: 'Pending tests' }])
   const epic = await openEpic(page)
-  await epic.getByRole('button', { name: 'Create 2 tasks' }).click()
+  await epic.getByRole('button', { name: 'Create in Backlog' }).click()
   await expect(epic.getByText('Proposed tasks (2)')).toBeHidden()
   await epic.getByRole('textbox', { name: 'Message to the epic agent' }).fill('Which tasks are still open?')
   await expect(epic.getByRole('button', { name: 'Start epic chat' })).toBeEnabled()
   await expect(epic.getByRole('button', { name: 'Add verify card' })).toHaveCount(0)
-  await epic.getByRole('button', { name: 'Create combined card' }).click()
+  await epic.getByRole('button', { name: 'Open combined card' }).click()
   const title = `Combined: ${epicName}`
   const card = page.getByRole('dialog', { name: title, exact: true })
   await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Backlog/`)
@@ -177,7 +177,7 @@ test('legacy draft follows the reviewer’s draft-wide workflow', async ({ page,
   const draft = await openEpic(page)
   await draft.getByRole('combobox', { name: 'Workflow', exact: true }).selectOption({ label: 'QA' })
   await expect(draft.getByRole('combobox', { name: 'Task 1 workflow' }).locator('option:checked')).toHaveText('Same as above (QA)')
-  await draft.getByRole('button', { name: 'Create 1 task' }).click()
+  await draft.getByRole('button', { name: 'Create & start 1 task' }).click()
   await expect(draft.getByText('Proposed tasks (1)')).toBeHidden()
   await draft.getByRole('button', { name: 'Close' }).click()
 
@@ -198,7 +198,7 @@ test('unknown proposals block creation until each is changed or reset', async ({
   const draft = await openEpic(page)
   const qaRoute = draft.getByRole('combobox', { name: 'Task 2 workflow' })
   const docsRoute = draft.getByRole('combobox', { name: 'Task 3 workflow' })
-  const create = draft.getByRole('button', { name: 'Create 3 tasks' })
+  const create = draft.getByRole('button', { name: 'Create & start 3 tasks' })
   await expect(qaRoute.locator('option:checked')).toHaveText('Unavailable: Browser tests')
   await expect(docsRoute.locator('option:checked')).toHaveText('Unavailable: Docs')
   await expect(draft.getByRole('alert')).toHaveCount(2)
@@ -233,7 +233,7 @@ test('removing a selected workflow leaves its saved choice recoverable', async (
   const draft = await openEpic(page)
   await expect(draft.getByRole('combobox', { name: 'Task 1 workflow' }).locator('option:checked')).toHaveText(/^Unavailable:/)
   await expect(draft.getByRole('alert')).toContainText(/doesn't have this workflow/)
-  const create = draft.getByRole('button', { name: 'Create 1 task' })
+  const create = draft.getByRole('button', { name: 'Create & start 1 task' })
   await expect(create).toBeDisabled()
   await expect(page.getByRole('main').getByText('Browser coverage', { exact: true })).toHaveCount(0)
   await draft.getByRole('combobox', { name: 'Task 1 workflow' }).selectOption('')
@@ -242,5 +242,5 @@ test('removing a selected workflow leaves its saved choice recoverable', async (
   await draft.getByRole('button', { name: 'Close' }).click()
 
   const card = await openCard(page, 'Browser coverage')
-  await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Backlog/`)
+  await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Plan/`)
 })

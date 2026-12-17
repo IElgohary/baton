@@ -238,6 +238,8 @@ interface AgentActive extends BaseActive {
   killReason: string | null
   /** False after Stop: set the status but keep the card in its column. */
   move: boolean
+  /** This session just combined its epic's branches. */
+  combined?: boolean
 }
 
 interface VerificationActive extends BaseActive {
@@ -976,6 +978,7 @@ export function createRunner(d: RunnerDeps) {
           result = { type: 'failed', text: 'The combined checkout is incomplete. Finish merging the source commits and commit the resolution in this card before running it again.' }
         } else if (!a.killReason && !a.detached) {
           d.db.setTaskState(taskId, { merge_base: tip })
+          a.combined = true
         }
       }
 
@@ -1546,6 +1549,10 @@ export function createRunner(d: RunnerDeps) {
     for (const id of task.blocked_by) {
       const card = d.db.getTask(id)
       if (!card.branch) continue // completed manual card with no code
+      if (card.worktree_path && existsSync(card.worktree_path) && await d.git.isDirty(card.worktree_path)) {
+        if (active.has(card.id)) throw new Error(`Card #${card.number} is still being worked on. Let it finish before combining its branch.`)
+        await d.git.commitAll(card.worktree_path, `Baton: uncommitted work from "${card.title}"`)
+      }
       let sha = await d.git.branchSha(board.repo_path, card.branch)
       if (!sha) { // merged and deleted, usually: its last commit is then already in base
         sha = d.db.lastHeadSha(card.id, card.branch) ?? ''
@@ -1553,9 +1560,6 @@ export function createRunner(d: RunnerDeps) {
           throw new Error(`Card #${card.number}'s branch ${card.branch} is gone and its commits can't be found. Restore the branch, or remove the card from this card's blockers if its work is already in ${board.base_branch}.`)
         }
         record({ kind: 'info', text: `Branch ${card.branch} is gone: using card #${card.number}'s last recorded commit ${sha.slice(0, 12)}.` })
-      }
-      if (card.worktree_path && existsSync(card.worktree_path) && await d.git.isDirty(card.worktree_path)) {
-        throw new Error(`Commit the outstanding changes on card #${card.number} before combining its branch.`)
       }
       if (!sources.has(sha)) sources.set(sha, card)
     }
@@ -1989,7 +1993,9 @@ export function createRunner(d: RunnerDeps) {
           // column (the finisher notifies). Stopped by the user: they know.
           if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.is_done) {
             d.db.setTaskState(taskId, { attention: inconclusive ? 'failed' : ok ? 'done' : 'failed' })
-            d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
+            const epic = a.combined && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined
+            if (epic) d.notify?.('epic', `Epic ready: ${epic.title}`, `All its work is on ${task.branch}. ${summary}`)
+            else d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
         } else {
           d.db.finishRun(a.runId, ok, summary, identity)

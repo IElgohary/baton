@@ -2699,10 +2699,11 @@ test('a mixed draft: the QA task waits at its own entry for the code task, then 
   db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'test') })
   const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
   const epic = db.createEpic(boardId, 'Mixed', '', '#000000')
-  const [code, tests, verify] = api.approveDraft(epic, [
+  const [code, tests] = api.approveDraft(epic, [
     { title: 'code', description: '', blockedBy: [] }, { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
   ], true)
-  expect(db.getTask(code).column_id).toBe(backlog.id)
+  expect(db.getTask(code).column_id).toBe(plan.id)
+  const verify = db.getBoard(boardId).tasks.find((t) => t.uses_epic_context)!.id
   expect(db.getTask(tests)).toMatchObject({ column_id: qa.entry_column_id, status: 'queued', blocked: true })
   expect([...db.getTask(verify).blocked_by].sort()).toEqual([code, tests].sort())
   runner.pump()
