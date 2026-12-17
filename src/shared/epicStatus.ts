@@ -25,6 +25,11 @@ function isUnstartedTask(task: Task, firstColumnId: number): boolean {
   )
 }
 
+/** The one definition of a done card: it sits in a done column and its finish didn't fail. */
+export function isTaskDone(task: Pick<Task, 'column_id' | 'finish_error'>, doneColumnIds: ReadonlySet<number>): boolean {
+  return doneColumnIds.has(task.column_id) && !task.finish_error
+}
+
 function deriveFromPrecomputed(
   epicTasks: readonly Task[],
   doneColumnIds: ReadonlySet<number>,
@@ -34,7 +39,7 @@ function deriveFromPrecomputed(
     return 'created'
   }
 
-  if (epicTasks.every((task) => doneColumnIds.has(task.column_id))) {
+  if (epicTasks.every((task) => isTaskDone(task, doneColumnIds))) {
     return 'done'
   }
 

@@ -19,6 +19,8 @@ export interface FinisherDeps {
   push: (e: PushEvent) => void
   /** Shows a system notification (auto-finishes only: a finish the user started shows its result in the app). */
   notify?: (kind: 'finished', title: string, body: string) => void
+  /** A finish ended, either way: start the dependents that waited for it. */
+  onSettled?: () => void
   /** How long an auto-finish waits for a just-killed session to exit. */
   activeWaitMs?: number
 }
@@ -89,7 +91,7 @@ export function createFinisher(d: FinisherDeps) {
       const verifyColumns = new Set(columns.filter(isVerifyColumn).map((c) => c.id))
       const doneColumns = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
       const real = epicTasks.filter((t) => !verifyColumns.has(t.column_id))
-      const finished = (t: Task) => t.finished_at != null || doneColumns.has(t.column_id)
+      const finished = (t: Task) => !t.finish_error && (t.finished_at != null || doneColumns.has(t.column_id))
       if (!real.length || !real.every(finished)) return
       const branches = epicTasks.map((t) => t.branch).filter((b): b is string => !!b)
       if (!branches.length) return
@@ -198,7 +200,7 @@ export function createFinisher(d: FinisherDeps) {
           if (auto && !busyNow) d.notify?.('finished', `Couldn't finish: ${task.title}`, msg)
           throw new Error(msg)
         })
-        .finally(() => { inflight.delete(taskId); changed() })
+        .finally(() => { inflight.delete(taskId); changed(); d.onSettled?.() })
       inflight.set(taskId, p)
       return p
     },

@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { Breakdown, DraftTask, Epic, PushEvent } from '../../shared/types'
+import type { Breakdown, DraftTask, Epic, PushEvent, Task } from '../../shared/types'
 import type { Act } from './api'
 import { EpicDialog } from './EpicDialog'
 import { flushDom, mountDom, typeInto } from './testDom'
@@ -51,6 +51,19 @@ describe('EpicDialog combined worktree', () => {
     )
     expect(html).not.toContain('Combined worktree')
   })
+})
+
+it('lists the epic cards that could not finish and opens them', async () => {
+  window.api = { invoke: vi.fn(async (channel: string) => channel === 'getBreakdown'
+    ? { running: false, events: [], error: null, question: null } : []), on: () => () => {} } as never
+  const card = { id: 4, number: 12, title: 'Due dates', epic_id: baseEpic.id, finish_error: 'folder in use' } as Task
+  const opened = vi.fn()
+  mounted = await mountDom(<EpicDialog epic={baseEpic} columns={[]} tasks={[card, { ...card, id: 5, number: 13, finish_error: null }]}
+    harnesses={[]} act={passAct} onOpenTask={opened} onClose={() => {}} />)
+  const status = mounted.container.querySelector('[role="status"]')!
+  expect(status.textContent).toBe("1 card couldn't finish:#12 Due dates")
+  await act(async () => status.querySelector('button')!.click())
+  expect(opened).toHaveBeenCalledWith(4)
 })
 
 describe('EpicDialog proposed tasks scrolling', () => {
