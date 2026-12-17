@@ -288,7 +288,8 @@ test('openTaskFile opens only viewable files inside the board checkout or the ta
     symlinkSync(join(outside, 'secret.html'), join(repo, 'link.html'))
 
     const opened: string[] = []
-    const { db, api } = setup({ openPath: async (p: string) => { opened.push(p) } })
+    const attachments = createAttachments({ db: createDb(':memory:'), rootDir: join(dir, 'attachments') })
+    const { db, api } = setup({ attachments, openPath: async (p: string) => { opened.push(p) } })
     const boardId = db.createBoard('real', repo, 'main', 'fake')
     const task = db.createTask(boardId, db.getBoard(boardId).columns[1].id, 't')
     db.setTaskState(task, { worktree_path: worktree })
@@ -310,8 +311,14 @@ test('openTaskFile opens only viewable files inside the board checkout or the ta
     for (const [path, error] of refused) await expect(api.openTaskFile(task, path), path).rejects.toThrow(error)
     expect(opened).toHaveLength(2)
 
+    mkdirSync(attachments.dirForTask(task), { recursive: true })
+    const report = join(attachments.dirForTask(task), 'index.html')
+    writeFileSync(report, '<p>QA run</p>')
+    await api.openTaskFile(task, report) // the card's own files folder
+
     const other = db.createTask(boardId, db.getBoard(boardId).columns[1].id, 'no worktree')
     await expect(api.openTaskFile(other, join(worktree, 'clip.webm'))).rejects.toThrow(/inside this board/)
+    await expect(api.openTaskFile(other, report)).rejects.toThrow(/inside this board/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

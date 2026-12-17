@@ -274,7 +274,7 @@ describe('ArtifactView local file links', () => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
     const opened: string[] = []
     const artifact: Artifact = { id: 3, task_id: 10, run_id: 1, column_id: 2, name: 'findings.md', updated_at: '2026-12-14 10:00:00',
-      content: 'Videos: [review page](/repo/storage/verification/runs/b/1/index.html)' }
+      content: 'Videos: [review page](/repo/storage/verification/runs/b/1/index.html) [saved](</Users/me/Application Support/run/index.html>)' }
     const host = document.createElement('div')
     document.body.append(host)
     const root = createRoot(host)
@@ -283,6 +283,9 @@ describe('ArtifactView local file links', () => {
     expect(link.getAttribute('href')).toBe('file:///repo/storage/verification/runs/b/1/index.html')
     await act(async () => { link.click() })
     expect(opened).toEqual(['/repo/storage/verification/runs/b/1/index.html'])
+    const spaced = [...host.querySelectorAll('a')].find((a) => a.textContent === 'saved')!
+    await act(async () => { spaced.click() })
+    expect(opened[1]).toBe('/Users/me/Application Support/run/index.html')
     await act(async () => { root.unmount() })
     host.remove()
   })

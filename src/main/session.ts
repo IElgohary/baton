@@ -8,13 +8,13 @@ import type { Harness, HarnessAttachment } from './harnesses/types'
 export type Spawn = (bin: string, args: string[], opts: SpawnOptions) => ChildProcess
 
 /** Instructions appended to a session's first turn: how the agent reports back. Harness-agnostic. */
-export function protocol({ questions, inconclusive = false }: { questions: boolean; inconclusive?: boolean }): string {
+export function protocol({ questions, inconclusive = false, prReview = false }: { questions: boolean; inconclusive?: boolean; prReview?: boolean }): string {
   return `
 
 ---
 How this session works (you are running inside a kanban app, not a chat):
 - Keep working until this step is completely finished. Then end your final reply with a line containing only [DONE].
-  If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.${inconclusive ? ' Reserve [FAILED] for an actionable defect.' : ''}
+  If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.${inconclusive && !prReview ? ' Reserve [FAILED] for an actionable defect.' : ''}
 ${inconclusive ? '- If you cannot reach a verdict because evidence is missing, end with a line starting with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict. This must be a nonempty explanation.' : ''}
 ${questions
     ? `- If you need a decision or information from the user, end your reply with a line containing only [QUESTION],
@@ -24,7 +24,9 @@ ${questions
 <artifact name="plan.md">
 …full content…
 </artifact>
-  Saving again with the same name replaces it. Artifacts are stored by the app, not in the repository.`
+  Saving again with the same name replaces it. Artifacts are stored by the app, not in the repository.${prReview ? `
+- This step reviews a pull request. Defects you find are its result, not a failure: report them and end with [DONE],
+  however serious they are. Use [FAILED] only if the review itself could not run.` : ''}`
 }
 
 /** Sent when a turn ends without a marker (early reply, background work, blocked tool…). */

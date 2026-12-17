@@ -1,3 +1,4 @@
+import { workflowTemplate } from '../shared/workflowTemplates'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -476,6 +477,32 @@ test('listBoards counts the cards and epics wanting attention (not archived card
   expect(db.listBoards()[0]).toMatchObject({ attention: 2, questions: 1 })
 })
 
+test('upgrade rewrites unedited Review PR prompts and leaves edited ones, and ones with a failure route, alone', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
+  let db = createDb(file)
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const fixed = workflowTemplate('pr-review')!.stages[0].agent!.runners.map((r) => r.prompt)
+  const old = fixed.map((p) => p.replace('Defects you find are the result of this review, not a failure: report them and end with [DONE].',
+    'Reserve [FAILED] for an actionable defect Build can fix; the task then follows this stage\'s failure route.'))
+  const runners = [...old.slice(0, 3), `${old[3]} In French.`].map((prompt) => ({ harness: 'h', model: '', prompt }))
+  const stage = (onFailure: number | null) => {
+    const id = db.addColumn(board, 'PR')
+    db.updateColumn(id, { review_role: 'pr-review', trigger: { ...runners[0], permission: 'read', onSuccess: null, onFailure, runners } })
+    return id
+  }
+  const plain = stage(null), routed = stage(db.getBoard(board).columns[2].id)
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 43')
+  raw.close()
+  db = createDb(file)
+  const prompts = (id: number) => db.getColumn(id)!.trigger!.runners!.map((r) => r.prompt)
+  expect(prompts(plain)).toEqual([...fixed.slice(0, 3), `${old[3]} In French.`])
+  expect(db.getColumn(plain)!.trigger!.prompt).toBe(fixed[0])
+  expect(prompts(routed)).toEqual(runners.map((r) => r.prompt))
+  db.close()
+})
+
 test('upgrade to notify only: old deliveries count as finished, verification failures still wait for the user', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
   let db = createDb(file)
@@ -707,7 +734,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(43)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(44)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2519,6 +2546,6 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(43)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(44)
   upgraded.close()
 })

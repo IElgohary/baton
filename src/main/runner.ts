@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   buildPrReviewAttribution,
@@ -70,6 +70,11 @@ function scopeCheck(column: Column, task: Task): string {
   if (!column.trigger || column.review_role === 'pr-review' || task.uses_epic_context) return ''
   return isReviewStage(column) ? REVIEW_SCOPE_CHECK : SCOPE_CHECK
 }
+
+/** A PR review whose findings are its result. One with its own failure route still sends defects there. */
+const isPrReport = (column: Column) => column.review_role === 'pr-review' && !column.trigger?.onFailure
+
+const ASK_FOR_PR = 'Which pull request should I review? Reply with its number or its GitHub link.'
 
 type PrReference = { number: number | null; repo: string | null; source: string; reason?: string }
 /**
@@ -271,6 +276,7 @@ interface FanoutContext {
   epicContext: string
   epicAttachments: HarnessAttachment[]
   addDirs?: string[]
+  filesDir: string
   artifacts: { name: string; content: string }[]
   diff: string
   prevSummary: string
@@ -515,6 +521,7 @@ export function createRunner(d: RunnerDeps) {
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
+    if (!resume && (col?.trigger || columnScript(col))) d.db.waitForGuidance(taskId)
     if (col && (col.trigger || columnScript(col) || (!col.is_done && needsCombinedCheckout(task)))) d.db.enqueue(taskId, resume, null, [], correction, origin)
     else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
       if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
@@ -576,6 +583,9 @@ export function createRunner(d: RunnerDeps) {
 
   function pump() {
     if (closing || paused) return
+    for (const g of d.db.releaseFailedGuidance()) {
+      d.notify?.('failed', `Continuing without: ${g.title}`, `${g.waiting} card${g.waiting === 1 ? '' : 's'} waiting for it will run without this guidance.`)
+    }
     advanceReady()
     const max = Math.max(1, d.db.getSettings().maxConcurrency)
     // A group is admitted atomically: if all of its child slots don't fit, it stays queued as a whole.
@@ -588,11 +598,46 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
+  /** Where `{{card.files}}` points: the card's own folder, created only for prompts that use it, deleted with the card. */
+  function cardFilesDir(taskId: number, prompts: string[]): string {
+    const dir = d.attachments?.dirForTask(taskId)
+    if (!dir || !prompts.some((p) => /{{\s*card\.files\s*}}/.test(p))) return ''
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  /** The card has Build or Script results of its own, so a PR review has something to judge without a PR. */
+  const hasRecordedWork = (taskId: number) => d.db.listTaskVerificationEvidence(taskId).length > 0
+    || d.db.listRuns(taskId).some((run) => run.build_role === 'build' && run.ended_at)
+
+  const lacksPr = (task: Task) => prReferences(task).length === 0 && !hasRecordedWork(task.id)
+
+  /** A PR review without a PR asks for it before any reviewer starts; the answer is added to the card. */
+  function askForPr(task: Task, col: Column) {
+    const trigger = col.trigger!
+    const runId = d.db.createRun({ task_id: task.id, column_id: col.id, harness: trigger.harness, model: trigger.model })
+    d.db.setRunQuestion(runId, ASK_FOR_PR)
+    d.db.setStatus(task.id, 'waiting')
+    d.db.setTaskState(task.id, { attention: 'question' })
+    d.notify?.('question', `Question: ${task.title}`, ASK_FOR_PR)
+    changed()
+  }
+
   async function start(q: Queued) {
+    const asked = q.resume ? d.db.pendingRun(q.taskId) : undefined
+    if (asked?.question === ASK_FOR_PR) {
+      const task = d.db.getTask(q.taskId)
+      if (q.message && lacksPr(task)) d.db.updateTask(task.id, { description: `${task.description}\n\nPR: ${q.message.trim()}`.trim() })
+      if (q.message) d.db.appendEvent(asked.id, { kind: 'user', text: q.message })
+      d.db.setRunQuestion(asked.id, null)
+      d.db.finishRun(asked.id, true, ASK_FOR_PR)
+      q = { taskId: q.taskId, resume: false, message: undefined }
+    }
     // Verification columns run deterministic checks, never an agent session.
     const initial = d.db.getTask(q.taskId)
     const initialCol = d.db.getColumn(initial.column_id)
     if (needsCombinedCheckout(initial)) return startSingle(q)
+    if (initialCol?.trigger && initialCol.review_role === 'pr-review' && q.message === undefined && !q.resume && lacksPr(initial)) return askForPr(initial, initialCol)
     if (initialCol && columnScript(initialCol)) return startScriptColumn(initial, initialCol)
     const fresh = q.message !== undefined && !q.resume
     const pending = q.resume ? d.db.pendingRun(q.taskId) : undefined
@@ -823,6 +868,7 @@ export function createRunner(d: RunnerDeps) {
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
+      const filesDir = cardFilesDir(taskId, [trigger.prompt])
       const attachmentDirs = d.attachments?.readDirs(taskId, task.epic_id) ?? []
       const renderPrompt = async () => {
         const template = reviewPrompt(col, trigger.prompt)
@@ -854,6 +900,7 @@ export function createRunner(d: RunnerDeps) {
           branch,
           base: board.base_branch,
           worktree,
+          'card.files': filesDir,
           diff,
           artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
           ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
@@ -864,7 +911,7 @@ export function createRunner(d: RunnerDeps) {
         return [prompt, epicContext, scopeCheck(col, task), combinedPatch].filter(Boolean).join('\n\n')
       }
       const singleReview = !combining && Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && isReviewStage(col))
-      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview })
+      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview, prReview: isPrReport(col) })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const prompt = correctionStart ? '' : await renderPrompt()
@@ -1210,6 +1257,7 @@ export function createRunner(d: RunnerDeps) {
         epicContext: [epicContextFor(task, effective.map((c) => c.prompt)), scopeCheck(col, task)].filter(Boolean).join('\n\n'),
         epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
         addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
+        filesDir: cardFilesDir(taskId, effective.map((c) => c.prompt)),
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
         diff, prevSummary, blockerReferences, blockerDirs: blockerDir ? [blockerDir] : [],
         reviewEvidence: reviewSnapshot?.text ?? '',
@@ -1301,6 +1349,7 @@ export function createRunner(d: RunnerDeps) {
         branch: ctx.branch,
         base: ctx.baseBranch,
         worktree: ctx.worktree,
+        'card.files': ctx.filesDir,
         diff: ctx.diff,
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
@@ -1308,7 +1357,7 @@ export function createRunner(d: RunnerDeps) {
       const combinedPatch = ctx.task.epic_base_sha && !isReviewStage(ctx.column) && !/{{\s*diff\s*}}/.test(child.config.prompt) ? `## Combined epic changes\n\n${ctx.diff}` : ''
       const prompt = [basePrompt, ctx.epicContext, combinedPatch, formatAttachmentsSection('Attached files for this epic', ctx.epicAttachments)].filter(Boolean).join('\n\n')
       const reviewGroup = isReviewStage(ctx.column)
-      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: reviewGroup })
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: reviewGroup, prReview: isPrReport(ctx.column) })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
         : resuming && reuse
@@ -1436,7 +1485,9 @@ export function createRunner(d: RunnerDeps) {
     }
 
     const failed = a.children.some((c) => a.outcomes.get(c.index)?.type === 'failed')
-    const inconclusive = !failed && a.children.some((c) => a.outcomes.get(c.index)?.type === 'inconclusive')
+    // One reviewer's gap doesn't hold up a PR review the others finished: the summary carries it to the next step.
+    const partial = d.db.getColumn(a.columnId)?.review_role === 'pr-review' && a.children.some((c) => a.outcomes.get(c.index)?.type === 'done')
+    const inconclusive = !failed && !partial && a.children.some((c) => a.outcomes.get(c.index)?.type === 'inconclusive')
     const summary = a.children.map((c) => {
       const o = a.outcomes.get(c.index)
       return `## ${c.label}${o?.type === 'inconclusive' ? ' — Inconclusive' : ''}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : o?.type === 'inconclusive' ? 'Evidence missing; no verdict' : 'Done')}`
@@ -1590,6 +1641,14 @@ export function createRunner(d: RunnerDeps) {
     return { heads: [...independent, base], instructions }
   }
 
+  /** `b` is a workflow's AGENTS.md card and this worktree already holds the section it adds. */
+  function hasGuidance(b: Task, worktree: string): boolean {
+    const heading = b.description.match(/^## .+$/m)?.[0]
+    return heading !== undefined && d.db.isGuidance(b.id) && ['AGENTS.md', 'CLAUDE.md'].some((f) => {
+      try { return readFileSync(join(worktree, f), 'utf8').includes(heading) } catch { return false }
+    })
+  }
+
   /**
    * Bring blockers' work into this task's worktree: merge each blocker branch (committing a blocker's leftover
    * uncommitted work first). Runs at every session start; already-merged branches are a no-op. Returns notes for
@@ -1608,6 +1667,10 @@ export function createRunner(d: RunnerDeps) {
       if (!r.ok && !r.conflicts.length) { // the user may have merged and deleted the branch
         const sha = d.db.lastHeadSha(b.id, b.branch)
         if (sha) r = await d.git.merge(worktree, sha)
+      }
+      if (!r.ok && hasGuidance(b, worktree)) { // squash-merged into the base: the worktree already has it
+        if (r.conflicts.length) await d.git.abortMerge(worktree)
+        continue
       }
       if (r.ok) {
         if (r.changed) record({ kind: 'info', text: `Merged blocker branch ${b.branch} ("${b.title}")` })
@@ -1874,7 +1937,7 @@ export function createRunner(d: RunnerDeps) {
 
     // A PR review judges the PR's diff, not the checkout's, but still gets what this card's own Build and Scripts recorded.
     const prOnly = column.review_role === 'pr-review'
-    const recorded = !prOnly || d.db.listTaskVerificationEvidence(taskId).length > 0 || d.db.listRuns(taskId).some((run) => run.build_role === 'build' && run.ended_at)
+    const recorded = !prOnly || hasRecordedWork(taskId)
     if (recorded) {
       try {
         let currentSha = ''

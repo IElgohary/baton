@@ -4,7 +4,7 @@ import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 
-const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'review.evidence', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'column.name', 'board.name']
+const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'review.evidence', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'card.files', 'column.name', 'board.name']
 
 interface Props {
   column: Column
