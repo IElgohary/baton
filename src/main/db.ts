@@ -643,6 +643,24 @@ const STEPS: Step[] = [
         run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
       }
     }
+  },
+  // 36: recognize customized stock review prompts too, including databases already at 35.
+  // The stock review instructions have a distinctive opening and verdict protocol; require both.
+  ({ all, run }) => {
+    for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      if (row.review_role === 'review' || row.review_role === 'pr-review') continue
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (typeof trigger.prompt !== 'string') continue
+      const prompt = trigger.prompt
+      const stockReview = prompt.includes('Review these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed.') &&
+        prompt.includes('findings as an artifact named review.md')
+      if (stockReview) run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+      else if ((trigger.runners?.length ?? 0) > 1 &&
+        trigger.runners?.every((runner) => runner.prompt.includes('The card names a pull request.'))) {
+        run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+      }
+    }
   }
 ]
 
@@ -1978,7 +1996,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
     updateColumn(id: number, patch: {
       name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null
-      script?: ColumnScript | null; verify?: ColumnVerification | null
+      script?: ColumnScript | null; verify?: ColumnVerification | null; review_role?: 'review' | 'pr-review' | null
     }) {
       const raw = get<Row>('SELECT * FROM columns WHERE id = ?', id)
       if (!raw) throw new Error(`Column ${id} not found`)
@@ -2003,6 +2021,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         validRoute(current, script.onFailure, 'Script')
       }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
+      if (patch.review_role !== undefined) run('UPDATE columns SET review_role = ? WHERE id = ?', patch.review_role, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)

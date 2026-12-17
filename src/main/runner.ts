@@ -18,7 +18,6 @@ import { CONTINUE_PROMPT, protocol, startSession, type Marker, type Spawn } from
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 import type { PrReviewEvidence } from './prs'
 import type { Verifier } from './verify'
-import { STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
 
 export interface RunnerDeps {
   db: Db
@@ -44,9 +43,7 @@ export interface RunnerDeps {
 }
 
 function isReviewStage(column: Column): boolean {
-  if (column.review_role === 'review') return true
-  // Compatibility for pre-role workflows with the uncustomized stock Review prompt.
-  return column.trigger?.prompt === STOCK_REVIEW_PROMPT
+  return column.review_role === 'review' || column.review_role === 'pr-review'
 }
 
 type PrReference = { number: number | null; repo: string | null; source: string; reason?: string }
@@ -798,7 +795,7 @@ export function createRunner(d: RunnerDeps) {
       }
       const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
       if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
-      if (reviewEvidence && !trigger.prompt.includes('{{review.evidence}}')) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
+      if (reviewEvidence && !firstTurn.includes(reviewEvidence)) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
       const firstTurnAttachments: HarnessAttachment[] =
         reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
