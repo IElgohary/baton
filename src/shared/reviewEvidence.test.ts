@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Artifact, BoardScript, Run, VerificationEvidence } from './types'
-import { collectReviewEvidence } from './reviewEvidence'
+import { bounded, collectReviewEvidence } from './reviewEvidence'
 
 const script: BoardScript = { id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '.', env: {}, required: true, timeoutSeconds: 30 }
 const evidence = (patch: Partial<VerificationEvidence['run']> = {}, output: string | null = 'ok'): VerificationEvidence => ({
@@ -47,5 +47,23 @@ describe('Review evidence', () => {
     expect(collect([evidence()])).toContain('unit')
     expect(collect([], { scripts: [{ ...script, id: 'other', name: 'Other' }] })).toContain('Script: Other')
     expect(collect([], { scripts: [{ ...script, id: 'other', name: 'Other' }] })).not.toContain('Output reference: out-1')
+  })
+
+  it('marks freshness unknown when cleanliness or revision is unavailable', () => {
+    expect(collect([evidence()], { isDirty: null })).toContain('Freshness: unknown (checkout state unavailable)')
+    expect(collect([evidence()], { currentSha: '' })).toContain('Freshness: unknown (checkout state unavailable)')
+    expect(collect([evidence({ worktree_dirty: 1 })])).toContain('Freshness: stale')
+  })
+
+  it('flags mismatched Build summaries and puts newest reports first', () => {
+    const older = { ...build, id: 2, head_sha: 'rev-a', summary: 'older report' }
+    const newer = { ...build, id: 3, head_sha: 'rev-b', summary: 'newer report' }
+    const text = collect([], { buildRuns: [older, newer] })
+    expect(text.indexOf('newer report')).toBeLessThan(text.indexOf('older report'))
+    expect(text).toContain('mismatched (current rev-a)')
+  })
+
+  it('honors every bounded size', () => {
+    for (const limit of [0, 1, 5, 23, 24, 25]) expect(bounded('x'.repeat(100), limit).length).toBeLessThanOrEqual(limit)
   })
 })

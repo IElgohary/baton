@@ -225,6 +225,7 @@ export interface Column {
   shared_role?: SharedColumnRole | null
   /** Stable stage purpose; survives renames and prompt customization. */
   review_role?: 'review' | 'pr-review' | null
+  build_role?: 'build' | null
 }
 
 export interface Task {
@@ -475,6 +476,8 @@ export interface Run {
   runner_index: number | null
   /** Human label shown in the card's activity list. */
   runner_label: string | null
+  /** Captured when the session starts; survives later stage renames. */
+  build_role?: 'build' | null
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'

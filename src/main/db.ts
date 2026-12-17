@@ -643,6 +643,18 @@ const STEPS: Step[] = [
         run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
       }
     }
+  },
+  // 36: persist Build purpose independently of the mutable stage name.
+  ({ addColumn, all, run }) => {
+    addColumn('columns', 'build_role', 'TEXT')
+    addColumn('runs', 'build_role', 'TEXT')
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (trigger.prompt === STOCK_BUILD_PROMPT || trigger.prompt === VERIFICATION_STOCK_BUILD_PROMPT || trigger.prompt === LEGACY_STOCK_BUILD_PROMPT)
+        run("UPDATE columns SET build_role = 'build' WHERE id = ?", Number(row.id))
+    }
+    run("UPDATE runs SET build_role = 'build' WHERE column_id IN (SELECT id FROM columns WHERE build_role = 'build')")
   }
 ]
 
@@ -695,13 +707,13 @@ export { STOCK_BUILD_PROMPT }
 
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
-function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true; shared_role?: SharedColumnRole; review_role?: 'review' | 'pr-review' }[] {
+function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true; shared_role?: SharedColumnRole; review_role?: 'review' | 'pr-review'; build_role?: 'build' }[] {
   const t = (permission: Trigger['permission'], prompt: string): Trigger =>
     ({ harness, model: '', permission, prompt, onSuccess: null, onFailure: null })
   return [
     { name: 'Backlog', shared_role: 'backlog' },
     { name: 'Plan', trigger: t('read', STOCK_PLAN_PROMPT) },
-    { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
+    { name: 'Build', build_role: 'build', trigger: t('full', STOCK_BUILD_PROMPT) },
     { name: 'Review', failBack: true, review_role: 'review', trigger: t('read', STOCK_REVIEW_PROMPT) },
     { name: 'Done', is_done: 1, shared_role: 'done' },
     // Where verify cards and one-off tasks wait. Last on purpose: auto-start moves cards to the next ⚡ column to
@@ -1091,6 +1103,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       workflow_id: workflow_id == null ? null : Number(workflow_id),
       shared_role: (shared_role as SharedColumnRole | null) ?? null,
       review_role: (c.review_role as 'review' | 'pr-review' | null) ?? null,
+      build_role: (c.build_role as 'build' | null) ?? null,
       // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
       // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
       trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,
@@ -1799,8 +1812,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           name, repoPath, baseBranch, finishMode).lastInsertRowid)
         const cols = defaultColumns(defaultHarness)
         // The done column finishes cards that reach it.
-        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role, review_role) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null, c.review_role ?? null).lastInsertRowid))
+        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role, review_role, build_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null, c.review_role ?? null, c.build_role ?? null).lastInsertRowid))
         // One default workflow owns every non-shared stage; its entry is Plan (or the first exclusive column).
         const planIndex = cols.findIndex((c) => !c.shared_role && c.name === 'Plan')
         const entryIndex = planIndex >= 0 ? planIndex : Math.max(0, cols.findIndex((c) => !c.shared_role))
@@ -1965,12 +1978,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         const ids = columnIds(source.board_id)
         const index = ids.indexOf(id)
         const script = source.script ?? source.verify
-        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role, review_role)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
+        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role, review_role, build_role)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
           source.trigger ? JSON.stringify(source.trigger) : null,
           script ? JSON.stringify({ onSuccess: script.onSuccess, onFailure: script.onFailure }) : null,
           script ? JSON.stringify(script) : null,
-          source.workflow_id ?? null, null, source.review_role ?? null).lastInsertRowid)
+          source.workflow_id ?? null, null, source.review_role ?? null, source.build_role ?? null).lastInsertRowid)
         ids.splice(index + 1, 0, newId)
         renumber('columns', ids)
         return newId
@@ -2304,10 +2317,10 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
 
     // runs
-    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label'>>): number {
+    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label' | 'build_role'>>): number {
       // prompt '' keeps older DBs (prompt NOT NULL, no default) working
-      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label) VALUES (?, ?, ?, ?, '', ?, ?, ?)",
-        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null).lastInsertRowid)
+      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label, build_role) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)",
+        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null, r.build_role ?? null).lastInsertRowid)
       if (r.fanout_group_id != null) {
         run('UPDATE fanout_groups SET last_run_id = ? WHERE id = ? AND (last_run_id IS NULL OR last_run_id < ?)', id, r.fanout_group_id, id)
       }
