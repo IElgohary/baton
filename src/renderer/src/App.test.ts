@@ -59,8 +59,6 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id' | 'ep
     branch: null,
     pr_url: null,
     pr_number: null,
-    merged_at: null,
-    published_at: null,
     finished_at: null,
     worktree_path: null,
     artifacts: 0,
@@ -501,7 +499,7 @@ describe('resolveOverviewOpen', () => {
     name: `board ${id}`,
     repo_path: `/board-${id}`,
     base_branch: 'main',
-    finish_mode: 'merge', verification_required: 0, verification_checks: []
+    verification_required: 0, verification_checks: []
   })
 
   it('routes a card to its own board and the requested card id', () => {
@@ -564,7 +562,7 @@ describe('boardSummaries', () => {
     name: `board ${id}`,
     repo_path: `/board-${id}`,
     base_branch: 'main',
-    finish_mode: 'merge', verification_required: 0, verification_checks: []
+    verification_required: 0, verification_checks: []
   })
 
   const item = (boardId: number, id: number, attention: Attention, section: OverviewSection): OverviewTaskItem => ({

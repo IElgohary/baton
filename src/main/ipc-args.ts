@@ -137,7 +137,6 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   listBranches: [id],
   renameBoard: [id, str],
   updateBaseBranch: [id, str],
-  setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
   updateBoardVerification: [id, verificationConfig],
   updateBoardScripts: [id, scriptConfig],
   updateBoardScriptConfig: [id, scriptConfig],

@@ -156,7 +156,7 @@ app.whenReady().then(async () => {
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
-  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
+  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, verification: liveVerification })
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
   const billing = createProviderBillingService(db)
   const api = createApi({

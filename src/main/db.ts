@@ -40,7 +40,7 @@ import {
 } from '../shared/analytics'
 import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/pricing'
 import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
-import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
+import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
@@ -709,6 +709,17 @@ const STEPS: Step[] = [
       try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
       if (trigger.permission === 'full') run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
     }
+  },
+  // 43: notify only. Finishing no longer merges, pushes or opens PRs, so work delivered that way counts as finished,
+  // and so do Done cards whose delivery failed (their branch is kept). Verification failures still need the user.
+  ({ run }) => {
+    const inDone = 'column_id IN (SELECT id FROM columns WHERE is_done = 1)'
+    run("UPDATE boards SET finish_mode = 'notify'")
+    run(`UPDATE tasks SET finished_at = COALESCE(merged_at, published_at, datetime('now')) WHERE finished_at IS NULL
+      AND (merged_at IS NOT NULL OR published_at IS NOT NULL OR (pr_url IS NOT NULL AND pr_number IS NULL AND ${inDone}))`)
+    run(`UPDATE tasks SET finish_error = NULL, finished_at = COALESCE(finished_at, datetime('now'))
+      WHERE finish_error IS NOT NULL AND finish_error NOT LIKE 'Required verification%' AND branch IS NOT NULL
+      AND NOT (uses_epic_context = 1 AND merge_base IS NULL) AND ${inDone}`)
   }
 ]
 
@@ -1874,10 +1885,11 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           || a.board.id - b.board.id || a.id - b.id)
       return { items, boards }
     },
-    createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
+    createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string): number {
       return tx(() => {
-        const id = Number(run('INSERT INTO boards (name, repo_path, base_branch, finish_mode) VALUES (?, ?, ?, ?)',
-          name, repoPath, baseBranch, finishMode).lastInsertRowid)
+        // finish_mode is no longer read; 'notify' keeps an older Baton opening this database from merging or pushing.
+        const id = Number(run("INSERT INTO boards (name, repo_path, base_branch, finish_mode) VALUES (?, ?, ?, 'notify')",
+          name, repoPath, baseBranch).lastInsertRowid)
         const cols = defaultColumns(defaultHarness)
         // The done column finishes cards that reach it.
         const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role, review_role, build_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1901,7 +1913,6 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
     renameBoard: (id: number, name: string) => void run('UPDATE boards SET name = ? WHERE id = ?', name, id),
     updateBoardBase: (id: number, branch: string) => void run('UPDATE boards SET base_branch = ? WHERE id = ?', branch, id),
-    setFinishMode: (id: number, mode: FinishMode) => void run('UPDATE boards SET finish_mode = ? WHERE id = ?', mode, id),
     getScriptConfig(boardId: number): BoardScriptConfig {
       const row = get<{ verification_required: number; scripts_required: number; scripts_json: string; verification_checks_json: string }>(
         'SELECT verification_required, scripts_required, scripts_json, verification_checks_json FROM boards WHERE id = ?', boardId)
@@ -2311,8 +2322,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
     setTaskState(id: number, patch: {
       branch?: string; worktree_path?: string | null
-      merged_at?: string | null; merge_base?: string | null; epic_base_sha?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
-      published_at?: string | null; finished_at?: string | null
+      merge_base?: string | null; epic_base_sha?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
+      finished_at?: string | null
       auto_start?: number; attention?: Attention | null; failure_bounces?: number; blocker?: TaskBlocker | null
     }) {
       for (const [k, v] of Object.entries(patch)) {
@@ -2497,6 +2508,9 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
              column_id = excluded.column_id, updated_at = datetime('now')`,
         a.task_id, a.run_id, a.column_id, a.name, a.content)
     },
+    /** The last commit a session left on the card's branch: finds its work after the user merged and deleted the branch. */
+    lastHeadSha: (taskId: number, branch: string): string | null =>
+      get<{ head_sha: string }>('SELECT head_sha FROM runs WHERE task_id = ? AND branch = ? AND head_sha IS NOT NULL ORDER BY id DESC LIMIT 1', taskId, branch)?.head_sha ?? null,
     listArtifacts: (taskId: number) => all<Artifact>('SELECT * FROM artifacts WHERE task_id = ? ORDER BY name', taskId),
     /** Save an artifact that isn't tied to a session run (e.g. a generated review guide); reuses the task's latest run. */
     upsertArtifact(taskId: number, name: string, content: string) {

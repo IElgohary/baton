@@ -210,7 +210,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
                 if (confirm('Remove the combined worktree? The task branches are kept.')) act(call('removeEpicWorktree', epic.id))
               }}>Remove worktree</button>
             </div>
-            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Created in notify mode once every task is done.</p>
+            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Created once every task is done.</p>
           </section>
         )}
 

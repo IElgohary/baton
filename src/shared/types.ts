@@ -19,16 +19,11 @@ export interface Trigger {
   runners?: AgentRunnerConfig[]
 }
 
-/** How a finished task gets into the base branch: a local merge, a pull request, a pushed branch (publish), or
- * nothing at all (notify only). */
-export type FinishMode = 'merge' | 'pr' | 'publish' | 'notify'
-
 export interface Board {
   id: number
   name: string
   repo_path: string
   base_branch: string
-  finish_mode: FinishMode
   /** 1 = every required board script must pass before the board's cards can be considered verified. */
   verification_required: number
   /** Script terminology alias of `verification_required`; the two always carry the same value. */
@@ -212,7 +207,7 @@ export interface Column {
   name: string
   position: number
   is_done: number
-  /** 1 = finish cards that enter this column (merged, PR'd, published or just notified, per the board's finish mode). */
+  /** 1 = finish cards that enter this column (see finish.ts). */
   finish_on_enter: number
   trigger: Trigger | null
   /** Deterministic board scripts run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
@@ -259,20 +254,16 @@ export interface Task {
   resolved: boolean
   /** 1 = once unblocked, move to the next ⚡ column and start (cleared when that happens or you move the card). */
   auto_start: number
-  /** Set once finished by a local merge. */
-  merged_at: string | null
   /**
    * The card's immutable diff baseline: the worktree commit (base plus blocker context) its own changes are measured
    * from. Recorded once when the card first runs; finishing never replaces it.
    */
   merge_base: string | null
-  /** Set once finished by opening a pull request. */
+  /** The pull request the card is linked to (or, on older cards, was finished with). */
   pr_url: string | null
   /** PR number when the card was created from a pull request. */
   pr_number: number | null
-  /** Set once finished by pushing the branch (publish mode). */
-  published_at: string | null
-  /** Set once a finish ran in notify mode: the card is done, nothing was merged, pushed or opened. */
+  /** Set once finished: leftover work is committed, the worktree removed and the branch kept. */
   finished_at: string | null
   /** This card's harness, overriding its ⚡ column's (null = the column's). */
   harness: string | null
@@ -399,7 +390,7 @@ export interface Epic {
   title: string
   description: string
   color: string
-  /** Notify-mode only: one worktree holding every finished task branch merged, for reviewing the whole epic. */
+  /** One worktree holding every finished task branch merged, for reviewing the whole epic. */
   worktree_path: string | null
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null

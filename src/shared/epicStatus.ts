@@ -20,9 +20,7 @@ function isUnstartedTask(task: Task, firstColumnId: number): boolean {
     task.column_id === firstColumnId &&
     task.status === 'idle' &&
     task.branch === null &&
-    task.merged_at === null &&
     task.pr_url === null &&
-    task.published_at === null &&
     task.finished_at === null
   )
 }

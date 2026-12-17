@@ -16,8 +16,6 @@ test('valid calls pass', () => {
   expect(() => checkArgs('updateTask', [1, { branch: 'feat/login' }])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [] }, { title: 'b', description: 'd', blockedBy: [0] }]])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: 42 }, { title: 'b', description: '', blockedBy: [], workflow: undefined }]])).not.toThrow()
-  expect(() => checkArgs('setFinishMode', [1, 'pr'])).not.toThrow()
-  for (const mode of ['merge', 'pr', 'publish', 'notify']) expect(() => checkArgs('setFinishMode', [1, mode])).not.toThrow()
   expect(() => checkArgs('startBrainstorm', [1, 'fake', ''])).not.toThrow()
   expect(() => checkArgs('answerBreakdown', [1, 'yes'])).not.toThrow()
   expect(() => checkArgs('seenEpic', [1])).not.toThrow()
@@ -78,8 +76,6 @@ test('malformed calls are rejected before reaching the method', () => {
   const bad: [string, unknown[]][] = [
     ['getBoard', ['1']], ['getBoard', [0]], ['getBoard', [1.5]], ['getBoard', []],
     ['moveTask', [3, 7, -1]], ['getBoard', [1, 'extra']],
-    ['setFinishMode', [1, 'yolo']], ['setFinishMode', [1, '']], ['setFinishMode', [1, null]],
-    ['setFinishMode', [1, 'Merge']], ['setFinishMode', [1, 'pr', 'extra']],
     ['updateColumn', [1, { name: 'x', evil: true }]], ['updateColumn', [1, { is_done: 2 }]], ['updateColumn', [1, null]],
     ['updateColumn', [1, { trigger: { ...fanout, runners: 'x' } }]],
     ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', extra: true }] } }]],
