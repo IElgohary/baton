@@ -584,18 +584,35 @@ test('an epic context card can stage follow-up tasks for approval', () => {
   expect(db.getTask(followUp)).toMatchObject({ epic_id: epicId, column_id: backlog.id, title: proposal[0].title })
 })
 
-test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the Ad-hoc ⚡ column', () => {
-  const { api, db, boardId } = setup()
-  const adhoc = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!.id // every new board has one
+test('approving several cards also creates the card that combines them; later cards join it until it is finished', async () => {
+  const entered: number[] = []
+  const { api, db, boardId } = setup({ runner: { pump: () => {}, onEnter: (id: number) => { entered.push(id) } } as never })
+  const draft = (...titles: string[]) => titles.map((title) => ({ title, description: '', blockedBy: [] as number[] }))
   const epic = db.createEpic(boardId, 'Search', '', '#000')
-  expect(() => api.addVerifyTask(epic)).toThrow(/no tasks/)
-  const ids = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }], true)
-  expect(ids).toHaveLength(3)
-  const v = db.getTask(ids[2])
-  expect(v).toMatchObject({ title: 'Verify: Search', epic_id: epic, column_id: adhoc })
-  expect(v.blocked_by.sort()).toEqual([ids[0], ids[1]].sort())
-  expect(v.description).toMatch(/test/i)
-  expect(api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }])).toHaveLength(1) // verify off by default
+  const combined = () => db.getBoard(boardId).tasks.filter((t) => t.uses_epic_context).sort((a, b) => a.id - b.id)
+
+  const [one] = api.approveDraft(epic, draft('one'), true)
+  expect(combined()).toEqual([]) // a single card needs no combining
+  const [two] = api.approveDraft(epic, draft('two'), true)
+  expect(combined()).toMatchObject([{ title: 'Combined: Search', blocked_by: [one, two] }])
+  const first = combined()[0].id
+
+  // It already combined; a card added by any route makes it combine again.
+  db.setTaskState(first, { merge_base: 'sha' })
+  entered.length = 0
+  const [three] = api.approveDraft(epic, draft('three'), true)
+  expect(entered).toEqual([three, first])
+  const four = api.createTask(boardId, db.getBoard(boardId).columns[0].id, 'four', '', epic)
+  const five = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'five')
+  await api.updateTask(five, { epic_id: epic })
+  expect(combined()).toMatchObject([{ blocked_by: [one, two, three, four, five], merge_base: null, auto_start: 0 }])
+
+  // A follow-up that builds on the combined card can't feed it: a new card combines everything.
+  const number = db.getTask(first).number
+  const [six] = api.approveDraft(epic, [{ title: 'six', description: '', blockedBy: [], blockedByCards: [number] }], true)
+  expect(combined()).toHaveLength(2)
+  expect(combined()[0].blocked_by).not.toContain(six)
+  expect(combined()[1].blocked_by).toEqual([one, two, first, three, four, five, six].sort((a, b) => a - b))
 })
 
 type TestBreakdown = { running: boolean; events: unknown[]; error: string | null; question: string | null; mode?: 'brainstorm' | 'breakdown' }
@@ -714,24 +731,6 @@ test('listOverview includes in_progress and live-session epics as active, exclud
   const doneColumns = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
   expect(item(inProgress).done).toBe(epicTasks.filter((t) => doneColumns.has(t.column_id)).length)
   expect(item(inProgress).total).toBe(epicTasks.length)
-})
-
-test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing created) until addAdhocColumn adds one', () => {
-  const { api, db, boardId } = setup()
-  const old = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!
-  db.deleteColumn(old.id)
-  const epic = db.createEpic(boardId, 'Search', '', '#000')
-  const draft = [{ title: 'one', description: '', blockedBy: [] }]
-  expect(() => api.approveDraft(epic, draft, true)).toThrow(/Ad-hoc/)
-  expect(db.getBoard(boardId).tasks).toHaveLength(0) // checked before creating any task
-  api.approveDraft(epic, draft)
-  expect(() => api.addVerifyTask(epic)).toThrow(/Ad-hoc/)
-
-  const col = api.addAdhocColumn(boardId)
-  const created = db.getBoard(boardId).columns.find((c) => c.id === col)!
-  expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
-  expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
-  expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
 })
 
 test('analytics API delegates to the shared query path and validates at the API boundary', () => {
@@ -1384,25 +1383,23 @@ test('createTask with no workflow starts in shared Backlog; with a workflow it s
   expect(() => api.createTask(boardId, 'foreign', '', null, foreign.id)).toThrow(/not on this board/)
 })
 
-test('approveDraft without a workflow keeps Backlog placement; with one it creates every task in that entry column', () => {
+test('approveDraft parks every task in Backlog, or starts them in the chosen or default workflow', () => {
   const { api, db, boardId } = setup()
   const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const fallback = db.getDefaultWorkflow(boardId)!
   const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
-  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
-  const plain = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }])
-  expect(plain.map((id) => db.getTask(id).column_id)).toEqual([backlog.id, backlog.id])
-  expect(plain.map((id) => db.getTask(id).workflow_id)).toEqual([db.getDefaultWorkflow(boardId)!.id, db.getDefaultWorkflow(boardId)!.id])
-  const quickIds = api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }, { title: 'four', description: '', blockedBy: [] }], false, quick.id)
-  expect(quickIds.map((id) => db.getTask(id).column_id)).toEqual([quick.entry_column_id, quick.entry_column_id])
-  expect(quickIds.map((id) => db.getTask(id).workflow_id)).toEqual([quick.id, quick.id])
-  const other = db.createBoard('o', '/other', 'main', 'fake')
-  const foreign = api.createWorkflow(other, 'Other', { name: 'Other entry' })
-  expect(() => api.approveDraft(epic, [{ title: 'x', description: '', blockedBy: [] }], false, foreign.id)).toThrow(/another board/)
+  const draft = [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0], workflow: quick.id }]
+  const placed = (start?: boolean, workflowId?: number) => api.approveDraft(db.createEpic(boardId, 'Epic', '', '#000000'), draft, start, workflowId)
+    .map((id) => db.getTask(id)).map((t) => [t.column_id, t.workflow_id])
+  expect(placed()).toEqual([[backlog.id, fallback.id], [backlog.id, quick.id]])
+  expect(placed(true)).toEqual([[fallback.entry_column_id, fallback.id], [quick.entry_column_id, quick.id]])
+  expect(placed(true, quick.id)).toEqual([[quick.entry_column_id, quick.id], [quick.entry_column_id, quick.id]])
+  const foreign = api.createWorkflow(db.createBoard('o', '/other', 'main', 'fake'), 'Other', { name: 'Other entry' })
+  expect(() => placed(true, foreign.id)).toThrow(/another board/)
 })
 
 test('approveDraft: a task with its own workflow starts there; the others follow the approval choice', () => {
   const { api, db, boardId } = setup()
-  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
   const fallback = db.getDefaultWorkflow(boardId)!
   const qa = api.createWorkflow(boardId, 'QA', { name: 'Write tests' })
   const epic = db.createEpic(boardId, 'Epic', '', '#000000')
@@ -1410,14 +1407,14 @@ test('approveDraft: a task with its own workflow starts there; the others follow
     { title: 'code', description: '', blockedBy: [] },
     { title: '', description: 'blank rows are dropped', blockedBy: [], workflow: 999 },
     { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
-  ])
+  ], true)
   expect(ids.map((id) => db.getTask(id))).toMatchObject([
-    { column_id: backlog.id, workflow_id: fallback.id, blocked_by: [] },
+    { column_id: fallback.entry_column_id, workflow_id: fallback.id, blocked_by: [] },
     { column_id: qa.entry_column_id, workflow_id: qa.id, blocked_by: [ids[0]] }
   ])
   const [plain, own] = api.approveDraft(epic, [
     { title: 'follows', description: '', blockedBy: [] }, { title: 'own', description: '', blockedBy: [], workflow: fallback.id }
-  ], false, qa.id)
+  ], true, qa.id)
   expect(db.getTask(plain)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
   expect(db.getTask(own)).toMatchObject({ column_id: fallback.entry_column_id, workflow_id: fallback.id })
 })

@@ -130,8 +130,8 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
       setSendingChat(false)
     }
   }
-  async function approve() {
-    const ids = await act(call('approveDraft', epic.id, draft!, false, workflowId))
+  async function approve(start: boolean) {
+    const ids = await act(call('approveDraft', epic.id, draft!, start, workflowId))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -139,9 +139,11 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
     if (await act(call('deleteEpic', epic.id).then(() => true))) onClose()
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
+  const newTasks = draft?.filter((t) => t.title.trim()).length ?? 0
   const validWorkflow = (t: DraftTask) => t.workflow === undefined || workflows.some((w) => w.id === t.workflow)
   const invalidWorkflow = !!draft?.some((t) => t.title.trim() && !validWorkflow(t))
   const epicCards = tasks.filter((card) => card.epic_id === epic.id).sort((a, b) => a.number - b.number)
+  const combined = epicCards.filter((card) => card.uses_epic_context && !card.archived_at && !columns.find((c) => c.id === card.column_id)?.is_done).at(-1)
   const unfinished = epicCards.filter((card) => card.finish_error)
   const cardNumbers = new Set(epicCards.map((card) => card.number))
   const invalidBlockers = !!draft?.some((t) => t.title.trim() && t.blockedByCards?.some((number) => !cardNumbers.has(number)))
@@ -163,10 +165,13 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
         <div className="flex items-center gap-2">
           <button className="btn-danger" onClick={remove}>Delete epic</button>
           <div className="flex-1" />
-          <button className="btn" disabled={creatingContextTask || !epicCards.length} onClick={() => void createContextTask()}
-            title="Queue a card that combines the epic branches and resolves merge conflicts">
-            {creatingContextTask ? 'Creating combined card…' : 'Create combined card'}
-          </button>
+          {combined && onOpenTask
+            ? <button className="btn" onClick={() => { onClose(); onOpenTask(combined.id) }}
+                title="The card that combines the epic branches and resolves merge conflicts">Open combined card</button>
+            : <button className="btn" disabled={creatingContextTask || !epicCards.length} onClick={() => void createContextTask()}
+                title="Queue a card that combines the epic branches and resolves merge conflicts">
+                {creatingContextTask ? 'Creating combined card…' : 'Create combined card'}
+              </button>}
           <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
         </div>
       </div>}>
@@ -220,7 +225,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
                 if (confirm('Remove the combined worktree? The task branches are kept.')) act(call('removeEpicWorktree', epic.id))
               }}>Remove worktree</button>
             </div>
-            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Created once every task is done.</p>
+            <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Made by an older version, which left out branches that conflicted: use the combined card instead.</p>
           </section>
         )}
 
@@ -281,7 +286,9 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
                   </select>
                 </label>
               )}
-              <button className="btn-primary" disabled={invalidWorkflow || invalidBlockers} onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
+              <button className="btn-primary" disabled={invalidWorkflow || invalidBlockers} onClick={() => approve(true)}>Create &amp; start {newTasks} {newTasks === 1 ? 'task' : 'tasks'}</button>
+              <button className="btn" disabled={invalidWorkflow || invalidBlockers} title="Nothing starts until you move the cards"
+                onClick={() => approve(false)}>Create in Backlog</button>
             </div>
             <ol className="flex flex-col gap-2">
               {draft.map((t, i) => (

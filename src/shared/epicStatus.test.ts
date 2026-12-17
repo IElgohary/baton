@@ -166,6 +166,13 @@ describe('deriveEpicStatus', () => {
     expect(deriveEpicStatus(1, columns, tasks)).toBe('in_progress')
   })
 
+  test('a combined card waiting for parked cards leaves the epic ready', () => {
+    const parked = makeTask({ id: 1, column_id: colBacklog.id, epic_id: 1 })
+    const combined = makeTask({ id: 2, column_id: colBacklog.id, epic_id: 1, uses_epic_context: true, status: 'queued', blocked: true })
+    expect(deriveEpicStatus(1, columns, [parked, combined])).toBe('ready')
+    expect(deriveEpicStatus(1, columns, [parked, { ...combined, blocked: false, status: 'running' }])).toBe('in_progress')
+  })
+
   test('returns "in_progress" when any task has pr_url or finished_at set', () => {
     const fields: Array<Partial<Task>> = [
       { pr_url: 'https://github.com/org/repo/pull/1' },

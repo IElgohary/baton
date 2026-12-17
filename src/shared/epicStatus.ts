@@ -16,6 +16,7 @@ export function isEpicStatus(v: unknown): v is EpicStatus {
 }
 
 function isUnstartedTask(task: Task, firstColumnId: number): boolean {
+  if (task.uses_epic_context && task.blocked && !task.branch) return true // the combined card only waits for the others
   return (
     task.column_id === firstColumnId &&
     task.status === 'idle' &&

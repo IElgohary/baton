@@ -16,7 +16,7 @@ src/main/runner.ts                  createRunner(deps): queue, per-task sessions
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
 src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): commit leftovers, keep the branch, worktree cleanup, combined epic worktree
+src/main/finish.ts                  createFinisher(deps): commit leftovers, keep the branch, worktree cleanup
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs
 src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
 src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
@@ -134,7 +134,7 @@ The workflows migration creates one `Default` workflow per existing board, marks
 
 **Create combined card** queues a card in Backlog behind all existing epic cards. Once the dependencies resolve, the runner prepares a private checkout and merges the independent branch tips. If a merge conflicts, the full-auto agent gets the untouched merge in progress and any remaining commits. Questions and answers stay on that card. The runner accepts completion when the source commits are ancestors of a clean checkout. The card keeps the finished checkout for QA or Review and its Changes tab shows the diff from the original base of the combined checkout. A card session can propose follow-ups by saving a `tasks.json` artifact for the epic draft.
 
-Existing Verify cards continue through their assigned columns. Breakdown tasks go to the first column without a trigger, or to the entry column of the workflow chosen at approval. A task with its own workflow starts at that workflow's entry.
+Breakdown tasks start at the entry column of the workflow chosen at approval (by default the board's default workflow), or wait in Backlog if the user chose that. A task with its own workflow starts at that workflow's entry.
 
 ## Card context
 
@@ -193,13 +193,13 @@ If any step fails, the reason is kept in `finish_error`. Such a card isn't done 
 
 Users often merge and then delete a finished branch. Dependents and combined cards then use the last commit recorded for the card's sessions (`runs.head_sha`).
 
-Once every (non-verify) task in an epic is finished, the epic gets one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with the epic's branches merged; a branch that conflicts is skipped. It is removed from the epic dialog or with the epic.
+**Epics.** Approving a draft starts its cards in their workflows (or parks them in Backlog) and, for an epic with several cards, creates a **combined card** blocked by all of them. Once they are resolved it merges their branches on its own branch, with an agent resolving conflicts and running the checks, and it only succeeds if every source commit is included and the checkout is clean. Baton then notifies "Epic ready" with the branch. Cards added to the epic later join the combined card until it is in Done, and it combines again. The epic is done when the combined card is finished too.
 
 Finishes are serialized per repository.
 
 ## Worktrees
 
-Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch), and an epic gets one combined checkout of its finished branches (`<worktreeRoot>/<boardId>/epic-<id>-combined`).
+Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch).
 
 **A card keeps its worktree while it may still need it.** Finished and archived cards lose theirs (archiving a done column removes them, and a sweep at startup and every hour removes a Done card's worktree once its branch has landed), as do epics whose cards are all archived and folders nothing points to. Every removal goes through `finisher.cleanup`: leftover work is committed to the branch, the branch is kept, and processes running from the folder are stopped first.
 

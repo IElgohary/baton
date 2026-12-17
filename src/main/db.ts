@@ -2262,7 +2262,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
      * Approve a breakdown: create its tasks, in order, with their dependencies. A task's own workflow decides where it
      * starts; the others start at the chosen workflow's entry, or the first column. Any invalid choice creates nothing.
      */
-    createTasksFromDraft(epicId: number, draft: DraftTask[], workflowId?: number | null): number[] {
+    createTasksFromDraft(epicId: number, draft: DraftTask[], workflowId?: number | null, start = true): number[] {
       /** Draft index `b` is a valid blocker of task `i`: an earlier task in the draft. */
       const earlier = (b: number, i: number) => Number.isInteger(b) && b >= 0 && b < i
       return tx(() => {
@@ -2275,7 +2275,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         }
         // The first column with neither an agent nor verification (Backlog): a leading ⚡/verification column
         // (Ad-hoc) would start them all at once. A chosen workflow starts in its entry stage instead.
-        const first = chosen !== null
+        // Without `start` every task is parked there; its workflow is only remembered.
+        const first = chosen !== null && start
           ? workflowEntry(chosen).id
           : get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND script_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
             epic.board_id)?.id ?? columnIds(epic.board_id)[0]
@@ -2297,7 +2298,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         const firstNumber = draft.length ? takeNumber(epic.board_id) : 0
         const ids = draft.map((t, i) => {
           const own = t.workflow === undefined ? null : Number(t.workflow)
-          const column = own === null ? first : workflowEntry(own).id
+          const column = own === null || !start ? first : workflowEntry(own).id
           return Number(run(
             'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
             epic.board_id, epicId, column, taskIds(column).length, t.title, t.description,

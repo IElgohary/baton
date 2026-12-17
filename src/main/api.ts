@@ -7,7 +7,7 @@ import { normalizeGuidePath } from '../shared/reviewGuide'
 import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
-import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
+import { canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
@@ -53,16 +53,6 @@ export interface ApiDeps {
   openTerminal: (argv: string[]) => Promise<void>
   remoteAccess?: () => RemoteAccess
 }
-
-export const NO_VERIFY_COLUMN = 'This board has no Ad-hoc ⚡ column for verify cards to wait in.'
-
-/** What a verify card asks for; it shows as the card's description, so it can be edited per epic. */
-export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this worktree has all of their branches merged.
-
-1. Run the project's build, type checks and tests. Fix anything broken by the combined work and commit the fixes.
-2. Report what you ran and the results.
-3. Ask the user to check the app by hand ([QUESTION]), listing what to look at.
-4. Once they confirm, list the epic's pull requests in the order they should be merged. Do not merge them.`
 
 const MAX_VERIFICATION_CHECKS = 100
 const MAX_OVERRIDE_REASON = 10_000
@@ -293,13 +283,22 @@ export function createApi(d: ApiDeps) {
   const verificationSnapshot = (taskId: number) =>
     d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
 
-  /** The ⚡ column an epic's verify card waits in; an error the renderer turns into "create one?" if there is none. */
-  const verifyColumn = (epicId: number) => {
-    const epic = d.db.getEpic(epicId)
-    if (!epic) throw new Error(`Epic ${epicId} not found`)
-    const column = d.db.getBoard(epic.board_id).columns.find(isVerifyColumn)
-    if (!column) throw new Error(`${NO_VERIFY_COLUMN} Add one (Ad-hoc, with a ⚡ trigger) first.`)
-    return column
+  /**
+   * Keep the epic's combined card covering every card: extend the open one (it combines again), or create one when
+   * `create` is set and the epic has several cards. A card that builds on the combined card can't also feed it.
+   */
+  const includeInCombined = (epicId: number, create: boolean) => {
+    const { columns, tasks } = d.db.getBoard(d.db.getEpic(epicId)!.board_id)
+    const cards = tasks.filter((t) => t.epic_id === epicId)
+    const done = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
+    const open = cards.filter((t) => t.uses_epic_context && !t.archived_at && !done.has(t.column_id)).sort((a, b) => b.id - a.id)[0]
+    if (open && !cards.some((t) => t.blocked_by.includes(open.id))) {
+      const missing = cards.filter((t) => !t.uses_epic_context && !open.blocked_by.includes(t.id)).map((t) => t.id)
+      if (!missing.length) return
+      d.db.setBlockers(open.id, [...open.blocked_by, ...missing])
+      d.db.setTaskState(open.id, { merge_base: null, auto_start: 0 })
+      d.runner.onEnter(open.id)
+    } else if (create && cards.length > 1) api.createEpicContextTask(epicId)
   }
 
   const requireAttachments = () => {
@@ -613,7 +612,10 @@ export function createApi(d: ApiDeps) {
         columnId = backlog.id
       }
       const id = d.db.createTask(boardId, columnId, title.trim() || 'Untitled', description, byColumn ? undefined : workflowId ?? undefined)
-      if (epic?.board_id === boardId) d.db.updateTask(id, { epic_id: epic.id })
+      if (epic?.board_id === boardId) {
+        d.db.updateTask(id, { epic_id: epic.id })
+        includeInCombined(epic.id, false)
+      }
       d.runner.onEnter(id)
       return id
     },
@@ -626,6 +628,7 @@ export function createApi(d: ApiDeps) {
         patch = { ...patch, branch: await validateNewBranch(board.repo_path, patch.branch) }
       }
       d.db.updateTask(id, patch)
+      if (patch.epic_id && !d.db.getTask(id).uses_epic_context) includeInCombined(patch.epic_id, false)
     },
     setBlockers(id: number, blockerIds: number[]) {
       d.db.setBlockers(id, blockerIds)
@@ -905,50 +908,21 @@ export function createApi(d: ApiDeps) {
       return epic.id
     },
     /**
-     * Create the (possibly edited) draft's tasks, plus a verify card if asked. A task starts at its own workflow's entry,
-     * else the entry of `workflowId`, else the first column.
+     * Create the (possibly edited) draft's tasks and the card that combines them. With `start`, each task starts at its
+     * own workflow's entry, else the entry of `workflowId` (default: the board's default workflow). Without, all wait in
+     * Backlog for the user.
      */
-    approveDraft(epicId: number, draft: DraftTask[], verify = false, workflowId?: number | null) {
+    approveDraft(epicId: number, draft: DraftTask[], start = false, workflowId?: number | null) {
       const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
       if (!clean.length) throw new Error('The draft has no tasks')
-      if (workflowId !== undefined && workflowId !== null) {
-        const epic = d.db.getEpic(epicId)
-        if (!epic) throw new Error(`Epic ${epicId} not found`)
-        const workflow = d.db.getWorkflow(workflowId)
-        if (!workflow || workflow.board_id !== epic.board_id) throw new Error('Workflow is on another board')
-      }
-      if (verify) verifyColumn(epicId) // refuse before creating anything
-      const ids = d.db.createTasksFromDraft(epicId, clean, workflowId)
-      d.db.setEpicState(epicId, { attention: null })
-      ids.forEach((id) => d.runner.onEnter(id))
-      return verify ? [...ids, api.addVerifyTask(epicId)] : ids
-    },
-    /**
-     * A "Verify: <epic>" card blocked by every task in the epic. It waits in the Verify / Ad-hoc ⚡ column and runs
-     * once the whole epic is done, in a worktree with all of the epic's branches merged. Without such a column it is
-     * refused (the renderer offers addAdhocColumn first).
-     */
-    /** Add the default Ad-hoc ⚡ column (with the agent the board's ⚡ columns use), unless one already exists. */
-    addAdhocColumn(boardId: number) {
-      const { columns } = d.db.getBoard(boardId)
-      const existing = columns.find(isVerifyColumn)
-      if (existing) return existing.id
-      const harness = columns.find((c) => c.trigger)?.trigger?.harness ?? d.harnesses[0]?.id ?? ''
-      const id = d.db.addColumn(boardId, 'Ad-hoc')
-      d.db.updateColumn(id, { trigger: { harness, model: '', permission: 'full', prompt: ADHOC_PROMPT, onSuccess: null, onFailure: null } })
-      return id
-    },
-    addVerifyTask(epicId: number) {
       const epic = d.db.getEpic(epicId)
       if (!epic) throw new Error(`Epic ${epicId} not found`)
-      const { tasks } = d.db.getBoard(epic.board_id)
-      const blockers = tasks.filter((t) => t.epic_id === epicId).map((t) => t.id)
-      if (!blockers.length) throw new Error('This epic has no tasks to verify yet')
-      const column = verifyColumn(epicId)
-      const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION, undefined, epic.id)
-      d.db.setBlockers(id, blockers)
-      d.runner.onEnter(id)
-      return id
+      if (workflowId != null && d.db.getWorkflow(workflowId)?.board_id !== epic.board_id) throw new Error('Workflow is on another board')
+      const ids = d.db.createTasksFromDraft(epicId, clean, workflowId ?? d.db.getDefaultWorkflow(epic.board_id)?.id, start)
+      d.db.setEpicState(epicId, { attention: null })
+      ids.forEach((id) => d.runner.onEnter(id))
+      includeInCombined(epicId, true)
+      return ids
     },
 
     // settings & harnesses
