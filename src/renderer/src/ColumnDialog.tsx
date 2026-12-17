@@ -4,7 +4,7 @@ import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 
-const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'column.name', 'board.name']
+const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'review.evidence', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'column.name', 'board.name']
 
 interface Props {
   column: Column
@@ -29,12 +29,13 @@ export function columnDialogPatch(o: {
   /** Optional canonical script mode; when present, returns `script` instead of the legacy `verify` alias. */
   scriptEnabled?: boolean
   script?: ColumnScript
+  reviewRole?: Column['review_role']
 }) {
   if (o.scriptEnabled !== undefined || o.script !== undefined) {
     const scriptEnabled = o.scriptEnabled ?? o.verifyEnabled
     return columnDialogScriptPatch({
       name: o.name, isDone: o.isDone, finish: o.finish, agentEnabled: o.agentEnabled, trigger: o.trigger,
-      scriptEnabled, script: o.script ?? { ...o.verify }
+      scriptEnabled, script: o.script ?? { ...o.verify }, reviewRole: o.reviewRole
     })
   }
   const noExecutionMode = !o.agentEnabled && !o.verifyEnabled
@@ -43,7 +44,8 @@ export function columnDialogPatch(o: {
     is_done: o.isDone ? 1 : 0,
     finish_on_enter: o.finish && noExecutionMode ? 1 : 0,
     trigger: o.agentEnabled && !o.verifyEnabled ? o.trigger : null,
-    verify: o.verifyEnabled ? o.verify : null
+    verify: o.verifyEnabled ? o.verify : null,
+    ...(o.reviewRole !== undefined ? { review_role: o.reviewRole } : {})
   }
 }
 
@@ -56,6 +58,7 @@ export function columnDialogScriptPatch(o: {
   trigger: Trigger
   scriptEnabled: boolean
   script: ColumnScript
+  reviewRole?: Column['review_role']
 }) {
   const noExecutionMode = !o.agentEnabled && !o.scriptEnabled
   return {
@@ -63,7 +66,8 @@ export function columnDialogScriptPatch(o: {
     is_done: o.isDone ? 1 : 0,
     finish_on_enter: o.finish && noExecutionMode ? 1 : 0,
     trigger: o.agentEnabled && !o.scriptEnabled ? o.trigger : null,
-    script: o.scriptEnabled ? o.script : null
+    script: o.scriptEnabled ? o.script : null,
+    ...(o.reviewRole !== undefined ? { review_role: o.reviewRole } : {})
   }
 }
 
@@ -94,6 +98,7 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
   const [runners, setRunners] = useState<AgentRunnerConfig[]>(() => runnerConfigs(initial))
   const initialScript: ColumnScript = column.script ?? (column.verify ? { ...column.verify } : { onSuccess: null, onFailure: null })
   const [v, setV] = useState<ColumnScript>(initialScript)
+  const [reviewStage, setReviewStage] = useState(!!column.review_role)
   const boardScriptsList = scriptsProp ?? boardScripts ?? []
   const selectableScripts = boardScriptsList.filter((script) => script.preflight !== true)
   const selectedIds = v.scriptIds ?? selectableScripts.map((script) => script.id)
@@ -149,7 +154,8 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
     setError(null)
     const trigger = triggerFromRunners(t, runners)
     const patch = columnDialogScriptPatch({
-      name, isDone, finish, agentEnabled: enabled, trigger, scriptEnabled: verifyEnabled, script: v
+      name, isDone, finish, agentEnabled: enabled, trigger, scriptEnabled: verifyEnabled, script: v,
+      reviewRole: reviewStage ? (column.review_role === 'pr-review' ? 'pr-review' : 'review') : null
     })
     const ok = await act(call('updateColumn', column.id, patch).then(() => true))
     if (ok) onClose()
@@ -185,6 +191,10 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={isDone} onChange={(e) => setIsDone(e.target.checked)} />
           Done column <span className="text-xs text-neutral-500">(cards that enter are finished and their worktrees removed)</span>
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={reviewStage} onChange={(e) => setReviewStage(e.target.checked)} />
+          Review stage <span className="text-xs text-neutral-500">(receives runtime evidence and may report an inconclusive verdict)</span>
         </label>
         <div data-step-type className="flex flex-wrap items-center gap-4 rounded-md border border-neutral-200 p-3 text-sm dark:border-neutral-800">
           <span className="font-medium">Step type</span>
