@@ -53,7 +53,7 @@ test('prepends the effective harness permission note before the first turn, incl
 test('harness permission notes describe read-only tools and are absent for full access', () => {
   expect(codex.promptNote?.('read')).toMatch(/file writes.*network access.*shell commands.*only read.*required action/i)
   expect(claude.promptNote?.('read')).toMatch(/file writes.*no command or network tool.*required action/i)
-  expect(antigravity.promptNote?.('read')).toMatch(/file writes and shell commands are blocked.*no network restriction.*required action/i)
+  expect(antigravity.promptNote?.('read')).toMatch(/file writes and shell commands are blocked.*list_dir.*find_by_name.*grep_search.*blocked.*read_file.*navigate from known files.*no network restriction.*required action/i)
   expect(pi.promptNote?.('read')).toMatch(/file writes.*no shell or network tool.*required action/i)
   for (const harness of [codex, claude, antigravity, pi]) expect(harness.promptNote?.('full')).toBe('')
 })

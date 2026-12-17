@@ -16,6 +16,80 @@ import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
 import type { PrReviewEvidence } from './prs'
 
 const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
+const noticedFake: Harness = { ...fake, promptNote: (permission) => permission === 'full' ? '' : 'NOTICE FOR FAKE' }
+const noticedOther: Harness = { ...fakeOther, promptNote: (permission) => permission === 'full' ? '' : 'NOTICE FOR OTHER' }
+
+test('read-only notices are prepended to saved prompts for renamed and custom columns', async () => {
+  const { db, boardId, plan, review, runner, trigger } = setup({ harnesses: [noticedFake] })
+  db.updateColumn(plan.id, { name: 'Renamed stage', trigger: trigger('echo', 'Previously saved instructions for renamed stage') })
+  const id = db.createTask(boardId, plan.id, 'renamed')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('NOTICE FOR FAKE')
+  expect(turn.indexOf('NOTICE FOR FAKE')).toBeLessThan(turn.indexOf('Previously saved instructions for renamed stage'))
+
+  db.updateColumn(review.id, { name: 'My custom review', trigger: trigger('echo', 'Previously saved instructions for custom stage') })
+  const customId = db.createTask(boardId, review.id, 'custom')
+  runner.onEnter(customId)
+  await until(() => db.getTask(customId).status === 'succeeded')
+  const customTurn = firstUserTurn(db, db.listRuns(customId)[0].id)
+  expect(customTurn).toContain('NOTICE FOR FAKE')
+  expect(customTurn.indexOf('NOTICE FOR FAKE')).toBeLessThan(customTurn.indexOf('Previously saved instructions for custom stage'))
+})
+
+test('parallel read-only harnesses receive only their own notice before their instructions', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [noticedFake, noticedOther] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('echo'), runners: [
+    { harness: noticedFake.id, model: 'echo', prompt: 'Instructions for first' },
+    { harness: noticedOther.id, model: 'echo', prompt: 'Instructions for second' }
+  ] } })
+  const id = db.createTask(boardId, plan.id, 'parallel notices')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id)
+  const byIndex = new Map(runs.map((run) => [run.runner_index, firstUserTurn(db, run.id)]))
+  expect(byIndex.get(0)).toContain('NOTICE FOR FAKE')
+  expect(byIndex.get(0)).toContain('Instructions for first')
+  expect(byIndex.get(0)!.indexOf('NOTICE FOR FAKE')).toBeLessThan(byIndex.get(0)!.indexOf('Instructions for first'))
+  expect(byIndex.get(0)).not.toContain('NOTICE FOR OTHER')
+  expect(byIndex.get(1)).toContain('NOTICE FOR OTHER')
+  expect(byIndex.get(1)).toContain('Instructions for second')
+  expect(byIndex.get(1)!.indexOf('NOTICE FOR OTHER')).toBeLessThan(byIndex.get(1)!.indexOf('Instructions for second'))
+  expect(byIndex.get(1)).not.toContain('NOTICE FOR FAKE')
+})
+
+test('a new session in a read-only column has full permission and no read-only notice', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [noticedFake] })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'saved read-only prompt') })
+  const id = db.createTask(boardId, plan.id, 'writable override')
+  runner.newSession(id, 'Writable override instructions')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('Writable override instructions')
+  expect(turn).not.toContain('NOTICE FOR FAKE')
+})
+
+test('a relaunched read-only session receives the notice and resumes its stored session id', async () => {
+  const { db, boardId, plan, runner, trigger, restart } = setup({ harnesses: [noticedFake] })
+  db.updateColumn(plan.id, { trigger: trigger('ask', 'Saved read-only instructions') })
+  const id = db.createTask(boardId, plan.id, 'resume notice')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const prior = db.listRuns(id)[0]
+  const sessionId = prior.session_id!
+  runner.killAll({ force: true })
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+  restart().answer(id, 'resume answer')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].session_id === sessionId)
+  const events = db.runEvents(prior.id)
+  const turns = events.filter((event) => event.kind === 'user').map((event) => (event as { text: string }).text)
+  expect(turns[0]).toContain('NOTICE FOR FAKE')
+  expect(turns[0]).toContain('Saved read-only instructions')
+  expect(turns[1]).toContain('NOTICE FOR FAKE')
+  expect(events).toContainEqual({ kind: 'text', text: `resumed:${sessionId}` })
+})
 
 test('render fills known vars and blanks unknown ones', () => {
   expect(render('{{task.title}} on {{ branch }} {{nope}}!', { 'task.title': 'T', branch: 'b' })).toBe('T on b !')
