@@ -278,7 +278,7 @@ export const codex: Harness = {
   sessionArgs: () => ['app-server'],
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read. Don\'t work around it: describe the changes needed instead of making them.)'
+    ? '(Effective permission: read-only. The sandbox blocks file writes and network access; shell commands may run but can only read. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser({ model, permission, resume }) {
