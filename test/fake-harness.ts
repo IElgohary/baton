@@ -71,6 +71,19 @@ process.stdin.on('data', (c) => {
     if (scenario === 'echo') out({ t: 'end', v: first + '\\n[DONE]' })
     if (scenario === 'stock-inconclusive') out({ t: 'end', v: 'Cannot determine whether the reported behavior is safe.\\n[INCONCLUSIVE] The required current-revision check output is unavailable, so this verdict depends on missing evidence.' })
     if (scenario === 'stock-defect') out({ t: 'end', v: 'The change drops writes when the optional field is absent.\\n[FAILED] Preserve existing writes when the field is omitted.' })
+    if (scenario === 'epic-chat') {
+      if (resume) {
+        if (msg.includes('Include archived results')) {
+          out({ t: 'text', v: 'The original indexing task is in Backlog.' })
+          out({ t: 'end', v: 'The original indexing task is in Backlog.\\n[DONE]' })
+        } else out({ t: 'end', v: 'Missing the updated description.\\n[FAILED]' })
+      } else {
+        const artifacts = '<artifact name="epic.md">Include archived results</artifact>\\n<artifact name="tasks.json">' +
+          JSON.stringify([{ title: 'Archive API', blockedByCards: [1] }, { title: 'Archive QA', blockedBy: [0] }]) + '</artifact>'
+        out({ t: 'end', v: msg.includes('#1 Index records') && msg.includes('Backlog · idle')
+          ? artifacts + '\\n[DONE]' : 'Missing existing card context.\\n[FAILED]' })
+      }
+    }
     if (scenario === 'ok') out({ t: 'end', v: 'ok\\n[DONE]' })
     if (scenario === 'ask') out({ t: 'end', v: resume
       ? 'Using ' + first + '\\n<artifact name="choice.md">\\ncolor: ' + first + '\\n</artifact>\\n[DONE]'

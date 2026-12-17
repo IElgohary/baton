@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { isVerifyColumn } from '../../shared/columns'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Task, Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
@@ -10,16 +9,17 @@ import { Transcript } from './Transcript'
 
 interface Props {
   epic: Epic
-  /** The board's columns: verify cards need a Verify / Ad-hoc ⚡ column. */
   columns: Column[]
+  tasks?: Task[]
   /** The board's workflows: a breakdown can be created in a chosen lane. */
   workflows?: Workflow[]
   harnesses: HarnessInfo[]
   act: Act
+  onOpenTask?: (id: number) => void
   onClose: () => void
 }
 
-export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onClose }: Props) {
+export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesses, act, onOpenTask, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
   const [color, setColor] = useState(epic.color)
@@ -28,7 +28,9 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
-  const [verify, setVerify] = useState(true)
+  const [creatingContextTask, setCreatingContextTask] = useState(false)
+  const [chatMessage, setChatMessage] = useState('')
+  const [sendingChat, setSendingChat] = useState(false)
   const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
   useEffect(() => {
     if (workflowId === null && workflows.length > 1) setWorkflowId(defaultWorkflow(workflows, columns)?.id ?? null)
@@ -98,26 +100,36 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   async function saveAndClose() {
     if (await save()) onClose()
   }
+  async function createContextTask() {
+    setCreatingContextTask(true)
+    try {
+      if (dirty && !(await save())) return
+      const id = await act(call('createEpicContextTask', epic.id))
+      if (id !== undefined) {
+        onClose()
+        onOpenTask?.(id)
+      }
+    } finally {
+      setCreatingContextTask(false)
+    }
+  }
   async function breakDown() {
     if (dirty) await save() // the agent reads the saved description
     await act(call('startBreakdown', epic.id, harness, model))
   }
-  async function brainstorm() {
-    if (dirty) await save() // the agent starts from the saved title and description
-    await act(call('startBrainstorm', epic.id, harness, model))
-  }
-  /** Verify cards wait in an Ad-hoc ⚡ column: offer to add one when the board has none. False = not added. */
-  async function ensureVerifyColumn(): Promise<boolean> {
-    if (columns.some(isVerifyColumn)) return true
-    if (!confirm('Verify cards wait in an Ad-hoc ⚡ column, and this board has none.\n\nCreate one now? It goes at the end of the board and uses the same agent as your other ⚡ columns.')) return false
-    return (await act(call('addAdhocColumn', epic.board_id))) !== undefined
-  }
-  async function addVerify() {
-    if (await ensureVerifyColumn()) await act(call('addVerifyTask', epic.id))
+  async function sendChat() {
+    const message = chatMessage.trim()
+    if (!message || sendingChat) return
+    setSendingChat(true)
+    try {
+      if (dirty && !(await save())) return
+      if (await act(call('sendEpicChat', epic.id, harness, model, message).then(() => true))) setChatMessage('')
+    } finally {
+      setSendingChat(false)
+    }
   }
   async function approve() {
-    if (verify && !(await ensureVerifyColumn())) return
-    const ids = await act(call('approveDraft', epic.id, draft!, verify, workflowId))
+    const ids = await act(call('approveDraft', epic.id, draft!, false, workflowId))
     if (ids) setDraft(null)
   }
   async function remove() {
@@ -125,6 +137,12 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     if (await act(call('deleteEpic', epic.id).then(() => true))) onClose()
   }
   const setRow = (i: number, patch: Partial<DraftTask>) => setDraft(draft!.map((t, j) => (j === i ? { ...t, ...patch } : t)))
+  const validWorkflow = (t: DraftTask) => t.workflow === undefined || workflows.some((w) => w.id === t.workflow)
+  const invalidWorkflow = !!draft?.some((t) => t.title.trim() && !validWorkflow(t))
+  const epicCards = tasks.filter((card) => card.epic_id === epic.id).sort((a, b) => a.number - b.number)
+  const cardNumbers = new Set(epicCards.map((card) => card.number))
+  const invalidBlockers = !!draft?.some((t) => t.title.trim() && t.blockedByCards?.some((number) => !cardNumbers.has(number)))
+  const columnName = (id: number) => columns.find((c) => c.id === id)?.name ?? '?'
   const removeRow = (i: number) => setDraft(draft!.filter((_, j) => j !== i).map((t) => ({
     ...t, blockedBy: t.blockedBy.filter((b) => b !== i).map((b) => (b > i ? b - 1 : b)) // keep indexes pointing at the same tasks
   })))
@@ -136,8 +154,10 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       footer={<>
         <button className="btn-danger" onClick={remove}>Delete epic</button>
         <div className="flex-1" />
-        <button className="btn" title="A card that runs once every task in this epic is done: builds, tests, and asks you to check"
-          onClick={addVerify}>✓ Add verify card</button>
+        <button className="btn" disabled={creatingContextTask} onClick={() => void createContextTask()}
+          title="Merge the finished epic branches into a new Backlog card for QA or review">
+          {creatingContextTask ? 'Preparing combined worktree…' : 'Create combined Backlog card'}
+        </button>
         <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
       </>}>
       <div className="flex flex-col gap-4">
@@ -186,7 +206,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
         )}
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-          <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
+          <h2 className="mb-2 text-sm font-semibold">Epic chat</h2>
           <div className="flex items-end gap-3">
             <label className="flex-1">
               <span className="label">Harness</span>
@@ -201,12 +221,8 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
             </label>
             {bd.running
               ? <button className="btn" onClick={() => act(call('stopBreakdown', epic.id))}>■ Stop</button>
-              : <>
-                <button className="btn-primary" disabled={!description.trim() || !!bd.question} onClick={breakDown}>✨ Break down</button>
-                <button className="btn" disabled={!!bd.question} title="Interview me, then write the epic description" onClick={brainstorm}>💬 Brainstorm</button>
-              </>}
+              : <button className="btn" disabled={!description.trim() || !!bd.question || sendingChat} onClick={breakDown}>Break down</button>}
           </div>
-          <p className="mt-1 text-xs text-neutral-500">Runs a read-only agent session in the repository. Break down proposes tasks for you to review; brainstorm asks you questions and saves the epic description.</p>
           {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
           {bd.question && (
             <div className="mt-2">
@@ -216,10 +232,19 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
             </div>
           )}
           {(bd.running || bd.events.length > 0) && (
-            <details open={bd.running || !!bd.question} className="mt-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+            <details open={bd.mode === 'chat' || bd.running || !!bd.question} className="mt-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
               <summary className="cursor-pointer px-3 py-1.5 text-xs">Session {bd.running ? '● live' : ''}</summary>
               <Transcript events={bd.events} live={bd.running} />
             </details>
+          )}
+          {!bd.question && (
+            <form className="mt-2 flex flex-col items-end gap-2" onSubmit={(e) => { e.preventDefault(); void sendChat() }}>
+              <textarea className="input" aria-label="Message to the epic agent" value={chatMessage}
+                onChange={(e) => setChatMessage(e.target.value)} placeholder="Ask about the epic, update its description, or propose tickets…" />
+              <button className="btn-primary" disabled={!chatMessage.trim() || !harness || bd.running || sendingChat}>
+                {sendingChat ? 'Sending…' : bd.mode === 'chat' ? 'Send' : 'Start epic chat'}
+              </button>
+            </form>
           )}
         </section>
 
@@ -230,17 +255,14 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
               {workflows.length > 1 && (
-                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter">
+                <label className="mr-3 flex items-center gap-1 text-xs" title="Which workflow the approved tasks enter, unless a task has its own">
                   Workflow
                   <select className="input" aria-label="Workflow" value={workflowId ?? ''} onChange={(e) => setWorkflowId(e.target.value ? Number(e.target.value) : null)}>
                     {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
                   </select>
                 </label>
               )}
-              <label className="mr-3 flex items-center gap-1 text-xs" title="Adds a card that runs once every task is done: builds, tests, and asks you to check">
-                <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} /> + verify card
-              </label>
-              <button className="btn-primary" onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
+              <button className="btn-primary" disabled={invalidWorkflow || invalidBlockers} onClick={approve}>Create {draft.filter((t) => t.title.trim()).length} tasks</button>
             </div>
             <ol className="flex flex-col gap-2">
               {draft.map((t, i) => (
@@ -251,6 +273,18 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                     <button className="text-neutral-500 hover:text-red-600" title="Remove" onClick={() => removeRow(i)}>✕</button>
                   </div>
                   <DraftTaskDescription value={t.description} onChange={(description) => setRow(i, { description })} />
+                  {(workflows.length > 1 || t.workflow !== undefined) && (
+                    <label className="mt-1 flex items-center gap-2 text-xs text-neutral-500">
+                      Workflow
+                      <select className="input w-auto" aria-label={`Task ${i + 1} workflow`} value={t.workflow ?? ''}
+                        onChange={(e) => setRow(i, { workflow: e.target.value ? Number(e.target.value) : undefined })}>
+                        <option value="">Same as above{workflowId !== null ? ` (${workflows.find((w) => w.id === workflowId)?.name ?? '?'})` : ''}</option>
+                        {!validWorkflow(t) && <option value={t.workflow}>Unavailable: {t.workflow}</option>}
+                        {orderedWorkflows(workflows, columns).map((w) => <option key={w.id} value={w.id}>{w.name} → {columnName(w.entry_column_id)}</option>)}
+                      </select>
+                      {!validWorkflow(t) && <span role="alert" className="text-red-600 dark:text-red-400">This board doesn't have this workflow. Choose another.</span>}
+                    </label>
+                  )}
                   {i > 0 && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
                       Blocked by:
@@ -262,6 +296,25 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                         </label>
                       ))}
                     </div>
+                  )}
+                  {(epicCards.length > 0 || !!t.blockedByCards?.length) && (
+                    <details className="mt-1 text-xs text-neutral-500" open={t.blockedByCards?.length ? true : undefined}>
+                      <summary className="cursor-pointer">Existing blockers ({t.blockedByCards?.length ?? 0})</summary>
+                      <div className="mt-1 flex flex-wrap gap-2">
+                        {[...cardNumbers, ...(t.blockedByCards ?? []).filter((number) => !cardNumbers.has(number))].map((number) => {
+                          const card = epicCards.find((candidate) => candidate.number === number)
+                          const selected = t.blockedByCards ?? []
+                          return (
+                            <label key={number} className="flex items-center gap-1">
+                              <input type="checkbox" checked={selected.includes(number)} onChange={(e) => setRow(i, {
+                                blockedByCards: e.target.checked ? [...selected, number] : selected.filter((n) => n !== number)
+                              })} />
+                              #{number} {card?.title ?? 'Unavailable'}
+                            </label>
+                          )
+                        })}
+                      </div>
+                    </details>
                   )}
                 </li>
               ))}

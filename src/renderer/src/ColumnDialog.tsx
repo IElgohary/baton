@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerification, HarnessInfo, Trigger } from '../../shared/types'
+import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerification, HarnessInfo, Task, Trigger } from '../../shared/types'
 import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
@@ -9,6 +9,7 @@ const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title'
 interface Props {
   column: Column
   columns: Column[]
+  tasks?: readonly Task[]
   harnesses: HarnessInfo[]
   act: Act
   onClose: () => void
@@ -83,7 +84,7 @@ export function triggerFromRunners(base: Trigger, runners: AgentRunnerConfig[]):
   })
 }
 
-export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts: scriptsProp, boardScripts }: Props) {
+export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onClose, scripts: scriptsProp, boardScripts }: Props) {
   const fallback: Trigger = {
     harness: harnesses[0]?.id ?? '', model: '', prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\n',
     permission: 'read', onSuccess: null, onFailure: null
@@ -99,6 +100,8 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
   const initialScript: ColumnScript = column.script ?? (column.verify ? { ...column.verify } : { onSuccess: null, onFailure: null })
   const [v, setV] = useState<ColumnScript>(initialScript)
   const [reviewStage, setReviewStage] = useState(!!column.review_role)
+  const [deleteMessage, setDeleteMessage] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
   const boardScriptsList = scriptsProp ?? boardScripts ?? []
   const selectableScripts = boardScriptsList.filter((script) => script.preflight !== true)
   const selectedIds = v.scriptIds ?? selectableScripts.map((script) => script.id)
@@ -161,9 +164,44 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
     if (ok) onClose()
   }
 
+  function confirmRemoval() {
+    let message = `Delete column "${column.name}"?`
+    if (column.workflow_id != null && !others.some((c) => c.workflow_id === column.workflow_id)) {
+      message += '\n\nThis also deletes the workflow.'
+      const assigned = tasks.filter((task) => task.workflow_id === column.workflow_id && task.column_id !== column.id)
+      if (assigned.length) message += ' Its cards in other columns keep their history and lose their workflow assignment.'
+      if (assigned.some((task) => task.auto_start)) message += ' Pending auto-starts for those cards will be canceled.'
+    }
+    setError(null)
+    setDeleteMessage(message)
+  }
+
   async function remove() {
-    if (!confirm(`Delete column "${column.name}"?`)) return
-    if (await act(call('deleteColumn', column.id).then(() => true))) onClose()
+    setDeleting(true)
+    try {
+      await call('deleteColumn', column.id)
+      onClose()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setDeleting(false)
+    }
+  }
+
+  if (deleteMessage !== null) {
+    const cancelRemoval = () => {
+      if (deleting) return
+      setError(null)
+      setDeleteMessage(null)
+    }
+    return (
+      <Modal title="Delete column" onClose={cancelRemoval} footer={<>
+        <button className="btn" onClick={cancelRemoval} disabled={deleting}>Cancel</button>
+        <button className="btn-danger" onClick={remove} disabled={deleting}>Delete column</button>
+      </>}>
+        <p className="whitespace-pre-line text-sm">{deleteMessage}</p>
+        {error && <p role="alert" className="mt-3 text-sm text-red-600 dark:text-red-400">{error}</p>}
+      </Modal>
+    )
   }
 
   const target = (label: string, value: number | null, onChange: (v: number | null) => void) => (
@@ -178,7 +216,7 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
 
   return (
     <Modal title={`Column: ${column.name}`} onClose={onClose} footer={<>
-      <button className="btn-danger" onClick={remove}>Delete column</button>
+      <button className="btn-danger" onClick={confirmRemoval}>Delete column</button>
       <div className="flex-1" />
       <button className="btn" onClick={onClose}>Cancel</button>
       <button className="btn-primary" onClick={save}>Save</button>

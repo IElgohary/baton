@@ -13,9 +13,10 @@ import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
+import { renderEpicContext } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { CONTINUE_PROMPT, protocol, startSession, type Marker, type Spawn } from './session'
+import { CONTINUE_PROMPT, protocol, startSession, type Marker, type SessionSpec, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 import type { PrReviewEvidence } from './prs'
 import type { Verifier } from './verify'
@@ -27,6 +28,7 @@ export interface RunnerDeps {
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
   git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'> & Partial<Pick<Git, 'remoteUrl'>>
   spawn: Spawn
+  approve?: (taskTitle: string, ...args: Parameters<NonNullable<SessionSpec['approve']>>) => Promise<boolean>
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
   worktreeRoot: string
@@ -236,6 +238,9 @@ interface FanoutContext {
   notes: string[]
   epicTitle: string
   epicDescription: string
+  epicContext: string
+  epicAttachments: HarnessAttachment[]
+  addDirs?: string[]
   artifacts: { name: string; content: string }[]
   diff: string
   prevSummary: string
@@ -732,15 +737,17 @@ export function createRunner(d: RunnerDeps) {
       // stays out. A baseline that no longer exists / no longer contains this worktree is replaced with the current
       // worktree state, never compared against a moving merge-base (which could expose unrelated changes).
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
-      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, task, col, worktree, board, baseline) : null
+      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, task, col, worktree, board, reviewBase) : null
       const reviewEvidence = reviewSnapshot?.text ?? ''
       const taskAtts = d.attachments?.resolveTask(taskId) ?? []
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      const epicContext = task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : ''
       // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
       const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
@@ -772,13 +779,13 @@ export function createRunner(d: RunnerDeps) {
           branch,
           base: board.base_branch,
           worktree,
-          diff: isReviewStage(col) ? '' : trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
+          diff: reviewSnapshot ? reviewSnapshot.diff : trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined) : '',
           artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
           ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
         })
         if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
-        return prompt
+        return epicContext ? `${prompt}\n\n${epicContext}` : prompt
       }
       const singleReview = Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && isReviewStage(col))
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview })
@@ -786,7 +793,7 @@ export function createRunner(d: RunnerDeps) {
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const prompt = correctionStart ? '' : await renderPrompt()
       const buildFreshBuilderTurn = async () => `${await renderPrompt()}${rules}\n\n${handoff}`
-      const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
+      const context = formatUserTurn([`Task: ${task.title}\n\n${task.description}`, epicContext].filter(Boolean).join('\n\n'), contextAtts)
       const newContextSection = reuse ? formatAttachmentsSection('Newly attached files', newContextAtts) : ''
       const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
       const userTurnText = newContextSection
@@ -861,6 +868,7 @@ export function createRunner(d: RunnerDeps) {
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        approve: d.approve?.bind(null, task.title),
         onEvent: record,
         onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(runId, id) },
         onArtifact: (x) => {
@@ -929,6 +937,7 @@ export function createRunner(d: RunnerDeps) {
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        approve: d.approve?.bind(null, task.title),
         onEvent: record,
         onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(freshRunId, id) },
         onArtifact: (x) => {
@@ -1089,20 +1098,24 @@ export function createRunner(d: RunnerDeps) {
       })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
       const prevSummary = d.db.lastSummary(taskId)
-      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, d.db.getTask(taskId), col, worktree, board, baseline) : null
-      const diff = reviewSnapshot ? '' : effective.some((c) => c.prompt.includes('{{diff}}'))
-        ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
-        : ''
+      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, d.db.getTask(taskId), col, worktree, board, reviewBase) : null
+      const diff = reviewSnapshot?.diff ?? (task.epic_base_sha || effective.some((c) => c.prompt.includes('{{diff}}'))
+        ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined)
+        : '')
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
       const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
+        epicContext: task.uses_epic_context && epic ? renderEpicContext(d.db, epic, task) : '',
+        epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
+        addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
         diff, prevSummary, blockerReferences: blockerReferences.text, blockerDirs: blockerReferences.dirs,
         reviewEvidence: reviewSnapshot?.text ?? '',
@@ -1162,7 +1175,7 @@ export function createRunner(d: RunnerDeps) {
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
 
-      const prompt = render(child.config.prompt, {
+      const basePrompt = render(child.config.prompt, {
         'task.title': ctx.task.title,
         'task.description': ctx.task.description,
         'epic.title': ctx.epicTitle,
@@ -1180,8 +1193,10 @@ export function createRunner(d: RunnerDeps) {
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
+      const combinedPatch = ctx.task.epic_base_sha && !child.config.prompt.includes('{{diff}}') ? `## Combined epic changes\n\n${ctx.diff}` : ''
+      const prompt = [basePrompt, ctx.epicContext, combinedPatch, formatAttachmentsSection('Attached files for this epic', ctx.epicAttachments)].filter(Boolean).join('\n\n')
       const reviewGroup = isReviewStage(ctx.column)
-      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: reviewGroup })
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true, inconclusive: reviewGroup })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
         : resuming && reuse
@@ -1201,7 +1216,8 @@ export function createRunner(d: RunnerDeps) {
       const session = startSession({
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
-        addDirs: ctx.blockerDirs,
+        addDirs: [...new Set([...(ctx.addDirs ?? []), ...ctx.blockerDirs])],
+        firstTurnAttachments: ctx.epicAttachments,
         firstTurn: withEvidence,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,

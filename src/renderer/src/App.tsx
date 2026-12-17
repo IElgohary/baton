@@ -239,7 +239,7 @@ export function App() {
         ) : view === 'prs' && data ? (
           <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskTarget({ taskId: id }); setView('board') }} />
         ) : data ? (
-          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} initialOpenTask={openTaskTarget} onInitialOpenTaskHandled={() => setOpenTaskTarget(null)} />
+          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} initialOpenTask={openTaskTarget} onInitialOpenTaskHandled={() => setOpenTaskTarget(null)} onOpenEpic={setEditEpic} />
         ) : (
           <div className="m-auto text-center text-sm text-neutral-500">
             <p className="mb-3">No boards yet. A board points at a local git repository.</p>
@@ -301,7 +301,8 @@ export function App() {
       )}
       {(() => {
         const epic = data?.epics.find((e) => e.id === editEpic)
-        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act} onClose={() => setEditEpic(null)} />
+        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} tasks={data?.tasks ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act}
+          onOpenTask={(taskId) => { setOpenTaskTarget({ taskId }); setView('board') }} onClose={() => setEditEpic(null)} />
       })()}
     </div>
   )

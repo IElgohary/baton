@@ -135,6 +135,19 @@ app.whenReady().then(async () => {
   const runner = createRunner({
     db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
     collectPrReviewEvidence: (repoPath, number) => prs.collectReviewEvidence(repoPath, number),
+    approve: async (taskTitle, prompt, signal) => {
+      if (!win || win.isDestroyed() || signal.aborted) return false
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        message: prompt.message,
+        detail: [taskTitle, prompt.detail].filter(Boolean).join('\n\n'),
+        buttons: ['Deny', 'Allow for this session'],
+        defaultId: 0,
+        cancelId: 0,
+        signal
+      })
+      return response === 1
+    },
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot
