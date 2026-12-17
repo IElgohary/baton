@@ -600,6 +600,20 @@ test('migrating from PRAGMA user_version = 24 adds nullable checkout identity to
   db2.close()
 })
 
+test('an inconclusive outcome survives closing and reopening the database', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const first = createDb(file)
+  const board = first.createBoard('b', '/repo', 'main', 'h')
+  const column = first.getBoard(board).columns[1]
+  const task = first.createTask(board, column.id, 't')
+  const run = first.createRun({ task_id: task, column_id: column.id, harness: 'h', model: '' })
+  first.finishRun(run, false, 'No staging logs; without them production behavior cannot be verified.', undefined, 'inconclusive')
+  first.close()
+  const second = createDb(file)
+  expect(second.getRun(run)).toMatchObject({ ok: 0, outcome: 'inconclusive', summary: 'No staging logs; without them production behavior cannot be verified.' })
+  second.close()
+})
+
 test('a task stores its own harness/model; null means use the column', () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'h')
@@ -691,7 +705,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2189,9 +2203,42 @@ test('a new board has shared Backlog/Done and one default workflow owning the ot
   expect(workflow).toMatchObject({ board_id: id, name: 'Default', entry_column_id: cols[1].id })
   expect(cols[0]).toMatchObject({ shared_role: 'backlog', workflow_id: null })
   expect(cols[4]).toMatchObject({ shared_role: 'done', workflow_id: null })
+  expect(cols[3].review_role).toBe('review')
   for (const c of [cols[1], cols[2], cols[3], cols[5]]) expect(c.workflow_id).toBe(workflow.id)
   expect(db.getDefaultWorkflow(id)?.id).toBe(workflow.id)
   expect(db.workflowEntryColumn(workflow.id)?.name).toBe('Plan')
+})
+
+test('Review stage purpose survives workflow creation, renaming and copying', () => {
+  const { db, id } = setup()
+  const workflow = db.createWorkflowWithStages(id, 'PR review', [{
+    name: 'Initial name', role: 'pr-review', trigger: null, onSuccess: null, onFailure: null
+  }])
+  const stageId = workflow.entry_column_id
+  expect(db.getColumn(stageId)?.review_role).toBe('pr-review')
+  db.updateColumn(stageId, { name: 'Renamed reviewer' })
+  expect(db.getColumn(stageId)?.review_role).toBe('pr-review')
+  const copy = db.duplicateColumn(stageId)
+  expect(db.getColumn(copy)?.review_role).toBe('pr-review')
+})
+
+test('migration 36 marks customized stock Review prompts without changing their saved prompt', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-review-role-')), 'db.sqlite')
+  const db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const cols = db.getBoard(id).columns
+  const stage = cols.find((column) => column.review_role === 'review')!
+  const customPrompt = `${stage.trigger!.prompt}\n\nTeam-specific checklist: verify backward compatibility.`
+  db.updateColumn(stage.id, { trigger: { ...stage.trigger!, prompt: customPrompt }, review_role: null })
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 35')
+  raw.close()
+  const reopened = createDb(file)
+  expect(reopened.getColumn(stage.id)?.review_role).toBe('review')
+  expect(reopened.getColumn(stage.id)?.trigger?.prompt).toBe(customPrompt)
+  reopened.close()
 })
 
 test('workflow names, ownership and shared columns are validated', () => {
@@ -2358,6 +2405,6 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
   upgraded.close()
 })

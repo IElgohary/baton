@@ -522,12 +522,12 @@ export function createApi(d: ApiDeps) {
       const maxConcurrency = d.db.getSettings().maxConcurrency
       const index = (key?: string) => key === undefined ? null : key === 'done' ? 'done' as const : template.stages.findIndex((s) => s.key === key)
       const stages = template.stages.map((st) => {
-        if (!st.agent) return { name: st.name, trigger: null, onSuccess: null, onFailure: null }
+        if (!st.agent) return { name: st.name, role: st.role, trigger: null, onSuccess: null, onFailure: null }
         const runners = st.agent.runners.map((r) => ({ harness, model: '', prompt: r.prompt })) // '' = the harness's default model
         const trigger = { ...runners[0], permission: st.agent.permission, ...(runners.length > 1 ? { runners } : {}) }
         // The same checks as a column edit: known harness, and a parallel group that fits the concurrency setting.
         validateTriggerShape({ ...trigger, onSuccess: null, onFailure: null }, { isHarness, maxConcurrency })
-        return { name: st.name, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
+        return { name: st.name, role: st.role, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
       })
       const workflow = d.db.createWorkflowWithStages(boardId, name, stages)
       let agentsMdTask: number | null = null
@@ -548,7 +548,10 @@ export function createApi(d: ApiDeps) {
     addColumn: (boardId: number, name: string, workflowId?: number | null) =>
       d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
     duplicateColumn: (id: number) => d.db.duplicateColumn(id),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify'>>) {
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify' | 'review_role'>>) {
+      if (patch.review_role !== undefined && patch.review_role !== null && patch.review_role !== 'review' && patch.review_role !== 'pr-review') {
+        throw new Error('Invalid review role')
+      }
       const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
       if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
       const current = d.db.getColumn(id)
