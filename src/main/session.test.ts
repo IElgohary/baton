@@ -6,6 +6,9 @@ import type { UsageObservation } from '../shared/analytics'
 import { buildTicketChatAttribution } from '../shared/analytics'
 import { createDb } from './db'
 import { codex } from './harnesses/codex'
+import { claude } from './harnesses/claude'
+import { antigravity } from './harnesses/antigravity'
+import { pi } from './harnesses/pi'
 import type { Harness, ParsedEvent } from './harnesses/types'
 import { startSession } from './session'
 
@@ -20,6 +23,39 @@ test("a harness's env reaches the session process", async () => {
   const s = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'go', maxTurns: 1,
     idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {} })
   expect(await s.result).toEqual({ type: 'done', text: 'yes' })
+})
+
+test('prepends the effective harness permission note before the first turn, including on resume', async () => {
+  const turns: string[] = []
+  const opts: unknown[] = []
+  const h: Harness = {
+    id: 'notice', name: 'Notice', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: (o) => { opts.push(o); return ['-e', `process.stdin.once('data', () => console.log('[DONE]'))`] },
+    encodeTurn: (t) => { turns.push(t); return t },
+    promptNote: (permission) => permission === 'full' ? '' : 'READ ONLY NOTICE',
+    parser: () => ({ line: () => [{ kind: 'turn_end', ok: true, response: '[DONE]' }] })
+  }
+  const start = (permission: 'read' | 'full', resume?: string) => startSession({
+    harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission,
+    firstTurn: 'Saved column instructions', resume, maxTurns: 1, idleTimeoutMin: 1, spawn,
+    onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {}
+  })
+  await start('read', 'existing-session').result
+  await start('full').result
+  expect(turns).toEqual(['READ ONLY NOTICE\n\nSaved column instructions', 'Saved column instructions'])
+  expect(opts).toEqual([
+    { model: '', permission: 'read', resume: 'existing-session', addDirs: undefined },
+    { model: '', permission: 'full', resume: undefined, addDirs: undefined }
+  ])
+})
+
+test('harness permission notes describe read-only tools and are absent for full access', () => {
+  expect(codex.promptNote?.('read')).toMatch(/file writes.*network access.*shell commands.*only read.*required action/i)
+  expect(claude.promptNote?.('read')).toMatch(/file writes.*no command or network tool.*required action/i)
+  expect(antigravity.promptNote?.('read')).toMatch(/file writes and shell commands are blocked.*no network restriction.*required action/i)
+  expect(pi.promptNote?.('read')).toMatch(/file writes.*no shell or network tool.*required action/i)
+  for (const harness of [codex, claude, antigravity, pi]) expect(harness.promptNote?.('full')).toBe('')
 })
 
 
