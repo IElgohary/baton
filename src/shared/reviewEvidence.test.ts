@@ -15,6 +15,7 @@ describe('Review evidence', () => {
   it('reports passing results and missing output without changing the result', () => {
     const result = collect([evidence({}, null)])
     expect(result).toContain('Outcome: passed')
+    expect(result).toContain('Freshness: current')
     expect(result).toContain('(unavailable: output missing)')
     expect(result).toContain('Output reference: out-1')
   })
@@ -50,8 +51,9 @@ describe('Review evidence', () => {
   })
 
   it('marks freshness unknown when cleanliness or revision is unavailable', () => {
-    expect(collect([evidence()], { isDirty: null })).toContain('Freshness: unknown (checkout state unavailable)')
-    expect(collect([evidence()], { currentSha: '' })).toContain('Freshness: unknown (checkout state unavailable)')
+    expect(collect([evidence()], { isDirty: null })).toContain('Freshness: unknown (revision or checkout state unavailable)')
+    expect(collect([evidence()], { currentSha: '' })).toContain('Freshness: unknown (revision or checkout state unavailable)')
+    expect(collect([evidence({ commit_sha: '' })])).toContain('Freshness: unknown (revision or checkout state unavailable)')
     expect(collect([evidence({ worktree_dirty: 1 })])).toContain('Freshness: stale')
   })
 

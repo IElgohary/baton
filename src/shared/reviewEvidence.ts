@@ -33,14 +33,16 @@ export function collectReviewEvidence(input: {
     const run = item.run
     const outcome = item.outcome === 'environment_blocked' ? 'unavailable (environment_blocked)' : item.outcome
     const revision = run?.commit_sha || 'unknown revision'
-    const knownStale = run && (!!run.worktree_dirty || (!!input.currentSha && run.commit_sha !== input.currentSha) || input.isDirty === true)
-    const freshness = run ? (knownStale ? 'stale' : input.currentSha && input.isDirty === false ? 'current' : 'unknown (checkout state unavailable)') : 'not applicable'
+    const hasRevisions = Boolean(run?.commit_sha && input.currentSha)
+    const revisionMismatch = hasRevisions && run?.commit_sha !== input.currentSha
+    const knownStale = run && (Boolean(run.worktree_dirty) || revisionMismatch || input.isDirty === true)
+    const freshness = run ? (knownStale ? 'stale' : hasRevisions && input.isDirty === false ? 'current' : 'unknown (revision or checkout state unavailable)') : 'not applicable'
     const output = run ? outputByRun.get(run.id) : null
     sections.push([
       `Script: ${item.check.name} (${item.check.id})`, `Outcome: ${outcome}`, `Source: Baton-recorded`,
       `Revision: ${revision}`, `Freshness: ${freshness}${run?.worktree_dirty ? ' (recorded worktree dirty)' : ''}`,
-      ...(item.stale && input.currentSha && run && run.commit_sha !== input.currentSha ? [`Current revision: ${input.currentSha}`] : []),
-      ...(item.stale && input.isDirty ? ['Current worktree: dirty'] : []),
+      ...(revisionMismatch ? [`Current revision: ${input.currentSha}`] : []),
+      ...(run && input.isDirty ? ['Current worktree: dirty'] : []),
       `Command: ${run ? [run.cmd, ...run.args].join(' ') : `${item.check.cmd} ${item.check.args.join(' ')}`.trim()}`,
       ...(run ? [`Exit code: ${run.exit_code === null ? 'none' : run.exit_code}`, `Output reference: ${run.output_ref ?? 'none'}`, `Output:\n${output === null || output === undefined ? '(unavailable: output missing)' : bounded(output)}`] : ['Output: (not run)'])
     ].join('\n'))

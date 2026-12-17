@@ -69,6 +69,8 @@ process.stdin.on('data', (c) => {
       ? '<artifact name="tasks.json">\\n[{"title": "Fixed", "description": "show a \\\\"hint\\\\""}]\\n</artifact>\\n[DONE]'
       : '<artifact name="tasks.json">\\n[{"title": "Broken", "description": "show a "hint""}]\\n</artifact>\\n[DONE]' })
     if (scenario === 'echo') out({ t: 'end', v: first + '\\n[DONE]' })
+    if (scenario === 'stock-inconclusive') out({ t: 'end', v: 'Cannot determine whether the reported behavior is safe.\\n[INCONCLUSIVE] The required current-revision check output is unavailable, so this verdict depends on missing evidence.' })
+    if (scenario === 'stock-defect') out({ t: 'end', v: 'The change drops writes when the optional field is absent.\\n[FAILED] Preserve existing writes when the field is omitted.' })
     if (scenario === 'ok') out({ t: 'end', v: 'ok\\n[DONE]' })
     if (scenario === 'ask') out({ t: 'end', v: resume
       ? 'Using ' + first + '\\n<artifact name="choice.md">\\ncolor: ' + first + '\\n</artifact>\\n[DONE]'
@@ -164,4 +166,3 @@ export const fake: Harness = {
     }
   })
 }
-

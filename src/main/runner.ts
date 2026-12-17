@@ -1,7 +1,6 @@
-import { existsSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdtempSync } from 'node:fs'
 import {
   buildPrReviewAttribution,
   buildTicketChatAttribution,
@@ -131,8 +130,8 @@ function renderHandoff(summary: string, log: string, stat: string): string {
 const BLOCKER_SECTION_LIMIT = 8_000
 
 /** Direct dependencies are context only: keep attribution attached to every copied item. */
-function renderBlockerReferences(db: Db, dependent: Task): string {
-  if (!dependent.blocked_by.length) return ''
+function renderBlockerReferences(db: Db, dependent: Task): { text: string; dirs: string[] } {
+  if (!dependent.blocked_by.length) return { text: '', dirs: [] }
   const snapshot = mkdtempSync(join(tmpdir(), `baton-blockers-${dependent.id}-`))
   const sections = dependent.blocked_by.map((id) => {
     const source = db.getTask(id)
@@ -186,7 +185,7 @@ function renderBlockerReferences(db: Db, dependent: Task): string {
     const block = `#### ${item.label}\n${allowance ? item.text.slice(0, allowance) : '(excerpt omitted)'}${truncated ? `\n[Excerpt truncated or omitted; full content: ${item.path}]` : ''}`
     if (block.length <= budget) { excerpts.push(block); budget -= block.length }
   }
-  return `${heading}\n\n${mandatory}${excerpts.length ? `\n\n${excerpts.join('\n\n')}` : ''}`
+  return { text: `${heading}\n\n${mandatory}${excerpts.length ? `\n\n${excerpts.join('\n\n')}` : ''}`, dirs: [snapshot] }
 }
 
 interface BaseActive {
@@ -747,7 +746,7 @@ export function createRunner(d: RunnerDeps) {
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
-      let addDirs = d.attachments?.readDirs(taskId, task.epic_id) ?? []
+      const attachmentDirs = d.attachments?.readDirs(taskId, task.epic_id) ?? []
       const renderPrompt = async () => {
         let prompt = render(trigger.prompt, {
           'task.title': task.title,
@@ -827,9 +826,8 @@ export function createRunner(d: RunnerDeps) {
             : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       }
       const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
-      const inventoryPath = blockerReferences.match(/(?:available at |: )(\/[^\s]+)/)?.[1]
-      if (inventoryPath) addDirs = [...new Set([...addDirs, dirname(inventoryPath)])]
-      if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
+      const addDirs = [...new Set([...attachmentDirs, ...blockerReferences.dirs])]
+      if (blockerReferences.text) firstTurn += `\n\n${blockerReferences.text}`
       if (reviewEvidence && !firstTurn.includes(reviewEvidence)) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
       const firstTurnAttachments: HarnessAttachment[] =
         reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
@@ -1102,12 +1100,11 @@ export function createRunner(d: RunnerDeps) {
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
       const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
-      const blockerPath = blockerReferences.match(/(?:available at |: )(\/[^\s]+)/)?.[1]
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
-        diff, prevSummary, blockerReferences, blockerDirs: blockerPath ? [dirname(blockerPath)] : [],
+        diff, prevSummary, blockerReferences: blockerReferences.text, blockerDirs: blockerReferences.dirs,
         reviewEvidence: reviewSnapshot?.text ?? '',
         scriptOutput: formatScriptOutput({ checks: scriptsOf(board), evidence: d.db.listTaskVerificationEvidence(taskId) }),
         maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
@@ -1620,11 +1617,7 @@ export function createRunner(d: RunnerDeps) {
     return identity
   }
 
-  async function reviewEvidenceFor(taskId: number, worktree: string, board: Board): Promise<string> {
-    let currentSha = ''
-    let isDirty: boolean | null = null
-    try { currentSha = await d.git.headSha(worktree) } catch { /* unknown checkout identity remains visible */ }
-    try { isDirty = await d.git.isDirty(worktree) } catch { /* cleanliness remains unknown */ }
+  function reviewEvidenceFor(taskId: number, board: Board, currentSha: string, isDirty: boolean | null): string {
     const gaps: string[] = []
     let scripts = [] as ReturnType<typeof scriptsOf>
     let evidence = [] as ReturnType<Db['listTaskVerificationEvidence']>
@@ -1669,17 +1662,22 @@ export function createRunner(d: RunnerDeps) {
             canLookup = false
           }
         }
-        if (!canLookup) { /* retain local evidence below */ }
-        else {
-        const evidence = await d.collectPrReviewEvidence(board.repo_path, num)
-        if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
-        const identity = evidence.identity.available ? evidence.identity.value : null
-        const identityUrl = identity?.url
-        const responseRepo = identityUrl?.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/i)
-        const mismatch = identity !== null && (identity.number !== num || (responseRepo != null && Number(responseRepo[2]) !== num))
-        const repoMismatch = repos.length === 1 && (!responseRepo || repos[0] !== responseRepo?.[1]?.toLowerCase().replace(/\.git$/, ''))
-        if (!mismatch && !repoMismatch && evidence.diff.available) reviewDiff = evidence.diff.value
-        sections.push(`## GitHub PR evidence\n${mismatch ? `Unavailable: GitHub returned PR identity ${identity?.number ?? '(missing)'} for requested #${num}.` : repoMismatch ? responseRepo?.[1] ? `Unavailable: URL refers to ${repos[0]} but GitHub returned ${responseRepo?.[1]}.` : `Unavailable: GitHub did not return a verifiable repository URL for requested ${repos[0]}.` : renderPrEvidence(evidence)}`)
+        if (canLookup) {
+          const evidence = await d.collectPrReviewEvidence(board.repo_path, num)
+          if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
+          const identity = evidence.identity.available ? evidence.identity.value : null
+          const responseRepo = identity?.url.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/i)
+          const mismatch = identity !== null && (identity.number !== num || (responseRepo != null && Number(responseRepo[2]) !== num))
+          const repoMismatch = repos.length === 1 && identity !== null &&
+            (!responseRepo || repos[0] !== responseRepo[1].toLowerCase().replace(/\.git$/, ''))
+          if (mismatch) {
+            sections.push(`## GitHub PR evidence\nUnavailable: GitHub returned PR identity ${identity?.number ?? '(missing)'} for requested #${num}.`)
+          } else if (repoMismatch) {
+            sections.push(`## GitHub PR evidence\nUnavailable: GitHub returned a URL that does not match requested ${repos[0]}.`)
+          } else {
+            if (evidence.diff.available) reviewDiff = evidence.diff.value
+            sections.push(`## GitHub PR evidence\n${renderPrEvidence(evidence)}`)
+          }
         }
       } catch (error) {
         if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw error
@@ -1697,7 +1695,7 @@ export function createRunner(d: RunnerDeps) {
         let dirty: boolean | null = null
         try { currentSha = await d.git.headSha(worktree) } catch { /* revision is unknown */ }
         try { dirty = await d.git.isDirty(worktree) } catch { /* cleanliness is unknown */ }
-        const localEvidence = reviewEvidenceFor(taskId, worktree, board)
+        const localEvidence = reviewEvidenceFor(taskId, board, currentSha, dirty)
         let diffSection: string
         if (!baseline) diffSection = '### Baseline-scoped diff\nUnavailable: no valid checkout baseline was recorded; an unrelated base-branch diff was not substituted.'
         else {
@@ -1709,7 +1707,7 @@ export function createRunner(d: RunnerDeps) {
             diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty === true ? 'dirty worktree; diff may include uncommitted changes' : dirty === false ? 'checkout clean' : 'unknown (worktree cleanliness unavailable)'}\n${/diff truncated/i.test(diff) ? 'Notice: local diff was truncated by Git.\n' : ''}${boundedDiff || '(no changes since baseline)'}`
           } catch (error) { diffSection = `### Baseline-scoped diff\nUnavailable: ${error instanceof Error ? error.message : String(error)}` }
         }
-        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${diffSection}\n\n${await localEvidence}`)
+        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${diffSection}\n\n${localEvidence}`)
       } catch (error) {
         sections.push(`## Local checkout evidence\nUnavailable: local evidence retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
       }

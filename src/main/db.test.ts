@@ -705,7 +705,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2222,7 +2222,7 @@ test('Review stage purpose survives workflow creation, renaming and copying', ()
   expect(db.getColumn(copy)?.review_role).toBe('pr-review')
 })
 
-test('migration 36 marks customized stock Review prompts without changing their saved prompt', () => {
+test('the Review role migration marks customized stock Review prompts without changing their saved prompt', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-review-role-')), 'db.sqlite')
   const db = createDb(file)
   const id = db.createBoard('b', '/repo', 'main', 'antigravity')
@@ -2450,6 +2450,6 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(36)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(37)
   upgraded.close()
 })

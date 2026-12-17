@@ -87,6 +87,25 @@ type Step = (h: {
   all: (sql: string, ...p: (string | number | null)[]) => Row[]
   run: (sql: string, ...p: (string | number | null)[]) => void
 }) => void
+
+// Customized stock Review prompts retain the distinctive opening and artifact instructions.
+const backfillCustomReviewRoles: Step = ({ all, run }) => {
+  for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+    if (row.review_role === 'review' || row.review_role === 'pr-review') continue
+    let trigger: Trigger
+    try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+    if (typeof trigger.prompt !== 'string') continue
+    const prompt = trigger.prompt
+    const stockReview = prompt.includes('Review these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed.') &&
+      prompt.includes('findings as an artifact named review.md')
+    if (stockReview) run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+    else if ((trigger.runners?.length ?? 0) > 1 &&
+      trigger.runners?.every((runner) => runner.prompt.includes('The card names a pull request.'))) {
+      run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+    }
+  }
+}
+
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -644,29 +663,16 @@ const STEPS: Step[] = [
       }
     }
   },
-  // 36 was used by two handoff branches for different migrations.
-  () => {},
-  // 37: reconcile both branches, including databases already at 36.
-  ({ addColumn, all, run }) => {
-    // The stock review instructions have a distinctive opening and verdict protocol; require both.
-    for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
-      if (row.review_role === 'review' || row.review_role === 'pr-review') continue
-      let trigger: Trigger
-      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
-      if (typeof trigger.prompt !== 'string') continue
-      const prompt = trigger.prompt
-      const stockReview = prompt.includes('Review these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed.') &&
-        prompt.includes('findings as an artifact named review.md')
-      if (stockReview) run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
-      else if ((trigger.runners?.length ?? 0) > 1 &&
-        trigger.runners?.every((runner) => runner.prompt.includes('The card names a pull request.'))) {
-        run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
-      }
+  // 36: recognize customized stock Review prompts without rewriting them.
+  backfillCustomReviewRoles,
+  // 37: persist Build purpose, reconciling the branch that used 36 for Build.
+  (step) => {
+    const { addColumn, all, run } = step
+    if (!addColumn('columns', 'build_role', 'TEXT')) {
+      // The Build branch already applied this migration at 36 and skipped the Review backfill.
+      backfillCustomReviewRoles(step)
     }
-
-    // Persist Build purpose independently of the mutable stage name.
-    addColumn('columns', 'build_role', 'TEXT')
-    addColumn('runs', 'build_role', 'TEXT')
+    if (!addColumn('runs', 'build_role', 'TEXT')) return
     for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
       let trigger: Trigger
       try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
@@ -1951,7 +1957,9 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         }
         stages.forEach((st, i) => {
           const trigger = st.trigger ? canonicalTrigger(validateTriggerShape({ ...st.trigger, onSuccess: route(st.onSuccess), onFailure: route(st.onFailure) })) : null
-          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, review_role = ?, trigger_json = ? WHERE id = ?', id, st.role ?? null, trigger && JSON.stringify(trigger), ids[i])
+          const buildRole = trigger?.permission === 'full' && trigger.prompt === STOCK_BUILD_PROMPT ? 'build' : null
+          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, review_role = ?, build_role = ?, trigger_json = ? WHERE id = ?',
+            id, st.role ?? null, buildRole, trigger && JSON.stringify(trigger), ids[i])
         })
         return mustWorkflow(id)
       })

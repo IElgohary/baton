@@ -234,7 +234,7 @@ const passingPrEvidence = (number: number): PrReviewEvidence => ({
 
 test('saved single Review prompt receives local and GitHub evidence without placeholders', async () => {
   let collections = 0
-  const { db, boardId, review, runner, trigger, diffs } = setup({
+  const { db, boardId, build, review, runner, trigger, diffs } = setup({
     diffs: ['BASELINE-DIFF'],
     git: { isDirty: async () => true },
     collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) }
@@ -246,7 +246,7 @@ test('saved single Review prompt receives local and GitHub evidence without plac
   const outputRef = 'review-script-output'
   db.saveVerificationRun({ board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'old-revision', cmd: 'npm', args: ['test'], cwd: '.', worktree_dirty: 0, outcome: 'passed', exit_code: 0, output_ref: outputRef })
   db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: 'all tests passed' })
-  const buildRun = db.createRun({ task_id: id, column_id: db.getBoard(boardId).columns.find((c) => c.name === 'Build')!.id, harness: 'fake', model: 'echo' })
+  const buildRun = db.createRun({ task_id: id, column_id: build.id, harness: 'fake', model: 'echo', build_role: build.build_role })
   db.finishRun(buildRun, true, 'Build agent reports compilation passed.', { worktree: '/repo/build', branch: 'feature', head_sha: 'old-revision' })
   db.saveArtifact({ task_id: id, run_id: buildRun, column_id: db.getBoard(boardId).columns.find((c) => c.name === 'Build')!.id, name: 'test-report.md', content: 'Agent-reported test summary.' })
   runner.onEnter(id)
@@ -277,7 +277,8 @@ test('stock Default Review keeps evidence gaps inconclusive and routes confirmed
   const uncertain = db.createTask(boardId, review.id, 'Review with a missing check')
   runner.onEnter(uncertain)
   await until(() => db.getTask(uncertain).status === 'failed')
-  expect(db.getTask(uncertain).column_id).toBe(review.id)
+  expect(db.getTask(uncertain)).toMatchObject({ column_id: review.id, failure_bounces: 0 })
+  expect(db.listRuns(uncertain)[0]?.outcome).toBe('inconclusive')
   expect(db.listRuns(uncertain)[0]?.summary).toContain('required current-revision check output is unavailable')
   expect(firstUserTurn(db, db.listRuns(uncertain)[0]!.id)).toContain('Freshness:')
 
@@ -285,6 +286,7 @@ test('stock Default Review keeps evidence gaps inconclusive and routes confirmed
   const defect = db.createTask(boardId, review.id, 'Review a confirmed defect')
   runner.onEnter(defect)
   await until(() => db.getTask(defect).column_id === build.id && db.getTask(defect).status === 'failed')
+  expect(db.getTask(defect).failure_bounces).toBe(1)
   expect(db.listRuns(defect)[0]?.summary).toContain('Preserve existing writes when the field is omitted.')
 })
 
@@ -297,7 +299,7 @@ test('stock Review PR fan-out aggregates evidence gaps as inconclusive instead o
   db.updateColumn(build.id, { trigger: null })
   const stockRunners = workflowTemplate('pr-review')!.stages.find((s) => s.role === 'pr-review')!.agent!.runners
     .map((r) => ({ harness: 'fake' as const, model: 'stock-inconclusive', prompt: r.prompt }))
-  db.updateColumn(review.id, { trigger: {
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: {
     ...trigger('stock-inconclusive', stockRunners[0]!.prompt, null, build.id), runners: stockRunners
   } })
   const id = db.createTask(boardId, review.id, 'Review PR #91')
@@ -305,10 +307,14 @@ test('stock Review PR fan-out aggregates evidence gaps as inconclusive instead o
   runner.onEnter(id)
   await until(() => db.getTask(id).status === 'failed')
   expect(db.getTask(id).column_id).toBe(review.id)
-  const turns = db.listRuns(id).map((run) => firstUserTurn(db, run.id))
+  expect(db.getTask(id).failure_bounces).toBe(0)
+  const runs = db.listRuns(id)
+  expect(runs.map((run) => run.outcome)).toEqual(Array(4).fill('inconclusive'))
+  const turns = runs.map((run) => firstUserTurn(db, run.id))
   expect(turns).toHaveLength(4)
   for (const turn of turns) {
     expect(turn).toContain('PR-DIFF-DETAIL')
+    expect(turn).toContain('CI: SUCCESS')
     expect(turn).toMatch(/revision:/i)
     expect(turn).toContain('Freshness:')
   }
@@ -365,12 +371,17 @@ test('a PR URL for another repository is rejected before lookup', async () => {
 })
 
 test('Review eligibility survives renaming and a different stage named Review stays ineligible', async () => {
-  const { db, boardId, review, runner, trigger, diffCalls } = setup()
+  const { db, boardId, review, runner, trigger, diffCalls } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
   db.updateColumn(review.id, { name: 'Audit', trigger: trigger('echo', 'Saved instructions without evidence placeholders') })
   const eligible = db.createTask(boardId, review.id, 'Eligible')
+  db.setTaskState(eligible, { pr_number: 20 })
   runner.onEnter(eligible)
   await until(() => db.getTask(eligible).status === 'succeeded')
-  expect(userTurns(db, eligible)[0]).toContain('## Runtime review evidence')
+  const turn = userTurns(db, eligible)[0]
+  expect(turn).toContain('Saved instructions without evidence placeholders')
+  expect(turn).toContain('## Runtime review evidence')
+  expect(turn).toContain('PR-DIFF-DETAIL')
+  expect(turn).toContain('CI: SUCCESS')
   expect(diffCalls()).toBe(1)
 
   const unmarked = db.addColumn(boardId, 'Review')
@@ -389,6 +400,7 @@ test('Review resolves PR URLs in the card and reports partial and truncated GitH
     const evidence = passingPrEvidence(number)
     return {
       ...evidence,
+      identity: { available: false, reason: 'GitHub did not return usable PR identity metadata.' },
       changedFiles: { available: false, reason: 'GitHub returned an invalid files list.' },
       diff: { available: false, reason: 'GitHub diff endpoint was unavailable.' },
       diffTruncated: true,
@@ -401,6 +413,9 @@ test('Review resolves PR URLs in the card and reports partial and truncated GitH
   await until(() => db.getTask(id).status === 'succeeded')
   const turn = userTurns(db, id)[0]
   expect(requested).toBe(22)
+  expect(turn).toContain('Identity\nUnavailable: GitHub did not return usable PR identity metadata.')
+  expect(turn).toContain('CI: SUCCESS')
+  expect(turn).toContain('Freshness: stale')
   expect(turn).toContain('Changed files\nUnavailable: GitHub returned an invalid files list.')
   expect(turn).toContain('Diff\nUnavailable: GitHub diff endpoint was unavailable.')
   expect(turn).toContain('GitHub diff was truncated')
@@ -835,9 +850,11 @@ test('dependent prompts include attributed direct blocker references in single a
     db.setStatus(id, 'succeeded')
   }
   db.setBlockers(first, [transitive])
+  const missing = db.createTask(boardId, done.id, 'source-without-context')
+  const missingNumber = db.getTask(missing).number
 
   const single = db.createTask(boardId, backlog.id, 'single-dependent')
-  db.setBlockers(single, [first, second])
+  db.setBlockers(single, [first, second, missing])
   db.updateColumn(plan.id, { trigger: trigger('echo', 'single prompt') })
   runner.onEnter(single)
   await until(() => db.getTask(single).status === 'succeeded')
@@ -848,11 +865,14 @@ test('dependent prompts include attributed direct blocker references in single a
   expect(singleTurn).toContain('first artifact')
   expect(singleTurn).toContain('second summary')
   expect(singleTurn).toContain('second artifact')
+  expect(singleTurn).toContain(`Source card #${missingNumber}: source-without-context`)
+  expect(singleTurn).toContain('(no completed summary available)')
+  expect(singleTurn).toContain('(no artifacts available)')
   expect(singleTurn).not.toContain('transitive-only')
   expect(merges.filter(([dir]) => dir.endsWith(`/${single}`)).map(([, branch]) => branch)).toEqual(['branch-first', 'branch-second'])
 
   const fan = db.createTask(boardId, backlog.id, 'fan-dependent')
-  db.setBlockers(fan, [first, second])
+  db.setBlockers(fan, [first, second, missing])
   db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'echo', prompt: 'child one' }, { model: 'echo', prompt: 'child two' }]) })
   runner.onEnter(fan)
   await until(() => db.getTask(fan).status === 'succeeded')
@@ -862,6 +882,9 @@ test('dependent prompts include attributed direct blocker references in single a
     expect(turn).toContain('second summary')
     expect(turn).toContain('first artifact')
     expect(turn).toContain('second artifact')
+    expect(turn).toContain(`Source card #${missingNumber}: source-without-context`)
+    expect(turn).toContain('(no completed summary available)')
+    expect(turn).toContain('(no artifacts available)')
     expect(turn).not.toContain('transitive-only')
   }
 })

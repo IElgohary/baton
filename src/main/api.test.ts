@@ -1474,6 +1474,8 @@ test('createWorkflowFromTemplate adds every stage with its routes, after the boa
 
   const def = api.createWorkflowFromTemplate(boardId, 'default', 'Default 2', null).workflow
   const [, build, defReview] = db.getBoard(boardId).columns.filter((c) => c.workflow_id === def.id).sort((a, b) => a.position - b.position)
+  expect(build.build_role).toBe('build')
+  expect(defReview.review_role).toBe('review')
   expect(defReview.trigger).toMatchObject({ onSuccess: done.id, onFailure: build.id })
 })
 
@@ -1490,6 +1492,7 @@ test('createWorkflowFromTemplate never picks a model: every stage uses the harne
     }
   }
   const review = db.getBoard(boardId).columns.find((c) => c.name === 'Review' && c.trigger?.runners)!
+  expect(review.review_role).toBe('pr-review')
   expect(review.trigger).toMatchObject({ permission: 'read' })
   expect(review.trigger!.runners).toHaveLength(4)
 })
