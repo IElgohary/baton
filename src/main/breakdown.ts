@@ -161,7 +161,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       : ''
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
     return {
-      text: s.promptBase + history + (harness?.promptNote?.('read') ?? '') + protocol({ questions: true }),
+      text: s.promptBase + history + protocol({ questions: true }),
       attachments: dedupeAttachments(s.epicAttachments, ...s.qaHistory.map((x) => x.attachments))
     }
   }
@@ -316,7 +316,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     d.git.checkoutBase(board.repo_path, board.base_branch, s.cwd).then(() => {
       if (s.stopped) return fail(epicId, s, new Error(s.stopped))
       recordStarted(epicId, s, harness, board.base_branch)
-      launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }), undefined, s.epicAttachments)
+      launch(epicId, s, s.promptBase + protocol({ questions: true }), undefined, s.epicAttachments)
     }, (e) => fail(epicId, s, e))
   }
 

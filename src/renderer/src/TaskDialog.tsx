@@ -784,7 +784,7 @@ function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, 
         {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
         <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
         <span className="flex-1" />
-        {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
+        {live ? <Pill tone="running" label="Live" /> : run.outcome === 'inconclusive' ? <Pill tone="attention" label="Inconclusive" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
         <span className="text-xs text-neutral-500">{run.started_at} UTC</span>
       </summary>
       <div className="border-t border-neutral-200 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">
