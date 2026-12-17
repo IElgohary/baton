@@ -59,36 +59,44 @@ function reviewPrompt(column: Column, prompt: string): string {
 }
 
 type PrReference = { number: number | null; repo: string | null; source: string; reason?: string }
+/**
+ * The PR a card is about, from its most authoritative source only: the linked PR, then PR URLs, then "PR 12", then
+ * "#12", then a bare number. Weaker matches are ignored, so "Fix 2 bugs" never competes with the card's linked PR.
+ */
 function prReferences(task: Task): PrReference[] {
-  const found: PrReference[] = []
-  const parseUrl = (url: string, source: string) => {
-    const m = url.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i)
-    if (m) {
-      const number = Number(m[2])
-      if (Number.isSafeInteger(number) && number > 0) found.push({ repo: m[1].toLowerCase().replace(/\.git$/, ''), number, source })
-      else found.push({ repo: null, number: null, source, reason: 'PR URL must contain a positive safe integer number.' })
-    } else if (source === 'linked PR URL') found.push({ repo: null, number: null, source, reason: 'The linked PR URL is not a supported GitHub pull request URL.' })
+  const urls = (text: string, linked: boolean): PrReference[] => {
+    const source = linked ? 'linked PR URL' : 'card PR URL'
+    const m = text.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i)
+    if (!m) return linked ? [{ repo: null, number: null, source, reason: 'The linked PR URL is not a supported GitHub pull request URL.' }] : []
+    const number = Number(m[2])
+    return Number.isSafeInteger(number) && number > 0
+      ? [{ repo: m[1].toLowerCase().replace(/\.git$/, ''), number, source }]
+      : [{ repo: null, number: null, source, reason: 'PR URL must contain a positive safe integer number.' }]
   }
-  if (task.pr_number != null) {
-    if (Number.isSafeInteger(task.pr_number) && task.pr_number > 0) found.push({ number: task.pr_number, repo: null, source: 'linked PR number' })
-    else return [{ number: null, repo: null, source: 'linked PR number', reason: 'The linked PR number is not a positive safe integer.' }]
+  if (task.pr_number != null && !(Number.isSafeInteger(task.pr_number) && task.pr_number > 0)) {
+    return [{ number: null, repo: null, source: 'linked PR number', reason: 'The linked PR number is not a positive safe integer.' }]
   }
-  if (task.pr_url) parseUrl(task.pr_url, 'linked PR URL')
   const text = `${task.title}\n${task.description}`
-  for (const m of text.matchAll(/https?:\/\/github\.com\/[^\s<>"')]+/gi)) parseUrl(m[0].replace(/[.,;]+$/, ''), 'card PR URL')
-  for (const m of task.title.matchAll(/(?:^|\s)#?(\d+)(?=\s|$|[:.,])/g)) {
-    const number = Number(m[1]); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card title number' })
+  const numbers = (source: string, value: string, pattern: RegExp): PrReference[] =>
+    [...value.matchAll(pattern)].map((m) => Number(m[1])).filter((n) => Number.isSafeInteger(n) && n > 0).map((number) => ({ number, repo: null, source }))
+  const tiers: (() => PrReference[])[] = [
+    () => [
+      ...(task.pr_number != null ? [{ number: task.pr_number, repo: null, source: 'linked PR number' }] : []),
+      ...(task.pr_url ? urls(task.pr_url, true) : [])
+    ],
+    () => [...text.matchAll(/https?:\/\/github\.com\/[^\s<>"')\]]+/gi)].flatMap((m) => urls(m[0].replace(/[.,;]+$/, ''), false)),
+    () => numbers('card PR number', text, /\b(?:PR|pull request)(?:[ \t]+number)?[ \t:#]*(\d+)\b/gi),
+    () => numbers('card number', text, /(?:^|[\s([])#(\d+)\b/g),
+    () => [
+      ...numbers('card title number', task.title, /(?:^|\s)(\d+)(?=\s|$|[:.,])/g),
+      ...numbers('card description number', task.description, /^\s*(\d+)\s*$/g)
+    ]
+  ]
+  for (const tier of tiers) {
+    const found = tier()
+    if (found.length) return found
   }
-  for (const m of task.description.matchAll(/(?:^|\n)\s*(?:PR|pull request)(?:\s*(?:number|#))?\s*[:#]?\s*(\d+)\s*$/gim)) {
-    const number = Number(m[1]); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card description number' })
-  }
-  for (const m of task.description.matchAll(/(?:^|\s)#(\d+)(?=\s|$|[,.)])/g)) {
-    const number = Number(m[1]); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card description number' })
-  }
-  // A description consisting only of a positive number is also a supported template input.
-  const desc = task.description.trim()
-  if (/^#?\d+$/.test(desc)) { const number = Number(desc.replace('#', '')); if (Number.isSafeInteger(number) && number > 0) found.push({ number, repo: null, source: 'card description number' }) }
-  return found
+  return []
 }
 
 function githubRepoFromRemote(remote: string): string | null {
@@ -190,7 +198,7 @@ Upstream reference material. Full file inventory and source attribution: ${index
   const separatorCost = sources.length * 2
   const perSource = Math.floor((BLOCKER_SECTION_LIMIT - heading.length - separatorCost) / sources.length)
   // Reserve the source identities first. For exceptionally large dependency sets the index has the complete list.
-  if (perSource < 60) return [heading, bounded(sourceList, BLOCKER_SECTION_LIMIT - heading.length - 2)].join('\n\n')
+  if (perSource < 160) return [heading, bounded(sourceList, BLOCKER_SECTION_LIMIT - heading.length - 2)].join('\n\n')
   return [heading, ...sources.map(({ label, detail }) =>
     `${bounded(`### ${label}`, Math.min(250, Math.floor(perSource / 2)))}
 ${bounded(detail, perSource - Math.min(250, Math.floor(perSource / 2)) - 1)}`
@@ -296,11 +304,14 @@ export function createRunner(d: RunnerDeps) {
 
   const changed = () => d.push({ type: 'changed' })
 
+  // Sessions delete their own copies when they end; anything here was left behind by a crash or a forced quit.
+  const handoffRoot = join(d.worktreeRoot, '.handoffs')
+  removeBlockerSnapshot(handoffRoot)
+
   function createBlockerSnapshot(task: Task) {
     if (!task.blocked_by.length) return undefined
-    const root = join(d.worktreeRoot, '.handoffs')
-    mkdirSync(root, { recursive: true, mode: 0o700 })
-    return mkdtempSync(join(root, `card-${task.id}-`))
+    mkdirSync(handoffRoot, { recursive: true, mode: 0o700 })
+    return mkdtempSync(join(handoffRoot, `card-${task.id}-`))
   }
 
   function removeBlockerSnapshot(path: string | undefined) {
@@ -1818,15 +1829,19 @@ export function createRunner(d: RunnerDeps) {
       sections.push(`## GitHub PR evidence\nUnavailable: no unambiguous PR identity was found. Add a GitHub PR URL or a positive PR number to the card title or description, or link the card to a PR.`)
     }
 
-    if (column.review_role !== 'pr-review') {
+    // A PR review judges the PR's diff, not the checkout's, but still gets what this card's own Build and Scripts recorded.
+    const prOnly = column.review_role === 'pr-review'
+    const recorded = !prOnly || d.db.listTaskVerificationEvidence(taskId).length > 0 || d.db.listRuns(taskId).some((run) => run.build_role === 'build' && run.ended_at)
+    if (recorded) {
       try {
         let currentSha = ''
         let dirty: boolean | null = null
         try { currentSha = await d.git.headSha(worktree) } catch { /* revision is unknown */ }
         try { dirty = await d.git.isDirty(worktree) } catch { /* cleanliness is unknown */ }
         const localEvidence = reviewEvidenceFor(taskId, board, currentSha, dirty)
-        let diffSection: string
-        if (!baseline) diffSection = '### Baseline-scoped diff\nUnavailable: no valid checkout baseline was recorded; an unrelated base-branch diff was not substituted.'
+        let diffSection = ''
+        if (prOnly) { /* the PR diff above is the one under review */ }
+        else if (!baseline) diffSection = '### Baseline-scoped diff\nUnavailable: no valid checkout baseline was recorded; an unrelated base-branch diff was not substituted.'
         else {
           try {
             const diff = await d.git.diff(worktree, board.base_branch, { from: baseline })
@@ -1836,7 +1851,7 @@ export function createRunner(d: RunnerDeps) {
             diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty === true ? 'dirty worktree; diff may include uncommitted changes' : dirty === false ? 'checkout clean' : 'unknown (worktree cleanliness unavailable)'}\n${/diff truncated/i.test(diff) ? 'Notice: local diff was truncated by Git.\n' : ''}${boundedDiff || '(no changes since baseline)'}`
           } catch (error) { diffSection = `### Baseline-scoped diff\nUnavailable: ${error instanceof Error ? error.message : String(error)}` }
         }
-        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${diffSection}\n\n${localEvidence}`)
+        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${[diffSection, localEvidence].filter(Boolean).join('\n\n')}`)
       } catch (error) {
         sections.push(`## Local checkout evidence\nUnavailable: local evidence retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
       }

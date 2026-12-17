@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -450,6 +450,38 @@ test('conflicting PR references produce a reason and do not issue a GitHub looku
   await until(() => db.getTask(id).status === 'succeeded')
   expect(userTurns(db, id)[0]).toContain('conflicting PR references were found (#9, #10)')
   expect(collections).toBe(0)
+})
+
+test.each([
+  ['linked PR', 'Add 3 retries and fix #12', 'Follow-up to PR 9', 5],
+  ['PR URL', 'Fix 2 bugs (#45)', 'https://github.com/acme/widget/pull/46', 46],
+  ['named PR', 'Review PR #47 in 3 steps', 'Fixes #12', 47],
+  ['hash reference', 'Fix 2 bugs (#48)', '', 48],
+  ['bare number', 'Review 49', '', 49]
+] as const)('the most authoritative PR reference wins: %s', async (kind, title, description, expected) => {
+  const requested: number[] = []
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { requested.push(number); return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, review.id, title, description)
+  if (kind === 'linked PR') db.setTaskState(id, { pr_number: 5, pr_url: 'https://github.com/acme/widget/pull/5' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(requested).toEqual([expected])
+  expect(userTurns(db, id)[0]).toContain('PR-DIFF-DETAIL')
+})
+
+test('a PR review stage after Build also receives the recorded Build evidence, without the local diff', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'], collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'Build summary for the PR', review.id, null, 'full') })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, build.id, 'PR #50')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.getTask(id).column_id === review.id)
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('PR-DIFF-DETAIL')
+  expect(turn).toContain('agent-reported; not a check result')
+  expect(turn).toContain('Build summary for the PR')
+  expect(turn).not.toContain('LOCAL-DIFF')
 })
 
 test('a PR URL for another repository is rejected before lookup', async () => {
@@ -1016,6 +1048,33 @@ test.each(['single', 'parallel'])('%s waits for both blockers and receives safe,
     expect(section).toContain('second artifact')
     expect(section).not.toContain('transitive-only')
   }
+})
+
+test.each([2, 45, 100, 300])('every one of %i direct blockers stays visible within the section limit', async (count) => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blockers = Array.from({ length: count }, (_, i) => {
+    const id = db.createTask(boardId, done.id, `Source ${i} ${'long title '.repeat(40)}`)
+    db.upsertArtifact(id, 'report.md', 'r'.repeat(900))
+    return id
+  })
+  const id = db.createTask(boardId, plan.id, 'Dependent')
+  db.setBlockers(id, blockers)
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const section = '## Direct blocker references' + userTurns(db, id)[0].split('## Direct blocker references')[1]
+  expect(section.length).toBeLessThanOrEqual(8_000)
+  for (const blocker of blockers) expect(section).toMatch(new RegExp(`#${db.getTask(blocker).number}\\b`))
+})
+
+test('handoff files left by a crash are removed when the app starts again', () => {
+  const { root, restart } = setup()
+  const stale = join(root, '.handoffs', 'card-1-stale')
+  mkdirSync(stale, { recursive: true })
+  writeFileSync(join(stale, 'index.txt'), 'old')
+  restart()
+  expect(existsSync(stale)).toBe(false)
 })
 
 test.each(['failure', 'cancel', 'resume', 'parallel resume'])('handoff files are cleaned after %s and available to resumed turns', async (scenario) => {

@@ -15,6 +15,7 @@ describe('conversation extraction & highlighting helpers', () => {
   it('keeps inconclusive evidence searchable without indexing its protocol marker', () => {
     expect(cleanAssistantText('[INCONCLUSIVE] missing staging logs, so behavior cannot be verified.'))
       .toBe('missing staging logs, so behavior cannot be verified.')
+    expect(cleanAssistantText('The docs mention [INCONCLUSIVE] as a marker.\n[DONE]')).toBe('The docs mention [INCONCLUSIVE] as a marker.')
   })
   it('extracts human user prompts while dropping template boilerplate and CONTINUE_PROMPT', () => {
     const rules = protocol({ questions: true })

@@ -1,6 +1,6 @@
 import type { SessionEvent } from '../shared/types'
 import { PR_RULES_REMINDER } from './prs'
-import { CONTINUE_PROMPT } from './session'
+import { CONTINUE_PROMPT, markerOf } from './session'
 
 export const MARK_START = '\u0001'
 export const MARK_END = '\u0002'
@@ -59,11 +59,10 @@ export function cleanUserEventText(raw: string): string {
 export function cleanAssistantText(raw: string): string {
   let s = raw.replace(ARTIFACT_BLOCK, '').trim()
   s = s.replace(/[`*_\s]+$/, '')
-  if (s.endsWith('[DONE]')) s = s.slice(0, -6).trim()
+  const marker = markerOf(s)
+  if (marker?.type === 'inconclusive') s = marker.text
+  else if (s.endsWith('[DONE]')) s = s.slice(0, -6).trim()
   else {
-    const inconclusive = s.lastIndexOf('[INCONCLUSIVE]')
-    if (inconclusive >= 0) s = [s.slice(0, inconclusive).trim(), s.slice(inconclusive + 14).trim()].filter(Boolean).join('\n')
-    else {
     const f = s.lastIndexOf('[FAILED]')
     if (f >= 0 && !s.slice(f).includes('\n')) {
       s = [s.slice(0, f).trim(), s.slice(f + 8).trim()].filter(Boolean).join('\n')
@@ -72,7 +71,6 @@ export function cleanAssistantText(raw: string): string {
       if (q >= 0) {
         s = [s.slice(0, q).trim(), s.slice(q + 10).replace(/^[\s:*`_]+/, '').trim()].filter(Boolean).join('\n')
       }
-    }
     }
   }
   return s.replace(/[`*_\s]+$/, '').trim()

@@ -35,11 +35,14 @@ export const CONTINUE_PROMPT =
 
 export type Marker = { type: 'done' | 'failed' | 'question' | 'inconclusive'; text: string }
 
-/** The first marker that starts a closing line owns its explanation. Bare markers can also end a line of prose. */
+/**
+ * One rule: the first [FAILED] / [QUESTION] / [INCONCLUSIVE] that starts a line is the outcome and owns everything after
+ * it, even a later [DONE]. Without one, a marker counts only as the very last thing in the reply.
+ */
 export function markerOf(response: string): Marker | null {
   const text = response.trim()
-  const closingLine = /^(?:[ \t]*)(?:\*\*|__|`)?\[(FAILED|QUESTION|INCONCLUSIVE)\](?:\*\*|__|`)?(?=[\s:]|$)/m.exec(text)
-  const marker = closingLine ?? /(?:^|\s)(?:\*\*|__|`)?\[(DONE|FAILED|QUESTION|INCONCLUSIVE)\](?:\*\*|__|`)?$/.exec(text)
+  const closingLine = /^[ \t]*[*_`]{0,3}\[(FAILED|QUESTION|INCONCLUSIVE)\][*_`]{0,3}(?=[\s:]|$)/m.exec(text)
+  const marker = closingLine ?? /[*_`]{0,3}\[(DONE|FAILED|QUESTION|INCONCLUSIVE)\][*_`\s]*$/.exec(text)
   if (!marker) return null
   const before = text.slice(0, marker.index).trim()
   const explanation = text.slice(marker.index + marker[0].length).replace(/^\s*:?\s*/, '').trim()

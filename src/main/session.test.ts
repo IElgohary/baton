@@ -29,6 +29,13 @@ test('markerOf accepts terminal outcomes and keeps inconclusive explanation on b
     .toEqual({ type: 'inconclusive', text: 'Checking.\nCI logs are missing.\n[FAILED] is reserved for confirmed defects.' })
   expect(markerOf('No explanation yet.\n[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
   expect(markerOf('No marker here.')).toBeNull()
+  for (const glued of ['All tests pass.[DONE]', 'All tests pass. *[DONE]*', 'All tests pass. **[DONE]**\n']) {
+    expect(markerOf(glued)).toEqual({ type: 'done', text: 'All tests pass.' })
+  }
+  expect(markerOf('_[FAILED]_ writes are dropped')).toEqual({ type: 'failed', text: 'writes are dropped' })
+  // A closing [DONE] never turns a reported gap or defect into a pass.
+  expect(markerOf('[INCONCLUSIVE] CI logs are missing.\n[DONE]')).toEqual({ type: 'inconclusive', text: 'CI logs are missing.\n[DONE]' })
+  expect(markerOf('[FAILED] Writes are dropped.\n[DONE]')?.type).toBe('failed')
 })
 
 test('bare inconclusive retries stop at maxTurns with a clear failure', async () => {

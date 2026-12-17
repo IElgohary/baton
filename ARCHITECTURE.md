@@ -60,6 +60,8 @@ A harness is driven as a **long-lived session**. Baton spawns the CLI once, writ
 The first turn is the column's rendered prompt, plus the harness's permission note, plus a short **protocol**:
 
 - `[DONE]` or `[FAILED] <reason>` at the end of a reply ends the session.
+- `[INCONCLUSIVE] <what is missing and why>` ends a Review that cannot reach a verdict. The card stays in Review, marked failed so it can be rerun; it counts no failure bounce and does not resolve dependents. A bare marker is asked for its explanation, within the turn limit.
+- The first `[FAILED]`, `[QUESTION]` or `[INCONCLUSIVE]` that starts a line is the outcome and owns the rest of the reply. Otherwise a marker counts only as the very last thing in the reply. Any other mention is text.
 - `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--session <id>` for pi, `thread/resume` with that id for Codex, `--conversation <id>` for Antigravity).
 - `<artifact name="…">…</artifact>` blocks are saved to the task.
 - If a turn ends without a marker (an early reply, background work, a blocked tool), Baton sends a "continue" turn, up to the max-turns setting.
@@ -75,6 +77,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - The task's worktree is created on first use at `<worktreeRoot>/<boardId>/<board-local number>`. A new branch is the title's bare slug (`fix-login-bug`); if that local branch exists, it is tried once more as `<slug>-<board number>`. If both are taken, the card stops with an error naming them instead of inventing a third name. Existing branches are kept verbatim. Old worktree folders keep working because their path is recorded on the card.
    - The blockers' branches are merged into the worktree.
    - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
+   - Direct blockers' summaries and artifacts are copied to a private folder under `<worktreeRoot>/.handoffs`, passed to the harness as a readable directory, and excerpted in the prompt (at most 8,000 characters, naming every blocker). The session's copy is deleted when it ends; a resumed session gets a new one, and leftovers from a crash are removed at startup.
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.

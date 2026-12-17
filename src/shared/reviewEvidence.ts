@@ -42,7 +42,7 @@ export function collectReviewEvidence(input: {
     const knownStale = run && (Boolean(run.worktree_dirty) || revisionMismatch || input.isDirty === true)
     const freshness = run ? (knownStale ? 'stale' : hasRevisions && input.isDirty === false ? 'current' : 'unknown (revision or checkout state unavailable)') : 'not applicable'
     const output = run ? outputByRun.get(run.id) : null
-    add(run?.ended_at || run?.started_at || '', run?.id ?? 0, run ? `Script run #${run.id}` : `Script ${item.check.id}`, [
+    add(run?.ended_at || run?.started_at || '', run?.id ?? 0, run ? `Script run #${run.id} (${item.outcome})` : `Script ${item.check.id} (not run)`, [
       `Script: ${item.check.name} (${item.check.id})`, `Outcome: ${outcome}`, `Source: Baton-recorded`,
       `Revision: ${revision}`, `Freshness: ${freshness}${run?.worktree_dirty ? ' (recorded worktree dirty)' : ''}`,
       ...(revisionMismatch ? [`Current revision: ${input.currentSha}`] : []),
@@ -76,15 +76,13 @@ export function collectReviewEvidence(input: {
   if (!sections.length) return 'No recorded Scripts or completed Build evidence.'
   const full = sections.map(({ text }) => text).join('\n\n')
   if (full.length <= REVIEW_EVIDENCE_TOTAL_LIMIT) return full
-  const noticeLimit = 400
-  let remaining = REVIEW_EVIDENCE_TOTAL_LIMIT - noticeLimit - 2
-  const included: string[] = []
-  for (const { text } of sections) {
-    if (text.length + 2 > remaining) break
-    included.push(text)
-    remaining -= text.length + 2
+  // Keep the newest items that fit beside a reference to every item left out.
+  let result = ''
+  for (let kept = sections.length - 1; kept >= 0; kept--) {
+    const omitted = sections.slice(kept)
+    const notice = `… (${omitted.length} additional evidence items omitted. References: ${omitted.map(({ reference }) => reference).join(', ')})`
+    result = [...sections.slice(0, kept).map(({ text }) => text), notice].join('\n\n')
+    if (result.length <= REVIEW_EVIDENCE_TOTAL_LIMIT) return result
   }
-  const omitted = sections.slice(included.length)
-  const notice = bounded(`… (${omitted.length} additional evidence items omitted. References: ${omitted.map(({ reference }) => reference).join(', ')})`, noticeLimit)
-  return [...included, notice].join('\n\n')
+  return bounded(result, REVIEW_EVIDENCE_TOTAL_LIMIT)
 }

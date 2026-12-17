@@ -84,6 +84,14 @@ describe('Review evidence', () => {
     expect(result.length).toBeLessThanOrEqual(16_000)
   })
 
+  it('keeps a reference to every omitted item, however many there are', () => {
+    const runs = Array.from({ length: 80 }, (_, i) => ({ ...build, id: 1000 + i, ended_at: `2026-01-01 00:${String(i % 60).padStart(2, '0')}:00`, summary: 'y'.repeat(3_000) }))
+    const result = collect([], { scripts: [script], buildRuns: runs })
+    for (const run of runs) expect(result).toMatch(new RegExp(`Build run #?${run.id}\\b`))
+    expect(result).toContain('Script unit (not run)')
+    expect(result.length).toBeLessThanOrEqual(16_000)
+  })
+
   it('honors every bounded size', () => {
     for (const limit of [0, 1, 5, 23, 24, 25]) expect(bounded('x'.repeat(100), limit).length).toBeLessThanOrEqual(limit)
   })
