@@ -178,6 +178,16 @@ test('an epic offers chat and can open a combined card in Backlog for QA', async
   await expect(card).toMatchAriaSnapshot(`- text: /#\\d+ Write tests/`)
 })
 
+test('a combined card reports unfinished source cards inside the epic dialog', async ({ page, saveDraft }) => {
+  await createEpic(page)
+  await saveDraft(epicName, [{ title: 'Pending implementation' }])
+  const epic = await openEpic(page)
+  await epic.getByRole('button', { name: 'Create 1 task' }).click()
+  await expect(epic.getByText('Proposed tasks (1)')).toBeHidden()
+  await epic.getByRole('button', { name: 'Create combined Backlog card' }).click()
+  await expect(epic.getByRole('alert')).toHaveText(/Finish these epic cards first: #\d+ Pending implementation/)
+})
+
 test('legacy draft follows the reviewer’s draft-wide workflow', async ({ page, saveDraft }) => {
   await addQAWorkflow(page)
   await createEpic(page)

@@ -29,6 +29,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [creatingContextTask, setCreatingContextTask] = useState(false)
+  const [contextTaskError, setContextTaskError] = useState<string | null>(null)
   const [chatMessage, setChatMessage] = useState('')
   const [sendingChat, setSendingChat] = useState(false)
   const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
@@ -102,13 +103,14 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   }
   async function createContextTask() {
     setCreatingContextTask(true)
+    setContextTaskError(null)
     try {
       if (dirty && !(await save())) return
-      const id = await act(call('createEpicContextTask', epic.id))
-      if (id !== undefined) {
-        onClose()
-        onOpenTask?.(id)
-      }
+      const id = await call('createEpicContextTask', epic.id)
+      onClose()
+      onOpenTask?.(id)
+    } catch (error) {
+      setContextTaskError(error instanceof Error ? error.message : String(error))
     } finally {
       setCreatingContextTask(false)
     }
@@ -151,15 +153,22 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
 
   return (
     <Modal wide onClose={onClose} title={<span className="flex items-center gap-2"><span className="h-3 w-3 rounded-full" style={{ background: color }} />Epic: {epic.title}</span>}
-      footer={<>
-        <button className="btn-danger" onClick={remove}>Delete epic</button>
-        <div className="flex-1" />
-        <button className="btn" disabled={creatingContextTask} onClick={() => void createContextTask()}
-          title="Merge the finished epic branches into a new Backlog card for QA or review">
-          {creatingContextTask ? 'Preparing combined worktree…' : 'Create combined Backlog card'}
-        </button>
-        <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
-      </>}>
+      footer={<div className="flex min-w-0 flex-1 flex-col gap-2">
+        {contextTaskError && (
+          <div role="alert" className="max-h-24 overflow-y-auto break-words text-sm text-red-700 dark:text-red-300">
+            {contextTaskError}
+          </div>
+        )}
+        <div className="flex items-center gap-2">
+          <button className="btn-danger" onClick={remove}>Delete epic</button>
+          <div className="flex-1" />
+          <button className="btn" disabled={creatingContextTask} onClick={() => void createContextTask()}
+            title="Merge the finished epic branches into a new Backlog card for QA or review">
+            {creatingContextTask ? 'Preparing combined worktree…' : 'Create combined Backlog card'}
+          </button>
+          <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
+        </div>
+      </div>}>
       <div className="flex flex-col gap-4">
         <div className="flex gap-3">
           <label className="flex-1">
