@@ -42,7 +42,7 @@ import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared
 import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
 import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
-import { deriveEpicStatus } from '../shared/epicStatus'
+import { deriveEpicStatus, isTaskDone } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
 import { MARK_START, buildRunSearchText, formatFtsSnippet, highlightTerms, makeHighlightedExcerpt, parseSearchQuery, toFtsPhrase, toLikeContains } from './search'
 import { blockerSummary } from '../shared/blockers'
@@ -738,8 +738,9 @@ const NEXT_STATUS: Record<TaskStatus, TaskStatus[]> = {
   blocked: ['queued', 'idle', 'failed']
 }
 
-/** SQL: task `x` no longer holds up its dependents — its latest session succeeded, or it sits in a done column. */
-const resolved = (x: string) => `(${x}.status = 'succeeded' OR (SELECT is_done FROM columns WHERE id = ${x}.column_id) = 1)`
+/** SQL: task `x` no longer holds up its dependents — its latest session succeeded, or it sits in a done column —
+ *  unless its finish failed. */
+const resolved = (x: string) => `(${x}.finish_error IS NULL AND (${x}.status = 'succeeded' OR (SELECT is_done FROM columns WHERE id = ${x}.column_id) = 1))`
 /** SQL: a blocker of task `t` that isn't resolved yet. The one definition of "blocked", for the runner and the UI. */
 const UNRESOLVED_BLOCKER = `SELECT 1 FROM task_deps d JOIN tasks b ON b.id = d.blocked_by_id WHERE d.task_id = t.id AND NOT ${resolved('b')}`
 
@@ -1303,7 +1304,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
   const epicProgress = (epicId: number, data: BoardData) => {
     const doneColumnIds = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
     const tasks = data.tasks.filter((t) => t.epic_id === epicId)
-    return { total: tasks.length, done: tasks.filter((t) => doneColumnIds.has(t.column_id)).length }
+    return { total: tasks.length, done: tasks.filter((t) => isTaskDone(t, doneColumnIds)).length }
   }
   const NO_BREAKDOWN: Breakdown = { running: false, events: [], error: null, question: null }
   /** An epic's Overview row. Its status uses the same rules as the board (deriveEpicStatus). */

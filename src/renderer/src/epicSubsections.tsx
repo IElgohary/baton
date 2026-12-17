@@ -4,6 +4,7 @@ import {
   EPIC_STATUS_LABELS,
   deriveEpicStatuses,
   isEpicStatus,
+  isTaskDone,
 } from '../../shared/epicStatus'
 import { type StorageLike, toggleEpicStatus } from './epicStatusFilter'
 
@@ -197,7 +198,7 @@ export function EpicSubsections({
             </button>
             {!isCollapsed &&
               rows.map(({ epic: e, epicTasks, attn }) => {
-                const done = epicTasks.filter((t) => doneColumnIds.has(t.column_id)).length
+                const done = epicTasks.filter((t) => isTaskDone(t, doneColumnIds)).length
                 return (
                   <div
                     key={e.id}

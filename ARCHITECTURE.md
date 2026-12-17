@@ -189,6 +189,8 @@ Baton never merges into the base branch, pushes, or opens a pull request: gettin
 2. **Removes** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
 3. Records `finished_at`, moves the card to Done and, when the card finished automatically, sends a desktop notification.
 
+If any step fails, the reason is kept in `finish_error`. Such a card isn't done even when it sits in Done: it doesn't count towards its epic and its dependents keep waiting. Dependents also wait while a finish is running, and start once it succeeds.
+
 Users often merge and then delete a finished branch. Dependents and combined cards then use the last commit recorded for the card's sessions (`runs.head_sha`).
 
 Once every (non-verify) task in an epic is finished, the epic gets one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with the epic's branches merged; a branch that conflicts is skipped. It is removed from the epic dialog or with the epic.

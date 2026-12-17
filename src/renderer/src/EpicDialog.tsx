@@ -142,6 +142,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   const validWorkflow = (t: DraftTask) => t.workflow === undefined || workflows.some((w) => w.id === t.workflow)
   const invalidWorkflow = !!draft?.some((t) => t.title.trim() && !validWorkflow(t))
   const epicCards = tasks.filter((card) => card.epic_id === epic.id).sort((a, b) => a.number - b.number)
+  const unfinished = epicCards.filter((card) => card.finish_error)
   const cardNumbers = new Set(epicCards.map((card) => card.number))
   const invalidBlockers = !!draft?.some((t) => t.title.trim() && t.blockedByCards?.some((number) => !cardNumbers.has(number)))
   const columnName = (id: number) => columns.find((c) => c.id === id)?.name ?? '?'
@@ -170,6 +171,15 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
         </div>
       </div>}>
       <div className="flex flex-col gap-4">
+        {unfinished.length > 0 && (
+          <div role="status" className="flex flex-wrap items-center gap-2 rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+            <span>{unfinished.length === 1 ? "1 card couldn't finish:" : `${unfinished.length} cards couldn't finish:`}</span>
+            {unfinished.map((card) => (
+              <button key={card.id} type="button" className="underline" title={card.finish_error ?? undefined}
+                onClick={() => { onClose(); onOpenTask?.(card.id) }}>#{card.number} {card.title}</button>
+            ))}
+          </div>
+        )}
         <div className="flex gap-3">
           <label className="flex-1">
             <span className="label">Title</span>

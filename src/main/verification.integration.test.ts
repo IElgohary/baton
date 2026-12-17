@@ -9,6 +9,7 @@ import { fake } from '../../test/fake-harness'
 import { createApi } from './api'
 import { createDb, type Db } from './db'
 import { createFinisher } from './finish'
+import { deriveEpicStatus } from '../shared/epicStatus'
 import { createGit } from './git'
 import { exec } from './proc'
 import { createRunner } from './runner'
@@ -63,11 +64,12 @@ function setup(o: { dbFile?: string } = {}) {
       worktreeRoot,
       push: () => {},
       notify: notesFn as never,
+      isFinishing: (id) => finisher.isFinishing(id),
       onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch(() => {}) }
     })
     finisher = createFinisher({
       db: database, git, worktreeRoot,
-      isActive: runner.isActive, push: () => {}, notify: notesFn as never, activeWaitMs: 200, verification
+      isActive: runner.isActive, push: () => {}, notify: notesFn as never, activeWaitMs: 200, verification, onSettled: runner.pump
     })
     const api = createApi({
     limits: {} as never,
@@ -180,6 +182,31 @@ test('unexecuted and failing required checks each block auto-finish without any 
   expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(failingHead)
   expect(existsSync(failing.wt)).toBe(true)
   expect(finishedNotifications(s.notes)).toEqual([])
+}, 30_000)
+
+test('a Done card whose finish failed keeps its epic open and its dependents waiting until it finishes', async () => {
+  const s = setup()
+  s.setChecks([check({ id: 'unit', name: 'Unit tests', args: ['-e', 'process.exit(1)'] })])
+  const epic = s.db.createEpic(s.boardId, 'E', '', '#000')
+  const blocker = await s.makeTask('blocker')
+  s.db.updateTask(blocker.id, { epic_id: epic })
+  await s.api.runTaskVerification(blocker.id)
+  const next = s.db.createTask(s.boardId, s.backlog.id, 'next')
+  s.db.setBlockers(next, [blocker.id])
+  const epicStatus = () => { const b = s.db.getBoard(s.boardId); return deriveEpicStatus(epic, b.columns, b.tasks) }
+
+  s.moveToDone(blocker.id)
+  expect(await s.finishFailed(blocker.id)).toMatch(/Required verification/)
+  s.runner.pump()
+  expect(s.db.getTask(next)).toMatchObject({ column_id: s.backlog.id, status: 'idle', blocked: true, auto_start: 1 })
+  expect(epicStatus()).toBe('in_progress')
+
+  await s.api.overrideTaskVerification(blocker.id, 'reviewed by hand')
+  await s.api.finishTask(blocker.id)
+  expect(epicStatus()).toBe('done')
+  await until(() => s.db.getTask(next).column_id !== s.backlog.id) // started by the finish itself
+  s.runner.stop(next)
+  await until(() => !s.runner.isActive(next))
 }, 30_000)
 
 test('new commits and dirty worktrees make evidence stale and block auto-finish', async () => {

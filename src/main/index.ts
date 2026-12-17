@@ -112,7 +112,7 @@ app.whenReady().then(async () => {
     })
     n.show()
   }
-  const { push } = createEpicWatcher({ db, push: rawPush, notify })
+  const { push } = createEpicWatcher({ db, push: rawPush, notify, isFinishing: (id) => finisher.isFinishing(id) })
   const git = createGit(exec)
   const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const verifier = createVerifier({ db, git, spawn, worktreeRoot })
@@ -149,6 +149,7 @@ app.whenReady().then(async () => {
       return response === 1
     },
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
+    isFinishing: (id) => finisher.isFinishing(id),
     notify,
     worktreeRoot
   })
@@ -156,7 +157,7 @@ app.whenReady().then(async () => {
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
-  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, verification: liveVerification })
+  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, verification: liveVerification, onSettled: runner.pump })
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
   const billing = createProviderBillingService(db)
   const api = createApi({

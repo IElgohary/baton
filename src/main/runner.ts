@@ -37,8 +37,10 @@ export interface RunnerDeps {
   push: (e: PushEvent) => void
   /** Desktop notification (e.g. the agent asked a question). */
   notify?: (kind: NotifyKind, title: string, body: string) => void
-  /** A card entered a column with a finish action (merge / PR). */
+  /** A card entered a done column: finish it. */
   onFinishColumn?: (taskId: number) => void
+  /** True while a card's finish is running: its dependents wait for the outcome. */
+  isFinishing?: (taskId: number) => boolean
   /** Hard cap on how long `waitForIdle` waits for a killed session to actually exit. */
   stopWaitMs?: number
   /** Read-only GitHub evidence collector. Optional for isolated runner tests. */
@@ -521,6 +523,9 @@ export function createRunner(d: RunnerDeps) {
     pump() // also advances/starts dependents this card may have just unblocked
   }
 
+  /** A blocker in Done may still fail to finish; the finisher pumps again once it's settled. */
+  const blockerFinishing = (taskId: number) => d.db.getTask(taskId).blocked_by.some((id) => d.isFinishing?.(id))
+
   let advancing = false
   /**
    * Move auto-start tasks whose blockers have all resolved (session succeeded, or in a done column) from their
@@ -533,6 +538,7 @@ export function createRunner(d: RunnerDeps) {
     try {
       for (const id of d.db.readyToAdvance()) {
         const t = d.db.getTask(id)
+        if (blockerFinishing(id)) continue
         const col = d.db.getColumn(t.column_id)!
         // A card parked in shared Backlog starts at its own workflow's entry, never at another lane's first stage.
         const entry = col.shared_role === 'backlog' && t.workflow_id != null ? d.db.workflowEntryColumn(t.workflow_id) : undefined
@@ -572,7 +578,7 @@ export function createRunner(d: RunnerDeps) {
     const max = Math.max(1, d.db.getSettings().maxConcurrency)
     // A group is admitted atomically: if all of its child slots don't fit, it stays queued as a whole.
     for (;;) {
-      const q = d.db.queued().find((x) => !active.has(x.taskId) && !d.db.isBlocked(x.taskId)
+      const q = d.db.queued().find((x) => !active.has(x.taskId) && !d.db.isBlocked(x.taskId) && !blockerFinishing(x.taskId)
         && slotsUsed() + neededSlots(x) <= max)
       if (!q) break
       d.db.setStatus(q.taskId, 'running') // off the queue now, even if start() throws early
@@ -755,7 +761,7 @@ export function createRunner(d: RunnerDeps) {
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
       // New work isn't finished yet; auto-start has done its job once a session runs. The card's diff baseline
       // (`merge_base`) is deliberately kept: it is the immutable point its own changes are measured from.
-      d.db.setTaskState(taskId, { finished_at: null, auto_start: 0 })
+      d.db.setTaskState(taskId, { finished_at: null, finish_error: null, auto_start: 0 })
       changed()
 
       const harness = d.harnesses.find((h) => h.id === trigger.harness)
@@ -1131,7 +1137,7 @@ export function createRunner(d: RunnerDeps) {
         groupId, children, outcomes: new Map(), cancelled: false, killReason: null, context: null
       }
       active.set(taskId, a)
-      d.db.setTaskState(taskId, { finished_at: null, auto_start: 0, attention: null })
+      d.db.setTaskState(taskId, { finished_at: null, finish_error: null, auto_start: 0, attention: null })
       changed()
 
       if (resuming) {
