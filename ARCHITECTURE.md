@@ -27,7 +27,7 @@ src/preload/index.ts                window.api.invoke(channel, …args) / on(eve
 src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
 src/renderer/src/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
 test/                               fake harness and captured CLI output used by the tests
-e2e/                                tests against the real agent CLIs (Claude Code, pi, Antigravity)
+e2e/                                tests against the real agent CLIs; autonomy.test.ts runs an epic and a PR review with nobody answering
 ```
 
 **Dependency injection.** Every main-process module is a factory that receives its dependencies (`createRunner({ db, harnesses, git, spawn, … })`). Only `index.ts` wires the real ones. Tests pass fakes: an in-memory database, a scriptable fake harness (`test/fake-harness.ts`, a small Node program driven over stdin) and real git in temporary repositories.
@@ -98,7 +98,7 @@ A column with `permission: read` may define several runners in its trigger (`run
 
 - The worktree, blocker merges and `{{diff}}` are prepared once. Each runner's prompt is rendered against that shared context and every child session starts with `permission: read` (the harness enforces it), all under the global parallel-session limit. A group is admitted only when all of its child slots fit, so it never starts partially.
 - Child runs carry `fanout_group_id`, `runner_index` and a `runner_label`, so the card's Activity tab lists and opens each session separately.
-- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
+- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. An inconclusive reviewer stops the card, except in a PR review another reviewer finished. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
 - Stop, move and delete cancel every child and mark the group cancelled, so a late completion cannot route. On restart, an interrupted running group becomes `interrupted`/failed and is never routed; a waiting question group stays waiting and resumes only that runner from its pending run.
 - `lastSummary()` returns a completed group's combined summary (success or failure) so `{{prev.summary}}` carries every reviewer's notes into the next column. Full-auto columns are rejected if they define more than one runner, both on save and when persisted triggers are loaded.
 
