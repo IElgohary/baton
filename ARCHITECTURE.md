@@ -57,7 +57,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 
 A harness is driven as a **long-lived session**. Baton spawns the CLI once, writes user turns to its stdin and reads a JSON event stream from stdout. `session.ts` normalizes that stream into `SessionEvent`s (user turn, agent text, tool call with input and output, info, turn end, question, artifact).
 
-The first turn is the column's rendered prompt, plus the harness's permission note, plus a short **protocol**:
+At launch, `session.ts` prepends the selected harness's effective permission note to the first turn (before rendered column instructions), including when a session resumes. Callers append the short **protocol** to their prompt:
 
 - `[DONE]` or `[FAILED] <reason>` at the end of a reply ends the session.
 - `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--session <id>` for pi, `thread/resume` with that id for Codex, `--conversation <id>` for Antigravity).
