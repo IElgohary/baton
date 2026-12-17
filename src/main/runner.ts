@@ -53,6 +53,11 @@ function isReviewStage(column: Column): boolean {
   return column.review_role === 'review' || column.review_role === 'pr-review'
 }
 
+/** Full-auto work outside Review. A one-off session in a read-only stage (say, a question in Plan) is not the build. */
+function isBuildWork(column: Column, permission: 'read' | 'full'): boolean {
+  return permission === 'full' && !isReviewStage(column) && column.trigger?.permission !== 'read'
+}
+
 function reviewPrompt(column: Column, prompt: string): string {
   return isReviewStage(column) && (prompt === LEGACY_STOCK_REVIEW_PROMPT || prompt === PREVIOUS_STOCK_REVIEW_PROMPT)
     ? STOCK_REVIEW_PROMPT : prompt
@@ -303,6 +308,13 @@ export function createRunner(d: RunnerDeps) {
   const idleWaiters = new Map<number, Set<(idle: boolean) => void>>() // taskId → waiters for its session to exit
 
   const changed = () => d.push({ type: 'changed' })
+
+  /** A column with its purpose worked out: a read-only step that sends failures back to a full-auto step is a Review. */
+  function stageOf(columnId: number): Column | undefined {
+    const col = d.db.getColumn(columnId)
+    if (!col || isReviewStage(col) || col.trigger?.permission !== 'read' || col.trigger.onFailure == null) return col
+    return d.db.getColumn(col.trigger.onFailure)?.trigger?.permission === 'full' ? { ...col, review_role: 'review' } : col
+  }
 
   // Sessions delete their own copies when they end; anything here was left behind by a crash or a forced quit.
   const handoffRoot = join(d.worktreeRoot, '.handoffs')
@@ -601,7 +613,7 @@ export function createRunner(d: RunnerDeps) {
 
     try {
       const task = d.db.getTask(taskId)
-      const col = d.db.getColumn(task.column_id)
+      const col = stageOf(task.column_id)
       const combining = needsCombinedCheckout(task)
       const isPrSession = task.pr_number != null
       // The user's own message (an answer, a follow-up, or a new session's instruction) runs in any column.
@@ -722,7 +734,7 @@ export function createRunner(d: RunnerDeps) {
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
-      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: !isReviewStage(col) && trigger.permission === 'full' ? col.build_role ?? null : null })
+      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: !combining && (Boolean(col.trigger) || fresh), updateStatus: true, move: !combining && Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
@@ -978,7 +990,7 @@ export function createRunner(d: RunnerDeps) {
       // The failed resume belongs to the same step: record it without routing the card or counting a bounce.
       d.db.finishRun(resumeActive.runId, false, resumeSummary, identity ?? undefined)
       // One fresh builder, never a resume, so it cannot trigger this fallback again. Its own failure routes normally.
-      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: !isReviewStage(col) && trigger.permission === 'full' ? col.build_role ?? null : null })
+      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       a = { kind: 'agent', detached: false, stop: null, forceStop: null, runId: freshRunId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
       active.set(taskId, a)
       record({ kind: 'info', text: `${resumeSummary}. Started a fresh builder instead.` })
@@ -1067,7 +1079,7 @@ export function createRunner(d: RunnerDeps) {
     let blockerDir: string | undefined
     try {
       const task = d.db.getTask(taskId)
-      const col = d.db.getColumn(task.column_id)
+      const col = stageOf(task.column_id)
       if (!col?.trigger) {
         d.db.setStatus(taskId, 'idle')
         return changed()

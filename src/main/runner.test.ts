@@ -294,6 +294,25 @@ test('a custom Build stage records evidence while Plan and earlier Review runs s
   expect(turn).not.toContain('Old review-only artifact')
 })
 
+test.each(['single', 'parallel'])('custom steps need no stage setting: a %s reviewer gets the diff and the build report', async (mode) => {
+  const { db, boardId, plan, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'] })
+  const write = db.addColumn(boardId, 'Write it')
+  const audit = db.addColumn(boardId, 'Audit')
+  db.updateColumn(write, { trigger: trigger('echo', 'Report from the custom step', audit, null, 'full') })
+  db.updateColumn(audit, { trigger: mode === 'single' ? trigger('stock-inconclusive', 'Look it over', null, write)
+    : { ...fanoutTrigger([{ model: 'stock-inconclusive', prompt: 'Look it over' }, { model: 'stock-inconclusive', prompt: 'Look again' }]), onFailure: write } })
+  const id = db.createTask(boardId, write, 'Custom lane')
+  const asked = db.createRun({ task_id: id, column_id: plan.id, harness: 'fake', model: 'echo' })
+  db.finishRun(asked, true, 'Plan chat')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id)).toMatchObject({ column_id: audit, failure_bounces: 0 })
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('LOCAL-DIFF')
+  expect(turn).toContain('Report from the custom step')
+  expect(turn).not.toContain('Plan chat')
+})
+
 test('stock Default Review keeps evidence gaps inconclusive and routes confirmed defects to Build', async () => {
   const { db, boardId, review, build, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'] })
   db.updateColumn(build.id, { trigger: null })

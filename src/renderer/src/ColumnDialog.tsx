@@ -99,7 +99,7 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
   const [runners, setRunners] = useState<AgentRunnerConfig[]>(() => runnerConfigs(initial))
   const initialScript: ColumnScript = column.script ?? (column.verify ? { ...column.verify } : { onSuccess: null, onFailure: null })
   const [v, setV] = useState<ColumnScript>(initialScript)
-  const [stageRole, setStageRole] = useState(column.review_role ?? column.build_role ?? '')
+  const [stageRole, setStageRole] = useState<'' | 'review' | 'pr-review'>(column.review_role ?? '')
   const [deleteMessage, setDeleteMessage] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const boardScriptsList = scriptsProp ?? boardScripts ?? []
@@ -158,9 +158,9 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
     const trigger = triggerFromRunners(t, runners)
     const patch = columnDialogScriptPatch({
       name, isDone, finish, agentEnabled: enabled, trigger, scriptEnabled: verifyEnabled, script: v,
-      reviewRole: stageRole === 'review' || stageRole === 'pr-review' ? stageRole : null
+      reviewRole: stageRole || null
     })
-    const ok = await act(call('updateColumn', column.id, { ...patch, build_role: stageRole === 'build' ? 'build' : null }).then(() => true))
+    const ok = await act(call('updateColumn', column.id, patch).then(() => true))
     if (ok) onClose()
   }
 
@@ -233,8 +233,7 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
         <label className="flex items-center gap-2 text-sm">
           Stage purpose
           <select className="input" value={stageRole} onChange={(e) => setStageRole(e.target.value as typeof stageRole)}>
-            <option value="">General</option>
-            <option value="build">Build stage</option>
+            <option value="">Automatic</option>
             <option value="review">Review stage</option>
             <option value="pr-review">PR review stage</option>
           </select>

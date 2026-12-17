@@ -701,6 +701,14 @@ const STEPS: Step[] = [
       run("UPDATE columns SET build_role = 'build' WHERE id = ?", Number(row.id))
       run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
     }
+  },
+  // 42: every full-auto step supplies Build evidence now, whatever its name; include the work it already did.
+  ({ all, run }) => {
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL AND review_role IS NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (trigger.permission === 'full') run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
+    }
   }
 ]
 
