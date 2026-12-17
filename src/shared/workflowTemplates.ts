@@ -6,21 +6,18 @@ export const STOCK_PLAN_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n
 /** The stock Build prompt, including the latest non-passing script evidence for this card. */
 export const STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing scripts (empty when the last scripts passed):\n{{script.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
 
-/**
- * For read-only review stages. Without it a reviewer tries to run the test suites itself, fails on the sandbox, and
- * fails the card back to Build over something Build can't fix.
- */
-export const NO_COMMANDS = 'You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
-  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.'
-
-/** The stock Review prompt: a review guide plus findings; a blocking finding sends the card back to Build. */
+/** The stock Review prompt: inspect Baton evidence and report defects Build can fix separately from evidence gaps. */
 export const STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
-  'Verification evidence (Baton-recorded Script results and agent-reported Build summaries/artifacts; check their provenance and freshness):\n{{review.evidence}}\n\n' +
+  'Inspect the evidence Baton supplies below and the diff. For every relevant item, consider its source, revision and freshness. ' +
+  'This can include the baseline-scoped local diff, Baton-recorded Script results, agent-reported Build summaries and artifacts, and (when available) PR metadata, checks and diff. ' +
+  'Treat agent reports as claims rather than check results; account for unavailable, stale, mismatched, dirty or truncated evidence.\n\n' +
+  'Baton-supplied review evidence:\n{{review.evidence}}\n\n' +
   'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
   '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
   'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
-  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
-  'Do not fail over style nits or optional suggestions. ' + NO_COMMANDS + '\n\n{{diff}}'
+  'Reserve [FAILED] for an actionable defect Build can fix before merging; end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'If a verdict depends on unavailable or insufficient evidence, end with [INCONCLUSIVE] and explain what is missing and why it prevents a verdict; the task stays in Review. ' +
+  'Do not use [FAILED] for missing evidence, and do not fail over style nits or optional suggestions.\n\n{{diff}}'
 
 /** One agent of a template stage. It runs on the board's harness with that harness's default model: templates never
  * pick a model, so they work on any machine. */
@@ -78,7 +75,9 @@ const DEFAULT: WorkflowTemplate = {
 - Conventions worth knowing: <the non-obvious rules of this codebase: architecture, naming, where things live>.`
 }
 
-const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\nThe card names a pull request. Read it as AGENTS.md "Reviewing a pull request" describes (title, description, diff and the code around it). ' + NO_COMMANDS + '\n\n'
+const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\n' +
+  'Inspect the pull request evidence Baton supplies and the relevant surrounding code. Review the PR metadata, checks and diff when available, plus the local diff, Baton-recorded Script results and agent-reported Build summaries/artifacts when supplied. ' +
+  'For each item, consider its source, revision and freshness; agent reports are claims rather than check results. If a verdict depends on unavailable, insufficient, stale, mismatched or truncated evidence, end with [INCONCLUSIVE] and explain what is missing and why. Reserve [FAILED] for an actionable defect Build can fix; the task then follows this stage\'s failure route.\n\nBaton-supplied review evidence:\n{{review.evidence}}\n\n'
 
 const PR_REVIEW: WorkflowTemplate = {
   id: 'pr-review',
@@ -111,7 +110,7 @@ const PR_REVIEW: WorkflowTemplate = {
           prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\nCorrectness:\n{{artifact.correctness_review.md}}\n\nConventions:\n{{artifact.conventions_review.md}}\n\nStructure:\n{{artifact.design_review.md}}\n\n' +
             'Check each finding against the code and keep only what is actually blocking or buggy. Save Baton\'s review guide as an artifact named review-guide.json ' +
             '(shape: {"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path"],"hunks":[{"file":"path","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path","line":10,"severity":"info|warning|issue","body":"..."}]}]}), ' +
-            'with the kept findings as draft comments on the lines they concern. ' + NO_COMMANDS
+            'with the kept findings as draft comments on the lines they concern. If the reviewers lack evidence required to decide whether a finding is real, preserve that gap as [INCONCLUSIVE] with what is missing and why; use [FAILED] only for an actionable defect Build can fix.'
         }]
       }
     },
@@ -119,8 +118,8 @@ const PR_REVIEW: WorkflowTemplate = {
   ],
   agentsMd: `## Reviewing a pull request
 
-- Read the pull request with \`gh pr view <number>\` and \`gh pr diff <number>\` from the card's worktree; read the
-  surrounding code in the worktree, which is on <the base branch>.
+- Inspect the PR metadata, checks and diff supplied by Baton, including each source, revision and freshness. Read the
+  relevant surrounding code in the worktree; do not assume which branch the worktree represents.
 - Conventions and structure: <where this repository documents them: AGENTS.md sections, CLAUDE.md, rule files,
   ARCHITECTURE.md>. Review against those, not personal taste.
 - Severity: blocking (bug, data loss, security, broken contract), should fix (missing test, convention break), nit.

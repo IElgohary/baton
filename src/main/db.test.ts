@@ -13,7 +13,7 @@ import {
   type UsageObservation
 } from '../shared/analytics'
 import type { VerificationCheck } from '../shared/types'
-import { createDb, LEGACY_STOCK_BUILD_PROMPT, STOCK_BUILD_PROMPT } from './db'
+import { createDb, LEGACY_STOCK_BUILD_PROMPT, LEGACY_STOCK_REVIEW_PROMPT, PREVIOUS_STOCK_REVIEW_PROMPT, STOCK_BUILD_PROMPT } from './db'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import type { Attention, Breakdown } from '../shared/types'
 
@@ -2239,6 +2239,51 @@ test('migration 36 marks customized stock Review prompts without changing their 
   expect(reopened.getColumn(stage.id)?.review_role).toBe('review')
   expect(reopened.getColumn(stage.id)?.trigger?.prompt).toBe(customPrompt)
   reopened.close()
+})
+
+test('review role migrations recognize both historical stock prompts and PR fan-out without changing custom prompts', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-review-history-')), 'db.sqlite')
+  let db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const cols = db.getBoard(id).columns
+  const stock = cols.find((c) => c.review_role === 'review')!
+  const build = cols.find((c) => c.name === 'Build')!
+  const custom = cols.find((c) => c.name === 'Plan')!
+  const prStage = db.addColumn(id, 'Old PR review')
+  const legacy = { ...stock.trigger!, prompt: LEGACY_STOCK_REVIEW_PROMPT }
+  const previous = { ...stock.trigger!, prompt: PREVIOUS_STOCK_REVIEW_PROMPT }
+  const fanout = { ...stock.trigger!, prompt: 'The card names a pull request.', runners: [
+    { harness: 'antigravity', model: '', prompt: 'The card names a pull request. correctness' },
+    { harness: 'antigravity', model: '', prompt: 'The card names a pull request. conventions' }
+  ] }
+  const customText = 'Custom reviewer checklist stays verbatim.'
+  const customTrigger = { ...custom.trigger!, prompt: customText }
+  db.updateColumn(custom.id, { trigger: customTrigger })
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.prepare('UPDATE columns SET trigger_json = ?, review_role = NULL WHERE id = ?').run(JSON.stringify(legacy), stock.id)
+  raw.prepare('UPDATE columns SET trigger_json = ?, review_role = NULL WHERE id = ?').run(JSON.stringify(previous), build.id)
+  raw.prepare('UPDATE columns SET trigger_json = ?, review_role = NULL WHERE id = ?').run(JSON.stringify(fanout), prStage)
+  raw.exec('PRAGMA user_version = 33')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getColumn(stock.id)?.review_role).toBe('review')
+  expect(db.getColumn(stock.id)?.trigger?.prompt).not.toBe(LEGACY_STOCK_REVIEW_PROMPT)
+  expect(db.getColumn(build.id)?.review_role).toBe('review')
+  expect(db.getColumn(build.id)?.trigger?.prompt).toBe(PREVIOUS_STOCK_REVIEW_PROMPT)
+  expect(db.getColumn(prStage)?.review_role).toBe('pr-review')
+  expect(db.getColumn(custom.id)?.review_role).toBeNull()
+  expect(db.getColumn(custom.id)?.trigger?.prompt).toBe(customText)
+  db.close()
+
+  db = createDb(file)
+  expect(db.getColumn(stock.id)?.review_role).toBe('review')
+  expect(db.getColumn(build.id)?.review_role).toBe('review')
+  expect(db.getColumn(prStage)?.review_role).toBe('pr-review')
+  expect(db.getColumn(custom.id)?.trigger?.prompt).toBe(customText)
+  db.close()
 })
 
 test('workflow names, ownership and shared columns are validated', () => {

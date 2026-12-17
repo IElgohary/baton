@@ -100,6 +100,7 @@ function renderPrEvidence(e: PrReviewEvidence): string {
     part('Checks', e.checks, (v) => v.length ? v.map((c) => `- ${c.name ?? '(unnamed)'}: ${c.conclusion ?? c.state ?? c.status ?? 'unknown'}${c.url ? ` — ${c.url}` : ''}`).join('\n') : '(no checks reported)', 5_000),
     part('Diff', e.diff, (v) => v || '(empty diff)', 18_000),
     `Head revision: ${e.revision.status}${e.revision.headRefOid ? ` (${e.revision.headRefOid})` : ''}${e.revision.observedHeadRefOid ? `; observed ${e.revision.observedHeadRefOid}` : ''}${e.revision.reason ? `; ${e.revision.reason}` : ''}`,
+    `Freshness: ${e.revision.status === 'verified' ? 'head unchanged during evidence collection' : e.revision.status === 'changed' ? 'stale; head changed during evidence collection' : 'unknown; head revision could not be verified'}`,
     e.diffTruncated ? 'Notice: GitHub diff was truncated by the collector.' : ''
   ].filter(Boolean).join('\n\n')
 }
