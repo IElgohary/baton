@@ -1,4 +1,5 @@
-import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
+import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT, workflowTemplate } from '../shared/workflowTemplates'
+import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ANALYTICS_ACTIVITY_KINDS,
@@ -87,6 +88,17 @@ type Step = (h: {
   all: (sql: string, ...p: (string | number | null)[]) => Row[]
   run: (sql: string, ...p: (string | number | null)[]) => void
 }) => void
+
+/** SHA-256 of the Review PR and QA prompts shipped before migration 44 → their template, stage and runner. */
+const OLD_TEMPLATE_PROMPTS: Record<string, [template: string, stage: string, runner: number]> = {
+  dc1a6890029bc3bf0fa09060222cecf9c7d9530bcfb25b17817e1c7194a855c1: ['pr-review', 'review', 0],
+  d6a85a5fa78e4b67ebce452218d2a48f81ab7fed222e136d5ced12bc0fcac614: ['pr-review', 'review', 1],
+  '5e9d5f09c9c833cfcea75ebba47ade5665e55d6db66a1db9c80a0887c6b025a9': ['pr-review', 'review', 2],
+  e68da4e0a5a287fd92505885b019ae6e7967f820697f77615a879ad3ed288d86: ['pr-review', 'review', 3],
+  '1de89378978213171c3279c1547fc46a88a51ec98224d44e09ce86414c5876bd': ['pr-review', 'draft', 0],
+  '62af61e3b8dfb5987b53a60dfe7e1f35ebb80aec95baeef66198d34b50915d53': ['qa', 'write', 0],
+  a7a0e0395a9ce15802197762357d0b4e36098a63c75d5fb021da5801870b6fdb: ['qa', 'run', 0]
+}
 
 // Customized stock Review prompts retain the distinctive opening and artifact instructions.
 const backfillCustomReviewRoles: Step = ({ all, run }) => {
@@ -720,6 +732,22 @@ const STEPS: Step[] = [
     run(`UPDATE tasks SET finish_error = NULL, finished_at = COALESCE(finished_at, datetime('now'))
       WHERE finish_error IS NOT NULL AND finish_error NOT LIKE 'Required verification%' AND branch IS NOT NULL
       AND NOT (uses_epic_context = 1 AND merge_base IS NULL) AND ${inDone}`)
+  },
+  // 44: a workflow remembers its AGENTS.md card, and unedited Review PR / QA prompts get their fixed text. The old
+  // texts are recognized by hash. A review with a failure route keeps its prompt: it still sends defects there.
+  ({ addColumn, all, run }) => {
+    addColumn('workflows', 'guidance_task_id', 'INTEGER REFERENCES tasks(id) ON DELETE SET NULL')
+    const fixed = (p: string) => {
+      const [id, stage, runner] = OLD_TEMPLATE_PROMPTS[createHash('sha256').update(p).digest('hex')] ?? []
+      return workflowTemplate(id ?? '')?.stages.find((s) => s.key === stage)?.agent?.runners[runner!]?.prompt ?? p
+    }
+    for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (typeof trigger.prompt !== 'string' || (row.review_role === 'pr-review' && trigger.onFailure)) continue
+      const next = { ...trigger, prompt: fixed(trigger.prompt), ...(trigger.runners ? { runners: trigger.runners.map((r) => ({ ...r, prompt: fixed(r.prompt) })) } : {}) }
+      if (JSON.stringify(next) !== JSON.stringify(trigger)) run('UPDATE columns SET trigger_json = ? WHERE id = ?', JSON.stringify(next), Number(row.id))
+    }
   }
 ]
 
@@ -751,7 +779,7 @@ const TASKS = `SELECT t.*, (SELECT count(*) FROM artifacts a WHERE a.task_id = t
   EXISTS (${UNRESOLVED_BLOCKER}) AS blocked, ${resolved('t')} AS resolved FROM tasks t`
 
 const DEFAULT_SETTINGS: Settings = {
-  maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {}, remoteAccess: false,
+  maxConcurrency: 4, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {}, remoteAccess: false,
   notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true }
 }
 
@@ -2145,6 +2173,25 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
     // tasks
     getTask: mustTask,
+    /** The card adding a workflow's AGENTS.md section; the workflow's new cards wait for it. */
+    setGuidance: (workflowId: number, taskId: number) => void run('UPDATE workflows SET guidance_task_id = ? WHERE id = ?', taskId, workflowId),
+    isGuidance: (taskId: number) => Boolean(get('SELECT 1 FROM workflows WHERE guidance_task_id = ?', taskId)),
+    /** Make a card that hasn't run yet wait for (and branch off) its workflow's AGENTS.md card, once that one started. */
+    waitForGuidance(taskId: number) {
+      run(`INSERT OR IGNORE INTO task_deps (task_id, blocked_by_id)
+        SELECT t.id, g.id FROM tasks t JOIN workflows w ON w.id = t.workflow_id JOIN tasks g ON g.id = w.guidance_task_id
+        WHERE t.id = ? AND t.id != g.id AND t.uses_epic_context = 0 AND g.status NOT IN ('idle', 'failed')
+          AND NOT EXISTS (SELECT 1 FROM runs WHERE task_id = t.id)
+          AND NOT EXISTS (SELECT 1 FROM task_deps WHERE task_id = g.id)`, taskId)
+    },
+    /** Guidance is a help, not a requirement: when its card fails, stop holding up the cards that wait for it. */
+    releaseFailedGuidance(): { title: string; waiting: number }[] {
+      const failed = all<{ id: number; title: string; waiting: number }>(`SELECT g.id, g.title, count(*) AS waiting FROM tasks g
+        JOIN task_deps d ON d.blocked_by_id = g.id
+        WHERE g.status = 'failed' AND g.id IN (SELECT guidance_task_id FROM workflows) GROUP BY g.id`)
+      for (const g of failed) run('DELETE FROM task_deps WHERE blocked_by_id = ?', g.id)
+      return failed
+    },
     createTask(
       boardId: number, columnId: number, title: string, description = '', workflowId?: number | null, epicContextId?: number,
       blockerIds: number[] = []

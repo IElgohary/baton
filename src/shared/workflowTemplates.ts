@@ -79,7 +79,7 @@ const DEFAULT: WorkflowTemplate = {
 
 const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\n' +
   'Inspect the pull request evidence Baton supplies and the relevant surrounding code. Review the PR metadata, checks and diff when available, plus the local diff, Baton-recorded Script results and agent-reported Build summaries/artifacts when supplied. ' +
-  'For each item, consider its source, revision and freshness; agent reports are claims rather than check results. If a verdict depends on unavailable, insufficient, stale, mismatched or truncated evidence, end with a line starting with [INCONCLUSIVE] and explain what is missing and why. Reserve [FAILED] for an actionable defect Build can fix; the task then follows this stage\'s failure route.\n\nBaton-supplied review evidence:\n{{review.evidence}}\n\n'
+  'For each item, consider its source, revision and freshness; agent reports are claims rather than check results. If a verdict depends on unavailable, insufficient, stale, mismatched or truncated evidence, end with a line starting with [INCONCLUSIVE] and explain what is missing and why. Defects you find are the result of this review, not a failure: report them and end with [DONE].\n\nBaton-supplied review evidence:\n{{review.evidence}}\n\n'
 
 const PR_REVIEW: WorkflowTemplate = {
   id: 'pr-review',
@@ -110,10 +110,11 @@ const PR_REVIEW: WorkflowTemplate = {
         permission: 'read',
         onSuccess: 'manual',
         runners: [{
-          prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\nCorrectness:\n{{artifact.correctness_review.md}}\n\nConventions:\n{{artifact.conventions_review.md}}\n\nStructure:\n{{artifact.design_review.md}}\n\n' +
+          prompt: 'Task: {{task.title}}\n\n{{task.description}}\n\nCorrectness:\n{{artifact.correctness_review.md}}\n\nConventions:\n{{artifact.conventions_review.md}}\n\nStructure:\n{{artifact.design_review.md}}\n\nReviewer results, including anything a reviewer could not check:\n{{prev.summary}}\n\n' +
             'Check each finding against the code and keep only what is actually blocking or buggy. Save Baton\'s review guide as an artifact named review-guide.json ' +
             '(shape: {"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path"],"hunks":[{"file":"path","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path","line":10,"severity":"info|warning|issue","body":"..."}]}]}), ' +
-            'with the kept findings as draft comments on the lines they concern. If the reviewers lack evidence required to decide whether a finding is real, preserve that gap as [INCONCLUSIVE] with what is missing and why; use [FAILED] only for an actionable defect Build can fix.'
+            'with the kept findings as draft comments on the lines they concern. List in the guide\'s summary every gap the reviewers reported and every finding you could not confirm, with what was missing. ' +
+            'Kept findings are a successful review: end with [DONE]. End with [INCONCLUSIVE], and what is missing and why, only if no finding can be judged at all.'
         }]
       }
     },
@@ -128,7 +129,7 @@ const PR_REVIEW: WorkflowTemplate = {
 - Severity: blocking (bug, data loss, security, broken contract), should fix (missing test, convention break), nit.
   Draft comments only for blocking and should-fix findings, each on the line it concerns, with a concrete suggestion.
 - If missing, stale or truncated evidence prevents a verdict, explain what is missing and report [INCONCLUSIVE].
-  Use [FAILED] for actionable defects.
+  Defects you find are the review's result, not a failure: report them and end with [DONE].
 - Never push, approve or comment on GitHub yourself; the human posts the review.`
 }
 
@@ -147,9 +148,10 @@ const QA: WorkflowTemplate = {
         runners: [{
           prompt: 'Write browser tests for: {{task.title}}\n\n{{task.description}}\n\nEpic (may be empty): {{epic.title}}\n{{epic.description}}\n\n' +
             'Report from the last run (empty on the first pass; if it names test bugs, fix those tests):\n{{artifact.findings.md}}\n\n' +
-            'Follow AGENTS.md "QA browser testing". List the scenarios first, each with its viewport and locale, then write them as black-box tests: ' +
+            'Follow AGENTS.md "QA browser testing". The viewports and locales this card names win over the ones listed there. List the scenarios first, each with its viewport and locale, then write them as black-box tests: ' +
             'what a user can do and every edge case they can reach, without reading the implementation. Reuse tests that already cover this feature. ' +
-            'Run the tests the way AGENTS.md says until they execute end to end. A failing assertion that shows a real application bug is fine. Do not change application code.\n\n' +
+            'Run the tests the way AGENTS.md says until they execute end to end. A failing assertion that shows a real application bug is fine. Do not change application code. ' +
+            'If you start a server, use a free port, never a fixed one: other cards run at the same time. Commit the tests before you finish.\n\n' +
             'Save an artifact named scenarios.md with one line per scenario: name, viewport, locale, what it proves, and its test file.'
         }]
       }
@@ -163,9 +165,10 @@ const QA: WorkflowTemplate = {
         onFailure: 'write',
         runners: [{
           prompt: 'Run the browser tests written for this card and report the findings.\n\nScenarios:\n{{artifact.scenarios.md}}\n\n' +
-            'Run them as AGENTS.md "QA browser testing" describes: isolated, headless, recording video. Do not edit the tests or application code. ' +
+            'Run them as AGENTS.md "QA browser testing" describes: isolated, headless, on a free port, recording video. ' +
+            'Write the videos, screenshots and review page to {{card.files}}: that folder outlives the worktree. Do not edit the tests or application code. ' +
             'For each failure, look at its screenshots and the last frames of its video, and classify it: application bug, test bug, or environment problem.\n\n' +
-            'Save an artifact named findings.md: first a Markdown link to the run\'s review page with its absolute path ([Review page](/absolute/path/index.html)), ' +
+            'Save an artifact named findings.md: first a Markdown link to the run\'s review page with its absolute path ([Review page](</absolute/path/index.html>)), ' +
             'then a table of scenario | pass/fail | classification | video file | one-line evidence, then each application bug with steps to reproduce.\n\n' +
             'Failing scenarios caused by real application bugs are findings: end with [DONE]. End with [FAILED] and a one-line reason only if a test bug or an ' +
             'environment problem stopped the run; the card then goes back to Write tests with this report.'
@@ -182,9 +185,11 @@ const QA: WorkflowTemplate = {
 - Run every check isolated, with its own database, port and storage, so parallel agents never interfere:
   <the exact command, e.g. a runner script that seeds data, serves the app on a free port and cleans up>.
   Never use a shared dev server, the shared database, or the desktop browser.
-- Headless only, with a fixed viewport per check. Cover <the locales and viewports this product supports>.
-- Record a video of every scenario and keep screenshots, in a folder that survives the card's worktree being
-  removed: <where runs are written>. Link the run's review page in your artifacts as a Markdown link with its
+- Headless only, with a fixed viewport per check. Cover <the locales and viewports this product supports>,
+  unless the card names its own.
+- Commit the tests to the card's branch before finishing Write tests.
+- Record a video of every scenario and keep screenshots, in the files folder the card's prompt names (it outlives the
+  worktree): <how to point the test runner's output at a folder>. Link the run's review page in your artifacts as a Markdown link with its
   absolute path, so it opens from the card.`
 }
 

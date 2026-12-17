@@ -47,10 +47,14 @@ test('stock reviewers inspect supplied evidence and distinguish missing evidence
     expect(prompt).toMatch(/revision/i)
     expect(prompt).toMatch(/freshness/i)
     expect(prompt).toContain('[INCONCLUSIVE]')
-    expect(prompt).toContain('[FAILED]')
     expect(prompt).toMatch(/what is missing/i)
-    expect(prompt).toMatch(/Build can fix/i)
     expect(prompt).not.toMatch(/cannot run commands|do not try to run tests|run tests/i)
+  }
+  // A Default review bounces defects to Build; a PR review has no Build, so its defects are the result.
+  expect(prompts[0]).toMatch(/\[FAILED\].*Build can fix/)
+  for (const s of workflowTemplate('pr-review')!.stages) for (const r of s.agent?.runners ?? []) {
+    expect(r.prompt).toContain('end with [DONE]')
+    expect(r.prompt).not.toContain('[FAILED]')
   }
 })
 

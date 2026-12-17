@@ -411,9 +411,10 @@ test('an inconclusive review survives reopening, can be rerun, and leaves its de
 
 test.each([
   ['ok', 'chatty', 'done', 0],
-  ['ok', 'stock-inconclusive', 'inconclusive', 0],
+  ['ok', 'stock-inconclusive', 'done', 0],
+  ['stock-inconclusive', 'stock-inconclusive', 'inconclusive', 0],
   ['stock-defect', 'stock-inconclusive', 'failed', 1],
-  ['ask', 'stock-inconclusive', 'inconclusive', 0]
+  ['ask', 'stock-inconclusive', 'done', 0]
 ] as const)('parallel %s and %s reviews aggregate as %s and attribute both results', async (first, second, outcome, bounces) => {
   let collections = 0
   const { db, boardId, review, build, runner } = setup({
@@ -447,6 +448,57 @@ test.each([
     expect(turns[0]).toContain('Revision snapshot 1')
     expect(turns[1]).toContain('Revision snapshot 2')
     expect(turns[1]).toContain('Use the updated output')
+  }
+})
+
+test('a PR review keeps going when one reviewer lacks evidence, and the next step is told about the gap', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(build.id, { review_role: 'pr-review', trigger: trigger('echo', 'Draft from:\n{{prev.summary}}') })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: {
+    ...fanoutTrigger([{ model: 'ok', prompt: 'A' }, { model: 'stock-inconclusive', prompt: 'B' }]), onSuccess: build.id
+  } })
+  const id = db.createTask(boardId, review.id, 'PR #60')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === build.id && db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('— Inconclusive')
+  expect(turn).toContain('required current-revision check output is unavailable')
+  expect(turn).toContain('Use [FAILED] only if the review itself could not run.') // even when the saved prompt says otherwise
+})
+
+test('a PR review without a PR asks for it before starting reviewers, and the answer lands on the card', async () => {
+  const { db, boardId, review, runner, notes } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: fanoutTrigger([{ model: 'ok', prompt: 'A' }, { model: 'ok', prompt: 'B' }]) })
+  const id = db.createTask(boardId, review.id, 'Review the login change', 'Look at sessions.')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0].question).toContain('Which pull request')
+  expect(notes).toEqual(['Question: Review the login change'])
+  runner.answer(id, 'not sure') // still no PR: ask again
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'waiting')
+  runner.answer(id, '61')
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).description).toContain('PR: 61')
+  expect(userTurns(db, id)[0]).toContain('PR-DIFF-DETAIL')
+})
+
+test('new cards wait for their workflow\'s guidance card and start without it when it fails', async () => {
+  for (const [model, expected] of [['ok', true], ['stock-defect', false]] as const) {
+    const { db, boardId, plan, build, runner, trigger, merges, notes } = setup({ maxConcurrency: 4 })
+    db.updateColumn(plan.id, { trigger: trigger(model, 'Write AGENTS.md', null, null, 'full') })
+    const qa = db.createWorkflowWithStages(boardId, 'QA', [{ name: 'Write', trigger: { ...trigger('ok'), permission: 'full' }, onSuccess: null, onFailure: null }])
+    const guidance = db.createTask(boardId, plan.id, 'Guidance', '## QA browser testing')
+    db.setGuidance(qa.id, guidance)
+    runner.onEnter(guidance)
+    const card = db.createTask(boardId, qa.entry_column_id, 'Test login')
+    const other = db.createTask(boardId, build.id, 'Unrelated')
+    ;[card, other].forEach((id) => runner.onEnter(id))
+    expect(db.getTask(card)).toMatchObject({ status: 'queued', blocked_by: [guidance] })
+    expect(db.getTask(other).blocked_by).toEqual([])
+    await until(() => db.getTask(card).status === 'succeeded')
+    expect(merges.map(([, branch]) => branch).includes('guidance')).toBe(expected)
+    expect(notes.includes('Continuing without: Guidance')).toBe(!expected)
   }
 })
 
@@ -2189,7 +2241,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
   const boardId = db.createBoard('b', '/repo', 'main', 'spy')
   const [backlog, plan] = db.getBoard(boardId).columns
-  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}}', onSuccess: null, onFailure: null } })
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}} FILES[{{card.files}}]', onSuccess: null, onFailure: null } })
 
   const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
   const seenAddDirs: (string[] | undefined)[] = []
@@ -2240,6 +2292,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
 
   expect(seenAddDirs[0]).toEqual([attachments.dirForTask(taskId), attachments.dirForEpic(epicId)])
   expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id, taskImg.id])
+  expect(encoded[0].text).toContain(`FILES[${attachments.dirForTask(taskId)}]`)
   expect(encoded[0].text).toContain('mockup.png')
   expect(encoded[0].text).toContain('prd.md')
 

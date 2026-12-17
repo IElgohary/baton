@@ -5,7 +5,7 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
+import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, HarnessInfo, Settings, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/workflowTemplates'
@@ -522,6 +522,10 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
   const [saving, setSaving] = useState(false)
   const picked = harnesses.find((h) => h.id === harness)
   const adhoc = columns.find(isVerifyColumn)
+  const sessions = Math.max(1, ...(template?.stages ?? []).map((s) => s.agent?.runners.length ?? 1))
+  const [settings, setSettings] = useState<Settings | null>(null)
+  useEffect(() => { void act(call('getSettings')).then((s) => s && setSettings(s)) }, [])
+  const raise = settings !== null && sessions > settings.maxConcurrency
 
   function pick(t: WorkflowTemplate | null) {
     setTemplate(t)
@@ -534,6 +538,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
     if (!workflowName || saving) return
     setSaving(true)
     try {
+      if (raise && !(await act(call('saveSettings', { ...settings, maxConcurrency: sessions }).then(() => true)))) return
       const created = template
         ? await act(call('createWorkflowFromTemplate', boardId, template.id, workflowName, updateAgents && harness ? { harness, model: model.trim() } : null))
         : await act(call('createWorkflow', boardId, workflowName, { name: entry.trim() || workflowName }))
@@ -565,9 +570,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           <p className="text-xs text-neutral-500">
             <b>Stages:</b> {template.stages.map((s) => s.name).join(' → ')}{template.stages.at(-1)?.agent?.onSuccess === 'done' ? ' → Done' : ''}
             <br /><b>Cards:</b> {template.cards}
-            {Math.max(...template.stages.map((s) => s.agent?.runners.length ?? 0)) > 1 && (
-              <><br /><b>Needs</b> {Math.max(...template.stages.map((s) => s.agent?.runners.length ?? 0))} parallel sessions: raise the concurrency limit in Settings if it is lower.</>
-            )}
+            {raise && <><br /><b>Needs</b> {sessions} sessions at once; your limit is {settings.maxConcurrency}. Adding it raises the limit for all boards.</>}
           </p>
         )}
         <label className="block"><span className="label">Workflow name</span>
@@ -589,7 +592,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
                 <p className="text-xs text-neutral-500">
                   An agent adapts the section below to this repository (real commands, paths and conventions) and commits it,
                   as a card {adhoc ? <>that starts in <b>{adhoc.name}</b></> : <>in <b>Backlog</b> (the board has no Ad-hoc column)</>}.
-                  Review and finish it like any card.
+                  {adhoc && <>This workflow&apos;s new cards wait for it and start with the guidance. </>}Review and finish it like any card.
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="block"><span className="label">Agent</span>
@@ -611,7 +614,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           </fieldset>
         )}
         <div className="flex gap-2">
-          <button type="submit" className="btn" disabled={!name.trim() || saving || (Boolean(template) && updateAgents && !harness)}>{saving ? 'Adding…' : 'Add workflow'}</button>
+          <button type="submit" className="btn" disabled={!name.trim() || saving || (Boolean(template) && updateAgents && !harness)}>{saving ? 'Adding…' : raise ? `Raise to ${sessions} and add` : 'Add workflow'}</button>
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
         </div>
       </form>
@@ -802,7 +805,7 @@ function BoardWorktrees({ boardId, act }: { boardId: number; act: Act }) {
   const [purged, setPurged] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const load = () => act(call('listWorktrees', boardId)).then((v) => v && setList(v))
-  useEffect(() => { load() }, [boardId]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load() }, [boardId])
 
   /** Remove one worktree: a card's, an epic's, or a folder nothing uses. */
   const remove = async (w: BoardWorktree) => {
