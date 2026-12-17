@@ -910,7 +910,7 @@ export function createRunner(d: RunnerDeps) {
           } else if (run.ended_at !== null) {
             child.live = false
             child.terminal = true
-            a!.outcomes.set(child.index, { type: run.ok ? 'done' : 'failed', text: run.summary ?? '' })
+            a!.outcomes.set(child.index, { type: run.outcome === 'inconclusive' ? 'inconclusive' : (run.outcome === 'failed' || run.outcome === 'done' ? run.outcome : run.ok ? 'done' : 'failed'), text: run.summary ?? '' })
           } else {
             child.live = false
           }
@@ -1036,7 +1036,8 @@ export function createRunner(d: RunnerDeps) {
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
-      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true })
+      const reviewGroup = ctx.column.name.toLowerCase() === 'review'
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: reviewGroup })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
         : resuming && reuse
@@ -1053,6 +1054,7 @@ export function createRunner(d: RunnerDeps) {
         firstTurn,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,
+        continuePrompt: reviewGroup ? `${CONTINUE_PROMPT} If you cannot reach a verdict because evidence is missing, end with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict.` : undefined,
         spawn: d.spawn,
         onEvent: (e) => recordFanout(taskId, child, e),
         onSessionId: (id) => d.db.setRunSession(child.runId, id),
@@ -1118,7 +1120,11 @@ export function createRunner(d: RunnerDeps) {
     child.terminal = true
     const ok = o.type === 'done'
     d.db.setRunQuestion(child.runId, null) // a retried question must not leave a stale prompt behind
-    d.db.finishRun(child.runId, ok, o.text)
+    d.db.finishRun(child.runId, ok, o.text, undefined, o.type === 'inconclusive' ? 'inconclusive' : undefined)
+    if (o.type === 'inconclusive') {
+      const event = { kind: 'info' as const, text: `Inconclusive: ${o.text}` }
+      if (d.db.appendEvent(child.runId, event)) d.push({ type: 'session', runId: child.runId, taskId, event })
+    }
     a.outcomes.set(child.index, o)
     maybeFinishFanout(taskId, a)
   }
@@ -1149,13 +1155,14 @@ export function createRunner(d: RunnerDeps) {
     }
 
     const failed = a.children.some((c) => a.outcomes.get(c.index)?.type === 'failed')
+    const inconclusive = !failed && a.children.some((c) => a.outcomes.get(c.index)?.type === 'inconclusive')
     const summary = a.children.map((c) => {
       const o = a.outcomes.get(c.index)
-      return `## ${c.label}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : 'Done')}`
+      return `## ${c.label}${o?.type === 'inconclusive' ? ' — Inconclusive' : ''}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : o?.type === 'inconclusive' ? 'Evidence missing; no verdict' : 'Done')}`
     }).join('\n\n')
     const claimed = d.db.finalizeFanoutGroup(a.groupId, {
-      status: failed ? 'failed' : 'succeeded',
-      outcome: failed ? 'failed' : 'done',
+      status: failed || inconclusive ? 'failed' : 'succeeded',
+      outcome: failed ? 'failed' : inconclusive ? 'inconclusive' : 'done',
       combined_summary: summary
     })
     if (!claimed) {
@@ -1164,7 +1171,7 @@ export function createRunner(d: RunnerDeps) {
       pump()
       return
     }
-    routeFanout(taskId, a, !failed, summary)
+    routeFanout(taskId, a, failed ? 'failed' : inconclusive ? 'inconclusive' : 'done', summary)
   }
 
   function maybeFinishCancelledFanout(taskId: number, a: FanoutActive) {
@@ -1174,14 +1181,15 @@ export function createRunner(d: RunnerDeps) {
     pump()
   }
 
-  function routeFanout(taskId: number, a: FanoutActive, ok: boolean, summary: string) {
+  function routeFanout(taskId: number, a: FanoutActive, outcome: 'done' | 'failed' | 'inconclusive', summary: string) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
       if (!a.updateStatus) return
       const task = d.db.getTask(taskId)
+      const ok = outcome === 'done'
       d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
       const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
-      const next = ok ? trigger?.onSuccess : trigger?.onFailure
+      const next = outcome === 'inconclusive' ? undefined : ok ? trigger?.onSuccess : trigger?.onFailure
       const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
       let to = nextCol?.board_id === task.board_id ? nextCol : undefined
       if (!ok && to) {
@@ -1202,6 +1210,10 @@ export function createRunner(d: RunnerDeps) {
           d.db.setFanoutGroup(a.groupId, { combined_summary: summary })
         }
       }
+      if (outcome === 'inconclusive') {
+        d.db.setTaskState(taskId, { attention: 'failed' })
+        d.notify?.('failed', `Failed: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: Inconclusive review\n${summary}`)
+      }
       if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
         d.db.setTaskState(taskId, { failure_bounces: 0 })
       }
@@ -1209,7 +1221,7 @@ export function createRunner(d: RunnerDeps) {
         d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
         enter(taskId, false, !ok && to.trigger?.permission === 'full' && Boolean(d.db.lastRun(taskId, to.id)))
       }
-      if (!to?.trigger && !columnScript(to) && !to?.is_done) {
+      if (outcome !== 'inconclusive' && !to?.trigger && !columnScript(to) && !to?.is_done) {
         d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
         d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`,
           `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)

@@ -476,7 +476,7 @@ export interface Run {
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
-export type FanoutOutcome = 'done' | 'failed'
+export type FanoutOutcome = 'done' | 'failed' | 'inconclusive'
 
 /** One fan-out execution: several read-only runners on the same card and worktree, with a single route decision. */
 export interface FanoutGroup {
