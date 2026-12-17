@@ -617,7 +617,9 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
-  }
+  },
+  // 33: a review may finish without enough evidence for a verdict.
+  ({ addColumn }) => { addColumn('runs', 'outcome', 'TEXT') },
 ]
 
 /**
@@ -2278,7 +2280,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       return id
     },
     /** Reopen a finished session so "Run again" continues it. */
-    reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
+    reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL, outcome = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
     /** Append one session event; drops it (and warns) if the run no longer exists. Returns whether it was persisted. */
     appendEvent: (id: number, e: SessionEvent): boolean => {
@@ -2299,12 +2301,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
-    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>) {
+    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>, outcome?: Run['outcome']) {
       if (identity) {
-        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
-          ok ? 1 : 0, summary, identity.worktree, identity.branch, identity.head_sha, id)
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, outcome = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
+          ok ? 1 : 0, summary, outcome ?? (ok ? 'done' : 'failed'), identity.worktree, identity.branch, identity.head_sha, id)
       } else {
-        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, outcome = ? WHERE id = ?", ok ? 1 : 0, summary, outcome ?? (ok ? 'done' : 'failed'), id)
       }
       syncRunSearch(id)
     },

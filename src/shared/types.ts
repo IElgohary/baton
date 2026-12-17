@@ -459,6 +459,7 @@ export interface Run {
   started_at: string
   ended_at: string | null
   ok: number | null
+  outcome?: 'done' | 'failed' | 'inconclusive' | null
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
