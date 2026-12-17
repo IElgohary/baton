@@ -22,6 +22,8 @@ test('render fills known vars and blanks unknown ones', () => {
 
 test('markerOf reads [DONE] / [FAILED] / [QUESTION] at the end of a reply', () => {
   expect(markerOf('All good.\n[DONE]')).toEqual({ type: 'done', text: 'All good.' })
+  expect(markerOf('Could not verify the behavior. [INCONCLUSIVE] missing staging access, so production behavior cannot be checked.')).toEqual({ type: 'inconclusive', text: 'Could not verify the behavior.\nmissing staging access, so production behavior cannot be checked.' })
+  expect(markerOf('[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
   expect(markerOf('All good. **[DONE]**\n')).toEqual({ type: 'done', text: 'All good.' })
   expect(markerOf('Tried.\n[FAILED] no access')).toEqual({ type: 'failed', text: 'Tried.\nno access' })
   expect(markerOf('Two options.\n[QUESTION]\nPostgres or SQLite?\nI recommend SQLite.'))

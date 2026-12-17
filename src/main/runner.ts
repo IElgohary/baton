@@ -13,7 +13,7 @@ import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attac
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { protocol, startSession, type Marker, type Spawn } from './session'
+import { CONTINUE_PROMPT, protocol, startSession, type Marker, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 import type { Verifier } from './verify'
 
@@ -640,7 +640,8 @@ export function createRunner(d: RunnerDeps) {
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
         return prompt
       }
-      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true })
+      const singleReview = Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && col.name.toLowerCase() === 'review')
+      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const prompt = correctionStart ? '' : await renderPrompt()
@@ -711,6 +712,7 @@ export function createRunner(d: RunnerDeps) {
         resume: reuse?.session_id ?? (resumingCorrection ? builder!.session_id ?? undefined : undefined),
         addDirs,
         firstTurn,
+        continuePrompt: singleReview ? `${CONTINUE_PROMPT} If you cannot reach a verdict because evidence is missing, end with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict.` : undefined,
         firstTurnAttachments,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
@@ -1487,6 +1489,7 @@ export function createRunner(d: RunnerDeps) {
         const identity = await checkoutIdentity(taskId)
         if (a.detached) return
         const ok = o.type === 'done' && !a.killReason
+        const inconclusive = o.type === 'inconclusive' && !a.killReason
         let summary = a.killReason ?? (o.type === 'question' ? 'Stopped' : o.text)
         // Re-read after the await: the card may have moved or been deleted while we were finishing. Never write a
         // status or route for a task that is gone or no longer sits in the session's column.
@@ -1496,7 +1499,7 @@ export function createRunner(d: RunnerDeps) {
         if (a.updateStatus && task && task.column_id === a.columnId) {
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
           const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
-          const next = ok ? trigger?.onSuccess : trigger?.onFailure
+          const next = inconclusive ? undefined : ok ? trigger?.onSuccess : trigger?.onFailure
           const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
           let to = nextCol?.board_id === task.board_id ? nextCol : undefined
           if (!ok && to) {
@@ -1514,7 +1517,11 @@ export function createRunner(d: RunnerDeps) {
           if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
-          d.db.finishRun(a.runId, ok, summary, identity)
+          d.db.finishRun(a.runId, ok, summary, identity, inconclusive ? 'inconclusive' : undefined)
+          if (inconclusive) {
+            const event = { kind: 'info' as const, text: `Inconclusive: ${summary}` }
+            if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
+          }
           if (to) {
             // An automatic failed step bouncing into a full-auto column resumes that column's earlier session
             // (the builder), never the failing step's own session.
@@ -1531,7 +1538,7 @@ export function createRunner(d: RunnerDeps) {
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
           if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.is_done) {
-            d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
+            d.db.setTaskState(taskId, { attention: inconclusive ? 'failed' : ok ? 'done' : 'failed' })
             d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
         } else {
