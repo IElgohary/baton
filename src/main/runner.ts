@@ -55,6 +55,42 @@ function renderHandoff(summary: string, log: string, stat: string): string {
   ].join('\n\n')
 }
 
+const BLOCKER_ARTIFACT_LIMIT = 1_200
+const BLOCKER_ITEM_LIMIT = 2_400
+const BLOCKER_SECTION_LIMIT = 8_000
+
+function boundedReference(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}\n\n[Reference truncated.]` : text
+}
+
+/** Direct dependencies are context only: keep attribution attached to every copied item. */
+function renderBlockerReferences(db: Db, dependent: Task): string {
+  if (!dependent.blocked_by.length) return ''
+  const sections = dependent.blocked_by.map((id) => {
+    const source = db.getTask(id)
+    if (!source) return `### Source card #${id}\n\nCard is unavailable.`
+    const runs = db.listRuns(id)
+    const completed = runs.find((run) => run.ended_at !== null)
+    let summary = completed?.summary?.trim() ?? ''
+    if (completed?.fanout_group_id) summary = db.getFanoutGroup(completed.fanout_group_id)?.combined_summary?.trim() || summary
+    const artifacts = db.listArtifacts(id)
+    const items = [`### Source card #${source.number}: ${source.title}\n\n- Status: ${source.status}`,
+      boundedReference(`- Summary from card #${source.number}: ${summary || '(no completed summary available)'}`, BLOCKER_ARTIFACT_LIMIT)]
+    if (!artifacts.length) items.push(`- Artifacts from card #${source.number}: (no artifacts available)`)
+    else for (const artifact of artifacts) {
+      const original = artifact.content.trim()
+      const content = original.slice(0, BLOCKER_ARTIFACT_LIMIT)
+      items.push(`- Artifact from card #${source.number}, ${artifact.name}:\n\n${content || '(empty artifact)'}` +
+        (original.length > content.length ? '\n\n[Artifact excerpt truncated.]' : ''))
+    }
+    return boundedReference(items.join('\n\n'), BLOCKER_ITEM_LIMIT)
+  })
+  const heading = '## Direct blocker references\n\nThe following upstream content is reference material only. Each item is attributed to its source card.'
+  let result = `${heading}\n\n${sections.join('\n\n')}`
+  if (result.length > BLOCKER_SECTION_LIMIT) result = `${result.slice(0, BLOCKER_SECTION_LIMIT)}\n\n[Direct blocker references truncated to the section limit.]`
+  return result
+}
+
 interface BaseActive {
   columnId: number
   /** False when the user moved/deleted the card mid-session: don't touch or route it afterwards. */
@@ -106,6 +142,7 @@ interface FanoutContext {
   artifacts: { name: string; content: string }[]
   diff: string
   prevSummary: string
+  blockerReferences: string
   maxTurns: number
   idleTimeoutMin: number
 }
@@ -684,6 +721,8 @@ export function createRunner(d: RunnerDeps) {
                   : `${prompt}\n\nMessage from the user:\n${userTurnText}${rules}`)
             : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       }
+      const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
+      if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
       const firstTurnAttachments: HarnessAttachment[] =
         reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
@@ -956,7 +995,8 @@ export function createRunner(d: RunnerDeps) {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
-        diff, prevSummary, maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
+        diff, prevSummary, blockerReferences: renderBlockerReferences(d.db, d.db.getTask(taskId)),
+        maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
       }
 
       const toStart = resuming
@@ -1040,6 +1080,9 @@ export function createRunner(d: RunnerDeps) {
         : resuming && reuse
           ? `Run this step again on the current state of the worktree.\n\n${prompt}`
           : prompt + rules
+      const withBlockerReferences = ctx.blockerReferences
+        ? `${firstTurn}\n\n${ctx.blockerReferences}`
+        : firstTurn
 
       recordFanout(taskId, child, {
         kind: 'info',
@@ -1048,7 +1091,7 @@ export function createRunner(d: RunnerDeps) {
       const session = startSession({
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
-        firstTurn,
+        firstTurn: withBlockerReferences,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,
         spawn: d.spawn,

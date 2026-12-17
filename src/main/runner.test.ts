@@ -531,6 +531,56 @@ test('a blocked task stays queued until its blocker reaches a done column', asyn
   await until(() => db.getTask(id).status === 'succeeded')
 })
 
+test('dependent prompts include attributed direct blocker references in single and fan-out runs', async () => {
+  const { db, boardId, backlog, plan, runner, trigger, merges } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const transitive = db.createTask(boardId, done.id, 'transitive-only')
+  const first = db.createTask(boardId, done.id, 'first-source')
+  const second = db.createTask(boardId, done.id, 'second-source')
+  for (const [id, summary, artifact, branch] of [
+    [first, 'first summary', 'first artifact', 'branch-first'],
+    [second, 'second summary', 'second artifact', 'branch-second']
+  ] as const) {
+    const run = db.createRun({ task_id: id, column_id: done.id, harness: 'fake', model: 'echo' })
+    db.finishRun(run, true, summary)
+    db.upsertArtifact(id, `${summary}.md`, artifact)
+    db.setTaskState(id, { branch })
+    db.setStatus(id, 'queued')
+    db.setStatus(id, 'running')
+    db.setStatus(id, 'succeeded')
+  }
+  db.setBlockers(first, [transitive])
+
+  const single = db.createTask(boardId, backlog.id, 'single-dependent')
+  db.setBlockers(single, [first, second])
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'single prompt') })
+  runner.onEnter(single)
+  await until(() => db.getTask(single).status === 'succeeded')
+  const singleTurn = firstUserTurn(db, db.listRuns(single)[0].id)
+  expect(singleTurn).toContain(`Source card #${db.getTask(first).number}: first-source`)
+  expect(singleTurn).toContain('Summary from card #')
+  expect(singleTurn).toContain('first summary')
+  expect(singleTurn).toContain('first artifact')
+  expect(singleTurn).toContain('second summary')
+  expect(singleTurn).toContain('second artifact')
+  expect(singleTurn).not.toContain('transitive-only')
+  expect(merges.filter(([dir]) => dir.endsWith(`/${single}`)).map(([, branch]) => branch)).toEqual(['branch-first', 'branch-second'])
+
+  const fan = db.createTask(boardId, backlog.id, 'fan-dependent')
+  db.setBlockers(fan, [first, second])
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'echo', prompt: 'child one' }, { model: 'echo', prompt: 'child two' }]) })
+  runner.onEnter(fan)
+  await until(() => db.getTask(fan).status === 'succeeded')
+  for (const run of db.listRuns(fan)) {
+    const turn = firstUserTurn(db, run.id)
+    expect(turn).toContain('first summary')
+    expect(turn).toContain('second summary')
+    expect(turn).toContain('first artifact')
+    expect(turn).toContain('second artifact')
+    expect(turn).not.toContain('transitive-only')
+  }
+})
+
 test('when a blocker succeeds, a parked dependent moves to the next ⚡ column, runs, and gets the blocker branch merged', async () => {
   const { db, boardId, backlog, plan, build, runner, trigger, merges } = setup()
   db.updateColumn(plan.id, { trigger: trigger('echo', 'plan', build.id) })
