@@ -1,4 +1,4 @@
-import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
+import { NO_COMMANDS, STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ANALYTICS_ACTIVITY_KINDS,
@@ -617,6 +617,15 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
+  },
+  // 33: add evidence context only to the exact previous stock Review prompt; customized prompts stay untouched.
+  ({ all, run }) => {
+    for (const row of all("SELECT id, trigger_json FROM columns WHERE name = 'Review' AND trigger_json IS NOT NULL")) {
+      const trigger = JSON.parse(String(row.trigger_json)) as Trigger
+      if (trigger.prompt !== LEGACY_STOCK_REVIEW_PROMPT) continue
+      run('UPDATE columns SET trigger_json = ? WHERE id = ?',
+        JSON.stringify({ ...trigger, prompt: STOCK_REVIEW_PROMPT }), Number(row.id))
+    }
   }
 ]
 
@@ -656,6 +665,14 @@ export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.descrip
 
 /** The verification-era stock Build prompt (still recognized and upgraded by the script migration). */
 export const VERIFICATION_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
+/** Exact stock Review prompt before the evidence variable; migration updates this string and no custom prompt. */
+export const LEGACY_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. ' + NO_COMMANDS + '\n\n{{diff}}'
 
 export { STOCK_BUILD_PROMPT }
 
