@@ -997,7 +997,7 @@ test.each(['single', 'parallel'])('%s waits for both blockers and receives safe,
     expect(files).toContain('first artifact')
     expect(files).toContain('second artifact')
     const index = files.find((file) => file.startsWith('### Source card'))!
-    const [firstSource, secondSource] = index.split(/(?=### Source card #d+: Second source)/)
+    const [firstSource, secondSource] = index.split(`### Source card #${db.getTask(second).number}: Second source`)
     expect(firstSource).toContain(firstTitle)
     expect(firstSource).toContain('first summary')
     expect(firstSource).toContain('first artifact')
@@ -1011,6 +1011,8 @@ test.each(['single', 'parallel'])('%s waits for both blockers and receives safe,
     expect(section.length + '## Direct blocker references'.length).toBeLessThanOrEqual(8_000)
     expect(section).toContain(`Source card #${db.getTask(first).number}: ${firstTitle}`)
     expect(section).toContain(`Source card #${db.getTask(second).number}: Second source`)
+    expect(section).toContain('first artifact')
+    expect(section).toContain('second artifact')
     expect(section).not.toContain('transitive-only')
   }
 })

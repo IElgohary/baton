@@ -163,15 +163,15 @@ function renderBlockerReferences(db: Db, dependent: Task, snapshot: string): str
       return { ...artifact, file }
     })
     const summaryRef = summary ? summaryFile : '(no completed summary available)'
-    const inventory = entries.length ? entries.map((a) => `- ${a.name}: ${a.file}`).join('\n') : '(no artifacts available)'
+    const inventory = entries.length
+      ? entries.map((a) => `- Artifact from card #${source.number}, ${a.name}: ${a.file}
+${bounded(a.content, 450)}`).join('\n')
+      : '(no artifacts available)'
     const detail = [
       `Status: ${source.status}`,
       `Summary from card #${source.number}: ${summaryRef}`,
       ...(summary ? [bounded(summary, 850)] : []),
-      `Artifacts (${entries.length}):
-${inventory}`,
-      ...entries.map((a) => `Artifact from card #${source.number}, ${a.name}:
-${bounded(a.content, 450)}`)
+      `Artifacts (${entries.length}):\n${inventory}`
     ].join('\n')
     return { number: source.number, label, detail }
   })
