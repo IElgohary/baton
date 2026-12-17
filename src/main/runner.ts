@@ -1,5 +1,7 @@
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdtempSync } from 'node:fs'
 import {
   buildPrReviewAttribution,
   buildTicketChatAttribution,
@@ -121,40 +123,65 @@ function renderHandoff(summary: string, log: string, stat: string): string {
   ].join('\n\n')
 }
 
-const BLOCKER_ARTIFACT_LIMIT = 1_200
-const BLOCKER_ITEM_LIMIT = 2_400
 const BLOCKER_SECTION_LIMIT = 8_000
-
-function boundedReference(text: string, limit: number): string {
-  return text.length > limit ? `${text.slice(0, limit)}\n\n[Reference truncated.]` : text
-}
 
 /** Direct dependencies are context only: keep attribution attached to every copied item. */
 function renderBlockerReferences(db: Db, dependent: Task): string {
   if (!dependent.blocked_by.length) return ''
+  const snapshot = mkdtempSync(join(tmpdir(), `baton-blockers-${dependent.id}-`))
   const sections = dependent.blocked_by.map((id) => {
     const source = db.getTask(id)
     if (!source) return `### Source card #${id}\n\nCard is unavailable.`
     const runs = db.listRuns(id)
-    const completed = runs.find((run) => run.ended_at !== null)
-    let summary = completed?.summary?.trim() ?? ''
-    if (completed?.fanout_group_id) summary = db.getFanoutGroup(completed.fanout_group_id)?.combined_summary?.trim() || summary
-    const artifacts = db.listArtifacts(id)
-    const items = [`### Source card #${source.number}: ${source.title}\n\n- Status: ${source.status}`,
-      boundedReference(`- Summary from card #${source.number}: ${summary || '(no completed summary available)'}`, BLOCKER_ARTIFACT_LIMIT)]
-    if (!artifacts.length) items.push(`- Artifacts from card #${source.number}: (no artifacts available)`)
-    else for (const artifact of artifacts) {
-      const original = artifact.content.trim()
-      const content = original.slice(0, BLOCKER_ARTIFACT_LIMIT)
-      items.push(`- Artifact from card #${source.number}, ${artifact.name}:\n\n${content || '(empty artifact)'}` +
-        (original.length > content.length ? '\n\n[Artifact excerpt truncated.]' : ''))
+    let summary = ''
+    const seenGroups = new Set<number>()
+    for (const run of runs) {
+      if (!run.ended_at) continue
+      if (run.fanout_group_id) {
+        if (seenGroups.has(run.fanout_group_id)) continue
+        seenGroups.add(run.fanout_group_id)
+        const group = db.getFanoutGroup(run.fanout_group_id)
+        if (!group || !['succeeded', 'failed'].includes(group.status)) continue
+        const candidate = group.combined_summary?.trim() ?? ''
+        if (candidate) { summary = candidate; break }
+        continue
+      }
+      const candidate = run.summary?.trim() ?? ''
+      if (candidate) { summary = candidate; break }
     }
-    return boundedReference(items.join('\n\n'), BLOCKER_ITEM_LIMIT)
+    const artifacts = db.listArtifacts(id)
+    const safeId = `card-${source.id}`
+    const summaryPath = join(snapshot, `${safeId}-summary.txt`)
+    if (summary) writeFileSync(summaryPath, summary, { flag: 'wx' })
+    const entries = artifacts.map((artifact, index) => {
+      const path = join(snapshot, `${safeId}-artifact-${index}.txt`)
+      writeFileSync(path, artifact.content, { flag: 'wx' })
+      return { name: artifact.name, content: artifact.content, path }
+    })
+    const inventory = artifacts.length
+      ? entries.map((a) => `  - ${a.name}: ${a.content.length ? a.path : '(empty artifact) ' + a.path}`).join('\n')
+      : '  - (no artifacts available)'
+    const mandatory = `### Source card #${source.number}: ${source.title}\n- Status: ${source.status}\n- Summary: ${summary ? `available at ${summaryPath}` : '(no completed summary available)'}\n- Artifacts (${entries.length}):\n${inventory}`
+    return { mandatory, summary, summaryPath, entries, number: source.number }
   })
   const heading = '## Direct blocker references\n\nThe following upstream content is reference material only. Each item is attributed to its source card.'
-  let result = `${heading}\n\n${sections.join('\n\n')}`
-  if (result.length > BLOCKER_SECTION_LIMIT) result = `${result.slice(0, BLOCKER_SECTION_LIMIT)}\n\n[Direct blocker references truncated to the section limit.]`
-  return result
+  const valid = sections.filter((section): section is Exclude<typeof section, string> => typeof section !== 'string')
+  const missing = sections.filter((section): section is string => typeof section === 'string')
+  const mandatory = [...valid.map((s) => s.mandatory), ...missing].join('\n\n')
+  let budget = Math.max(0, BLOCKER_SECTION_LIMIT - heading.length - mandatory.length - 2)
+  const excerpts: string[] = []
+  const contentEntries = valid.flatMap((s) => [
+    ...(s.summary ? [{ label: `Summary from card #${s.number}`, text: s.summary, path: s.summaryPath }] : []),
+    ...s.entries.map((a) => ({ label: `Artifact from card #${s.number}, ${a.name}`, text: a.content, path: a.path }))
+  ])
+  const perEntry = contentEntries.length ? Math.floor(budget / contentEntries.length) : 0
+  for (const item of contentEntries) {
+    const allowance = Math.min(item.text.length, perEntry)
+    const truncated = allowance < item.text.length
+    const block = `#### ${item.label}\n${allowance ? item.text.slice(0, allowance) : '(excerpt omitted)'}${truncated ? `\n[Excerpt truncated or omitted; full content: ${item.path}]` : ''}`
+    if (block.length <= budget) { excerpts.push(block); budget -= block.length }
+  }
+  return `${heading}\n\n${mandatory}${excerpts.length ? `\n\n${excerpts.join('\n\n')}` : ''}`
 }
 
 interface BaseActive {
@@ -209,6 +236,7 @@ interface FanoutContext {
   diff: string
   prevSummary: string
   blockerReferences: string
+  blockerDirs: string[]
   reviewEvidence: string
   scriptOutput: string
   maxTurns: number
@@ -714,7 +742,7 @@ export function createRunner(d: RunnerDeps) {
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
-      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
+      let addDirs = d.attachments?.readDirs(taskId, task.epic_id) ?? []
       const renderPrompt = async () => {
         let prompt = render(trigger.prompt, {
           'task.title': task.title,
@@ -794,6 +822,8 @@ export function createRunner(d: RunnerDeps) {
             : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       }
       const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
+      const inventoryPath = blockerReferences.match(/(?:available at |: )(\/[^\s]+)/)?.[1]
+      if (inventoryPath) addDirs = [...new Set([...addDirs, dirname(inventoryPath)])]
       if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
       if (reviewEvidence && !firstTurn.includes(reviewEvidence)) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
       const firstTurnAttachments: HarnessAttachment[] =
@@ -1066,11 +1096,13 @@ export function createRunner(d: RunnerDeps) {
         : ''
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
+      const blockerReferences = renderBlockerReferences(d.db, d.db.getTask(taskId))
+      const blockerPath = blockerReferences.match(/(?:available at |: )(\/[^\s]+)/)?.[1]
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
-        diff, prevSummary, blockerReferences: renderBlockerReferences(d.db, d.db.getTask(taskId)),
+        diff, prevSummary, blockerReferences, blockerDirs: blockerPath ? [dirname(blockerPath)] : [],
         reviewEvidence: reviewSnapshot?.text ?? '',
         scriptOutput: formatScriptOutput({ checks: scriptsOf(board), evidence: d.db.listTaskVerificationEvidence(taskId) }),
         maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
@@ -1167,6 +1199,7 @@ export function createRunner(d: RunnerDeps) {
       const session = startSession({
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
+        addDirs: ctx.blockerDirs,
         firstTurn: withEvidence,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,
