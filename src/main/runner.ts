@@ -98,7 +98,11 @@ function renderPrEvidence(e: PrReviewEvidence): string {
   return [
     `Source: GitHub PR #${e.requestedNumber}`,
     part('Identity', e.identity, (v) => `PR #${v.number}${v.url ? ` — ${v.url}` : ''}`),
-    part('Metadata', e.metadata, (v) => `Title: ${v.title}\nBase: ${v.baseRefName}\nHead: ${v.headRefName}\nDescription:\n${v.description || '(empty)'}`),
+    `### Metadata\n${(['title', 'description', 'headRefName', 'baseRefName'] as const).map((key) => {
+      const labels = { title: 'Title', description: 'Description', headRefName: 'Head branch', baseRefName: 'Base branch' }
+      const field = e.metadata[key]
+      return field.available ? `${labels[key]}: ${field.value || (key === 'description' ? '(empty)' : '')}` : `${labels[key]} unavailable: ${field.reason}`
+    }).join('\n')}`,
     part('Changed files', e.changedFiles, (v) => v.length ? v.map((f) => `- ${f}`).join('\n') : '(none)', 5_000),
     part('Checks', e.checks, (v) => v.length ? v.map((c) => `- ${c.name ?? '(unnamed)'}: ${c.conclusion ?? c.state ?? c.status ?? 'unknown'}${c.url ? ` — ${c.url}` : ''}`).join('\n') : '(no checks reported)', 5_000),
     part('Diff', e.diff, (v) => v || '(empty diff)', 18_000),

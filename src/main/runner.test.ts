@@ -150,7 +150,7 @@ const runWithInfo = (db: ReturnType<typeof createDb>, taskId: number, prefix: st
 const passingPrEvidence = (number: number): PrReviewEvidence => ({
   requestedNumber: number, source: 'GitHub',
   identity: { available: true, value: { number, url: `https://github.com/acme/widget/pull/${number}` } },
-  metadata: { available: true, value: { title: 'PR title', description: 'PR body', headRefName: 'feature', baseRefName: 'main', headRefOid: 'head-1' } },
+  metadata: { title: { available: true, value: 'PR title' }, description: { available: true, value: 'PR body' }, headRefName: { available: true, value: 'feature' }, baseRefName: { available: true, value: 'main' }, headRefOid: 'head-1' },
   changedFiles: { available: true, value: ['src/feature.ts'] },
   diff: { available: true, value: 'PR-DIFF-DETAIL' }, diffTruncated: false,
   checks: { available: true, value: [{ name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }] },

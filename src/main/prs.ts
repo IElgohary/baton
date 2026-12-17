@@ -58,6 +58,7 @@ const PENDING_STATES = new Set(['PENDING', 'EXPECTED'])
 
 interface RawCheckItem {
   name?: string
+  context?: string
   status?: string
   conclusion?: string | null
   state?: string
@@ -133,7 +134,7 @@ export interface PrReviewEvidence {
   requestedNumber: number
   source: 'GitHub'
   identity: EvidencePart<{ number: number; url?: string }>
-  metadata: EvidencePart<{ title: string; description: string; headRefName: string; baseRefName: string; headRefOid?: string }>
+  metadata: { title: EvidencePart<string>; description: EvidencePart<string>; headRefName: EvidencePart<string>; baseRefName: EvidencePart<string>; headRefOid?: string }
   changedFiles: EvidencePart<string[]>
   diff: EvidencePart<string>
   diffTruncated: boolean
@@ -417,6 +418,7 @@ export function applyPrCommentDraftPatch(
 
 export function createPrs(d: {
   gh: GhRunner
+  ghDiff?: (args: string[], cwd: string) => Promise<ExecResult & { truncated: boolean }>
   db?: Pick<Db, 'getBoard' | 'findTaskByPr' | 'findTaskByBranch' | 'createTask' | 'setTaskState' | 'getTask'> &
     Partial<Pick<Db, 'setPrCommentDrafts'>>
   git?: Pick<Git, 'fetchPrHead' | 'ensureWorktree'> & Partial<Pick<Git, 'hasRef' | 'fetchBranch'>>
@@ -501,7 +503,7 @@ export function createPrs(d: {
         requestedNumber: number,
         source: 'GitHub',
         identity: unavailable('PR metadata was unavailable.'),
-        metadata: unavailable('PR metadata was unavailable.'),
+        metadata: { title: unavailable('PR title was unavailable.'), description: unavailable('PR description was unavailable.'), headRefName: unavailable('PR head branch was unavailable.'), baseRefName: unavailable('PR base branch was unavailable.') },
         changedFiles: unavailable('Changed files were unavailable.'),
         diff: unavailable('Diff was unavailable.'),
         diffTruncated: false,
@@ -510,7 +512,7 @@ export function createPrs(d: {
       }
       if (!Number.isSafeInteger(number) || number <= 0) {
         evidence.identity = unavailable(`Invalid PR number ${String(number)}; a positive integer is required.`)
-        evidence.metadata = unavailable('PR metadata was not requested because the PR number is invalid.')
+        evidence.metadata = { title: unavailable('PR title was not requested because the PR number is invalid.'), description: unavailable('PR description was not requested because the PR number is invalid.'), headRefName: unavailable('PR head branch was not requested because the PR number is invalid.'), baseRefName: unavailable('PR base branch was not requested because the PR number is invalid.') }
         evidence.changedFiles = unavailable('Changed files were not requested because the PR number is invalid.')
         evidence.diff = unavailable('Diff was not requested because the PR number is invalid.')
         evidence.checks = unavailable('Check results were not requested because the PR number is invalid.')
@@ -531,15 +533,19 @@ export function createPrs(d: {
         const headRefName = typeof raw.headRefName === 'string' ? raw.headRefName : undefined
         const baseRefName = typeof raw.baseRefName === 'string' ? raw.baseRefName : undefined
         initialHead = typeof raw.headRefOid === 'string' && raw.headRefOid.trim() ? raw.headRefOid : undefined
-        if (title !== undefined && description !== undefined && headRefName !== undefined && baseRefName !== undefined) {
-          evidence.metadata = { available: true, value: { title, description, headRefName, baseRefName, ...(initialHead ? { headRefOid: initialHead } : {}) } }
-        } else evidence.metadata = unavailable('GitHub response was missing title, description, head ref, or base ref.')
+        evidence.metadata = {
+          title: title !== undefined ? { available: true, value: title } : unavailable('GitHub response was missing a valid title.'),
+          description: description !== undefined ? { available: true, value: description } : unavailable('GitHub response was missing a valid description.'),
+          headRefName: headRefName !== undefined ? { available: true, value: headRefName } : unavailable('GitHub response was missing a valid head branch name.'),
+          baseRefName: baseRefName !== undefined ? { available: true, value: baseRefName } : unavailable('GitHub response was missing a valid base branch name.'),
+          ...(initialHead ? { headRefOid: initialHead } : {})
+        }
         if (Array.isArray(raw.files) && raw.files.every((f) => f && typeof f === 'object' && typeof (f as { path?: unknown }).path === 'string')) {
           evidence.changedFiles = { available: true, value: (raw.files as Array<{ path: string }>).map((f) => f.path) }
         } else evidence.changedFiles = unavailable('GitHub response was missing a valid changed files list.')
         if (Array.isArray(raw.statusCheckRollup) && raw.statusCheckRollup.every((c) => c && typeof c === 'object')) {
           evidence.checks = { available: true, value: (raw.statusCheckRollup as RawCheckItem[]).map((c) => omitUndefined({
-            name: optionalText(c.name), status: optionalText(c.status), state: optionalText(c.state),
+            name: optionalText(c.name) ?? optionalText(c.context), status: optionalText(c.status), state: optionalText(c.state),
             conclusion: c.conclusion === null || typeof c.conclusion === 'string' ? c.conclusion : undefined,
             url: optionalText(c.detailsUrl) ?? optionalText(c.targetUrl)
           })) }
@@ -547,16 +553,16 @@ export function createPrs(d: {
       } catch (err) {
         initialFailure = err instanceof Error ? err.message : String(err)
         evidence.identity = unavailable(`PR identity unavailable: ${initialFailure}`)
-        evidence.metadata = unavailable(`PR metadata unavailable: ${initialFailure}`)
+        evidence.metadata = { title: unavailable(`PR title unavailable: ${initialFailure}`), description: unavailable(`PR description unavailable: ${initialFailure}`), headRefName: unavailable(`PR head branch unavailable: ${initialFailure}`), baseRefName: unavailable(`PR base branch unavailable: ${initialFailure}`) }
         evidence.changedFiles = unavailable(`Changed files unavailable: ${initialFailure}`)
         evidence.checks = unavailable(`Check results unavailable: ${initialFailure}`)
       }
       try {
-        const r = await d.gh(['pr', 'diff', String(number)], repoPath)
+        const r = d.ghDiff ? await d.ghDiff(['pr', 'diff', String(number)], repoPath) : { ...(await d.gh(['pr', 'diff', String(number)], repoPath)), truncated: false }
         if (r.code !== 0) throw mapGhError(r)
-        evidence.diffTruncated = r.stdout.length > MAX_DIFF_CHARS
+        evidence.diffTruncated = r.truncated || r.stdout.length > MAX_DIFF_CHARS
         evidence.diff = { available: true, value: evidence.diffTruncated
-          ? `${r.stdout.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} of ${r.stdout.length} characters]`
+          ? `${r.stdout.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} characters]`
           : r.stdout }
       } catch (err) {
         evidence.diff = unavailable(`Diff unavailable: ${err instanceof Error ? err.message : String(err)}`)
