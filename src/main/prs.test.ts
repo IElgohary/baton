@@ -36,6 +36,8 @@ describe('createPrs', () => {
     const response = { number: 8, title: 'Title', body: '', url: 'https://github.com/o/r/pull/8', headRefName: 'feature', baseRefName: 'main', headRefOid: 'abc', files: [], statusCheckRollup: [
       { name: 'pass', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://checks/pass' },
       { name: 'fail', status: 'COMPLETED', conclusion: 'FAILURE' },
+      { context: 'legacy check', state: 'SUCCESS', targetUrl: 'https://checks/legacy' },
+      { context: 'unnamed legacy', state: 'PENDING' },
       { name: 'pending', status: 'IN_PROGRESS', conclusion: null }
     ] }
     const { gh, calls } = fakeGh((args) => args.includes('headRefOid') ? ok({ headRefOid: 'abc' }) : args[1] === 'diff' ? ok('patch') : ok(response))
@@ -44,6 +46,8 @@ describe('createPrs', () => {
     expect(result.checks).toEqual({ available: true, value: [
       { name: 'pass', status: 'COMPLETED', conclusion: 'SUCCESS', url: 'https://checks/pass' },
       { name: 'fail', status: 'COMPLETED', conclusion: 'FAILURE' },
+      { name: 'legacy check', state: 'SUCCESS', url: 'https://checks/legacy' },
+      { name: 'unnamed legacy', state: 'PENDING' },
       { name: 'pending', status: 'IN_PROGRESS', conclusion: null }
     ] })
     expect(result.revision).toEqual({ status: 'verified', headRefOid: 'abc' })
@@ -68,7 +72,7 @@ describe('createPrs', () => {
   it('distinguishes empty data from malformed fields and records an unverified revision', async () => {
     const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({}) : args[1] === 'diff' ? ok('') : ok({ number: 2, title: 'T', body: null, url: 'url', headRefName: 'f', baseRefName: 'm', files: [], statusCheckRollup: [] }))
     const result = await createPrs({ gh }).collectReviewEvidence('/repo', 2)
-    expect(result.metadata).toEqual({ available: true, value: { title: 'T', description: '', headRefName: 'f', baseRefName: 'm' } })
+    expect(result.metadata).toEqual({ title: { available: true, value: 'T' }, description: { available: true, value: '' }, headRefName: { available: true, value: 'f' }, baseRefName: { available: true, value: 'm' } })
     expect(result.changedFiles).toEqual({ available: true, value: [] })
     expect(result.diff).toEqual({ available: true, value: '' })
     expect(result.checks).toEqual({ available: true, value: [] })
@@ -79,9 +83,26 @@ describe('createPrs', () => {
     const { gh } = fakeGh((args) => args[1] === 'diff' ? ok('diff remains') : args.includes('headRefOid') ? ok({ headRefOid: 'sha' }) : ok('{broken'))
     const result = await createPrs({ gh }).collectReviewEvidence('/repo', 4)
     expect(result.diff).toEqual({ available: true, value: 'diff remains' })
-    expect(result.metadata.available).toBe(false)
+    expect(result.metadata.title).toEqual({ available: false, reason: expect.stringContaining('unavailable') })
     expect(result.checks.available).toBe(false)
     expect(result.revision.status).toBe('unverified')
+  })
+
+  it('retains valid metadata fields and gives each malformed or missing field its own reason', async () => {
+    const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({}) : args[1] === 'diff' ? ok('d') : ok({ number: 9, title: 'Valid title', body: 42, url: 'url', headRefName: '', files: [], statusCheckRollup: [] }))
+    const result = await createPrs({ gh }).collectReviewEvidence('/repo', 9)
+    expect(result.metadata.title).toEqual({ available: true, value: 'Valid title' })
+    expect(result.metadata.description.available).toBe(false)
+    expect(result.metadata.headRefName.available).toBe(true)
+    expect(result.metadata.baseRefName).toEqual({ available: false, reason: expect.stringContaining('base branch') })
+  })
+
+  it('uses the bounded diff runner and marks successful streaming output truncated', async () => {
+    const response = { number: 10, title: 'T', body: '', url: 'url', headRefName: 'f', baseRefName: 'm', files: [], statusCheckRollup: [] }
+    const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({}) : ok(response))
+    const result = await createPrs({ gh, ghDiff: async () => ({ code: 0, stdout: 'x'.repeat(MAX_DIFF_CHARS), stderr: '', truncated: true }) }).collectReviewEvidence('/repo', 10)
+    expect(result.diffTruncated).toBe(true)
+    expect(result.diff.available && result.diff.value).toContain('diff truncated: showing first 50000 characters')
   })
 
   it('bounds the diff and identifies it as truncated', async () => {
