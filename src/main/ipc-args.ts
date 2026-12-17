@@ -153,6 +153,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   duplicateColumn: [id],
   updateColumn: [id, patch({
     name: str, is_done: flag, finish_on_enter: flag, trigger: triggerArg,
+    review_role: nullable(oneOf('review', 'pr-review')),
+    build_role: nullable(oneOf('build')),
     script: columnScript,
     verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
   })],

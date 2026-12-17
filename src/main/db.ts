@@ -87,6 +87,26 @@ type Step = (h: {
   all: (sql: string, ...p: (string | number | null)[]) => Row[]
   run: (sql: string, ...p: (string | number | null)[]) => void
 }) => void
+
+// Customized stock Review prompts retain the distinctive opening and artifact instructions.
+const backfillCustomReviewRoles: Step = ({ all, run }) => {
+  for (const row of all('SELECT id, name, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+    if (row.review_role === 'review' || row.review_role === 'pr-review') continue
+    let trigger: Trigger
+    try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+    if (typeof trigger.prompt !== 'string') continue
+    const prompt = trigger.prompt
+    const stockReview = prompt.includes('Review these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed.') &&
+      prompt.includes('findings as an artifact named review.md')
+    const savedReview = row.name === 'Review' && trigger.permission === 'read' &&
+      trigger.onFailure != null && !trigger.runners?.length
+    const prReview = trigger.runners?.some((runner) => runner.prompt.includes('The card names a pull request.'))
+      || (prompt.includes('{{artifact.correctness_review.md}}') && prompt.includes('{{artifact.conventions_review.md}}'))
+    if (prReview) run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+    else if (stockReview || savedReview) run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+  }
+}
+
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -620,7 +640,76 @@ const STEPS: Step[] = [
   },
   // Epic context cards are ordinary tasks with an opt-in for the expanded agent prompt.
   ({ addColumn }) => { addColumn('tasks', 'uses_epic_context', 'INTEGER NOT NULL DEFAULT 0') },
-  ({ addColumn }) => { addColumn('tasks', 'epic_base_sha', 'TEXT') }
+  ({ addColumn }) => { addColumn('tasks', 'epic_base_sha', 'TEXT') },
+  // 35: a review may finish without enough evidence for a verdict.
+  ({ addColumn }) => { addColumn('runs', 'outcome', 'TEXT') },
+  // 36: reserve the Review role column. Saved prompts stay verbatim; stock text is refreshed at delivery.
+  ({ addColumn }) => { addColumn('columns', 'review_role', 'TEXT') },
+  // 37: persist Review purpose independently of the mutable stage name.
+  ({ addColumn, all, run }) => {
+    addColumn('columns', 'review_role', 'TEXT')
+    for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      if (row.review_role) continue
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (typeof trigger.prompt !== 'string') continue
+      // Compatibility for stock workflows saved before stage roles existed; never infer from the display name.
+      if (trigger.prompt === STOCK_REVIEW_PROMPT || trigger.prompt === PREVIOUS_STOCK_REVIEW_PROMPT || trigger.prompt === LEGACY_STOCK_REVIEW_PROMPT) {
+        run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+      } else if (trigger.prompt.includes('The card names a pull request.') &&
+        (trigger.runners?.length ?? 0) > 1 && trigger.runners?.every((r) => r.prompt.includes('The card names a pull request.'))) {
+        run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+      }
+    }
+  },
+  // 38: recognize customized stock Review prompts without rewriting them.
+  backfillCustomReviewRoles,
+  // 39: persist Build purpose, reconciling the branch that used 36 for Build.
+  (step) => {
+    const { addColumn, all, run } = step
+    if (!addColumn('columns', 'build_role', 'TEXT')) {
+      // The Build branch already applied this migration at 36 and skipped the Review backfill.
+      backfillCustomReviewRoles(step)
+    }
+    if (!addColumn('runs', 'build_role', 'TEXT')) return
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (trigger.prompt === STOCK_BUILD_PROMPT || trigger.prompt === VERIFICATION_STOCK_BUILD_PROMPT || trigger.prompt === LEGACY_STOCK_BUILD_PROMPT)
+        run("UPDATE columns SET build_role = 'build' WHERE id = ?", Number(row.id))
+    }
+    run("UPDATE runs SET build_role = 'build' WHERE column_id IN (SELECT id FROM columns WHERE build_role = 'build')")
+  },
+  // 40: databases from the handoff branches used versions 33–37 before upstream's epic context landed.
+  ({ addColumn }) => {
+    addColumn('tasks', 'uses_epic_context', 'INTEGER NOT NULL DEFAULT 0')
+    addColumn('tasks', 'epic_base_sha', 'TEXT')
+  },
+  // 41: recognize customized Build stages on boards that predate explicit stage settings.
+  (step) => {
+    const { all, run } = step
+    backfillCustomReviewRoles(step)
+    const columns = all('SELECT id, name, review_role, build_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')
+      .flatMap((row) => {
+        try { return [{ row, trigger: JSON.parse(String(row.trigger_json)) as Trigger }] }
+        catch { return [] }
+      })
+    const correctionTargets = new Set(columns.filter(({ row }) => row.review_role === 'review').map(({ trigger }) => trigger.onFailure))
+    for (const { row, trigger } of columns) {
+      if (row.review_role || trigger.permission !== 'full' || row.build_role) continue
+      if (row.name !== 'Build' && !correctionTargets.has(Number(row.id))) continue
+      run("UPDATE columns SET build_role = 'build' WHERE id = ?", Number(row.id))
+      run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
+    }
+  },
+  // 42: every full-auto step supplies Build evidence now, whatever its name; include the work it already did.
+  ({ all, run }) => {
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL AND review_role IS NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (trigger.permission === 'full') run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
+    }
+  }
 ]
 
 /**
@@ -660,18 +749,38 @@ export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.descrip
 /** The verification-era stock Build prompt (still recognized and upgraded by the script migration). */
 export const VERIFICATION_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
 
+/** Exact stock Review prompt before the evidence variable. */
+export const LEGACY_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.\n\n{{diff}}'
+
+/** Exact evidence-era stock Review prompt shipped immediately before the evidence handoff wording update. */
+export const PREVIOUS_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Verification evidence (Baton-recorded Script results and agent-reported Build summaries/artifacts; check their provenance and freshness):\n{{review.evidence}}\n\n' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. ' +
+  'You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.\n\n{{diff}}'
+
 export { STOCK_BUILD_PROMPT }
 
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
  * column; a `failBack` column sends failures to the previous one (a failed review goes back to Build). */
-function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true; shared_role?: SharedColumnRole }[] {
+function defaultColumns(harness: string): { name: string; is_done?: number; trigger?: Trigger; failBack?: true; shared_role?: SharedColumnRole; review_role?: 'review' | 'pr-review'; build_role?: 'build' }[] {
   const t = (permission: Trigger['permission'], prompt: string): Trigger =>
     ({ harness, model: '', permission, prompt, onSuccess: null, onFailure: null })
   return [
     { name: 'Backlog', shared_role: 'backlog' },
     { name: 'Plan', trigger: t('read', STOCK_PLAN_PROMPT) },
-    { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
-    { name: 'Review', failBack: true, trigger: t('read', STOCK_REVIEW_PROMPT) },
+    { name: 'Build', build_role: 'build', trigger: t('full', STOCK_BUILD_PROMPT) },
+    { name: 'Review', failBack: true, review_role: 'review', trigger: t('read', STOCK_REVIEW_PROMPT) },
     { name: 'Done', is_done: 1, shared_role: 'done' },
     // Where verify cards and one-off tasks wait. Last on purpose: auto-start moves cards to the next ⚡ column to
     // the right of Backlog, which must stay Plan.
@@ -684,6 +793,7 @@ type Row = Record<string, unknown>
 /** One stage of a workflow created in one go: its agent (routes resolved by createWorkflowWithStages) or none. */
 export interface WorkflowStageSpec {
   name: string
+  role?: 'review' | 'pr-review' | 'build'
   trigger: Omit<Trigger, 'onSuccess' | 'onFailure'> | null
   onSuccess: number | 'done' | null
   onFailure: number | 'done' | null
@@ -1060,6 +1170,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       ...c,
       workflow_id: workflow_id == null ? null : Number(workflow_id),
       shared_role: (shared_role as SharedColumnRole | null) ?? null,
+      review_role: (c.review_role as 'review' | 'pr-review' | null) ?? null,
+      build_role: (c.build_role as 'build' | null) ?? null,
       // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
       // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
       trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,
@@ -1768,8 +1880,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           name, repoPath, baseBranch, finishMode).lastInsertRowid)
         const cols = defaultColumns(defaultHarness)
         // The done column finishes cards that reach it.
-        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role) VALUES (?, ?, ?, ?, ?, ?)',
-          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null).lastInsertRowid))
+        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role, review_role, build_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null, c.review_role ?? null, c.build_role ?? null).lastInsertRowid))
         // One default workflow owns every non-shared stage; its entry is Plan (or the first exclusive column).
         const planIndex = cols.findIndex((c) => !c.shared_role && c.name === 'Plan')
         const entryIndex = planIndex >= 0 ? planIndex : Math.max(0, cols.findIndex((c) => !c.shared_role))
@@ -1876,7 +1988,9 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         }
         stages.forEach((st, i) => {
           const trigger = st.trigger ? canonicalTrigger(validateTriggerShape({ ...st.trigger, onSuccess: route(st.onSuccess), onFailure: route(st.onFailure) })) : null
-          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, trigger_json = ? WHERE id = ?', id, trigger && JSON.stringify(trigger), ids[i])
+          const buildRole = st.role === 'build' ? 'build' : null
+          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, review_role = ?, build_role = ?, trigger_json = ? WHERE id = ?',
+            id, st.role === 'build' ? null : st.role ?? null, buildRole, trigger && JSON.stringify(trigger), ids[i])
         })
         return mustWorkflow(id)
       })
@@ -1934,12 +2048,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         const ids = columnIds(source.board_id)
         const index = ids.indexOf(id)
         const script = source.script ?? source.verify
-        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
+        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role, review_role, build_role)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
           source.trigger ? JSON.stringify(source.trigger) : null,
           script ? JSON.stringify({ onSuccess: script.onSuccess, onFailure: script.onFailure }) : null,
           script ? JSON.stringify(script) : null,
-          source.workflow_id ?? null, null).lastInsertRowid)
+          source.workflow_id ?? null, null, source.review_role ?? null, source.build_role ?? null).lastInsertRowid)
         ids.splice(index + 1, 0, newId)
         renumber('columns', ids)
         return newId
@@ -1947,7 +2061,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
     updateColumn(id: number, patch: {
       name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null
-      script?: ColumnScript | null; verify?: ColumnVerification | null
+      script?: ColumnScript | null; verify?: ColumnVerification | null; review_role?: Column['review_role']; build_role?: Column['build_role']
     }) {
       const raw = get<Row>('SELECT * FROM columns WHERE id = ?', id)
       if (!raw) throw new Error(`Column ${id} not found`)
@@ -1972,6 +2086,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
         validRoute(current, script.onFailure, 'Script')
       }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
+      if (patch.review_role !== undefined) run('UPDATE columns SET review_role = ? WHERE id = ?', patch.review_role, id)
+      if (patch.build_role !== undefined) run('UPDATE columns SET build_role = ? WHERE id = ?', patch.build_role, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)
@@ -2019,7 +2135,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     getTask: mustTask,
     createTask(
       boardId: number, columnId: number, title: string, description = '', workflowId?: number | null, epicContextId?: number,
-      snapshot?: { branch: string; worktree: string; base: string; tip: string }
+      blockerIds: number[] = []
     ): number {
       const column = get<Row>('SELECT * FROM columns WHERE id = ?', columnId)
       if (!column || Number(column.board_id) !== boardId) throw new Error('Column is not on this board')
@@ -2033,12 +2149,16 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       } else owner = null
       return tx(() => {
         const number = takeNumber(boardId)
-        return Number(run(`INSERT INTO tasks (
-          board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context,
-          branch, worktree_path, epic_base_sha, merge_base
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        const id = Number(run(`INSERT INTO tasks (
+          board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         boardId, columnId, taskIds(columnId).length, title, description, owner, number, epicContextId ?? null,
-        Number(epicContextId !== undefined), snapshot?.branch ?? null, snapshot?.worktree ?? null, snapshot?.base ?? null, snapshot?.tip ?? null).lastInsertRowid)
+        Number(epicContextId !== undefined)).lastInsertRowid)
+        for (const blocker of new Set(blockerIds)) {
+          if (blocker === id || mustTask(blocker).board_id !== boardId) throw new Error('Invalid blocker for this card')
+          run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', id, blocker)
+        }
+        return id
       })
     },
     updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
@@ -2191,7 +2311,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
     setTaskState(id: number, patch: {
       branch?: string; worktree_path?: string | null
-      merged_at?: string | null; merge_base?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
+      merged_at?: string | null; merge_base?: string | null; epic_base_sha?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
       published_at?: string | null; finished_at?: string | null
       auto_start?: number; attention?: Attention | null; failure_bounces?: number; blocker?: TaskBlocker | null
     }) {
@@ -2303,17 +2423,17 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
 
     // runs
-    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label'>>): number {
+    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label' | 'build_role'>>): number {
       // prompt '' keeps older DBs (prompt NOT NULL, no default) working
-      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label) VALUES (?, ?, ?, ?, '', ?, ?, ?)",
-        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null).lastInsertRowid)
+      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label, build_role) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)",
+        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null, r.build_role ?? null).lastInsertRowid)
       if (r.fanout_group_id != null) {
         run('UPDATE fanout_groups SET last_run_id = ? WHERE id = ? AND (last_run_id IS NULL OR last_run_id < ?)', id, r.fanout_group_id, id)
       }
       return id
     },
     /** Reopen a finished session so "Run again" continues it. */
-    reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
+    reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL, outcome = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
     /** Append one session event; drops it (and warns) if the run no longer exists. Returns whether it was persisted. */
     appendEvent: (id: number, e: SessionEvent): boolean => {
@@ -2334,12 +2454,12 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
-    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>) {
+    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>, outcome?: Run['outcome']) {
       if (identity) {
-        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
-          ok ? 1 : 0, summary, identity.worktree, identity.branch, identity.head_sha, id)
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, outcome = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
+          ok ? 1 : 0, summary, outcome ?? (ok ? 'done' : 'failed'), identity.worktree, identity.branch, identity.head_sha, id)
       } else {
-        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, outcome = ? WHERE id = ?", ok ? 1 : 0, summary, outcome ?? (ok ? 'done' : 'failed'), id)
       }
       syncRunSearch(id)
     },

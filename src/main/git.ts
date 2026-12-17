@@ -55,6 +55,10 @@ export function createGit(exec: Exec) {
     if (r.code === 0 || !/tell me who you are|empty ident/i.test(r.stderr)) return r
     return git(cwd, '-c', 'user.name=Baton', '-c', 'user.email=baton@localhost', ...args)
   }
+  const remoteUrl = async (repo: string): Promise<string | null> => {
+    const result = await git(repo, 'remote', 'get-url', 'origin')
+    return result.code === 0 && result.stdout.trim() ? result.stdout.trim() : null
+  }
 
   // One fetch per repo at a time: cards started together would otherwise race on the ref lock
   // ("cannot lock ref 'refs/remotes/origin/main'") and all but one fail.
@@ -149,6 +153,7 @@ export function createGit(exec: Exec) {
   }
 
   return {
+    remoteUrl,
     /** Top-level dir of the repo containing `dir`, or null if it isn't a git repo. */
     async root(dir: string): Promise<string | null> {
       const r = await git(dir, 'rev-parse', '--show-toplevel')
@@ -237,12 +242,6 @@ export function createGit(exec: Exec) {
       return { ok: false, changed: false, conflicts, error: (r.stderr || r.stdout).trim().slice(0, 500) }
     },
     abortMerge: async (dir: string) => void (await git(dir, 'merge', '--abort')),
-    async attachNewBranch(dir: string, branch: string): Promise<void> {
-      const r = await git(dir, 'switch', '-c', branch)
-      if (r.code !== 0) throw new Error(`Could not create ${branch}: ${r.stderr.trim()}`)
-    },
-    removeBranchAt: async (repo: string, branch: string, sha: string): Promise<void> =>
-      void (await git(repo, 'update-ref', '-d', `refs/heads/${branch}`, sha)),
     /** True if a local branch with exactly this name exists (checked as a full ref, so options can't be injected). */
     branchTaken: async (repo: string, name: string): Promise<boolean> =>
       (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`)).code === 0,
@@ -291,6 +290,12 @@ export function createGit(exec: Exec) {
     },
     /** Is `a` already contained in `b`? */
     isAncestor: async (repo: string, a: string, b: string) => (await git(repo, 'merge-base', '--is-ancestor', a, b)).code === 0,
+    /** Return the commits that aren't already reachable from another input commit. */
+    async independentCommits(repo: string, commits: string[]): Promise<Set<string>> {
+      const r = await git(repo, 'merge-base', '--independent', ...commits)
+      if (r.code !== 0) throw new Error(`Could not identify independent epic commits: ${(r.stderr || r.stdout).trim()}`)
+      return new Set(r.stdout.trim().split('\n'))
+    },
     async push(repo: string, branch: string): Promise<void> {
       const r = await git(repo, 'push', '-u', 'origin', `${branch}:${branch}`)
       if (r.code !== 0) throw new Error(`git push failed: ${(r.stderr || r.stdout).trim()}`)

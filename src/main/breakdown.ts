@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { buildEpicSessionAttribution } from '../shared/analytics'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
-import { renderEpicContext } from './epicContext'
+import { renderEpicContext, SELF_CONTAINED_CARDS } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
@@ -42,8 +42,9 @@ ${workflows.map((w) => `- ID ${w.id}: ${w.name} (starts at ${w.entry})`).join('\
 Set "workflow" to the ID of the workflow that best fits the task's work; tasks may use different ones. Leave it out when
 none is a clear fit.
 ` : ''}
-Each task must be small enough for one agent to plan, build and review on its own branch. Give each a clear, testable
-description. List tasks in the order they should be done; blockedBy may only point to earlier tasks.`
+Each task must be small enough for one agent to plan, build and review on its own branch. List tasks in the order they should be done; blockedBy may only point to earlier tasks.
+
+${SELF_CONTAINED_CARDS}`
 }
 
 export function brainstormPrompt(title: string, description: string): string {
@@ -59,7 +60,7 @@ what you need and wait for the answer before asking the next question.
 
 When enough detail has been gathered, save the final epic specification as an artifact named ${EPIC_ARTIFACT}:
 <artifact name="${EPIC_ARTIFACT}">
-…the epic's goals, scope, what is out of scope, and acceptance criteria…
+…the epic's goals, scope, what is out of scope, decisions made in this conversation, and acceptance criteria…
 </artifact>
 
 Then end with [DONE].`
@@ -175,7 +176,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       : ''
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
     return {
-      text: s.promptBase + history + (harness?.promptNote?.('read') ?? '') + protocol({ questions: true }),
+      text: s.promptBase + history + protocol({ questions: true }),
       attachments: dedupeAttachments(s.epicAttachments, ...s.qaHistory.map((x) => x.attachments))
     }
   }
@@ -195,9 +196,8 @@ export function createBreakdowns(d: BreakdownDeps) {
       history && `Earlier conversation:\n${history}`,
       `User message:\n${formatUserTurn(message, attachments)}`
     ].filter(Boolean).join('\n\n')
-    const harness = d.harnesses.find((h) => h.id === s.harnessId)
     return {
-      text: prompt + (harness?.promptNote?.('read') ?? '') + protocol({ questions: true }),
+      text: prompt + protocol({ questions: true }),
       attachments: dedupeAttachments(epicAttachments, attachments)
     }
   }
@@ -394,7 +394,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         const turn = chatTurn(epicId, s, message)
         return launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, message)
       }
-      return launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }), undefined, s.epicAttachments)
+      return launch(epicId, s, s.promptBase + protocol({ questions: true }), undefined, s.epicAttachments)
     }).catch((e) => fail(epicId, s, e))
   }
 

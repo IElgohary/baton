@@ -6,8 +6,53 @@ import type { UsageObservation } from '../shared/analytics'
 import { buildTicketChatAttribution } from '../shared/analytics'
 import { createDb } from './db'
 import { codex } from './harnesses/codex'
+import { claude } from './harnesses/claude'
+import { antigravity } from './harnesses/antigravity'
+import { pi } from './harnesses/pi'
 import type { Harness, ParsedEvent } from './harnesses/types'
-import { startSession } from './session'
+import { markerOf, startSession } from './session'
+
+test('markerOf accepts terminal outcomes and keeps inconclusive explanation on both sides', () => {
+  expect(markerOf('Ready\n[DONE]')).toEqual({ type: 'done', text: 'Ready' })
+  expect(markerOf('Broken\n[FAILED] reason')).toEqual({ type: 'failed', text: 'Broken\nreason' })
+  expect(markerOf('Choose one\n[QUESTION]\nWhich?')).toEqual({ type: 'question', text: 'Which?' })
+  expect(markerOf('Before\n[INCONCLUSIVE] missing access\nneeded for verdict')).toEqual({ type: 'inconclusive', text: 'Before\nmissing access\nneeded for verdict' })
+  expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[FAILED] actual defect')).toEqual({ type: 'failed', text: 'The [INCONCLUSIVE] marker is mentioned.\nactual defect' })
+  expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[QUESTION]\nNeed a choice?')).toEqual({ type: 'question', text: 'Need a choice?' })
+  expect(markerOf('Quoted: "[DONE]"')).toBeNull()
+  expect(markerOf('Use [FAILED] to report a problem.')).toBeNull()
+  for (const ending of ["It's complete.", 'The test "works".', 'Here is the report']) {
+    expect(markerOf(`${ending} [DONE]`)).toEqual({ type: 'done', text: ending })
+  }
+  expect(markerOf('Documentation mentions [INCONCLUSIVE] as a possible marker.')).toBeNull()
+  expect(markerOf('Checking.\n[INCONCLUSIVE] CI logs are missing.\n[FAILED] is reserved for confirmed defects.'))
+    .toEqual({ type: 'inconclusive', text: 'Checking.\nCI logs are missing.\n[FAILED] is reserved for confirmed defects.' })
+  expect(markerOf('No explanation yet.\n[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
+  expect(markerOf('No marker here.')).toBeNull()
+  for (const glued of ['All tests pass.[DONE]', 'All tests pass. *[DONE]*', 'All tests pass. **[DONE]**\n']) {
+    expect(markerOf(glued)).toEqual({ type: 'done', text: 'All tests pass.' })
+  }
+  expect(markerOf('_[FAILED]_ writes are dropped')).toEqual({ type: 'failed', text: 'writes are dropped' })
+  // A closing [DONE] never turns a reported gap or defect into a pass.
+  expect(markerOf('[INCONCLUSIVE] CI logs are missing.\n[DONE]')).toEqual({ type: 'inconclusive', text: 'CI logs are missing.\n[DONE]' })
+  expect(markerOf('[FAILED] Writes are dropped.\n[DONE]')?.type).toBe('failed')
+})
+
+test('bare inconclusive retries stop at maxTurns with a clear failure', async () => {
+  const h: Harness = {
+    id: 'bare', name: 'Bare', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `const rl=require('node:readline').createInterface({input:process.stdin}); rl.on('line',()=>console.log('[INCONCLUSIVE]'))`],
+    encodeTurn: (t) => t,
+    parser: () => ({ line: (l) => [{ kind: 'turn_end', ok: true, response: l }] })
+  }
+  const sent: string[] = []
+  const s = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'review', maxTurns: 2,
+    idleTimeoutMin: 1, spawn, onEvent: (e) => { if (e.kind === 'user') sent.push(e.text) }, onSessionId: () => {}, onArtifact: () => {} })
+  const outcome = await s.result
+  expect(sent).toHaveLength(2)
+  expect(outcome).toEqual({ type: 'failed', text: 'Missing-evidence explanation was not provided within the 2-turn limit.' })
+})
 
 test("a harness's env reaches the session process", async () => {
   const h: Harness = {
@@ -20,6 +65,39 @@ test("a harness's env reaches the session process", async () => {
   const s = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'go', maxTurns: 1,
     idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {} })
   expect(await s.result).toEqual({ type: 'done', text: 'yes' })
+})
+
+test('prepends the effective harness permission note before the first turn, including on resume', async () => {
+  const turns: string[] = []
+  const opts: unknown[] = []
+  const h: Harness = {
+    id: 'notice', name: 'Notice', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: (o) => { opts.push(o); return ['-e', `process.stdin.once('data', () => console.log('[DONE]'))`] },
+    encodeTurn: (t) => { turns.push(t); return t },
+    promptNote: (permission) => permission === 'full' ? '' : 'READ ONLY NOTICE',
+    parser: () => ({ line: () => [{ kind: 'turn_end', ok: true, response: '[DONE]' }] })
+  }
+  const start = (permission: 'read' | 'full', resume?: string) => startSession({
+    harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission,
+    firstTurn: 'Saved column instructions', resume, maxTurns: 1, idleTimeoutMin: 1, spawn,
+    onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {}
+  })
+  await start('read', 'existing-session').result
+  await start('full').result
+  expect(turns).toEqual(['READ ONLY NOTICE\n\nSaved column instructions', 'Saved column instructions'])
+  expect(opts).toEqual([
+    { model: '', permission: 'read', resume: 'existing-session', addDirs: undefined },
+    { model: '', permission: 'full', resume: undefined, addDirs: undefined }
+  ])
+})
+
+test('harness permission notes describe read-only tools and are absent for full access', () => {
+  expect(codex.promptNote?.('read')).toMatch(/file writes.*network access.*shell commands.*only read.*required action/i)
+  expect(claude.promptNote?.('read')).toMatch(/file writes.*no command or network tool.*required action/i)
+  expect(antigravity.promptNote?.('read')).toMatch(/file writes and shell commands are blocked.*list_dir.*find_by_name.*grep_search.*blocked.*read_file.*navigate from known files.*no network restriction.*required action/i)
+  expect(pi.promptNote?.('read')).toMatch(/file writes.*no shell or network tool.*required action/i)
+  for (const harness of [codex, claude, antigravity, pi]) expect(harness.promptNote?.('full')).toBe('')
 })
 
 

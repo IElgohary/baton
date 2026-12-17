@@ -60,6 +60,8 @@ A harness is driven as a **long-lived session**. Baton spawns the CLI once, writ
 The first turn is the column's rendered prompt, plus the harness's permission note, plus a short **protocol**:
 
 - `[DONE]` or `[FAILED] <reason>` at the end of a reply ends the session.
+- `[INCONCLUSIVE] <what is missing and why>` ends a Review that cannot reach a verdict. The card stays in Review, marked failed so it can be rerun; it counts no failure bounce and does not resolve dependents. A bare marker is asked for its explanation, within the turn limit.
+- The first `[FAILED]`, `[QUESTION]` or `[INCONCLUSIVE]` that starts a line is the outcome and owns the rest of the reply. Otherwise a marker counts only as the very last thing in the reply. Any other mention is text.
 - `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--session <id>` for pi, `thread/resume` with that id for Codex, `--conversation <id>` for Antigravity).
 - `<artifact name="…">…</artifact>` blocks are saved to the task.
 - If a turn ends without a marker (an early reply, background work, a blocked tool), Baton sends a "continue" turn, up to the max-turns setting.
@@ -75,6 +77,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - The task's worktree is created on first use at `<worktreeRoot>/<boardId>/<board-local number>`. A new branch is the title's bare slug (`fix-login-bug`); if that local branch exists, it is tried once more as `<slug>-<board number>`. If both are taken, the card stops with an error naming them instead of inventing a third name. Existing branches are kept verbatim. Old worktree folders keep working because their path is recorded on the card.
    - The blockers' branches are merged into the worktree.
    - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
+   - Direct blockers' summaries and artifacts are copied to a private folder under `<worktreeRoot>/.handoffs`, passed to the harness as a readable directory, and excerpted in the prompt (at most 8,000 characters, naming every blocker). The session's copy is deleted when it ends; a resumed session gets a new one, and leftovers from a crash are removed at startup.
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.
@@ -125,13 +128,23 @@ A board can hold several workflows. A workflow is only a **name + entry column**
 
 The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
 
-## Epic chat and combined Backlog cards
+## Epic chat and combined cards
 
 **Epic chat** runs from the epic dialog and includes the current specification, attachments, board workflows, pending draft, and epic cards with their descriptions, statuses, dependencies, branches, PRs, and latest handoffs. It resumes the conversation in the current app session and refreshes the epic context on each message. A completed turn can update the description via `epic.md` and append proposed follow-up cards via `tasks.json`. The user reviews and approves the proposals, including dependencies on existing cards and earlier proposals.
 
-**Create combined Backlog card** merges the committed branches of the finished epic into an isolated checkout before creating an idle Backlog card. Incomplete source cards, uncommitted source work, or merge conflicts surface as errors. The recorded snapshot tip remains the card's own change baseline for finishing, while the Changes tab and review prompts compare against the base commit before the epic was combined. Sessions in QA, Review or any other workflow have the same epic context. If a card session proposes `tasks.json`, the user can load it into the epic's draft from Artifacts.
+**Create combined card** queues a card in Backlog behind all existing epic cards. Once the dependencies resolve, the runner prepares a private checkout and merges the independent branch tips. If a merge conflicts, the full-auto agent gets the untouched merge in progress and any remaining commits. Questions and answers stay on that card. The runner accepts completion when the source commits are ancestors of a clean checkout. The card keeps the finished checkout for QA or Review and its Changes tab shows the diff from the original base of the combined checkout. A card session can propose follow-ups by saving a `tasks.json` artifact for the epic draft.
 
 Existing Verify cards continue through their assigned columns. Breakdown tasks go to the first column without a trigger, or to the entry column of the workflow chosen at approval. A task with its own workflow starts at that workflow's entry.
+
+## Card context
+
+Cards are isolated first and given context second.
+
+1. **Cards stand alone.** Breakdown and epic chat must write descriptions that work without the epic or the conversation, and list a blocker for anything a card needs from another (`SELF_CONTAINED_CARDS`).
+2. **Background.** An ordinary epic card's session also gets the current epic description and the titles of the epic's other cards, marked as not its work. Both are bounded (`renderEpicBackground`). Content from other cards comes only from direct blockers.
+3. **Check first.** Automatic steps are told to look for missing context in the code, background and blocker references, and to ask with `[QUESTION]` when a gap would change the result. Reviews judge the card's own scope.
+
+The runner appends 2 and 3 when a session starts, so saved prompts stay untouched. PR review steps and combined cards skip the scope check; combined cards get the full epic context instead.
 
 ## Review guides
 
@@ -140,6 +153,8 @@ Existing Verify cards continue through their assigned columns. Breakdown tasks g
 The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
 
 ## Scripts, script columns and preflight
+
+Review prompts may include `{{review.evidence}}` for a task-scoped evidence snapshot. It lists latest Baton-recorded Script outcomes (including configured checks that have not run), output references, revisions and freshness using the same rules as `evaluateVerification`. Missing output is shown as unavailable without changing the recorded outcome. Earlier Build summaries and report-like artifacts are labelled agent-reported; a session's success never implies a check passed. Build HEAD is only the session's finish revision, and cleanliness is unknown, so reports are not certified as current. Unknown revisions, dirty or mismatched Script evidence are labelled. Stock Review prompts place it with the variable; for any other Review prompt it is appended. No setup is needed: a read-only step whose failure route is a full-auto step is treated as a Review, and every full-auto step outside Review supplies Build evidence. The column's Stage purpose only overrides this (e.g. PR review). `{{script.output}}` and its compatibility alias `{{verification.output}}` remain failure-only.
 
 A board owns trusted, user-supplied **scripts** (the generalized verification checks): executable + argument array, relative cwd, env, timeout, `required` and `preflight` flags. Scripts run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. Every run is bound to the HEAD and worktree state before execution, and its command, cwd, exit code and bounded stdout/stderr are persisted as evidence. The evidence tables keep their verification-era names; a script is the same command/evidence model.
 
