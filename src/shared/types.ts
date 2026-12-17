@@ -223,6 +223,8 @@ export interface Column {
   workflow_id?: number | null
   /** Set on the board's shared Backlog/Done columns; null on workflow-owned stages. */
   shared_role?: SharedColumnRole | null
+  /** Stable stage purpose; survives renames and prompt customization. */
+  review_role?: 'review' | 'pr-review' | null
 }
 
 export interface Task {
@@ -459,6 +461,7 @@ export interface Run {
   started_at: string
   ended_at: string | null
   ok: number | null
+  outcome?: 'done' | 'failed' | 'inconclusive' | null
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
@@ -475,7 +478,7 @@ export interface Run {
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
-export type FanoutOutcome = 'done' | 'failed'
+export type FanoutOutcome = 'done' | 'failed' | 'inconclusive'
 
 /** One fan-out execution: several read-only runners on the same card and worktree, with a single route decision. */
 export interface FanoutGroup {

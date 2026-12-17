@@ -15,6 +15,7 @@ export const NO_COMMANDS = 'You cannot run commands in this session. Do not try 
 
 /** The stock Review prompt: a review guide plus findings; a blocking finding sends the card back to Build. */
 export const STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Verification evidence (Baton-recorded Script results and agent-reported Build summaries/artifacts; check their provenance and freshness):\n{{review.evidence}}\n\n' +
   'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
   '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
   'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
@@ -31,6 +32,8 @@ export interface TemplateStage {
   /** Stable id within the template, used by routes. */
   key: string
   name: string
+  /** Marks this stage as a Review independently of its editable display name. */
+  role?: 'review' | 'pr-review'
   /** Absent: a manual stage (cards wait there for you). */
   agent?: {
     permission: Permission
@@ -62,7 +65,7 @@ const DEFAULT: WorkflowTemplate = {
   stages: [
     { key: 'plan', name: 'Plan', agent: { permission: 'read', runners: [{ prompt: STOCK_PLAN_PROMPT }], onSuccess: 'build' } },
     { key: 'build', name: 'Build', agent: { permission: 'full', runners: [{ prompt: STOCK_BUILD_PROMPT }], onSuccess: 'review' } },
-    { key: 'review', name: 'Review', agent: { permission: 'read', runners: [{ prompt: STOCK_REVIEW_PROMPT }], onSuccess: 'done', onFailure: 'build' } }
+    { key: 'review', name: 'Review', role: 'review', agent: { permission: 'read', runners: [{ prompt: STOCK_REVIEW_PROMPT }], onSuccess: 'done', onFailure: 'build' } }
   ],
   agentsMd: `## Working on a card (Plan → Build → Review)
 
@@ -86,6 +89,7 @@ const PR_REVIEW: WorkflowTemplate = {
     {
       key: 'review',
       name: 'Review',
+      role: 'pr-review',
       agent: {
         permission: 'read',
         onSuccess: 'draft',
