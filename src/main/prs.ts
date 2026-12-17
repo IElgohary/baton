@@ -57,9 +57,12 @@ const FAILING_STATES = new Set(['FAILURE', 'ERROR'])
 const PENDING_STATES = new Set(['PENDING', 'EXPECTED'])
 
 interface RawCheckItem {
+  name?: string
   status?: string
   conclusion?: string | null
   state?: string
+  detailsUrl?: string | null
+  targetUrl?: string | null
 }
 
 interface RawPrItem {
@@ -124,6 +127,19 @@ const PR_VIEW_FIELDS = [
   'statusCheckRollup',
   'isCrossRepository'
 ].join(',')
+
+export type EvidencePart<T> = { available: true; value: T } | { available: false; reason: string }
+export interface PrReviewEvidence {
+  requestedNumber: number
+  source: 'GitHub'
+  identity: EvidencePart<{ number: number; url?: string }>
+  metadata: EvidencePart<{ title: string; description: string; headRefName: string; baseRefName: string; headRefOid?: string }>
+  changedFiles: EvidencePart<string[]>
+  diff: EvidencePart<string>
+  diffTruncated: boolean
+  checks: EvidencePart<Array<{ name?: string; status?: string; state?: string; conclusion?: string | null; url?: string }>>
+  revision: { status: 'verified' | 'changed' | 'unverified'; headRefOid?: string; observedHeadRefOid?: string; reason?: string }
+}
 
 /** Only the fields the read-only details view needs. */
 const PR_DETAILS_FIELDS = ['title', 'body', 'comments', 'reviews'].join(',')
@@ -478,6 +494,82 @@ export function createPrs(d: {
   }
 
   return {
+    /** Collect read-only GitHub review evidence while preserving each independently available component. */
+    async collectReviewEvidence(repoPath: string, number: number): Promise<PrReviewEvidence> {
+      const unavailable = (reason: string) => ({ available: false as const, reason })
+      const evidence: PrReviewEvidence = {
+        requestedNumber: number,
+        source: 'GitHub',
+        identity: unavailable('PR metadata was unavailable.'),
+        metadata: unavailable('PR metadata was unavailable.'),
+        changedFiles: unavailable('Changed files were unavailable.'),
+        diff: unavailable('Diff was unavailable.'),
+        diffTruncated: false,
+        checks: unavailable('Check results were unavailable.'),
+        revision: { status: 'unverified', reason: 'The PR head revision could not be verified.' }
+      }
+      let initialHead: string | undefined
+      let initialFailure: string | undefined
+      try {
+        const r = await d.gh(['pr', 'view', String(number), '--json', 'number,title,body,url,headRefName,baseRefName,headRefOid,files,statusCheckRollup'], repoPath)
+        if (r.code !== 0) throw mapGhError(r)
+        const raw = JSON.parse(r.stdout) as Record<string, unknown>
+        const validNumber = typeof raw.number === 'number' ? raw.number : undefined
+        if (validNumber !== undefined && typeof raw.url === 'string') evidence.identity = { available: true, value: { number: validNumber, url: raw.url } }
+        else evidence.identity = unavailable('GitHub response was missing a usable PR number or URL.')
+        const title = typeof raw.title === 'string' ? raw.title : undefined
+        const description = typeof raw.body === 'string' ? raw.body : raw.body === null ? '' : undefined
+        const headRefName = typeof raw.headRefName === 'string' ? raw.headRefName : undefined
+        const baseRefName = typeof raw.baseRefName === 'string' ? raw.baseRefName : undefined
+        initialHead = typeof raw.headRefOid === 'string' && raw.headRefOid.trim() ? raw.headRefOid : undefined
+        if (title !== undefined && description !== undefined && headRefName !== undefined && baseRefName !== undefined) {
+          evidence.metadata = { available: true, value: { title, description, headRefName, baseRefName, ...(initialHead ? { headRefOid: initialHead } : {}) } }
+        } else evidence.metadata = unavailable('GitHub response was missing title, description, head ref, or base ref.')
+        if (Array.isArray(raw.files) && raw.files.every((f) => f && typeof f === 'object' && typeof (f as { path?: unknown }).path === 'string')) {
+          evidence.changedFiles = { available: true, value: (raw.files as Array<{ path: string }>).map((f) => f.path) }
+        } else evidence.changedFiles = unavailable('GitHub response was missing a valid changed files list.')
+        if (Array.isArray(raw.statusCheckRollup) && raw.statusCheckRollup.every((c) => c && typeof c === 'object')) {
+          evidence.checks = { available: true, value: (raw.statusCheckRollup as RawCheckItem[]).map((c) => omitUndefined({
+            name: optionalText(c.name), status: optionalText(c.status), state: optionalText(c.state),
+            conclusion: c.conclusion === null || typeof c.conclusion === 'string' ? c.conclusion : undefined,
+            url: optionalText(c.detailsUrl) ?? optionalText(c.targetUrl)
+          })) }
+        } else evidence.checks = unavailable('GitHub response was missing a valid statusCheckRollup.')
+      } catch (err) {
+        initialFailure = err instanceof Error ? err.message : String(err)
+        evidence.identity = unavailable(`PR identity unavailable: ${initialFailure}`)
+        evidence.metadata = unavailable(`PR metadata unavailable: ${initialFailure}`)
+        evidence.changedFiles = unavailable(`Changed files unavailable: ${initialFailure}`)
+        evidence.checks = unavailable(`Check results unavailable: ${initialFailure}`)
+      }
+      try {
+        const r = await d.gh(['pr', 'diff', String(number)], repoPath)
+        if (r.code !== 0) throw mapGhError(r)
+        evidence.diffTruncated = r.stdout.length > MAX_DIFF_CHARS
+        evidence.diff = { available: true, value: evidence.diffTruncated
+          ? `${r.stdout.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} of ${r.stdout.length} characters]`
+          : r.stdout }
+      } catch (err) {
+        evidence.diff = unavailable(`Diff unavailable: ${err instanceof Error ? err.message : String(err)}`)
+      }
+      let observedHead: string | undefined
+      let revisionFailure: string | undefined
+      try {
+        const r = await d.gh(['pr', 'view', String(number), '--json', 'headRefOid'], repoPath)
+        if (r.code !== 0) throw mapGhError(r)
+        const raw = JSON.parse(r.stdout) as { headRefOid?: unknown }
+        observedHead = typeof raw.headRefOid === 'string' && raw.headRefOid.trim() ? raw.headRefOid : undefined
+        if (!observedHead) revisionFailure = 'GitHub response did not include a usable headRefOid.'
+      } catch (err) { revisionFailure = err instanceof Error ? err.message : String(err) }
+      if (initialHead && observedHead) {
+        evidence.revision = initialHead === observedHead
+          ? { status: 'verified', headRefOid: initialHead }
+          : { status: 'changed', headRefOid: initialHead, observedHeadRefOid: observedHead, reason: 'PR head changed during evidence collection.' }
+      } else {
+        evidence.revision = { status: 'unverified', ...(initialHead ? { headRefOid: initialHead } : {}), ...(observedHead ? { observedHeadRefOid: observedHead } : {}), reason: revisionFailure ?? (initialFailure ?? 'A usable head revision was missing from the initial metadata response.') }
+      }
+      return evidence
+    },
     async list(repoPath: string, opts: { includeClosed?: boolean } = {}): Promise<PrSummary[]> {
       const state = opts.includeClosed ? 'all' : 'open'
       const r = await d.gh(['pr', 'list', '--state', state, '--json', PR_LIST_FIELDS], repoPath)
