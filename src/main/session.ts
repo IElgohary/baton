@@ -14,8 +14,8 @@ export function protocol({ questions, inconclusive = false }: { questions: boole
 ---
 How this session works (you are running inside a kanban app, not a chat):
 - Keep working until this step is completely finished. Then end your final reply with a line containing only [DONE].
-  If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.
-${inconclusive ? '- If you cannot reach a verdict because evidence is missing, end with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict. This must be a nonempty explanation.' : ''}
+  If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.${inconclusive ? ' Reserve [FAILED] for an actionable defect.' : ''}
+${inconclusive ? '- If you cannot reach a verdict because evidence is missing, end with a line starting with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict. This must be a nonempty explanation.' : ''}
 ${questions
     ? `- If you need a decision or information from the user, end your reply with a line containing only [QUESTION],
   followed by your question. Your session pauses until the user answers; the answer arrives as the next message.`
@@ -35,40 +35,19 @@ export const CONTINUE_PROMPT =
 
 export type Marker = { type: 'done' | 'failed' | 'question' | 'inconclusive'; text: string }
 
-/** The [DONE] / [FAILED] / [QUESTION] marker at the end of a reply; null if there is none yet. */
+/** The first marker that starts a closing line owns its explanation. Bare markers can also end a line of prose. */
 export function markerOf(response: string): Marker | null {
-  const trimEnd = (s: string) => s.replace(/[`*_\s]+$/, '')
-  const t = trimEnd(response.trim())
-  // Markers are protocol only when used as a terminal marker, never when quoted or
-  // explicitly discussed. Inconclusive is also accepted inline for existing reviewers.
-  const discussed = (i: number, marker: string) => {
-    const before = t.slice(Math.max(0, i - 48), i)
-    const after = t.slice(i + marker.length, i + marker.length + 24)
-    return /["'“‘][^\n]*$/.test(before) || /^["'”’]/.test(after)
-      || /\b(?:the|a|an|literal|example|marker|word|use|write|say|return|emit|report)\s*$/i.test(before)
-  }
-  const occurrences = (marker: string) => [...t.matchAll(new RegExp(`\\[${marker}\\]`, 'g'))]
-    .filter((m) => !discussed(m.index!, m[0]))
-  const done = occurrences('DONE').at(-1)
-  if (done && t.slice(done.index! + 6).trim() === '') return { type: 'done', text: trimEnd(t.slice(0, done.index!)).trim() }
-  const inconclusive = occurrences('INCONCLUSIVE').at(-1)
-  const failed = occurrences('FAILED').at(-1)
-  const question = occurrences('QUESTION').at(-1)
-  const last = [inconclusive, failed, question].filter(Boolean).sort((a, b) => a!.index! - b!.index!).at(-1)
-  if (last?.[0] === '[INCONCLUSIVE]') {
-    const i = last.index!
-    return { type: 'inconclusive', text: [t.slice(0, i).trim(), t.slice(i + 14).replace(/^[\s:*`_]+/, '').trim()].filter(Boolean).join('\n') }
-  }
-  if (last?.[0] === '[FAILED]') {
-    const f = last.index!
-    if (!t.slice(f).includes('\n')) return { type: 'failed', text: [t.slice(0, f).trim(), t.slice(f + 8).trim()].filter(Boolean).join('\n') || 'Agent reported failure' }
-  }
-  const q = last?.[0] === '[QUESTION]' ? last.index! : -1
-  if (q >= 0) {
-    // The question usually follows the marker, but models also write it first and end with a bare [QUESTION].
-    const after = t.slice(q + 10).replace(/^[\s:*`_]+/, '').trim()
-    const question = after || trimEnd(t.slice(0, q)).trim()
-    if (question) return { type: 'question', text: question }
+  const text = response.trim()
+  const closingLine = /^(?:[ \t]*)(?:\*\*|__|`)?\[(FAILED|QUESTION|INCONCLUSIVE)\](?:\*\*|__|`)?(?=[\s:]|$)/m.exec(text)
+  const marker = closingLine ?? /(?:^|\s)(?:\*\*|__|`)?\[(DONE|FAILED|QUESTION|INCONCLUSIVE)\](?:\*\*|__|`)?$/.exec(text)
+  if (!marker) return null
+  const before = text.slice(0, marker.index).trim()
+  const explanation = text.slice(marker.index + marker[0].length).replace(/^\s*:?\s*/, '').trim()
+  switch (marker[1]) {
+    case 'DONE': return { type: 'done', text: before }
+    case 'FAILED': return { type: 'failed', text: [before, explanation].filter(Boolean).join('\n') || 'Agent reported failure' }
+    case 'QUESTION': return explanation || before ? { type: 'question', text: explanation || before } : null
+    case 'INCONCLUSIVE': return { type: 'inconclusive', text: explanation ? [before, explanation].filter(Boolean).join('\n') : '' }
   }
   return null
 }
@@ -282,7 +261,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
     if (m?.type === 'inconclusive' && !m.text.trim()) {
       if (turns >= s.maxTurns) return end({ type: 'failed', text: `Missing-evidence explanation was not provided within the ${s.maxTurns}-turn limit.` })
-      return send('Please report what evidence is missing and why it prevents you from reaching a verdict, then end with [INCONCLUSIVE] followed by that explanation.')
+      return send('Please report what evidence is missing and why it prevents you from reaching a verdict, then end with a line starting with [INCONCLUSIVE] followed by that explanation.')
     }
     const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
       ? safe('onDone', () => s.onDone!(m.text), null)

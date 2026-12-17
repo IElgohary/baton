@@ -14,13 +14,20 @@ import { markerOf, startSession } from './session'
 
 test('markerOf accepts terminal outcomes and keeps inconclusive explanation on both sides', () => {
   expect(markerOf('Ready\n[DONE]')).toEqual({ type: 'done', text: 'Ready' })
-  expect(markerOf('Broken [FAILED] reason')).toEqual({ type: 'failed', text: 'Broken\nreason' })
+  expect(markerOf('Broken\n[FAILED] reason')).toEqual({ type: 'failed', text: 'Broken\nreason' })
   expect(markerOf('Choose one\n[QUESTION]\nWhich?')).toEqual({ type: 'question', text: 'Which?' })
-  expect(markerOf('Before [INCONCLUSIVE] missing access\nneeded for verdict')).toEqual({ type: 'inconclusive', text: 'Before\nmissing access\nneeded for verdict' })
+  expect(markerOf('Before\n[INCONCLUSIVE] missing access\nneeded for verdict')).toEqual({ type: 'inconclusive', text: 'Before\nmissing access\nneeded for verdict' })
   expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[FAILED] actual defect')).toEqual({ type: 'failed', text: 'The [INCONCLUSIVE] marker is mentioned.\nactual defect' })
   expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[QUESTION]\nNeed a choice?')).toEqual({ type: 'question', text: 'Need a choice?' })
   expect(markerOf('Quoted: "[DONE]"')).toBeNull()
   expect(markerOf('Use [FAILED] to report a problem.')).toBeNull()
+  for (const ending of ["It's complete.", 'The test "works".', 'Here is the report']) {
+    expect(markerOf(`${ending} [DONE]`)).toEqual({ type: 'done', text: ending })
+  }
+  expect(markerOf('Documentation mentions [INCONCLUSIVE] as a possible marker.')).toBeNull()
+  expect(markerOf('Checking.\n[INCONCLUSIVE] CI logs are missing.\n[FAILED] is reserved for confirmed defects.'))
+    .toEqual({ type: 'inconclusive', text: 'Checking.\nCI logs are missing.\n[FAILED] is reserved for confirmed defects.' })
+  expect(markerOf('No explanation yet.\n[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
   expect(markerOf('No marker here.')).toBeNull()
 })
 

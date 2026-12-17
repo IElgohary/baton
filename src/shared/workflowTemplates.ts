@@ -15,9 +15,9 @@ export const STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}
   'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
   '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
   'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
-  'Reserve [FAILED] for an actionable defect Build can fix before merging; end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
-  'If a verdict depends on unavailable or insufficient evidence, end with [INCONCLUSIVE] and explain what is missing and why it prevents a verdict; the task stays in Review. ' +
-  'Do not use [FAILED] for missing evidence, and do not fail over style nits or optional suggestions.\n\n{{diff}}'
+  'Reserve [FAILED] for an actionable defect Build can fix before merging; end with a line starting with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'If a verdict depends on unavailable or insufficient evidence, end with a line starting with [INCONCLUSIVE] and explain what is missing and why it prevents a verdict; the task stays in Review. ' +
+  'Do not use [FAILED] for missing evidence, and do not fail over style nits or optional suggestions.'
 
 /** One agent of a template stage. It runs on the board's harness with that harness's default model: templates never
  * pick a model, so they work on any machine. */
@@ -30,7 +30,7 @@ export interface TemplateStage {
   key: string
   name: string
   /** Marks this stage as a Review independently of its editable display name. */
-  role?: 'review' | 'pr-review'
+  role?: 'review' | 'pr-review' | 'build'
   /** Absent: a manual stage (cards wait there for you). */
   agent?: {
     permission: Permission
@@ -61,7 +61,7 @@ const DEFAULT: WorkflowTemplate = {
   cards: 'A change to make: a feature, fix or refactor.',
   stages: [
     { key: 'plan', name: 'Plan', agent: { permission: 'read', runners: [{ prompt: STOCK_PLAN_PROMPT }], onSuccess: 'build' } },
-    { key: 'build', name: 'Build', agent: { permission: 'full', runners: [{ prompt: STOCK_BUILD_PROMPT }], onSuccess: 'review' } },
+    { key: 'build', name: 'Build', role: 'build', agent: { permission: 'full', runners: [{ prompt: STOCK_BUILD_PROMPT }], onSuccess: 'review' } },
     { key: 'review', name: 'Review', role: 'review', agent: { permission: 'read', runners: [{ prompt: STOCK_REVIEW_PROMPT }], onSuccess: 'done', onFailure: 'build' } }
   ],
   agentsMd: `## Working on a card (Plan → Build → Review)
@@ -71,13 +71,15 @@ const DEFAULT: WorkflowTemplate = {
 - Plan: read the code the change touches first. Save the plan as \`plan.md\`; ask instead of guessing a requirement.
 - Build: one card, one focused change. Follow the existing patterns in <the main source folders>; do not reformat
   unrelated code. Commit with a message that says why.
-- Review: block only on bugs, risks, missing tests or broken conventions in this repository, never on style nits.
+- Review: inspect the evidence Baton supplies and check its source, revision and freshness. Treat agent reports
+  as claims. Use [FAILED] for an actionable defect. If missing evidence prevents a verdict, use [INCONCLUSIVE]
+  and explain what is missing and why.
 - Conventions worth knowing: <the non-obvious rules of this codebase: architecture, naming, where things live>.`
 }
 
 const REVIEW_SCOPE = 'Task: {{task.title}}\n\n{{task.description}}\n\n' +
   'Inspect the pull request evidence Baton supplies and the relevant surrounding code. Review the PR metadata, checks and diff when available, plus the local diff, Baton-recorded Script results and agent-reported Build summaries/artifacts when supplied. ' +
-  'For each item, consider its source, revision and freshness; agent reports are claims rather than check results. If a verdict depends on unavailable, insufficient, stale, mismatched or truncated evidence, end with [INCONCLUSIVE] and explain what is missing and why. Reserve [FAILED] for an actionable defect Build can fix; the task then follows this stage\'s failure route.\n\nBaton-supplied review evidence:\n{{review.evidence}}\n\n'
+  'For each item, consider its source, revision and freshness; agent reports are claims rather than check results. If a verdict depends on unavailable, insufficient, stale, mismatched or truncated evidence, end with a line starting with [INCONCLUSIVE] and explain what is missing and why. Reserve [FAILED] for an actionable defect Build can fix; the task then follows this stage\'s failure route.\n\nBaton-supplied review evidence:\n{{review.evidence}}\n\n'
 
 const PR_REVIEW: WorkflowTemplate = {
   id: 'pr-review',
@@ -103,6 +105,7 @@ const PR_REVIEW: WorkflowTemplate = {
     {
       key: 'draft',
       name: 'Draft comments',
+      role: 'pr-review',
       agent: {
         permission: 'read',
         onSuccess: 'manual',
@@ -124,6 +127,8 @@ const PR_REVIEW: WorkflowTemplate = {
   ARCHITECTURE.md>. Review against those, not personal taste.
 - Severity: blocking (bug, data loss, security, broken contract), should fix (missing test, convention break), nit.
   Draft comments only for blocking and should-fix findings, each on the line it concerns, with a concrete suggestion.
+- If missing, stale or truncated evidence prevents a verdict, explain what is missing and report [INCONCLUSIVE].
+  Use [FAILED] for actionable defects.
 - Never push, approve or comment on GitHub yourself; the human posts the review.`
 }
 

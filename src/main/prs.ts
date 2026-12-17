@@ -526,8 +526,10 @@ export function createPrs(d: {
         if (r.code !== 0) throw mapGhError(r)
         const raw = JSON.parse(r.stdout) as Record<string, unknown>
         const validNumber = typeof raw.number === 'number' ? raw.number : undefined
-        if (validNumber !== undefined && Number.isSafeInteger(validNumber) && validNumber > 0 && typeof raw.url === 'string') evidence.identity = { available: true, value: { number: validNumber, url: raw.url } }
-        else evidence.identity = unavailable('GitHub response was missing a usable PR number or URL.')
+        const url = optionalText(raw.url)
+        if (validNumber !== undefined && Number.isSafeInteger(validNumber) && validNumber > 0) {
+          evidence.identity = { available: true, value: { number: validNumber, ...(url ? { url } : {}) } }
+        } else evidence.identity = unavailable('GitHub response was missing a usable PR number.')
         const title = typeof raw.title === 'string' ? raw.title : undefined
         const description = typeof raw.body === 'string' ? raw.body : raw.body === null ? '' : undefined
         const headRefName = typeof raw.headRefName === 'string' ? raw.headRefName : undefined

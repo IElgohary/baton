@@ -549,10 +549,11 @@ export function createApi(d: ApiDeps) {
     addColumn: (boardId: number, name: string, workflowId?: number | null) =>
       d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
     duplicateColumn: (id: number) => d.db.duplicateColumn(id),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify' | 'review_role'>>) {
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify' | 'review_role' | 'build_role'>>) {
       if (patch.review_role !== undefined && patch.review_role !== null && patch.review_role !== 'review' && patch.review_role !== 'pr-review') {
         throw new Error('Invalid review role')
       }
+      if (patch.build_role != null && patch.build_role !== 'build') throw new Error('Invalid build role')
       const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
       if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
       const current = d.db.getColumn(id)

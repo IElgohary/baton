@@ -99,7 +99,7 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
   const [runners, setRunners] = useState<AgentRunnerConfig[]>(() => runnerConfigs(initial))
   const initialScript: ColumnScript = column.script ?? (column.verify ? { ...column.verify } : { onSuccess: null, onFailure: null })
   const [v, setV] = useState<ColumnScript>(initialScript)
-  const [reviewStage, setReviewStage] = useState(!!column.review_role)
+  const [stageRole, setStageRole] = useState(column.review_role ?? column.build_role ?? '')
   const [deleteMessage, setDeleteMessage] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const boardScriptsList = scriptsProp ?? boardScripts ?? []
@@ -158,9 +158,9 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
     const trigger = triggerFromRunners(t, runners)
     const patch = columnDialogScriptPatch({
       name, isDone, finish, agentEnabled: enabled, trigger, scriptEnabled: verifyEnabled, script: v,
-      reviewRole: reviewStage ? (column.review_role === 'pr-review' ? 'pr-review' : 'review') : null
+      reviewRole: stageRole === 'review' || stageRole === 'pr-review' ? stageRole : null
     })
-    const ok = await act(call('updateColumn', column.id, patch).then(() => true))
+    const ok = await act(call('updateColumn', column.id, { ...patch, build_role: stageRole === 'build' ? 'build' : null }).then(() => true))
     if (ok) onClose()
   }
 
@@ -231,8 +231,13 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
           Done column <span className="text-xs text-neutral-500">(cards that enter are finished and their worktrees removed)</span>
         </label>
         <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={reviewStage} onChange={(e) => setReviewStage(e.target.checked)} />
-          Review stage <span className="text-xs text-neutral-500">(receives runtime evidence and may report an inconclusive verdict)</span>
+          Stage purpose
+          <select className="input" value={stageRole} onChange={(e) => setStageRole(e.target.value as typeof stageRole)}>
+            <option value="">General</option>
+            <option value="build">Build stage</option>
+            <option value="review">Review stage</option>
+            <option value="pr-review">PR review stage</option>
+          </select>
         </label>
         <div data-step-type className="flex flex-wrap items-center gap-4 rounded-md border border-neutral-200 p-3 text-sm dark:border-neutral-800">
           <span className="font-medium">Step type</span>

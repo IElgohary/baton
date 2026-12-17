@@ -706,7 +706,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(40)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(41)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2272,7 +2272,7 @@ test('review role migrations recognize both historical stock prompts and PR fan-
 
   db = createDb(file)
   expect(db.getColumn(stock.id)?.review_role).toBe('review')
-  expect(db.getColumn(stock.id)?.trigger?.prompt).not.toBe(LEGACY_STOCK_REVIEW_PROMPT)
+  expect(db.getColumn(stock.id)?.trigger?.prompt).toBe(LEGACY_STOCK_REVIEW_PROMPT)
   expect(db.getColumn(build.id)?.review_role).toBe('review')
   expect(db.getColumn(build.id)?.trigger?.prompt).toBe(PREVIOUS_STOCK_REVIEW_PROMPT)
   expect(db.getColumn(prStage)?.review_role).toBe('pr-review')
@@ -2285,6 +2285,27 @@ test('review role migrations recognize both historical stock prompts and PR fan-
   expect(db.getColumn(build.id)?.review_role).toBe('review')
   expect(db.getColumn(prStage)?.review_role).toBe('pr-review')
   expect(db.getColumn(custom.id)?.trigger?.prompt).toBe(customText)
+  db.close()
+})
+
+test('a customized legacy Build stage gains provenance without rewriting saved prompts', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-build-role-')), 'db.sqlite')
+  let db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const [, plan, build, review] = db.getBoard(id).columns
+  db.updateColumn(build.id, { name: 'Implement', trigger: { ...build.trigger!, prompt: 'Custom implementation instructions' }, build_role: null })
+  db.updateColumn(review.id, { trigger: { ...review.trigger!, prompt: 'Custom review instructions' }, review_role: null })
+  const task = db.createTask(id, build.id, 'existing work')
+  const runs = [plan, build, review].map((column) => db.createRun({ task_id: task, column_id: column.id, model: '', harness: 'antigravity' }))
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 40')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getColumn(build.id)).toMatchObject({ build_role: 'build', trigger: { prompt: 'Custom implementation instructions' } })
+  expect(db.getColumn(review.id)).toMatchObject({ review_role: 'review', trigger: { prompt: 'Custom review instructions' } })
+  expect(runs.map((run) => db.getRun(run)?.build_role)).toEqual([null, 'build', null])
   db.close()
 })
 
@@ -2478,6 +2499,6 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(40)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(41)
   upgraded.close()
 })

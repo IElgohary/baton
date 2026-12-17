@@ -65,6 +65,25 @@ describe('Review evidence', () => {
     expect(text).toContain('mismatched (current rev-a)')
   })
 
+  it('prioritizes recent evidence across sources and fits omission references inside the cap', () => {
+    const older = Array.from({ length: 15 }, (_, i) => ({
+      ...script, id: `old-${i}`, name: `Old Script ${i}`
+    }))
+    const result = collect([
+      ...older.map(({ id }, i) => evidence({ id: 100 + i, check_id: id, ended_at: '2026-01-01 00:00:00' }, 'x'.repeat(4_000))),
+      evidence({ id: 200, ended_at: '2026-01-10 09:00:00' }, 'new Script output')
+    ], {
+      scripts: [...older, script],
+      buildRuns: [{ ...build, ended_at: '2026-01-10 08:59:00', summary: 'new Build summary' }],
+      buildArtifacts: [{ id: 3, task_id: 1, column_id: 4, run_id: build.id, name: 'results.md', content: 'new Build artifact', updated_at: '2026-01-10 09:01:00' }]
+    })
+    const order = ['new Build artifact', 'new Script output', 'new Build summary', 'Old Script'].map((value) => result.indexOf(value))
+    expect(order.every((index) => index > -1)).toBe(true)
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(result).toMatch(/additional evidence items omitted. References: Script run #/)
+    expect(result.length).toBeLessThanOrEqual(16_000)
+  })
+
   it('honors every bounded size', () => {
     for (const limit of [0, 1, 5, 23, 24, 25]) expect(bounded('x'.repeat(100), limit).length).toBeLessThanOrEqual(limit)
   })

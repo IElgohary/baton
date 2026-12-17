@@ -195,9 +195,8 @@ export function createBreakdowns(d: BreakdownDeps) {
       history && `Earlier conversation:\n${history}`,
       `User message:\n${formatUserTurn(message, attachments)}`
     ].filter(Boolean).join('\n\n')
-    const harness = d.harnesses.find((h) => h.id === s.harnessId)
     return {
-      text: prompt + (harness?.promptNote?.('read') ?? '') + protocol({ questions: true }),
+      text: prompt + protocol({ questions: true }),
       attachments: dedupeAttachments(epicAttachments, attachments)
     }
   }
@@ -394,7 +393,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         const turn = chatTurn(epicId, s, message)
         return launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, message)
       }
-      return launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }), undefined, s.epicAttachments)
+      return launch(epicId, s, s.promptBase + protocol({ questions: true }), undefined, s.epicAttachments)
     }).catch((e) => fail(epicId, s, e))
   }
 

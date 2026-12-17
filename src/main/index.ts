@@ -10,7 +10,7 @@ import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
-import { createPrs } from './prs'
+import { MAX_DIFF_CHARS, createPrs } from './prs'
 import { createReviewGuides } from './reviewGuide'
 import { createDb } from './db'
 import { onProcessError } from './crash'
@@ -128,7 +128,7 @@ app.whenReady().then(async () => {
   const prs = createPrs({ gh, ghDiff: async (args, cwd) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.', truncated: false }
-    return execBounded(bin, args, { cwd, timeoutMs: 120_000, maxChars: 50_000 })
+    return execBounded(bin, args, { cwd, timeoutMs: 120_000, maxChars: MAX_DIFF_CHARS })
   }, db, git })
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
