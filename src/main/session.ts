@@ -39,14 +39,31 @@ export type Marker = { type: 'done' | 'failed' | 'question' | 'inconclusive'; te
 export function markerOf(response: string): Marker | null {
   const trimEnd = (s: string) => s.replace(/[`*_\s]+$/, '')
   const t = trimEnd(response.trim())
-  if (t.endsWith('[DONE]')) return { type: 'done', text: trimEnd(t.slice(0, -6)).trim() }
-  const i = t.lastIndexOf('[INCONCLUSIVE]')
-  if (i >= 0) return { type: 'inconclusive', text: [t.slice(0, i).trim(), t.slice(i + 14).replace(/^[\s:*`_]+/, '').trim()].filter(Boolean).join('\n') }
-  const f = t.lastIndexOf('[FAILED]')
-  if (f >= 0 && !t.slice(f).includes('\n')) {
-    return { type: 'failed', text: [t.slice(0, f).trim(), t.slice(f + 8).trim()].filter(Boolean).join('\n') || 'Agent reported failure' }
+  // Markers are protocol only when used as a terminal marker, never when quoted or
+  // explicitly discussed. Inconclusive is also accepted inline for existing reviewers.
+  const discussed = (i: number, marker: string) => {
+    const before = t.slice(Math.max(0, i - 48), i)
+    const after = t.slice(i + marker.length, i + marker.length + 24)
+    return /["'“‘][^\n]*$/.test(before) || /^["'”’]/.test(after)
+      || /\b(?:the|a|an|literal|example|marker|word|use|write|say|return|emit|report)\s*$/i.test(before)
   }
-  const q = t.lastIndexOf('[QUESTION]')
+  const occurrences = (marker: string) => [...t.matchAll(new RegExp(`\\[${marker}\\]`, 'g'))]
+    .filter((m) => !discussed(m.index!, m[0]))
+  const done = occurrences('DONE').at(-1)
+  if (done && t.slice(done.index! + 6).trim() === '') return { type: 'done', text: trimEnd(t.slice(0, done.index!)).trim() }
+  const inconclusive = occurrences('INCONCLUSIVE').at(-1)
+  const failed = occurrences('FAILED').at(-1)
+  const question = occurrences('QUESTION').at(-1)
+  const last = [inconclusive, failed, question].filter(Boolean).sort((a, b) => a!.index! - b!.index!).at(-1)
+  if (last?.[0] === '[INCONCLUSIVE]') {
+    const i = last.index!
+    return { type: 'inconclusive', text: [t.slice(0, i).trim(), t.slice(i + 14).replace(/^[\s:*`_]+/, '').trim()].filter(Boolean).join('\n') }
+  }
+  if (last?.[0] === '[FAILED]') {
+    const f = last.index!
+    if (!t.slice(f).includes('\n')) return { type: 'failed', text: [t.slice(0, f).trim(), t.slice(f + 8).trim()].filter(Boolean).join('\n') || 'Agent reported failure' }
+  }
+  const q = last?.[0] === '[QUESTION]' ? last.index! : -1
   if (q >= 0) {
     // The question usually follows the marker, but models also write it first and end with a bare [QUESTION].
     const after = t.slice(q + 10).replace(/^[\s:*`_]+/, '').trim()
@@ -255,6 +272,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
     if (m?.type === 'inconclusive' && !m.text.trim()) {
+      if (turns >= s.maxTurns) return end({ type: 'failed', text: `Missing-evidence explanation was not provided within the ${s.maxTurns}-turn limit.` })
       return send('Please report what evidence is missing and why it prevents you from reaching a verdict, then end with [INCONCLUSIVE] followed by that explanation.')
     }
     const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
