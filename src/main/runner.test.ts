@@ -14,6 +14,7 @@ import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, slug, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
 import type { PrReviewEvidence } from './prs'
+import { STOCK_REVIEW_PROMPT, workflowTemplate } from '../shared/workflowTemplates'
 
 const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
 const noticedFake: Harness = { ...fake, promptNote: (permission) => permission === 'full' ? '' : 'NOTICE FOR FAKE' }
@@ -238,7 +239,7 @@ test('saved single Review prompt receives local and GitHub evidence without plac
     git: { isDirty: async () => true },
     collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) }
   })
-  db.updateColumn(review.id, { trigger: trigger('echo', 'Previously saved reviewer instructions. No new placeholders.') })
+  db.updateColumn(review.id, { trigger: trigger('echo', STOCK_REVIEW_PROMPT) })
   const id = db.createTask(boardId, review.id, 'Review this change')
   db.setTaskState(id, { pr_number: 7, pr_url: 'https://github.com/acme/widget/pull/7' })
   db.setScriptConfig(boardId, { scripts_required: 0, scripts: [{ id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '.', env: {}, required: true, timeoutSeconds: 60 }] })
@@ -251,7 +252,7 @@ test('saved single Review prompt receives local and GitHub evidence without plac
   runner.onEnter(id)
   await until(() => db.getTask(id).status === 'succeeded')
   const turn = userTurns(db, id)[0]
-  expect(turn).toContain('Previously saved reviewer instructions')
+  expect(turn).toContain('Inspect the evidence Baton supplies below and the diff')
   expect(turn).toContain('## Runtime review evidence')
   expect(turn).toContain('BASELINE-DIFF')
   expect(turn).toContain('PR-DIFF-DETAIL')
@@ -266,6 +267,51 @@ test('saved single Review prompt receives local and GitHub evidence without plac
   expect(turn).toContain('Agent-reported test summary.')
   expect(diffs).toHaveLength(1)
   expect(diffs[0]?.from).toMatch(/^sha:/)
+  expect(collections).toBe(1)
+})
+
+test('stock Default Review keeps evidence gaps inconclusive and routes confirmed defects to Build', async () => {
+  const { db, boardId, review, build, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'] })
+  db.updateColumn(build.id, { trigger: null })
+  db.updateColumn(review.id, { trigger: trigger('stock-inconclusive', STOCK_REVIEW_PROMPT, null, build.id) })
+  const uncertain = db.createTask(boardId, review.id, 'Review with a missing check')
+  runner.onEnter(uncertain)
+  await until(() => db.getTask(uncertain).status === 'failed')
+  expect(db.getTask(uncertain).column_id).toBe(review.id)
+  expect(db.listRuns(uncertain)[0]?.summary).toContain('required current-revision check output is unavailable')
+  expect(firstUserTurn(db, db.listRuns(uncertain)[0]!.id)).toContain('Freshness:')
+
+  db.updateColumn(review.id, { trigger: trigger('stock-defect', STOCK_REVIEW_PROMPT, null, build.id) })
+  const defect = db.createTask(boardId, review.id, 'Review a confirmed defect')
+  runner.onEnter(defect)
+  await until(() => db.getTask(defect).column_id === build.id && db.getTask(defect).status === 'failed')
+  expect(db.listRuns(defect)[0]?.summary).toContain('Preserve existing writes when the field is omitted.')
+})
+
+test('stock Review PR fan-out aggregates evidence gaps as inconclusive instead of routing to Build', async () => {
+  let collections = 0
+  const { db, boardId, review, build, runner, trigger } = setup({
+    maxConcurrency: 4,
+    collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) }
+  })
+  db.updateColumn(build.id, { trigger: null })
+  const stockRunners = workflowTemplate('pr-review')!.stages.find((s) => s.role === 'pr-review')!.agent!.runners
+    .map((r) => ({ harness: 'fake' as const, model: 'stock-inconclusive', prompt: r.prompt }))
+  db.updateColumn(review.id, { trigger: {
+    ...trigger('stock-inconclusive', stockRunners[0]!.prompt, null, build.id), runners: stockRunners
+  } })
+  const id = db.createTask(boardId, review.id, 'Review PR #91')
+  db.setTaskState(id, { pr_number: 91, pr_url: 'https://github.com/acme/widget/pull/91' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id).column_id).toBe(review.id)
+  const turns = db.listRuns(id).map((run) => firstUserTurn(db, run.id))
+  expect(turns).toHaveLength(4)
+  for (const turn of turns) {
+    expect(turn).toContain('PR-DIFF-DETAIL')
+    expect(turn).toMatch(/revision:/i)
+    expect(turn).toContain('Freshness:')
+  }
   expect(collections).toBe(1)
 })
 

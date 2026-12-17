@@ -1,4 +1,4 @@
-import { NO_COMMANDS, STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
+import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ANALYTICS_ACTIVITY_KINDS,
@@ -636,7 +636,7 @@ const STEPS: Step[] = [
       let trigger: Trigger
       try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
       // Compatibility for stock workflows saved before stage roles existed; never infer from the display name.
-      if (trigger.prompt === STOCK_REVIEW_PROMPT || trigger.prompt === LEGACY_STOCK_REVIEW_PROMPT) {
+      if (trigger.prompt === STOCK_REVIEW_PROMPT || trigger.prompt === PREVIOUS_STOCK_REVIEW_PROMPT || trigger.prompt === LEGACY_STOCK_REVIEW_PROMPT) {
         run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
       } else if (trigger.prompt.includes('The card names a pull request.') &&
         (trigger.runners?.length ?? 0) > 1 && trigger.runners?.every((r) => r.prompt.includes('The card names a pull request.'))) {
@@ -707,7 +707,19 @@ export const LEGACY_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.descri
   '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
   'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
   'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
-  'Do not fail over style nits or optional suggestions. ' + NO_COMMANDS + '\n\n{{diff}}'
+  'Do not fail over style nits or optional suggestions. You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.\n\n{{diff}}'
+
+/** Exact evidence-era stock Review prompt shipped immediately before the evidence handoff wording update. */
+export const PREVIOUS_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Verification evidence (Baton-recorded Script results and agent-reported Build summaries/artifacts; check their provenance and freshness):\n{{review.evidence}}\n\n' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. ' +
+  'You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.\n\n{{diff}}'
 
 export { STOCK_BUILD_PROMPT }
 
