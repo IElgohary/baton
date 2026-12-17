@@ -1666,7 +1666,7 @@ export function createRunner(d: RunnerDeps) {
           const evidence = await d.collectPrReviewEvidence(board.repo_path, num)
           if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
           const identity = evidence.identity.available ? evidence.identity.value : null
-          const responseRepo = identity?.url.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/i)
+          const responseRepo = identity?.url?.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/i)
           const mismatch = identity !== null && (identity.number !== num || (responseRepo != null && Number(responseRepo[2]) !== num))
           const repoMismatch = repos.length === 1 && identity !== null &&
             (!responseRepo || repos[0] !== responseRepo[1].toLowerCase().replace(/\.git$/, ''))
