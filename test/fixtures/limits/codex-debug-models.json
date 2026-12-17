@@ -1,0 +1,25 @@
+{
+ "models": [
+  {
+   "slug": "gpt-6.2-sol",
+   "display_name": "GPT-6.2-Sol",
+   "visibility": "list",
+   "context_window": 500000,
+   "max_output_tokens": null
+  },
+  {
+   "slug": "gpt-6.2-astra",
+   "display_name": "GPT-6.2-Astra",
+   "visibility": "list",
+   "context_window": 272000,
+   "max_output_tokens": null
+  },
+  {
+   "slug": "codex-auto-review",
+   "display_name": "Codex Auto Review",
+   "visibility": "hide",
+   "context_window": 272000,
+   "max_output_tokens": null
+  }
+ ]
+}

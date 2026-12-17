@@ -1,0 +1,23 @@
+{"id":"state","type":"response","command":"get_state","success":true,"data":{"model":{"type":"chat","id":"moonshotai/kimi-k2.7-code","name":"MoonshotAI: Kimi K2.7 Code","provider":"openrouter"},"sessionId":"sess-models-001","messageCount":0}}
+{"id":"p1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"openrouter","model":"moonshotai/kimi-k2.7-code","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"pending","timestamp":1800000000000}}
+{"type":"message_update","usage":{"input":100,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":101,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.0003}},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Routing provider "}}
+{"type":"message_update","usage":{"input":100,"output":10,"cacheRead":10,"cacheWrite":0,"totalTokens":120,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.0008}},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"answered with a concrete build."}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Routing provider answered with a concrete build."}],"api":"openai-completions","provider":"openrouter","model":"moonshotai/kimi-k2.7-code","responseModel":"moonshotai/kimi-k2.7-code-20260101","responseId":"gen-models-1","usage":{"input":100,"output":20,"cacheRead":10,"cacheWrite":0,"reasoning":5,"totalTokens":135,"cost":{"input":0.0006,"output":0.00045,"cacheRead":0,"cacheWrite":0,"total":0.00105,"totalFromProvider":true}},"stopReason":"stop","timestamp":1800000000000,"durationMs":1200}}
+{"type":"turn_end"}
+{"type":"agent_settled"}
+{"id":"p2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-4-5","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"pending","timestamp":1800000010000}}
+{"type":"message_update","usage":{"input":200,"output":5,"cacheRead":0,"cacheWrite":40,"totalTokens":245,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.0018}},"assistantMessageEvent":{"type":"toolcall_delta","contentIndex":0,"delta":"{\"path\":\"x.txt\"}"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call-models-1","name":"write","arguments":{"path":"x.txt","content":"hi"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-4-5","responseModel":"claude-opus-4-5-20251101","responseId":"msg-models-2a","usage":{"input":200,"output":30,"cacheRead":0,"cacheWrite":40,"totalTokens":270,"cost":{"input":0.0012,"output":0.00045,"cacheRead":0,"cacheWrite":0.00069,"total":0.00234,"totalFromProvider":true}},"stopReason":"toolUse","timestamp":1800000010000,"durationMs":800}}
+{"type":"tool_execution_start","toolCallId":"call-models-1","toolName":"write","args":{"path":"x.txt","content":"hi"}}
+{"type":"tool_execution_end","toolCallId":"call-models-1","toolName":"write","result":{"content":[{"type":"text","text":"Successfully wrote to x.txt"}]},"isError":false}
+{"type":"message_start","message":{"role":"assistant","content":[],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-4-5","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"pending","timestamp":1800000020000}}
+{"type":"message_update","usage":{"input":250,"output":8,"cacheRead":60,"cacheWrite":0,"totalTokens":318,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Wrote the file."}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Wrote the file."}],"api":"anthropic-messages","provider":"anthropic","model":"claude-opus-4-5","responseModel":"claude-opus-4-5-20251101","responseId":"msg-models-2b","usage":{"input":250,"output":12,"cacheRead":60,"cacheWrite":0,"reasoning":3,"totalTokens":325,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":true}},"stopReason":"stop","timestamp":1800000020000,"durationMs":600}}
+{"type":"turn_end"}
+{"type":"agent_settled"}

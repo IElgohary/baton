@@ -6,6 +6,7 @@ import {
   type TicketChatTrigger
 } from '../shared/analytics'
 import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, Run, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
+import { collectReviewEvidence } from '../shared/reviewEvidence'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
@@ -143,6 +144,7 @@ interface FanoutContext {
   diff: string
   prevSummary: string
   blockerReferences: string
+  reviewEvidence: string
   maxTurns: number
   idleTimeoutMin: number
 }
@@ -635,6 +637,7 @@ export function createRunner(d: RunnerDeps) {
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
+      const reviewEvidence = trigger.prompt.includes('{{review.evidence}}') ? await reviewEvidenceFor(taskId, worktree, board) : ''
       const taskAtts = d.attachments?.resolveTask(taskId) ?? []
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
@@ -654,6 +657,7 @@ export function createRunner(d: RunnerDeps) {
           'epic.description': epic?.description ?? '',
           'epic.attachments': epicAttSection,
           'prev.summary': d.db.lastSummary(taskId),
+          'review.evidence': reviewEvidence,
           // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
           'script.output': formatScriptOutput({
             checks: scriptsOf(board),
@@ -998,6 +1002,7 @@ export function createRunner(d: RunnerDeps) {
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
         diff, prevSummary, blockerReferences: renderBlockerReferences(d.db, d.db.getTask(taskId)),
+        reviewEvidence: effective.some((c) => c.prompt.includes('{{review.evidence}}')) ? await reviewEvidenceFor(taskId, worktree, board) : '',
         maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
       }
 
@@ -1059,6 +1064,7 @@ export function createRunner(d: RunnerDeps) {
         'epic.title': ctx.epicTitle,
         'epic.description': ctx.epicDescription,
         'prev.summary': ctx.prevSummary,
+        'review.evidence': ctx.reviewEvidence,
         'script.output': formatScriptOutput({
           checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
           evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
@@ -1507,6 +1513,22 @@ export function createRunner(d: RunnerDeps) {
       }
     } catch { /* task deleted mid-run */ }
     return identity
+  }
+
+  async function reviewEvidenceFor(taskId: number, worktree: string, board: Board): Promise<string> {
+    let currentSha = ''
+    let isDirty = false
+    try {
+      currentSha = await d.git.headSha(worktree)
+      isDirty = await d.git.isDirty(worktree)
+    } catch { /* unknown checkout identity remains visible to the reviewer */ }
+    const boardData = d.db.getBoard(board.id)
+    const buildColumnIds = new Set(boardData.columns.filter((column) => /build/i.test(column.name)).map((column) => column.id))
+    const buildRuns = d.db.listRuns(taskId).filter((run) => buildColumnIds.has(run.column_id))
+    return collectReviewEvidence({
+      scripts: scriptsOf(board), evidence: d.db.listTaskVerificationEvidence(taskId), currentSha, isDirty,
+      buildRuns, buildArtifacts: d.db.listArtifacts(taskId)
+    })
   }
 
   async function checkCorrectionCompatibility(
