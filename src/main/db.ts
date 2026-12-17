@@ -2127,7 +2127,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     getTask: mustTask,
     createTask(
       boardId: number, columnId: number, title: string, description = '', workflowId?: number | null, epicContextId?: number,
-      snapshot?: { branch: string; worktree: string; base: string; tip: string }
+      blockerIds: number[] = []
     ): number {
       const column = get<Row>('SELECT * FROM columns WHERE id = ?', columnId)
       if (!column || Number(column.board_id) !== boardId) throw new Error('Column is not on this board')
@@ -2141,12 +2141,16 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       } else owner = null
       return tx(() => {
         const number = takeNumber(boardId)
-        return Number(run(`INSERT INTO tasks (
-          board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context,
-          branch, worktree_path, epic_base_sha, merge_base
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        const id = Number(run(`INSERT INTO tasks (
+          board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         boardId, columnId, taskIds(columnId).length, title, description, owner, number, epicContextId ?? null,
-        Number(epicContextId !== undefined), snapshot?.branch ?? null, snapshot?.worktree ?? null, snapshot?.base ?? null, snapshot?.tip ?? null).lastInsertRowid)
+        Number(epicContextId !== undefined)).lastInsertRowid)
+        for (const blocker of new Set(blockerIds)) {
+          if (blocker === id || mustTask(blocker).board_id !== boardId) throw new Error('Invalid blocker for this card')
+          run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', id, blocker)
+        }
+        return id
       })
     },
     updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
@@ -2299,7 +2303,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
     setTaskState(id: number, patch: {
       branch?: string; worktree_path?: string | null
-      merged_at?: string | null; merge_base?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
+      merged_at?: string | null; merge_base?: string | null; epic_base_sha?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
       published_at?: string | null; finished_at?: string | null
       auto_start?: number; attention?: Attention | null; failure_bounces?: number; blocker?: TaskBlocker | null
     }) {

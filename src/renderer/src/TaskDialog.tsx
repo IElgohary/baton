@@ -642,13 +642,15 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const gate = verificationGate(board, verification)
   const blocked = task.status === 'blocked'
-  const finishCandidate = !busy && !blocked && task.branch && canFinishAgain(board, task)
-  const canRun = !busy && !blocked && column?.trigger
+  const combining = task.uses_epic_context && !task.merge_base
+  const finishCandidate = !busy && !blocked && !combining && task.branch && canFinishAgain(board, task)
+  const canRun = !busy && !blocked && (combining ? !column?.is_done : column?.trigger)
   if (!busy && !finishCandidate && !canRun && !guide && !task.finish_error && !blocked) return null
+  const queueMessage = combining && task.blocked ? 'Waiting for the epic tasks to finish…' : 'Waiting for a free slot…'
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
+        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? queueMessage : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
         {guide && (
           <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
@@ -661,7 +663,7 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
               title="Rerun preflight first, then continue this step">Resume</button>
           </>
         )}
-        {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
+        {canRun && <button className="btn" title="Continue on the current worktree" onClick={() => act(call('retryTask', task.id))}>{combining ? 'Resume combining' : `↻ Run ${column!.name} again`}</button>}
         {finishCandidate && (
           <button className="btn-primary" disabled={working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
@@ -1323,7 +1325,7 @@ export function FinishPanel({ task, board, busy, act, verification }: {
       This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
     </div>
   )
-  if (!task.branch) return null // never ran: nothing to finish
+  if (!task.branch || (task.uses_epic_context && !task.merge_base)) return null
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center gap-2">

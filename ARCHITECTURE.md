@@ -125,11 +125,11 @@ A board can hold several workflows. A workflow is only a **name + entry column**
 
 The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
 
-## Epic chat and combined Backlog cards
+## Epic chat and combined cards
 
 **Epic chat** runs from the epic dialog and includes the current specification, attachments, board workflows, pending draft, and epic cards with their descriptions, statuses, dependencies, branches, PRs, and latest handoffs. It resumes the conversation in the current app session and refreshes the epic context on each message. A completed turn can update the description via `epic.md` and append proposed follow-up cards via `tasks.json`. The user reviews and approves the proposals, including dependencies on existing cards and earlier proposals.
 
-**Create combined Backlog card** merges the committed branches of the finished epic into an isolated checkout before creating an idle Backlog card. It skips commits already reachable from the base or another selected branch, so an ancestor cannot conflict before a descendant's resolution is applied. Incomplete source cards, uncommitted source work, or merge conflicts surface as errors. The recorded snapshot tip remains the card's own change baseline for finishing, while the Changes tab and review prompts compare against the base commit before the epic was combined. Sessions in QA, Review or any other workflow have the same epic context. If a card session proposes `tasks.json`, the user can load it into the epic's draft from Artifacts.
+**Create combined card** queues a card in Backlog behind all existing epic cards. Once the dependencies resolve, the runner prepares a private checkout and merges the independent branch tips. If a merge conflicts, the full-auto agent gets the untouched merge in progress and any remaining commits. Questions and answers stay on that card. The runner accepts completion when the source commits are ancestors of a clean checkout. The card keeps the finished checkout for QA or Review and its Changes tab shows the diff from the original base of the combined checkout. A card session can propose follow-ups by saving a `tasks.json` artifact for the epic draft.
 
 Existing Verify cards continue through their assigned columns. Breakdown tasks go to the first column without a trigger, or to the entry column of the workflow chosen at approval. A task with its own workflow starts at that workflow's entry.
 

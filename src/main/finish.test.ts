@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +7,8 @@ import type { FinishMode, VerificationCheck, VerificationOutcome } from '../shar
 import { createApi } from './api'
 import { createDb, type Db } from './db'
 import { createFinisher } from './finish'
+import { createRunner, type RunnerDeps } from './runner'
+import { fake } from '../../test/fake-harness'
 import { createGit } from './git'
 import { exec } from './proc'
 import { evaluateTaskVerification } from './verify'
@@ -82,39 +84,59 @@ function setup(mode: FinishMode, o: { dbFile?: string } = {}) {
       exit_code: outcome === 'passed' ? 0 : 1, started_at: new Date().toISOString(), ended_at: new Date().toISOString()
     })
   }
-  const api = createApi({
+  const makeApi = (runner?: ReturnType<typeof createRunner>) => createApi({
     limits: {} as never,
     db, git, verification: (taskId) => evaluateTaskVerification({ db, git }, taskId),
-    runner: { pump: () => {}, onEnter: () => {} } as never, breakdowns: {} as never, finisher, prs: {} as never,
+    runner: runner ?? { pump: () => {}, onEnter: () => {} } as never, breakdowns: {} as never, finisher, prs: {} as never,
     harnesses: [], exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
     pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
   })
-  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, task, git, notes, worktreeRoot, api, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
+  return { db, boardId, repo, origin, finisher, makeFinisher, gh, prs, task, git, notes, worktreeRoot, api: makeApi(), makeApi, requireVerification, seedRun, dbFile: o.dbFile, setActive: (s: Set<number>) => { active = s } }
 }
 
-test('a combined epic card starts idle in Backlog with both branches in its own worktree', async () => {
-  const { api, db, boardId, repo, task } = setup('pr')
-  const epicId = db.createEpic(boardId, 'Search', 'Find archived cards', '#000')
+function combinedRunner(env: ReturnType<typeof setup>, model: string, spawnAgent: RunnerDeps['spawn'] = spawn) {
+  const harness = { ...fake, sessionArgs: (options: Parameters<typeof fake.sessionArgs>[0]) =>
+    fake.sessionArgs({ ...options, model }) }
+  return createRunner({
+    db: env.db, git: env.git, worktreeRoot: env.worktreeRoot,
+    harnesses: [harness], resolveBin: () => process.execPath, spawn: spawnAgent, push: () => {}
+  })
+}
+
+test('combined card queues behind every source and keeps the original base for its diff', async () => {
+  const env = setup('pr')
+  const { db, boardId, repo, task } = env
+  const epicId = db.createEpic(boardId, 'Search', '', '#000')
   const index = await task('index', { epic: epicId })
   const views = await task('views', { epic: epicId })
-  const main = sh(repo, 'rev-parse', 'HEAD')
-  const id = await api.createEpicContextTask(epicId)
+  for (const id of [index, views]) {
+    db.setStatus(id, 'queued')
+    db.setStatus(id, 'idle')
+  }
+  const runner = combinedRunner(env, 'ok')
+  const api = env.makeApi(runner)
+  const id = api.createEpicContextTask(epicId)
   const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  expect(db.getTask(id)).toMatchObject({ status: 'queued', column_id: backlog.id, blocked_by: [index, views], worktree_path: null })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  db.moveTask(index, done.id, 0)
+  runner.pump()
+  expect(db.listRuns(id)).toHaveLength(0)
+  db.moveTask(views, done.id, 0)
+  runner.pump()
+  await vi.waitFor(() => expect(db.getTask(id).status).toBe('succeeded'))
   const card = db.getTask(id)
-  expect(card).toMatchObject({ epic_id: epicId, uses_epic_context: true, column_id: backlog.id, status: 'idle', blocked_by: [], epic_base_sha: main })
-  expect(sh(card.worktree_path!, 'branch', '--show-current')).toBe(card.branch)
+  expect(card).toMatchObject({ column_id: backlog.id, uses_epic_context: true, epic_base_sha: sh(repo, 'rev-parse', 'HEAD') })
   expect(readFileSync(join(card.worktree_path!, 'index.txt'), 'utf8')).toBe('index\n')
   expect(readFileSync(join(card.worktree_path!, 'views.txt'), 'utf8')).toBe('views\n')
   expect(card.merge_base).toBe(sh(card.worktree_path!, 'rev-parse', 'HEAD'))
   expect(await api.getChanges(id)).toContain('+++ b/index.txt')
   expect(await api.getChanges(id)).toContain('+++ b/views.txt')
-  expect(sh(repo, 'rev-parse', 'HEAD')).toBe(main)
-  expect(sh(db.getTask(index).worktree_path!, 'status', '--porcelain')).toBe('')
-  expect(sh(db.getTask(views).worktree_path!, 'status', '--porcelain')).toBe('')
 })
 
 test('a combined card uses a descendant that already resolved its ancestor’s conflict with main', async () => {
-  const { api, db, boardId, git, repo, task } = setup('pr')
+  const env = setup('pr')
+  const { db, boardId, git, repo, task } = env
   const epicId = db.createEpic(boardId, 'Search', '', '#000')
   const first = await task('index', { epic: epicId })
   const firstDir = db.getTask(first).worktree_path!
@@ -132,29 +154,64 @@ test('a combined card uses a descendant that already resolved its ancestor’s c
   await git.commitAll(secondDir, 'Resolve against upstream')
   const tip = await git.headSha(secondDir)
 
-  const combined = db.getTask(await api.createEpicContextTask(epicId))
+  const done = db.getBoard(boardId).columns.find((column) => column.is_done)!
+  for (const source of [first, second]) db.moveTask(source, done.id, 0)
+  const id = env.makeApi(combinedRunner(env, 'ok')).createEpicContextTask(epicId)
+  await vi.waitFor(() => expect(db.getTask(id).status).toBe('succeeded'))
+  const combined = db.getTask(id)
   expect(combined.epic_base_sha).toBe(base)
   expect(await git.isAncestor(repo, tip, combined.merge_base!)).toBe(true)
   expect(readFileSync(join(combined.worktree_path!, 'a.txt'), 'utf8')).toBe('index implementation updated for upstream\n')
-  expect(readFileSync(join(combined.worktree_path!, 'index.txt'), 'utf8')).toBe('index\n')
-  expect(readFileSync(join(combined.worktree_path!, 'views.txt'), 'utf8')).toBe('views\n')
   expect(readFileSync(join(firstDir, 'a.txt'), 'utf8')).toBe('index implementation\n')
 })
 
-test('a conflicting epic snapshot reports the failed card without creating a partial card', async () => {
-  const { api, db, boardId, git, repo, task, finisher } = setup('pr')
+test.each([true, false])('a combined card keeps the conflict and only accepts a committed resolution (%s)', async (resolveConflict) => {
+  const env = setup('pr')
+  const { db, boardId, git, task } = env
   const epicId = db.createEpic(boardId, 'Search', '', '#000')
   const first = await task('index', { epic: epicId, empty: true })
   const second = await task('views', { epic: epicId, empty: true })
-  for (const [id, text] of [[first, 'one'], [second, 'two']] as const) {
-    const dir = db.getTask(id).worktree_path!
-    writeFileSync(join(dir, 'a.txt'), `${text}\n`)
-    await git.commitAll(dir, text)
+  const third = await task('browser', { epic: epicId })
+  const [firstDir, secondDir] = [first, second].map((id) => db.getTask(id).worktree_path!)
+  for (const [dir, content] of [[firstDir, 'one'], [secondDir, 'two']]) {
+    writeFileSync(join(dir, 'a.txt'), content)
+    await git.commitAll(dir, content)
   }
-  await expect(api.createEpicContextTask(epicId)).rejects.toThrow(/#2 .*conflicts in a.txt/)
-  expect(db.getBoard(boardId).tasks.map((t) => t.id).sort()).toEqual([first, second])
-  expect(finisher.worktrees(boardId)).toHaveLength(2)
-  expect(sh(repo, 'branch', '--list', 'baton/epic-*')).toBe('')
+  const thirdTip = await git.headSha(db.getTask(third).worktree_path!)
+  const runner = combinedRunner(env, 'ask', (bin, args, options) => {
+    const dir = String(options.cwd)
+    if (args.at(-1) && resolveConflict) {
+      writeFileSync(join(dir, 'a.txt'), 'one and two')
+      sh(dir, 'add', 'a.txt')
+      sh(dir, 'commit', '-qm', 'Resolve both changes')
+      sh(dir, 'merge', '--no-edit', thirdTip)
+    }
+    return spawn(bin, args, options)
+  })
+  const id = env.makeApi(runner).createEpicContextTask(epicId)
+  await vi.waitFor(() => expect(db.getTask(id).status).toBe('waiting'))
+  const before = db.getTask(id)
+  const [run] = db.listRuns(id)
+  expect(before.merge_base).toBeNull()
+  expect(await git.hasRef(before.worktree_path!, 'MERGE_HEAD')).toBe(true)
+  expect(db.runEvents(run.id)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'user', text: expect.stringContaining(thirdTip) }),
+    expect.objectContaining({ kind: 'info', text: expect.stringContaining('conflicted in a.txt') })
+  ]))
+  runner.answer(id, 'Keep both')
+  await vi.waitFor(() => expect(db.getTask(id).status).toBe(resolveConflict ? 'succeeded' : 'failed'))
+  expect(db.getTask(id).worktree_path).toBe(before.worktree_path)
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(readFileSync(join(firstDir, 'a.txt'), 'utf8')).toBe('one')
+  expect(readFileSync(join(secondDir, 'a.txt'), 'utf8')).toBe('two')
+  if (resolveConflict) {
+    expect(readFileSync(join(before.worktree_path!, 'a.txt'), 'utf8')).toBe('one and two')
+    expect(readFileSync(join(before.worktree_path!, 'browser.txt'), 'utf8')).toBe('browser\n')
+    expect(db.getTask(id).merge_base).toBe(await git.headSha(before.worktree_path!))
+  } else {
+    expect(db.getTask(id).merge_base).toBeNull()
+    expect(db.listRuns(id)[0].summary).toContain('combined checkout is incomplete')
+  }
 })
 
 test('merge mode: commits leftover work, merges into main, removes the worktree, keeps the branch', async () => {

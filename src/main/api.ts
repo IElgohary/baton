@@ -883,7 +883,20 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    createEpicContextTask: (epicId: number) => d.finisher.createEpicContextTask(epicId),
+    createEpicContextTask(epicId: number) {
+      const epic = d.db.getEpic(epicId)
+      if (!epic) throw new Error(`Epic ${epicId} not found`)
+      const { columns, tasks } = d.db.getBoard(epic.board_id)
+      const backlog = columns.find((column) => column.shared_role === 'backlog')
+      if (!backlog) throw new Error('The board has no shared Backlog column')
+      const blockers = tasks.filter((task) => task.epic_id === epicId).map((task) => task.id)
+      if (!blockers.length) throw new Error('Add a task to the epic first.')
+      const id = d.db.createTask(epic.board_id, backlog.id, `Combined: ${epic.title}`,
+        'Combine the epic branches in this card’s checkout. Resolve any merge conflicts, run relevant checks, and commit the resolution.',
+        undefined, epicId, blockers)
+      d.runner.onEnter(id)
+      return id
+    },
     reviewEpicTasksFromCard(taskId: number) {
       const task = d.db.getTask(taskId)
       const epic = task.uses_epic_context && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined

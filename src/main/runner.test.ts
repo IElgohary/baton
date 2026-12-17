@@ -181,6 +181,7 @@ function setup(o: {
     db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
     collectPrReviewEvidence: o.collectPrReviewEvidence,
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async (_r, name) => branches.has(name),
       diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return o.diffs?.[diffs.length - 1] ?? 'DIFF' },
@@ -1077,6 +1078,7 @@ test('the diff baseline is recorded after blockers are merged, before the agent 
   const order: string[] = []
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       merge: async (_dir, branch) => { order.push(`merge:${branch}`); return { ok: true, changed: false, conflicts: [], error: '' } },
       headSha: async () => { order.push('head'); return 'MERGED-HEAD' },
       diff: async (dir, base, opts) => { order.push('diff'); diffs.push({ dir, base, from: opts?.from }); return 'CARD-ONLY-DIFF' }
@@ -1106,6 +1108,7 @@ test('later sessions keep the original baseline, so the card’s own changes acc
   let head = 'H1'
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       headSha: async () => head,
       isAncestor: async (_repo, a, b) => a === b || (a === 'H1' && b === 'H2')
     }
@@ -1129,6 +1132,7 @@ test('later sessions keep the original baseline, so the card’s own changes acc
 test('a conflicted blocker merge does not become the baseline (blocker content stays out of the card diff)', async () => {
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       merge: async () => ({ ok: false, changed: false, conflicts: ['a.txt'], error: '' }),
       headSha: async () => 'CONFLICTING-HEAD'
     }
@@ -1152,6 +1156,7 @@ test('a conflicted blocker merge does not become the baseline (blocker content s
 test('a baseline that is gone or no longer in the card history is re-established from the worktree', async () => {
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       headSha: async () => 'FRESH-HEAD',
       isAncestor: async () => false // e.g. the branch was recreated: the old baseline is meaningless
     }
@@ -1176,7 +1181,7 @@ test('a card entering Done calls the finish hook (not for ⚡ columns)', async (
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true, logOneline: async () => '', diffStat: async () => '' },
+    git: { branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false, ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true, logOneline: async () => '', diffStat: async () => '' },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -2081,6 +2086,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   const runner = createRunner({
     db, harnesses: [spy], attachments, spawn,
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
       merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
@@ -2537,8 +2543,9 @@ test('an epic context card gets live epic details in Backlog chat and after ente
   const implementationRun = db.createRun({ task_id: implementation, column_id: backlog.id, harness: 'fake', model: 'echo' })
   db.finishRun(implementationRun, true, 'The index handles title prefixes')
   const [outside] = api.approveDraft(db.createEpic(boardId, 'Unrelated', '', '#000000'), [{ title: 'Private to another epic', description: '', blockedBy: [] }])
-  const id = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epic, {
-    branch: 'combined-epic', worktree: join(root, 'combined-epic'), base: 'base-before-epic', tip: 'combined-tip'
+  const id = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epic)
+  db.setTaskState(id, {
+    branch: 'combined-epic', worktree_path: join(root, 'combined-epic'), epic_base_sha: 'base-before-epic', merge_base: 'combined-tip'
   })
   db.updateTask(id, { harness: 'fake', model: 'echo' })
   api.newTaskSession(id, 'What should we test?')

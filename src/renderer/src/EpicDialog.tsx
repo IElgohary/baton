@@ -162,9 +162,9 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
         <div className="flex items-center gap-2">
           <button className="btn-danger" onClick={remove}>Delete epic</button>
           <div className="flex-1" />
-          <button className="btn" disabled={creatingContextTask} onClick={() => void createContextTask()}
-            title="Merge the finished epic branches into a new Backlog card for QA or review">
-            {creatingContextTask ? 'Preparing combined worktree…' : 'Create combined Backlog card'}
+          <button className="btn" disabled={creatingContextTask || !epicCards.length} onClick={() => void createContextTask()}
+            title="Queue a card that combines the epic branches and resolves merge conflicts">
+            {creatingContextTask ? 'Creating combined card…' : 'Create combined card'}
           </button>
           <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
         </div>
