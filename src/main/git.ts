@@ -296,6 +296,12 @@ export function createGit(exec: Exec) {
     },
     /** Is `a` already contained in `b`? */
     isAncestor: async (repo: string, a: string, b: string) => (await git(repo, 'merge-base', '--is-ancestor', a, b)).code === 0,
+    /** Return the commits that aren't already reachable from another input commit. */
+    async independentCommits(repo: string, commits: string[]): Promise<Set<string>> {
+      const r = await git(repo, 'merge-base', '--independent', ...commits)
+      if (r.code !== 0) throw new Error(`Could not identify independent epic commits: ${(r.stderr || r.stdout).trim()}`)
+      return new Set(r.stdout.trim().split('\n'))
+    },
     async push(repo: string, branch: string): Promise<void> {
       const r = await git(repo, 'push', '-u', 'origin', `${branch}:${branch}`)
       if (r.code !== 0) throw new Error(`git push failed: ${(r.stderr || r.stdout).trim()}`)

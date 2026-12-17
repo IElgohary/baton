@@ -113,6 +113,34 @@ test('a combined epic card starts idle in Backlog with both branches in its own 
   expect(sh(db.getTask(views).worktree_path!, 'status', '--porcelain')).toBe('')
 })
 
+test('a combined card uses a descendant that already resolved its ancestor’s conflict with main', async () => {
+  const { api, db, boardId, git, repo, task } = setup('pr')
+  const epicId = db.createEpic(boardId, 'Search', '', '#000')
+  const first = await task('index', { epic: epicId })
+  const firstDir = db.getTask(first).worktree_path!
+  writeFileSync(join(firstDir, 'a.txt'), 'index implementation\n')
+  await git.commitAll(firstDir, 'Implement indexing')
+  const second = await task('views', { epic: epicId, blockers: [first] })
+  const secondDir = db.getTask(second).worktree_path!
+
+  writeFileSync(join(repo, 'a.txt'), 'changed upstream\n')
+  await git.commitAll(repo, 'Change the same line upstream')
+  sh(repo, 'push', '-q', 'origin', 'main')
+  const base = await git.headSha(repo)
+  expect(await git.merge(secondDir, base)).toMatchObject({ ok: false, conflicts: ['a.txt'] })
+  writeFileSync(join(secondDir, 'a.txt'), 'index implementation updated for upstream\n')
+  await git.commitAll(secondDir, 'Resolve against upstream')
+  const tip = await git.headSha(secondDir)
+
+  const combined = db.getTask(await api.createEpicContextTask(epicId))
+  expect(combined.epic_base_sha).toBe(base)
+  expect(await git.isAncestor(repo, tip, combined.merge_base!)).toBe(true)
+  expect(readFileSync(join(combined.worktree_path!, 'a.txt'), 'utf8')).toBe('index implementation updated for upstream\n')
+  expect(readFileSync(join(combined.worktree_path!, 'index.txt'), 'utf8')).toBe('index\n')
+  expect(readFileSync(join(combined.worktree_path!, 'views.txt'), 'utf8')).toBe('views\n')
+  expect(readFileSync(join(firstDir, 'a.txt'), 'utf8')).toBe('index implementation\n')
+})
+
 test('a conflicting epic snapshot reports the failed card without creating a partial card', async () => {
   const { api, db, boardId, git, repo, task, finisher } = setup('pr')
   const epicId = db.createEpic(boardId, 'Search', '', '#000')

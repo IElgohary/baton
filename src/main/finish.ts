@@ -11,7 +11,7 @@ import { evaluateTaskVerification } from './verify'
 
 export interface FinisherDeps {
   db: Db
-  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree' | 'checkoutBase' | 'merge' | 'abortMerge' | 'attachNewBranch' | 'removeBranchAt'>
+  git: Pick<Git, 'isDirty' | 'headSha' | 'branchSha' | 'commitAll' | 'hasOwnCommits' | 'hasRemote' | 'remoteHasBranch' | 'isAncestor' | 'independentCommits' | 'mergeBase' | 'push' | 'mergeIntoBase' | 'removeWorktree' | 'checkoutBase' | 'merge' | 'abortMerge' | 'attachNewBranch' | 'removeBranchAt'>
   /** Where task worktrees live; notify-mode combined epic worktrees are created under it too. */
   worktreeRoot: string
   /** The same live verification snapshot the API uses; defaults to evaluating from db + git. */
@@ -311,6 +311,7 @@ export function createFinisher(d: FinisherDeps) {
       try {
         await d.git.checkoutBase(board.repo_path, board.base_branch, worktree)
         const base = await d.git.headSha(worktree)
+        const sources = new Map<string, Task>()
         for (const card of sourceCards) {
           if (!card.branch || (card.uses_epic_context && (!card.merge_base || !ready(card)))) continue
           const sha = await d.git.branchSha(board.repo_path, card.branch)
@@ -322,9 +323,17 @@ export function createFinisher(d: FinisherDeps) {
             if (card.merged_at) continue
             throw new Error(`Cannot find branch ${card.branch} for card #${card.number}`)
           }
+          if (!sources.has(sha)) sources.set(sha, card)
+        }
+        // A descendant may already resolve a conflict between its ancestor and the current base.
+        const independent = await d.git.independentCommits(board.repo_path, [base, ...sources.keys()])
+        for (const [sha, card] of sources) {
+          if (sha === base || !independent.has(sha)) continue
           const merge = await d.git.merge(worktree, sha)
           if (!merge.ok) {
-            const detail = merge.conflicts.length ? `conflicts in ${merge.conflicts.join(', ')}` : merge.error
+            const detail = merge.conflicts.length
+              ? `conflicts in ${merge.conflicts.join(', ')}. Commit the resolution on an epic card branch that includes the conflicting changes, then retry.`
+              : merge.error
             throw new Error(`Could not combine card #${card.number} (${card.branch}): ${detail}`)
           }
         }
