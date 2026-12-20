@@ -242,9 +242,22 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   }
   const onTurnEnd = (e: Extract<SessionEvent, { kind: 'turn_end' }>) => {
     if (outcome || killReason) return
-    // Artifacts may be in streamed messages or only in the final reply: take both, last version per name.
-    const saved = new Map(extractArtifacts(turnText + '\n' + e.response).artifacts.map((x) => [x.name, x]))
-    for (const x of saved.values()) {
+    // The final reply can repeat streamed artifacts. Match occurrences by content so
+    // repeated saves within either source remain distinct while mirrored output is counted once.
+    const streamed = extractArtifacts(turnText).artifacts
+    const unmatched = new Map<string, number>()
+    for (const x of streamed) {
+      const key = JSON.stringify([x.name, x.content])
+      unmatched.set(key, (unmatched.get(key) ?? 0) + 1)
+    }
+    const saved = [...streamed]
+    for (const x of extractArtifacts(e.response).artifacts) {
+      const key = JSON.stringify([x.name, x.content])
+      const count = unmatched.get(key) ?? 0
+      if (count) unmatched.set(key, count - 1)
+      else saved.push(x)
+    }
+    for (const x of saved) {
       safe('onArtifact', () => s.onArtifact(x), undefined)
       safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
     }

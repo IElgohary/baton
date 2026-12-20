@@ -60,6 +60,7 @@ process.stdin.on('data', (c) => {
       else usage('uq-1', 100, 50, { semantics: 'cumulative' })
     }
     if (scenario === 'usageerror') usage('ue-1', 9, 4)
+    if (scenario === 'multidraft') out({ t: 'end', v: '<artifact name="tasks.json">first</artifact><artifact name="tasks.json">[{"title":"Final"}]</artifact>\\n[DONE]' })
     if (scenario === 'draft') {
       usage('draft-1', 100, 50, { semantics: 'cumulative' })
       out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([

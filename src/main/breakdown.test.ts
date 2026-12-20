@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
@@ -434,4 +435,19 @@ test('starting another epic session retains the first transcript', async () => {
   expect(sessions[0].status).toBe('done')
   expect(db.epicSessionEvents(first.id)).toEqual(events)
   expect(sessions[1].event_count).toBe(events.length)
+})
+
+ test('persists every artifact save in one turn in order', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-artifacts-')), 'db.sqlite')
+  const db = createDb(file)
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'multidraft')
+  await waitFor(() => !bd.get(epic).running)
+  const id = db.listEpicSessions(epic)[0].id
+  const raw = new DatabaseSync(file)
+  expect(raw.prepare('SELECT content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(id).map((r) => r.content))
+    .toEqual(['first', '[{"title":"Final"}]'])
+  raw.close()
+  db.close()
 })
