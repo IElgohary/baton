@@ -179,9 +179,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     const settings = d.db.getSettings()
     let first = true
     const record = (event: Breakdown['events'][number]) => {
-      if (first && event.kind === 'user' && answer) {
-        event = { kind: 'user', text: answer.text, ...(answer.attachments.length ? { attachments: answer.attachments.map((a) => a.attachment ?? { id: a.id, task_id: null, epic_id: null, scope: 'message' as const, name: a.name, mime_type: a.mimeType, size: a.size, created_at: '' }) } : {}) }
-      }
+      if (first && event.kind === 'user' && answer) { first = false; return }
       first = false
       d.db.addEpicSessionEvent(s.dbSessionId, event)
       s.events.push(event)
@@ -375,6 +373,10 @@ export function createBreakdowns(d: BreakdownDeps) {
       const msgAtts = attachmentIds.length && d.attachments
         ? d.attachments.promote(attachmentIds, { kind: 'epic', id: epicId }).harnessItems
         : []
+      const event: Breakdown['events'][number] = { kind: 'user', text: answer, ...(msgAtts.length ? { attachments: msgAtts.map((a) => a.attachment ?? { id: a.id, task_id: null, epic_id: null, scope: 'message' as const, name: a.name, mime_type: a.mimeType, size: a.size, created_at: '' }) } : {}) }
+      d.db.addEpicSessionEvent(s.dbSessionId, event)
+      s.events.push(event)
+      d.push({ type: 'breakdown', epicId, event })
       s.qaHistory.push({ question: s.question, answer, attachments: msgAtts })
       s.question = null
       s.error = null

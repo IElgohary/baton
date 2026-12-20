@@ -166,6 +166,24 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
   expect(() => bd.answer(epic, 'late')).toThrow(/not waiting/)
 })
 
+test('persists an accepted answer when resuming throws synchronously', async () => {
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
+  let calls = 0
+  const failingSpawn: typeof spawn = ((...args: Parameters<typeof spawn>) => {
+    if (++calls === 2) throw new Error('resume failed')
+    return spawn(...args)
+  }) as typeof spawn
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn: failingSpawn, push: () => {} })
+  bd.startBrainstorm(epic, 'fake', 'brainstorm')
+  await waitFor(() => bd.get(epic).question !== null)
+  expect(bd.get(epic).question).not.toBeNull()
+  const sessionId = db.listEpicSessions(epic)[0].id
+  bd.answer(epic, 'GitHub')
+  expect(db.getEpicSession(sessionId)?.status).toBe('failed')
+  expect(db.epicSessionEvents(sessionId).filter((e) => e.kind === 'user' && e.text === 'GitHub')).toHaveLength(1)
+})
+
 test('stopping a brainstorm while it waits on a question clears the question and attention without failure notice', async () => {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
