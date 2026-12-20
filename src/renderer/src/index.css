@@ -64,3 +64,35 @@ body { @apply bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutr
 @media (prefers-color-scheme: dark) {
   .shiki-token { color: var(--shiki-dark, inherit); }
 }
+
+.mobile-nav-item[aria-current='page'] {
+  @apply text-indigo-600 dark:text-indigo-400;
+}
+
+@media (width < 48rem) {
+  html, body, #root { height: 100dvh; overflow: hidden; }
+  .mobile-app-header, .mobile-drawer { padding-top: max(0.5rem, env(safe-area-inset-top)); }
+  .mobile-drawer { padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); }
+  .mobile-bottom-nav { padding-bottom: env(safe-area-inset-bottom); }
+  .mobile-nav-item { min-height: 56px; }
+  .btn, .btn-primary, .btn-ghost, .btn-danger, .nav-item, .input { min-height: 42px; }
+  input:not([type='checkbox']):not([type='radio']), textarea, select { font-size: 16px; max-width: 100%; }
+  .mobile-drawer button { min-height: 42px; min-width: 42px; }
+  .mobile-task-panel button[aria-label="Close"] { min-width: 42px; }
+  .mobile-task-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    width: 100%;
+    border-left: 0;
+    padding-top: env(safe-area-inset-top);
+  }
+  .mobile-task-panel > header { gap: 0.5rem; padding-inline: 0.75rem; }
+  .mobile-task-panel > footer, .mobile-modal-footer { padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); }
+  .mobile-review-guide { padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+  .mobile-error { position: fixed; inset: auto 0 max(4rem, env(safe-area-inset-bottom)) 0; z-index: 60; max-height: 40dvh; overflow-y: auto; box-shadow: 0 2px 12px #0003; }
+  .mobile-modal { padding-top: env(safe-area-inset-top); max-width: none; }
+  .mobile-task-panel [role='tabpanel'] { overflow-wrap: anywhere; }
+  .mobile-task-panel [role='tab'] { min-height: 40px; }
+  [data-card] { overflow-wrap: anywhere; }
+}

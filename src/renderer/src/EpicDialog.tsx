@@ -162,7 +162,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
             {contextTaskError}
           </div>
         )}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button className="btn-danger" onClick={remove}>Delete epic</button>
           <div className="flex-1" />
           {combined && onOpenTask
@@ -231,7 +231,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <h2 className="mb-2 text-sm font-semibold">Epic chat</h2>
-          <div className="flex items-end gap-3">
+          <div className="flex flex-wrap items-end gap-3">
             <label className="flex-1">
               <span className="label">Harness</span>
               <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel('') }}>
@@ -274,8 +274,8 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
 
         {draft && (
           <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
-            <div className="mb-2 flex items-center">
-              <span className="flex-1 text-sm font-semibold">Proposed tasks ({draft.length})</span>
+            <div className="mb-2 flex flex-wrap items-center gap-y-2">
+              <span className="w-full flex-1 text-sm font-semibold max-md:basis-full">Proposed tasks ({draft.length})</span>
               <button className="btn mr-2" onClick={() => setDraft([...draft, { title: '', description: '', blockedBy: [] }])}>+ Add</button>
               <button className="btn mr-2" onClick={() => act(call('discardDraft', epic.id)).then(() => setDraft(null))}>Discard</button>
               {workflows.length > 1 && (

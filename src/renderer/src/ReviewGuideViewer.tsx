@@ -18,6 +18,7 @@ import { DiffViewer, fileCardDomId, type DiffLayout, type DiffViewerEntry } from
 import { Markdown } from './Markdown'
 import { PrReviewModal } from './PrReviewModal'
 import { StatusBadge } from './StatusBadge'
+import { useMobileLayout } from './useMobileLayout'
 
 export type ReviewMode = 'guided' | 'all'
 
@@ -95,6 +96,8 @@ export function ReviewGuideViewer({
   onBack,
   onClose
 }: ReviewGuideViewerProps) {
+  const mobile = useMobileLayout()
+  const [showReviewNav, setShowReviewNav] = useState(false)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
   const [selectedArtifactName, setSelectedArtifactName] = useState<string | undefined>(initialArtifactName)
   const [rawDiff, setRawDiff] = useState<string | null>(initialDiff ?? null)
@@ -231,6 +234,7 @@ export function ReviewGuideViewer({
   const activeStep = steps[clampedStepIdx] ?? null
 
   const selectStep = useCallback((idx: number) => {
+    setShowReviewNav(false)
     setMode('guided')
     setActiveStepIndex(idx)
     canvasRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
@@ -366,6 +370,7 @@ export function ReviewGuideViewer({
   }, [mode, activeStep, parsedDiffs, allComments])
 
   const scrollToFile = (filePath: string) => {
+    setShowReviewNav(false)
     const jump = () => {
       if (typeof document === 'undefined') return
       const el = document.getElementById(fileCardDomId(filePath))
@@ -416,17 +421,17 @@ export function ReviewGuideViewer({
       role="dialog"
       aria-modal="true"
       aria-label={`Review Guide: ${task.title}`}
-      className="fixed inset-0 z-50 flex flex-col bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100"
+      className="mobile-review-guide fixed inset-0 z-50 flex flex-col bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100"
     >
       {/* Top Toolbar */}
-      <header className="flex flex-wrap items-center gap-2.5 border-b border-neutral-200 bg-white px-4 py-2.5 dark:border-neutral-800 dark:bg-neutral-900">
+      <header className="flex flex-wrap items-center gap-1.5 md:gap-2.5 border-b border-neutral-200 bg-white px-4 py-2.5 dark:border-neutral-800 dark:bg-neutral-900">
         {onBack && (
           <button type="button" className="btn text-xs" onClick={onBack}>
             ← Back to card
           </button>
         )}
 
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <h1 className="truncate text-sm font-semibold">{task.title}</h1>
           <StatusBadge status={task.status} />
           {column && (
@@ -464,6 +469,7 @@ export function ReviewGuideViewer({
           </span>
         )}
 
+        <button className="btn md:hidden" aria-controls="review-navigation" aria-expanded={showReviewNav} onClick={() => setShowReviewNav(!showReviewNav)}>Steps &amp; files</button>
         {/* Mode toggle: Guided vs All changes */}
         <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800">
           <button
@@ -492,7 +498,7 @@ export function ReviewGuideViewer({
         </div>
 
         {/* Layout toggle: Unified | Split */}
-        <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800">
+        <div className="hidden rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800 md:flex">
           <button
             type="button"
             onClick={() => changeLayout('unified')}
@@ -585,14 +591,16 @@ export function ReviewGuideViewer({
       </header>
 
       {/* Split Workspace */}
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         {/* Left Sidebar */}
-        <aside className="flex w-80 shrink-0 flex-col overflow-y-auto border-r border-neutral-200 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900">
+        <aside id="review-navigation" className={`${showReviewNav ? 'flex' : 'hidden'} z-10 w-full shrink-0 flex-col overflow-y-auto border-r border-neutral-200 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900 max-md:absolute max-md:inset-0 md:flex md:w-80`}>
+          <button className="btn mb-3 md:hidden" onClick={() => setShowReviewNav(false)}>Back to review</button>
           {guide?.summary && (
             <button
               type="button"
               onClick={() => {
                 setShowSummary(true)
+                setShowReviewNav(false)
                 canvasRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
               }}
               className="mb-3 flex items-center justify-between rounded-md border border-neutral-200 bg-neutral-50 px-3 py-2 text-left text-xs font-medium hover:border-indigo-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-indigo-700"
@@ -732,7 +740,7 @@ export function ReviewGuideViewer({
         </aside>
 
         {/* Main Scrollable Review Canvas */}
-        <main ref={canvasRef} className="min-w-0 flex-1 overflow-y-auto p-5">
+        <main ref={canvasRef} className="min-w-0 flex-1 overflow-y-auto p-3 md:p-5">
           <div className="mx-auto flex max-w-6xl flex-col gap-4">
             {!guide ? (
               <div className="rounded-lg border border-neutral-200 bg-white p-6 text-center text-sm text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900">
@@ -899,7 +907,7 @@ export function ReviewGuideViewer({
                 ) : (mode === 'all' || (activeStep && activeStep.files.length > 0)) ? (
                   <DiffViewer
                     entries={diffEntries}
-                    layout={layout}
+                    layout={mobile ? 'unified' : layout}
                     viewedFiles={viewedFiles}
                     onToggleViewed={toggleFileViewed}
                     prDrafts={task.pr_comment_drafts ?? []}
@@ -937,7 +945,7 @@ export function ReviewGuideViewer({
 
                 {/* Step Navigation Footer */}
                 {mode === 'guided' && activeStep && steps.length > 0 && (
-                  <footer className="flex items-center justify-between rounded-lg border border-neutral-200 bg-white px-4 py-3 dark:border-neutral-800 dark:bg-neutral-900">
+                  <footer className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-200 bg-white px-4 py-3 dark:border-neutral-800 dark:bg-neutral-900">
                     <button
                       type="button"
                       className="btn"
