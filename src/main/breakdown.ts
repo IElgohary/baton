@@ -130,7 +130,8 @@ interface EpicSession extends Breakdown {
 
 /**
  * "Break down" and brainstorm sessions: one read-only agent session per epic, in a fresh checkout of the board's base
- * branch (not the user's main checkout, which may be on any branch). State in memory.
+ * branch (not the user's main checkout, which may be on any branch). Keep the live session in memory
+ * and persist each session's history in the database.
  */
 export function createBreakdowns(d: BreakdownDeps) {
   const state = new Map<number, EpicSession>()
@@ -169,7 +170,7 @@ export function createBreakdowns(d: BreakdownDeps) {
   }
 
   /** Start one read-only turn and route its result back into the epic's session state. */
-  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[], answer?: { text: string; attachments: HarnessAttachment[] }) {
+  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[], answerRecorded = false) {
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
     if (!harness) return fail(epicId, s, new Error(`Unknown harness "${s.harnessId}"`))
     const bin = d.resolveBin(harness.id)
@@ -177,10 +178,12 @@ export function createBreakdowns(d: BreakdownDeps) {
     const epic = d.db.getEpic(epicId)
     if (!epic) return fail(epicId, s, new Error(`Epic ${epicId} not found`))
     const settings = d.db.getSettings()
-    let first = true
     const record = (event: Breakdown['events'][number]) => {
-      if (first && event.kind === 'user' && answer) { first = false; return }
-      first = false
+      // answer() already saved the user's message. The first send may contain reconstructed Q&A history.
+      if (answerRecorded && event.kind === 'user') {
+        answerRecorded = false
+        return
+      }
       d.db.addEpicSessionEvent(s.dbSessionId, event)
       s.events.push(event)
       d.push({ type: 'breakdown', epicId, event })
@@ -327,7 +330,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       if (s.stopped) return fail(epicId, s, new Error(s.stopped))
       recordStarted(epicId, s, harness, board.base_branch)
       launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }), undefined, s.epicAttachments)
-    }, (e) => fail(epicId, s, e))
+    }).catch((e) => fail(epicId, s, e))
   }
 
   function recordStarted(epicId: number, s: EpicSession, harness: Harness, base: string) {
@@ -384,8 +387,10 @@ export function createBreakdowns(d: BreakdownDeps) {
       d.db.setEpicSessionStatus(s.dbSessionId, 'running')
       d.db.setEpicState(epicId, { attention: null })
       changed()
-      const turn = answerTurn(s, answer, msgAtts)
-      launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, { text: answer, attachments: msgAtts })
+      try {
+        const turn = answerTurn(s, answer, msgAtts)
+        launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, true)
+      } catch (e) { fail(epicId, s, e) }
     },
 
     stop(epicId: number) {

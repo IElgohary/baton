@@ -1427,8 +1427,13 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       Number(run("INSERT INTO epic_sessions (epic_id, mode, harness_id, model, status) VALUES (?, ?, ?, ?, 'running')", epicId, mode, harnessId, model).lastInsertRowid),
     setEpicSessionStatus: (id: number, status: 'running' | 'question' | 'done' | 'failed' | 'stopped') =>
       void run("UPDATE epic_sessions SET status = ?, ended_at = CASE WHEN ? IN ('done', 'failed', 'stopped') THEN COALESCE(ended_at, datetime('now')) ELSE NULL END WHERE id = ?", status, status, id),
-    addEpicSessionEvent: (id: number, event: SessionEvent) => void run('INSERT INTO epic_session_events (session_id, event) VALUES (?, ?)', id, JSON.stringify(event)),
-    addEpicSessionArtifact: (id: number, name: string, content: string) => void run('INSERT INTO epic_session_artifacts (session_id, name, content) VALUES (?, ?, ?)', id, name, content),
+    // A stopping process can still emit output after its epic or board has been deleted.
+    addEpicSessionEvent: (id: number, event: SessionEvent) => void run(
+      'INSERT INTO epic_session_events (session_id, event) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM epic_sessions WHERE id = ?)',
+      id, JSON.stringify(event), id),
+    addEpicSessionArtifact: (id: number, name: string, content: string) => void run(
+      'INSERT INTO epic_session_artifacts (session_id, name, content) SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM epic_sessions WHERE id = ?)',
+      id, name, content, id),
     listEpicSessions: (epicId: number) => all<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null; event_count: number }>('SELECT s.*, (SELECT count(*) FROM epic_session_events e WHERE e.session_id = s.id) AS event_count FROM epic_sessions s WHERE s.epic_id = ? ORDER BY s.id DESC', epicId),
     getEpicSession: (id: number) => get<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null }>('SELECT * FROM epic_sessions WHERE id = ?', id),
     epicSessionEvents: (id: number): SessionEvent[] => all<{ event: string }>('SELECT event FROM epic_session_events WHERE session_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
