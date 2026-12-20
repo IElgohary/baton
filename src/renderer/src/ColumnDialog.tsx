@@ -3,6 +3,7 @@ import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerifi
 import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
+import { useMobileLayout } from './useMobileLayout'
 
 const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'review.evidence', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'card.files', 'column.name', 'board.name']
 
@@ -90,6 +91,8 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
     permission: 'read', onSuccess: null, onFailure: null
   }
   const initial = column.trigger ?? fallback
+  const mobile = useMobileLayout()
+  const [position, setPosition] = useState(columns.findIndex((c) => c.id === column.id))
   const [name, setName] = useState(column.name)
   const [isDone, setIsDone] = useState(!!column.is_done)
   const [finish] = useState(!!column.finish_on_enter) // legacy flag, kept as is: Done is what finishes cards now
@@ -161,7 +164,11 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
       reviewRole: stageRole || null
     })
     const ok = await act(call('updateColumn', column.id, patch).then(() => true))
-    if (ok) onClose()
+    if (!ok) return
+    if (mobile && position !== columns.findIndex((c) => c.id === column.id)) {
+      if (!await act(call('moveColumn', column.id, position).then(() => true))) return
+    }
+    onClose()
   }
 
   function confirmRemoval() {
@@ -226,6 +233,12 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
           <span className="label">Name</span>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         </label>
+        {mobile && <label>
+          <span className="label">Column position</span>
+          <select className="input" value={position} onChange={(e) => setPosition(Number(e.target.value))}>
+            {columns.map((c, index) => <option key={c.id} value={index}>{index + 1}{c.id === column.id ? ' (current)' : ` · ${c.name}`}</option>)}
+          </select>
+        </label>}
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={isDone} onChange={(e) => setIsDone(e.target.checked)} />
           Done column <span className="text-xs text-neutral-500">(cards that enter are finished and their worktrees removed)</span>

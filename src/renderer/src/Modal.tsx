@@ -9,15 +9,15 @@ export function Modal({ title, onClose, footer, children, wide }: {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-6" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 md:p-6" onMouseDown={onClose}>
       <div role="dialog" aria-modal="true" onMouseDown={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-3rem)] w-full flex-col overflow-hidden rounded-lg bg-white shadow-xl dark:bg-neutral-900 ${wide ? 'max-w-4xl' : 'max-w-2xl'}`}>
+        className={`mobile-modal flex h-full max-h-full w-full flex-col overflow-hidden md:h-auto md:max-h-[calc(100dvh-3rem)] md:rounded-lg bg-white shadow-xl dark:bg-neutral-900 ${wide ? 'max-w-4xl' : 'max-w-2xl'}`}>
         <div className="flex shrink-0 items-center border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
           <h2 className="flex-1 truncate font-semibold">{title}</h2>
-          <button onClick={onClose} aria-label="Close">✕</button>
+          <button className="btn-ghost md:p-0" onClick={onClose} aria-label="Close">✕</button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">{children}</div>
-        {footer && <div className="flex shrink-0 items-center gap-2 border-t border-neutral-200 px-4 py-3 dark:border-neutral-800">{footer}</div>}
+        {footer && <div className="mobile-modal-footer flex shrink-0 flex-wrap items-center gap-2 border-t border-neutral-200 px-4 py-3 dark:border-neutral-800">{footer}</div>}
       </div>
     </div>
   )

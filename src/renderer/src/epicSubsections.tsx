@@ -229,7 +229,7 @@ export function EpicSubsections({
                     </button>
                     <button
                       type="button"
-                      className="px-1.5 text-neutral-500 opacity-0 group-hover:opacity-100"
+                      className="px-1.5 text-neutral-500 md:opacity-0 group-hover:opacity-100"
                       title="Edit epic"
                       onClick={() => onEditEpic(e.id)}
                     >
