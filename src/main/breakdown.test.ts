@@ -520,7 +520,8 @@ test('persists every artifact save in one turn in order', async () => {
 test.each([
   { model: 'revisedepic', revisions: ['Older spec', 'Newer spec'] },
   { model: 'revertedepic', revisions: ['Older spec', 'Newer spec', 'Older spec'] },
-  { model: 'repeatedepic', revisions: ['Older spec', 'Newer spec', 'Newer spec'] }
+  { model: 'repeatedepic', revisions: ['Older spec', 'Newer spec', 'Newer spec'] },
+  { model: 'repeatedepicsequence', revisions: ['A', 'B', 'A', 'B'] }
 ])('persists revisions in order and publishes the last save for $model', async ({ model, revisions }) => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-artifact-order-')), 'db.sqlite')
   const db = createDb(file)

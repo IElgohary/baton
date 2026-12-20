@@ -1,3 +1,5 @@
+import { extractArtifacts, mergeArtifacts, type SessionArtifact } from './sessionArtifacts'
+export { extractArtifacts } from './sessionArtifacts'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { ActivityAttribution, UsageObservation } from '../shared/analytics'
 import { normalizeRequestedModel } from '../shared/analytics'
@@ -51,36 +53,6 @@ export function markerOf(response: string): Marker | null {
     if (question) return { type: 'question', text: question }
   }
   return null
-}
-
-const ARTIFACT = /<artifact\s+name\s*=\s*"([^"]+)"\s*>\n?([\s\S]*?)\n?<\/artifact>/g
-const safeName = (n: string) => n.trim().replace(/[^\w.-]+/g, '-').slice(0, 100) || 'artifact'
-
-/** Pull `<artifact name="…">…</artifact>` blocks out of a reply; the rest keeps a `[artifact: name]` stub. */
-export function extractArtifacts(text: string): { artifacts: { name: string; content: string }[]; rest: string } {
-  const artifacts = [...text.matchAll(ARTIFACT)].map((m) => ({ name: safeName(m[1]), content: m[2] }))
-  return { artifacts, rest: text.replace(ARTIFACT, (_, n: string) => `[artifact: ${safeName(n)}]`) }
-}
-
-/** Merge the two views of a turn when the final reply overlaps the end of the stream. */
-function mergeArtifacts(streamed: ReturnType<typeof extractArtifacts>['artifacts'], final: typeof streamed) {
-  const lastStreamed = streamed.at(-1)
-  // A match to an earlier save alone may be a new reversion after a later streamed save.
-  if (!lastStreamed || !final.some((item) => item.name === lastStreamed.name && item.content === lastStreamed.content)) {
-    return streamed.concat(final)
-  }
-  const merged: typeof streamed = []
-  let streamStart = 0
-  let finalStart = 0
-  for (const [index, artifact] of final.entries()) {
-    const match = streamed.findIndex((item, i) =>
-      i >= streamStart && item.name === artifact.name && item.content === artifact.content)
-    if (match === -1) continue
-    merged.push(...streamed.slice(streamStart, match), ...final.slice(finalStart, index + 1))
-    streamStart = match + 1
-    finalStart = index + 1
-  }
-  return merged.concat(streamed.slice(streamStart), final.slice(finalStart))
 }
 
 const killGroup = (pid: number | undefined, signal: NodeJS.Signals) => {
@@ -138,6 +110,8 @@ export interface SessionSpec {
   onArtifact: (a: { name: string; content: string }) => void
   /** Epic history keeps every save, including complete streamed artifacts from an interrupted turn. */
   keepArtifactHistory?: boolean
+  /** Commit a reconciled turn and its transcript checkpoint before publishing artifact events. */
+  onArtifactBatch?: (artifacts: SessionArtifact[]) => void
   /** Before accepting [DONE]: return a message to send back instead (e.g. a required artifact is invalid). */
   onDone?: (summary: string) => string | null
   /** When set, harness usage events are enriched with attribution/identity and persisted immediately. */
@@ -252,6 +226,10 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     safe('onArtifact', () => s.onArtifact(x), undefined)
     safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
   }
+  const saveArtifactBatch = (artifacts: SessionArtifact[]) => {
+    safe('onArtifactBatch', () => s.onArtifactBatch?.(artifacts), undefined)
+    for (const artifact of artifacts) saveArtifact(artifact)
+  }
   let outcome: Marker | null = null
   const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
@@ -274,8 +252,8 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     // Reconcile before appending history: the final reply can reveal earlier saves missing from the stream.
     const saved = s.keepArtifactHistory
       ? mergeArtifacts(streamed.artifacts, final.artifacts)
-      : new Map([...streamed.artifacts, ...final.artifacts].map((x) => [x.name, x])).values()
-    for (const x of saved) saveArtifact(x)
+      : [...new Map([...streamed.artifacts, ...final.artifacts].map((x) => [x.name, x])).values()]
+    saveArtifactBatch(saved)
     if (killReason) {
       turnText = '' // The exit handler only saves stream output that did not reach a turn boundary.
       return
@@ -336,7 +314,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     clearTimeout(idle)
     onLine(buf)
     if (!outcome && s.keepArtifactHistory) {
-      for (const artifact of extractArtifacts(turnText).artifacts) saveArtifact(artifact)
+      saveArtifactBatch(extractArtifacts(turnText).artifacts)
     }
     return outcome ?? {
       type: 'failed',

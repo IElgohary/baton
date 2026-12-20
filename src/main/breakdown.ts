@@ -203,8 +203,8 @@ export function createBreakdowns(d: BreakdownDeps) {
         onEvent: record,
         onSessionId: (id) => { s.sessionId = id },
         keepArtifactHistory: true,
+        onArtifactBatch: (artifacts) => d.db.commitEpicSessionArtifacts(s.dbSessionId, artifacts),
         onArtifact: (a) => {
-          if (a.name === EPIC_ARTIFACT || a.name === DRAFT_ARTIFACT) d.db.addEpicSessionArtifact(s.dbSessionId, a.name, a.content)
           if (s.mode === 'brainstorm') {
             if (a.name === EPIC_ARTIFACT) s.epicArtifact = a.content
             return

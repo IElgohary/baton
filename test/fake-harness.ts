@@ -92,6 +92,12 @@ process.stdin.on('data', (c) => {
       const final = scenario === 'revisedepic' ? older + newer : scenario === 'revertedepic' ? older : newer
       out({ t: 'end', v: final + '\\n[DONE]' })
     }
+    if (scenario === 'repeatedepicsequence') {
+      const a = '<artifact name="epic.md">A</artifact>'
+      const b = '<artifact name="epic.md">B</artifact>'
+      out({ t: 'text', v: a + b + a })
+      out({ t: 'end', v: a + b + '\\n[DONE]' })
+    }
     if (scenario === 'guideinvalid') out({ t: 'end', v: '<artifact name="review-guide.json">{"steps":[{"id":"step-1","title":"Read","description":"d","files":["a.ts"],"comments":[]}]}</artifact><artifact name="review-guide.json">invalid</artifact>[DONE]' })
     if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })
     if (scenario === 'guidelate') out({ t: 'end', v: msg.includes('review-guide.json artifact') ? '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' : 'I looked at the diff.\\n[DONE]' })
