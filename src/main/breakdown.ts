@@ -102,6 +102,7 @@ type Mode = 'breakdown' | 'brainstorm'
 type Qa = { question: string; answer: string; attachments: HarnessAttachment[] }
 
 interface EpicSession extends Breakdown {
+  dbSessionId: number
   mode: Mode
   kill?: (reason: string) => void
   forceKill?: () => void
@@ -140,6 +141,7 @@ export function createBreakdowns(d: BreakdownDeps) {
   const cleanup = (s: EpicSession) => { d.git.removeWorktree(s.repo, s.cwd).catch(() => {}) }
 
   function fail(epicId: number, s: EpicSession, e: unknown) {
+    d.db.setEpicSessionStatus(s.dbSessionId, s.stopped ? 'stopped' : 'failed')
     cleanup(s)
     s.running = false
     s.question = null
@@ -167,7 +169,7 @@ export function createBreakdowns(d: BreakdownDeps) {
   }
 
   /** Start one read-only turn and route its result back into the epic's session state. */
-  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[]) {
+  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[], answer?: { text: string; attachments: HarnessAttachment[] }) {
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
     if (!harness) return fail(epicId, s, new Error(`Unknown harness "${s.harnessId}"`))
     const bin = d.resolveBin(harness.id)
@@ -175,7 +177,13 @@ export function createBreakdowns(d: BreakdownDeps) {
     const epic = d.db.getEpic(epicId)
     if (!epic) return fail(epicId, s, new Error(`Epic ${epicId} not found`))
     const settings = d.db.getSettings()
+    let first = true
     const record = (event: Breakdown['events'][number]) => {
+      if (first && event.kind === 'user' && answer) {
+        event = { kind: 'user', text: answer.text, ...(answer.attachments.length ? { attachments: answer.attachments.map((a) => a.attachment ?? { id: a.id, task_id: null, epic_id: null, scope: 'message' as const, name: a.name, mime_type: a.mimeType, size: a.size, created_at: '' }) } : {}) }
+      }
+      first = false
+      d.db.addEpicSessionEvent(s.dbSessionId, event)
       s.events.push(event)
       d.push({ type: 'breakdown', epicId, event })
     }
@@ -194,6 +202,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         onEvent: record,
         onSessionId: (id) => { s.sessionId = id },
         onArtifact: (a) => {
+          if (a.name === EPIC_ARTIFACT || a.name === DRAFT_ARTIFACT) d.db.addEpicSessionArtifact(s.dbSessionId, a.name, a.content)
           if (s.mode === 'brainstorm') {
             if (a.name === EPIC_ARTIFACT) s.epicArtifact = a.content
             return
@@ -236,6 +245,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       if (m.type !== 'question') cleanup(s)
       const cur = d.db.getEpic(epicId)
       if (m.type === 'question') {
+        d.db.setEpicSessionStatus(s.dbSessionId, 'question')
         // Keep the session (and its id) in memory: the user's answer resumes it.
         s.question = m.text
         s.error = null
@@ -283,6 +293,7 @@ export function createBreakdowns(d: BreakdownDeps) {
           d.notify?.('epic', `${modeLabel(s.mode)} failed: ${cur.title}`, m.text)
         }
       }
+      if (m.type !== 'question') d.db.setEpicSessionStatus(s.dbSessionId, s.stopped ? 'stopped' : s.error ? 'failed' : m.type === 'done' ? 'done' : 'failed')
       changed()
     }).catch((e) => fail(epicId, s, e))
   }
@@ -303,6 +314,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     const promptBase = attSection ? `${basePrompt}\n\n${attSection}` : basePrompt
 
     const s: EpicSession = {
+      dbSessionId: d.db.createEpicSession(epicId, mode, harness.id, model),
       running: true, events: [], error: null, question: null, mode,
       sessionId: null, harnessId: harness.id, model,
       promptBase, epicAttachments,
@@ -326,6 +338,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       text: `Started ${harness.name} ${s.mode === 'brainstorm' ? 'brainstorm' : 'breakdown'} session · ${s.model || 'default model'} · read-only · ${base} · ${s.cwd}`
     }
     s.events.push(event)
+    d.db.addEpicSessionEvent(s.dbSessionId, event)
     d.push({ type: 'breakdown', epicId, event })
   }
 
@@ -366,22 +379,25 @@ export function createBreakdowns(d: BreakdownDeps) {
       s.question = null
       s.error = null
       s.running = true
+      d.db.setEpicSessionStatus(s.dbSessionId, 'running')
       d.db.setEpicState(epicId, { attention: null })
       changed()
       const turn = answerTurn(s, answer, msgAtts)
-      launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments)
+      launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, { text: answer, attachments: msgAtts })
     },
 
     stop(epicId: number) {
       const s = state.get(epicId)
       if (!s) return
       if (s.running) {
+        d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         if (s.kill) s.kill('Stopped by user')
         else s.stopped = 'Stopped by user' // still checking out the base branch
         // Publish the stop request at once, though running stays true until the process is gone (a replacement
         // must not start on the same checkout). The session's result publishes the transition to running = false.
         changed()
       } else if (s.question !== null) {
+        d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         cleanup(s)
         s.question = null
         d.db.setEpicState(epicId, { attention: null })
@@ -391,7 +407,9 @@ export function createBreakdowns(d: BreakdownDeps) {
 
     killAll({ force = false } = {}) {
       for (const s of state.values()) {
+        if (s.running || s.question !== null) d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         if (!s.running) continue
+        s.stopped ??= 'Interrupted (app closed)'
         if (force) s.forceKill?.()
         else if (s.kill) s.kill('Interrupted (app closed)')
         else s.stopped = 'Interrupted (app closed)' // still checking out: don't start it

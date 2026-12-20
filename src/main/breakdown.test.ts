@@ -135,6 +135,8 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
   expect(pushes.some((e) => e.type === 'changed')).toBe(true) // starting a live session refreshes the board
 
   await waitFor(() => bd.get(epic).question !== null || !bd.get(epic).running)
+  const sessionId = db.listEpicSessions(epic)[0].id
+  expect(db.getEpicSession(sessionId)).toMatchObject({ status: 'question', ended_at: null })
   expect(bd.get(epic)).toMatchObject({ running: false, question: 'Which login providers?', error: null, mode: 'brainstorm' })
   expect(db.getEpic(epic)?.attention).toBe('question')
   expect(notices).toEqual([{ kind: 'question', title: 'Question: Auth', body: 'Which login providers?' }])
@@ -143,6 +145,7 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
 
   const beforeAnswer = pushes.length
   bd.answer(epic, 'GitHub and Google')
+  expect(db.getEpicSession(sessionId)?.status).toBe('running')
   expect(pushes.slice(beforeAnswer).some((e) => e.type === 'changed')).toBe(true) // resuming refreshes the board
   expect(bd.get(epic)).toMatchObject({ running: true, question: null })
   expect(db.getEpic(epic)?.attention).toBeNull()
@@ -157,6 +160,9 @@ test('a brainstorm session pauses on [QUESTION] and saves epic.md as the descrip
   expect(bd.get(epic).events.filter((e) => e.kind === 'user').map((e) => e.kind === 'user' && e.text))
     .toContain('GitHub and Google')
   expect(bd.get(epic).events.some((e) => e.kind === 'artifact' && e.name === 'epic.md')).toBe(true)
+  expect(db.getEpicSession(sessionId)).toMatchObject({ status: 'done', ended_at: expect.any(String) })
+  expect(db.epicSessionEvents(sessionId)).toEqual(bd.get(epic).events)
+  expect(db.epicSessionEvents(sessionId)).toContainEqual({ kind: 'user', text: 'GitHub and Google' })
   expect(() => bd.answer(epic, 'late')).toThrow(/not waiting/)
 })
 
@@ -390,4 +396,24 @@ test('brainstorm & answer pass epic and message attachments to the harness', asy
   const userEvents = bd.get(epicId).events.filter((e) => e.kind === 'user')
   expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['flow.png'])
   expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['providers.txt'])
+})
+
+test('starting another epic session retains the first transcript', async () => {
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'description', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'draft')
+  await waitFor(() => !bd.get(epic).running)
+  const first = db.listEpicSessions(epic)[0]
+  const events = db.epicSessionEvents(first.id)
+  expect(first.status).toBe('done')
+  expect(events.length).toBeGreaterThan(0)
+  bd.start(epic, 'fake', 'draft')
+  await waitFor(() => !bd.get(epic).running)
+  const sessions = db.listEpicSessions(epic)
+  expect(sessions).toHaveLength(2)
+  expect(sessions[0].id).toBeGreaterThan(first.id)
+  expect(sessions[0].status).toBe('done')
+  expect(db.epicSessionEvents(first.id)).toEqual(events)
+  expect(sessions[1].event_count).toBe(events.length)
 })

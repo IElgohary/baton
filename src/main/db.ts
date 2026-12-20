@@ -617,7 +617,13 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
-  }
+  },
+  // 33: persist epic conversations and their artifacts
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK (mode IN ('brainstorm','breakdown')), harness_id TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT (datetime('now')), ended_at TEXT);
+    CREATE TABLE IF NOT EXISTS epic_session_events (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES epic_sessions(id) ON DELETE CASCADE, event TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS epic_session_artifacts (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES epic_sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE INDEX IF NOT EXISTS epic_sessions_epic ON epic_sessions(epic_id, id);
+    CREATE INDEX IF NOT EXISTS epic_session_events_session ON epic_session_events(session_id, id);`)
 ]
 
 /**
@@ -955,6 +961,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       try { STEPS[v]({ exec, addColumn, all, run }); db.exec(`PRAGMA user_version = ${v + 1}`); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
     }
   }
+
+  db.exec("UPDATE epic_sessions SET status = 'stopped', ended_at = datetime('now') WHERE status IN ('running', 'question')")
 
   /** Reset on-success/on-failure routes that point at deleted columns to "stay". */
   function clearDanglingRoutes() {
@@ -1414,6 +1422,16 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
   return {
     close: () => db.close(),
+
+    createEpicSession: (epicId: number, mode: 'brainstorm' | 'breakdown', harnessId: string, model: string): number =>
+      Number(run("INSERT INTO epic_sessions (epic_id, mode, harness_id, model, status) VALUES (?, ?, ?, ?, 'running')", epicId, mode, harnessId, model).lastInsertRowid),
+    setEpicSessionStatus: (id: number, status: 'running' | 'question' | 'done' | 'failed' | 'stopped') =>
+      void run("UPDATE epic_sessions SET status = ?, ended_at = CASE WHEN ? IN ('done', 'failed', 'stopped') THEN COALESCE(ended_at, datetime('now')) ELSE NULL END WHERE id = ?", status, status, id),
+    addEpicSessionEvent: (id: number, event: SessionEvent) => void run('INSERT INTO epic_session_events (session_id, event) VALUES (?, ?)', id, JSON.stringify(event)),
+    addEpicSessionArtifact: (id: number, name: string, content: string) => void run('INSERT INTO epic_session_artifacts (session_id, name, content) VALUES (?, ?, ?)', id, name, content),
+    listEpicSessions: (epicId: number) => all<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null; event_count: number }>('SELECT s.*, (SELECT count(*) FROM epic_session_events e WHERE e.session_id = s.id) AS event_count FROM epic_sessions s WHERE s.epic_id = ? ORDER BY s.id DESC', epicId),
+    getEpicSession: (id: number) => get<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null }>('SELECT * FROM epic_sessions WHERE id = ?', id),
+    epicSessionEvents: (id: number): SessionEvent[] => all<{ event: string }>('SELECT event FROM epic_session_events WHERE session_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
 
     // settings
     getSettings: readSettings,
