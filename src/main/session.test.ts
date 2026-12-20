@@ -394,3 +394,37 @@ test.each([true, false])('interrupted turns retain streamed artifacts only for h
   expect(await session.result).toEqual({ type: 'failed', text: 'stopped' })
   expect(saved).toEqual(keepArtifactHistory ? [{ name: 'epic.md', content: 'draft' }] : [])
 })
+
+test.each([true, false])('terminal replies after Stop save artifacts only for history (%s)', async (keepArtifactHistory) => {
+  const saved: string[] = []
+  let ready = false
+  const harness: Harness = {
+    id: 'late', name: 'Late reply', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `
+      process.stdin.once('data', () => {
+        process.on('SIGTERM', () => {
+          process.stdout.write('final <artifact name="epic.md">final only</artifact> [DONE]', () => process.exit(0))
+        })
+        console.log('<artifact name="epic.md">streamed</artifact>')
+        setInterval(() => {}, 1000)
+      })
+    `],
+    encodeTurn: (text) => text,
+    parser: () => ({
+      line: (line) => line.startsWith('final ')
+        ? [{ kind: 'turn_end', ok: true, response: line }]
+        : [{ kind: 'text', text: line }]
+    })
+  }
+  const onDone = vi.fn(() => null)
+  const session = startSession({ harness, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read',
+    firstTurn: 'go', maxTurns: 2, idleTimeoutMin: 1, spawn, keepArtifactHistory, onDone,
+    onEvent: (event) => { if (event.kind === 'text') ready = true },
+    onSessionId: () => {}, onArtifact: (a) => saved.push(a.content) })
+  await waitUntil(() => ready)
+  session.kill('stopped')
+  expect(await session.result).toEqual({ type: 'failed', text: 'stopped' })
+  expect(saved).toEqual(keepArtifactHistory ? ['streamed', 'final only'] : [])
+  expect(onDone).not.toHaveBeenCalled()
+})

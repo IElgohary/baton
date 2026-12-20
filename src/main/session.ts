@@ -62,8 +62,13 @@ export function extractArtifacts(text: string): { artifacts: { name: string; con
   return { artifacts, rest: text.replace(ARTIFACT, (_, n: string) => `[artifact: ${safeName(n)}]`) }
 }
 
-/** Merge the two views of a turn, using shared saves as anchors and matching each occurrence once. */
+/** Merge the two views of a turn when the final reply overlaps the end of the stream. */
 function mergeArtifacts(streamed: ReturnType<typeof extractArtifacts>['artifacts'], final: typeof streamed) {
+  const lastStreamed = streamed.at(-1)
+  // A match to an earlier save alone may be a new reversion after a later streamed save.
+  if (!lastStreamed || !final.some((item) => item.name === lastStreamed.name && item.content === lastStreamed.content)) {
+    return streamed.concat(final)
+  }
   const merged: typeof streamed = []
   let streamStart = 0
   let finalStart = 0
@@ -263,7 +268,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
   const onTurnEnd = (e: Extract<SessionEvent, { kind: 'turn_end' }>) => {
-    if (outcome || killReason) return
+    if (outcome || (killReason && !s.keepArtifactHistory)) return
     const streamed = extractArtifacts(turnText)
     const final = extractArtifacts(e.response)
     // Reconcile before appending history: the final reply can reveal earlier saves missing from the stream.
@@ -271,6 +276,10 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       ? mergeArtifacts(streamed.artifacts, final.artifacts)
       : new Map([...streamed.artifacts, ...final.artifacts].map((x) => [x.name, x])).values()
     for (const x of saved) saveArtifact(x)
+    if (killReason) {
+      turnText = '' // The exit handler only saves stream output that did not reach a turn boundary.
+      return
+    }
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(final.rest || streamed.rest)
     const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone

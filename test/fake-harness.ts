@@ -83,11 +83,14 @@ process.stdin.on('data', (c) => {
         ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
         : 'I need a detail first.\\n[QUESTION] Which login providers?' })
     }
-    if (scenario === 'revisedepic') {
+    if (scenario === 'revisedepic' || scenario === 'revertedepic' || scenario === 'repeatedepic') {
       const older = '<artifact name="epic.md">Older spec</artifact>'
       const newer = '<artifact name="epic.md">Newer spec</artifact>'
+      if (scenario !== 'revisedepic') out({ t: 'text', v: older })
       out({ t: 'text', v: newer })
-      out({ t: 'end', v: older + newer + '\\n[DONE]' })
+      if (scenario === 'repeatedepic') out({ t: 'text', v: newer })
+      const final = scenario === 'revisedepic' ? older + newer : scenario === 'revertedepic' ? older : newer
+      out({ t: 'end', v: final + '\\n[DONE]' })
     }
     if (scenario === 'guideinvalid') out({ t: 'end', v: '<artifact name="review-guide.json">{"steps":[{"id":"step-1","title":"Read","description":"d","files":["a.ts"],"comments":[]}]}</artifact><artifact name="review-guide.json">invalid</artifact>[DONE]' })
     if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })

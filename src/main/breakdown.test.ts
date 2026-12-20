@@ -494,7 +494,7 @@ test('starting another epic session retains the first transcript', async () => {
   expect(sessions.map((s) => db.epicSessionEvents(s.id))).toEqual([secondEvents, firstEvents])
 })
 
- test('persists every artifact save in one turn in order', async () => {
+test('persists every artifact save in one turn in order', async () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-artifacts-')), 'db.sqlite')
   const db = createDb(file)
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
@@ -517,20 +517,23 @@ test('starting another epic session retains the first transcript', async () => {
   db.close()
 })
 
-test('reconciles a streamed epic revision with older saves in the final reply', async () => {
+test.each([
+  { model: 'revisedepic', revisions: ['Older spec', 'Newer spec'] },
+  { model: 'revertedepic', revisions: ['Older spec', 'Newer spec', 'Older spec'] },
+  { model: 'repeatedepic', revisions: ['Older spec', 'Newer spec', 'Newer spec'] }
+])('persists revisions in order and publishes the last save for $model', async ({ model, revisions }) => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-artifact-order-')), 'db.sqlite')
   const db = createDb(file)
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'original', '#000')
   const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
-  bd.startBrainstorm(epic, 'fake', 'revisedepic')
+  bd.startBrainstorm(epic, 'fake', model)
   await waitFor(() => !bd.get(epic).running)
   const [session] = db.listEpicSessions(epic)
   expect(session.status).toBe('done')
-  expect(db.getEpic(epic)?.description).toBe('Newer spec')
+  expect(db.getEpic(epic)?.description).toBe(revisions.at(-1))
   const raw = new DatabaseSync(file)
-  expect(raw.prepare('SELECT content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(session.id)).toEqual([
-    { content: 'Older spec' }, { content: 'Newer spec' }
-  ])
+  expect(raw.prepare('SELECT content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(session.id))
+    .toEqual(revisions.map((content) => ({ content })))
   raw.close()
   db.close()
 })
