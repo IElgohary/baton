@@ -1954,7 +1954,14 @@ export function createRunner(d: RunnerDeps) {
             reviewDiff = diff
             const boundedDiff = boundReviewText(diff, 18_000, 'Local diff')
             reviewDiff = boundedDiff
-            diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty === true ? 'dirty worktree; diff may include uncommitted changes' : dirty === false ? 'checkout clean' : 'unknown (worktree cleanliness unavailable)'}\n${/diff truncated/i.test(diff) ? 'Notice: local diff was truncated by Git.\n' : ''}${boundedDiff || '(no changes since baseline)'}`
+            // A cut-off excerpt is not missing evidence: the reviewer runs in this checkout and can read the rest.
+            let readMore = ''
+            if (boundedDiff !== diff || /diff truncated/i.test(diff)) {
+              let stat = ''
+              try { stat = await d.git.diffStat(worktree, baseline) } catch { /* the file list is a convenience */ }
+              readMore = `Notice: this diff excerpt is truncated. Your working directory is this checkout: read the full change there (git diff ${baseline}, or open the changed files) before judging.\n${stat ? `Changed files:\n${stat}\n` : ''}`
+            }
+            diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty === true ? 'dirty worktree; diff may include uncommitted changes' : dirty === false ? 'checkout clean' : 'unknown (worktree cleanliness unavailable)'}\n${readMore}${boundedDiff || '(no changes since baseline)'}`
           } catch (error) { diffSection = `### Baseline-scoped diff\nUnavailable: ${error instanceof Error ? error.message : String(error)}` }
         }
         sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${[diffSection, localEvidence].filter(Boolean).join('\n\n')}`)

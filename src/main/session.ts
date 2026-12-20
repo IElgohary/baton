@@ -15,7 +15,7 @@ export function protocol({ questions, inconclusive = false, prReview = false }: 
 How this session works (you are running inside a kanban app, not a chat):
 - Keep working until this step is completely finished. Then end your final reply with a line containing only [DONE].
   If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.${inconclusive && !prReview ? ' Reserve [FAILED] for an actionable defect.' : ''}
-${inconclusive ? '- If you cannot reach a verdict because evidence is missing, end with a line starting with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict. This must be a nonempty explanation.' : ''}
+${inconclusive ? '- If you cannot reach a verdict because evidence is missing, end with a line starting with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict. This must be a nonempty explanation. First read what you can yourself in your working directory: a truncated excerpt is not missing evidence.' : ''}
 ${questions
     ? `- If you need a decision or information from the user, end your reply with a line containing only [QUESTION],
   followed by your question. Your session pauses until the user answers; the answer arrives as the next message.`

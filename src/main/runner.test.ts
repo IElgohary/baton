@@ -379,6 +379,20 @@ test('stock Default Review keeps evidence gaps inconclusive and routes confirmed
   expect(db.listRuns(defect)[0]?.summary).toContain('Preserve existing writes when the field is omitted.')
 })
 
+test('a truncated local diff tells Review to read the full change in its checkout instead', async () => {
+  const { db, boardId, review, runner, trigger } = setup({ diffs: ['d'.repeat(20_000) + 'DIFF TAIL'], stat: ' src/omitted.ts | 9 +++++++++' })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Review this') })
+  const id = db.createTask(boardId, review.id, 'Big change')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).not.toContain('DIFF TAIL')
+  expect(turn).toContain('Local diff truncated')
+  expect(turn).toContain('Your working directory is this checkout')
+  expect(turn).toContain('src/omitted.ts')
+  expect(turn).toContain('a truncated excerpt is not missing evidence')
+})
+
 test('an inconclusive review survives reopening, can be rerun, and leaves its dependent queued', async () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-review-restart-')), 'db.sqlite')
   const { db, boardId, plan, review, build, runner, trigger, restart } = setup({ dbFile: file })
