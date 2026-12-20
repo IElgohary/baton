@@ -62,6 +62,22 @@ export function extractArtifacts(text: string): { artifacts: { name: string; con
   return { artifacts, rest: text.replace(ARTIFACT, (_, n: string) => `[artifact: ${safeName(n)}]`) }
 }
 
+/** Merge the two views of a turn, using shared saves as anchors and matching each occurrence once. */
+function mergeArtifacts(streamed: ReturnType<typeof extractArtifacts>['artifacts'], final: typeof streamed) {
+  const merged: typeof streamed = []
+  let streamStart = 0
+  let finalStart = 0
+  for (const [index, artifact] of final.entries()) {
+    const match = streamed.findIndex((item, i) =>
+      i >= streamStart && item.name === artifact.name && item.content === artifact.content)
+    if (match === -1) continue
+    merged.push(...streamed.slice(streamStart, match), ...final.slice(finalStart, index + 1))
+    streamStart = match + 1
+    finalStart = index + 1
+  }
+  return merged.concat(streamed.slice(streamStart), final.slice(finalStart))
+}
+
 const killGroup = (pid: number | undefined, signal: NodeJS.Signals) => {
   if (pid) try { process.kill(-pid, signal) } catch { /* already gone */ }
 }
@@ -115,6 +131,8 @@ export interface SessionSpec {
   onEvent: (e: SessionEvent) => void
   onSessionId: (id: string) => void
   onArtifact: (a: { name: string; content: string }) => void
+  /** Epic history keeps every save, including complete streamed artifacts from an interrupted turn. */
+  keepArtifactHistory?: boolean
   /** Before accepting [DONE]: return a message to send back instead (e.g. a required artifact is invalid). */
   onDone?: (summary: string) => string | null
   /** When set, harness usage events are enriched with attribution/identity and persisted immediately. */
@@ -225,9 +243,6 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
-  let artifactScan = 0
-  let artifactSearch = 0
-  let streamed: { name: string; content: string }[] = []
   const saveArtifact = (x: { name: string; content: string }) => {
     safe('onArtifact', () => s.onArtifact(x), undefined)
     safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
@@ -236,9 +251,6 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
-    artifactScan = 0
-    artifactSearch = 0
-    streamed = []
     safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
     for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
@@ -252,23 +264,15 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   }
   const onTurnEnd = (e: Extract<SessionEvent, { kind: 'turn_end' }>) => {
     if (outcome || killReason) return
-    // The final reply can repeat streamed artifacts. Match occurrences by content so
-    // repeated saves within either source remain distinct while mirrored output is counted once.
-    const unmatched = new Map<string, number>()
-    for (const x of streamed) {
-      const key = JSON.stringify([x.name, x.content])
-      unmatched.set(key, (unmatched.get(key) ?? 0) + 1)
-    }
-    const saved: typeof streamed = []
-    for (const x of extractArtifacts(e.response).artifacts) {
-      const key = JSON.stringify([x.name, x.content])
-      const count = unmatched.get(key) ?? 0
-      if (count) unmatched.set(key, count - 1)
-      else saved.push(x)
-    }
+    const streamed = extractArtifacts(turnText)
+    const final = extractArtifacts(e.response)
+    // Reconcile before appending history: the final reply can reveal earlier saves missing from the stream.
+    const saved = s.keepArtifactHistory
+      ? mergeArtifacts(streamed.artifacts, final.artifacts)
+      : new Map([...streamed.artifacts, ...final.artifacts].map((x) => [x.name, x])).values()
     for (const x of saved) saveArtifact(x)
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
-    const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
+    const m = markerOf(final.rest || streamed.rest)
     const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
       ? safe('onDone', () => s.onDone!(m.text), null)
       : null
@@ -292,20 +296,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       }
       if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
-      if (e.kind === 'text') {
-        turnText += e.text
-        // Search only newly arrived text (plus the overlap for a split closing tag).
-        const close = '</artifact>'
-        let end: number
-        while ((end = turnText.indexOf(close, artifactSearch)) !== -1) {
-          const limit = end + close.length
-          const artifacts = extractArtifacts(turnText.slice(artifactScan, limit)).artifacts
-          for (const x of artifacts) { streamed.push(x); saveArtifact(x) }
-          if (artifacts.length) artifactScan = limit
-          artifactSearch = limit
-        }
-        artifactSearch = Math.max(artifactSearch, turnText.length - close.length + 1)
-      }
+      if (e.kind === 'text') turnText += e.text
       // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
       safe('onEvent', () => s.onEvent(e), undefined)
       if (e.kind === 'turn_end') onTurnEnd(e)
@@ -335,6 +326,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   }).then((code): Marker => {
     clearTimeout(idle)
     onLine(buf)
+    if (!outcome && s.keepArtifactHistory) {
+      for (const artifact of extractArtifacts(turnText).artifacts) saveArtifact(artifact)
+    }
     return outcome ?? {
       type: 'failed',
       text: killReason ?? (stderr.trim() || `Session ended (exit code ${code}) before the step was finished`)

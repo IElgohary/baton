@@ -202,6 +202,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         spawn: d.spawn,
         onEvent: record,
         onSessionId: (id) => { s.sessionId = id },
+        keepArtifactHistory: true,
         onArtifact: (a) => {
           if (a.name === EPIC_ARTIFACT || a.name === DRAFT_ARTIFACT) d.db.addEpicSessionArtifact(s.dbSessionId, a.name, a.content)
           if (s.mode === 'brainstorm') {
@@ -414,8 +415,9 @@ export function createBreakdowns(d: BreakdownDeps) {
 
     killAll({ force = false } = {}) {
       for (const s of state.values()) {
-        if (s.running || s.question !== null) d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
+        // Startup recovery closes paused sessions together with their question badges.
         if (!s.running) continue
+        d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         s.stopped ??= 'Interrupted (app closed)'
         if (force) s.forceKill?.()
         else if (s.kill) s.kill('Interrupted (app closed)')

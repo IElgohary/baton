@@ -374,8 +374,9 @@ test('throwing onSessionId and onArtifact callbacks do not crash the session', a
   err.mockRestore()
 })
 
-test('saves complete streamed artifacts before an interrupted turn', async () => {
+test.each([true, false])('interrupted turns retain streamed artifacts only for history (%s)', async (keepArtifactHistory) => {
   const saved: { name: string; content: string }[] = []
+  let receivedClosingTag = false
   const h: Harness = {
     id: 'interrupted', name: 'Interrupted', bin: 'node', loginArgs: [],
     probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
@@ -384,9 +385,12 @@ test('saves complete streamed artifacts before an interrupted turn', async () =>
     parser: () => ({ line: (text) => [{ kind: 'text', text }] })
   }
   const session = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'go', maxTurns: 1,
-    idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: (a) => saved.push(a) })
-  await waitUntil(() => saved.length === 1)
+    idleTimeoutMin: 1, spawn, keepArtifactHistory,
+    onEvent: (event) => { if (event.kind === 'text' && event.text === 'fact>') receivedClosingTag = true },
+    onSessionId: () => {}, onArtifact: (a) => saved.push(a) })
+  await waitUntil(() => receivedClosingTag)
+  expect(saved).toEqual([])
   session.kill('stopped')
-  await session.result
-  expect(saved).toEqual([{ name: 'epic.md', content: 'draft' }])
+  expect(await session.result).toEqual({ type: 'failed', text: 'stopped' })
+  expect(saved).toEqual(keepArtifactHistory ? [{ name: 'epic.md', content: 'draft' }] : [])
 })

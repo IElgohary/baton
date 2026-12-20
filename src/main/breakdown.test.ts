@@ -516,3 +516,21 @@ test('starting another epic session retains the first transcript', async () => {
   raw.close()
   db.close()
 })
+
+test('reconciles a streamed epic revision with older saves in the final reply', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-artifact-order-')), 'db.sqlite')
+  const db = createDb(file)
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'original', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.startBrainstorm(epic, 'fake', 'revisedepic')
+  await waitFor(() => !bd.get(epic).running)
+  const [session] = db.listEpicSessions(epic)
+  expect(session.status).toBe('done')
+  expect(db.getEpic(epic)?.description).toBe('Newer spec')
+  const raw = new DatabaseSync(file)
+  expect(raw.prepare('SELECT content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(session.id)).toEqual([
+    { content: 'Older spec' }, { content: 'Newer spec' }
+  ])
+  raw.close()
+  db.close()
+})
