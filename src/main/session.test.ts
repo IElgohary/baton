@@ -373,3 +373,20 @@ test('throwing onSessionId and onArtifact callbacks do not crash the session', a
   expect(err).toHaveBeenCalled()
   err.mockRestore()
 })
+
+test('saves complete streamed artifacts before an interrupted turn', async () => {
+  const saved: { name: string; content: string }[] = []
+  const h: Harness = {
+    id: 'interrupted', name: 'Interrupted', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `process.stdin.once('data', () => { console.log('<artifact name="epic.md">draft</artifact>'); setInterval(() => {}, 1000) })`],
+    encodeTurn: (t) => t,
+    parser: () => ({ line: (text) => [{ kind: 'text', text }] })
+  }
+  const session = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'go', maxTurns: 1,
+    idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: (a) => saved.push(a) })
+  await waitUntil(() => saved.length === 1)
+  session.kill('stopped')
+  await session.result
+  expect(saved).toEqual([{ name: 'epic.md', content: 'draft' }])
+})

@@ -225,10 +225,16 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
+  let savedStreamed = 0
+  const saveArtifact = (x: { name: string; content: string }) => {
+    safe('onArtifact', () => s.onArtifact(x), undefined)
+    safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
+  }
   let outcome: Marker | null = null
   const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
+    savedStreamed = 0
     safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
     for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
@@ -250,17 +256,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       const key = JSON.stringify([x.name, x.content])
       unmatched.set(key, (unmatched.get(key) ?? 0) + 1)
     }
-    const saved = [...streamed]
+    const saved: typeof streamed = []
     for (const x of extractArtifacts(e.response).artifacts) {
       const key = JSON.stringify([x.name, x.content])
       const count = unmatched.get(key) ?? 0
       if (count) unmatched.set(key, count - 1)
       else saved.push(x)
     }
-    for (const x of saved) {
-      safe('onArtifact', () => s.onArtifact(x), undefined)
-      safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
-    }
+    for (const x of saved) saveArtifact(x)
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(extractArtifacts(e.response).rest || extractArtifacts(turnText).rest)
     const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
@@ -286,7 +289,12 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       }
       if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
-      if (e.kind === 'text') turnText += e.text
+      if (e.kind === 'text') {
+        turnText += e.text
+        const artifacts = extractArtifacts(turnText).artifacts
+        for (const x of artifacts.slice(savedStreamed)) saveArtifact(x)
+        savedStreamed = artifacts.length
+      }
       // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
       safe('onEvent', () => s.onEvent(e), undefined)
       if (e.kind === 'turn_end') onTurnEnd(e)
