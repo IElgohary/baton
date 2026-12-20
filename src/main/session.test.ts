@@ -379,7 +379,7 @@ test('saves complete streamed artifacts before an interrupted turn', async () =>
   const h: Harness = {
     id: 'interrupted', name: 'Interrupted', bin: 'node', loginArgs: [],
     probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
-    sessionArgs: () => ['-e', `process.stdin.once('data', () => { console.log('<artifact name="epic.md">draft</artifact>'); setInterval(() => {}, 1000) })`],
+    sessionArgs: () => ['-e', `process.stdin.once('data', () => { console.log('<artifact name="epic.md">draft</arti'); console.log('fact>'); setInterval(() => {}, 1000) })`],
     encodeTurn: (t) => t,
     parser: () => ({ line: (text) => [{ kind: 'text', text }] })
   }

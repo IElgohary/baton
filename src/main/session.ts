@@ -225,7 +225,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
-  let savedStreamed = 0
+  let artifactScan = 0
+  let artifactSearch = 0
+  let streamed: { name: string; content: string }[] = []
   const saveArtifact = (x: { name: string; content: string }) => {
     safe('onArtifact', () => s.onArtifact(x), undefined)
     safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
@@ -234,7 +236,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
-    savedStreamed = 0
+    artifactScan = 0
+    artifactSearch = 0
+    streamed = []
     safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
     for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
@@ -250,7 +254,6 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     if (outcome || killReason) return
     // The final reply can repeat streamed artifacts. Match occurrences by content so
     // repeated saves within either source remain distinct while mirrored output is counted once.
-    const streamed = extractArtifacts(turnText).artifacts
     const unmatched = new Map<string, number>()
     for (const x of streamed) {
       const key = JSON.stringify([x.name, x.content])
@@ -291,9 +294,17 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
       if (e.kind === 'text') {
         turnText += e.text
-        const artifacts = extractArtifacts(turnText).artifacts
-        for (const x of artifacts.slice(savedStreamed)) saveArtifact(x)
-        savedStreamed = artifacts.length
+        // Search only newly arrived text (plus the overlap for a split closing tag).
+        const close = '</artifact>'
+        let end: number
+        while ((end = turnText.indexOf(close, artifactSearch)) !== -1) {
+          const limit = end + close.length
+          const artifacts = extractArtifacts(turnText.slice(artifactScan, limit)).artifacts
+          for (const x of artifacts) { streamed.push(x); saveArtifact(x) }
+          if (artifacts.length) artifactScan = limit
+          artifactSearch = limit
+        }
+        artifactSearch = Math.max(artifactSearch, turnText.length - close.length + 1)
       }
       // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
       safe('onEvent', () => s.onEvent(e), undefined)
