@@ -561,6 +561,7 @@ export interface HarnessInfo {
   loggedIn: boolean
   authDetail: string
   models: string[]
+  added: boolean
 }
 
 /** Kinds of system notification, each switchable in Settings. */

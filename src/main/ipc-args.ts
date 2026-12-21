@@ -223,6 +223,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getRemoteAccess: [],
   listHarnesses: [opt(bool)],
   loginHarness: [str],
+  addHarness: [str, str],
+  renameHarness: [str, str],
+  removeHarness: [str],
   // prs
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],
