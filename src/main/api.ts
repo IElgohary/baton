@@ -832,6 +832,10 @@ export function createApi(d: ApiDeps) {
       return d.openPath(p)
     },
     removeEpicWorktree: (epicId: number) => d.finisher.removeEpicWorktree(epicId),
+    listEpicDesignVersions: (epicId: number) => d.db.listEpicDesignVersions(epicId),
+    getEpicDesignVersion: (epicId: number, version: number) => d.db.getEpicDesignVersion(epicId, version),
+    saveEpicDesign: (epicId: number, content: string, changeNote = '') =>
+      d.db.saveEpicDesign(epicId, { content, author: 'user', changeNote }),
     async deleteEpic(id: number) {
       d.breakdowns.stop(id)
       d.attachments?.removeEpicFiles(id)

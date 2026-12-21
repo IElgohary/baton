@@ -1533,3 +1533,21 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(count()).toBe(before)
 })
 
+
+test('saveEpicDesign forces user author, stores change note, and lists/fetches versions', () => {
+  const { db, api, boardId } = setup()
+  const epicId = db.createEpic(boardId, 'Design epic', '', '#6366f1')
+
+  expect(api.listEpicDesignVersions(epicId)).toEqual([])
+  expect(api.getEpicDesignVersion(epicId, 1)).toBeNull()
+  expect(() => api.saveEpicDesign(epicId, '   ')).toThrow(/empty/i)
+
+  const v1 = api.saveEpicDesign(epicId, '## Context and problem\n\nFirst draft', 'initial')
+  const v2 = api.saveEpicDesign(epicId, '## Context and problem\n\nSecond draft')
+
+  expect(v1).toMatchObject({ epic_id: epicId, version: 1, author: 'user', change_note: 'initial', session_id: null })
+  expect(v2).toMatchObject({ epic_id: epicId, version: 2, author: 'user', change_note: '', session_id: null })
+  expect(api.listEpicDesignVersions(epicId).map((v) => v.version)).toEqual([2, 1])
+  expect(api.getEpicDesignVersion(epicId, 1)?.content).toBe('## Context and problem\n\nFirst draft')
+  expect(api.getEpicDesignVersion(epicId, 2)?.content).toBe('## Context and problem\n\nSecond draft')
+})
