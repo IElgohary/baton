@@ -424,6 +424,13 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 
 ## Security model
 
+- `src/shared/browserTools.ts` defines the browser tool catalog; `src/main/browser-mcp.ts` serves it over MCP.
+- The `baton_browser` endpoint binds only to loopback on a random port, rejects non-loopback peers and unexpected Host headers, and is separate from the remote server.
+- Each request requires an in-memory, randomly generated per-session bearer token, compared in constant time. Tokens can be revoked and never survive restart. Session issuance and revocation are wired in a later card.
+- The server enforces the read/full split: only full tokens can list or call interact tools; all other permissions are read-only. It validates tool arguments before dispatch.
+- The server uses a small hand-rolled JSON-RPC HTTP implementation rather than adding the MCP SDK; it supports protocol versions 2024-11-05 through 2025-11-25 and rejects batch requests.
+
+
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.
 - Every IPC call's arguments are checked against `ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `api.ts`.
