@@ -668,7 +668,7 @@ const TASKS = `SELECT t.*, (SELECT count(*) FROM artifacts a WHERE a.task_id = t
   EXISTS (${UNRESOLVED_BLOCKER}) AS blocked, ${resolved('t')} AS resolved FROM tasks t`
 
 const DEFAULT_SETTINGS: Settings = {
-  maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {}, remoteAccess: false,
+  maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {}, remoteAccess: false, browserEnabled: true,
   notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true }
 }
 

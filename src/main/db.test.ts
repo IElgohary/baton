@@ -422,7 +422,9 @@ test('upgrade moves session events from the old text blob into run_events', () =
 
 test('settings saved before notification switches existed get them all on', () => {
   const db = createDb(':memory:')
+  expect(db.getSettings().browserEnabled).toBe(true)
   db.saveSettings({ maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, binPaths: {} })
+  expect(db.getSettings().browserEnabled).toBe(true)
   expect(db.getSettings().notifications).toEqual({ question: true, done: true, failed: true, finished: true, epic: true, blocked: true })
   db.saveSettings({ notifications: { done: false } as never })
   expect(db.getSettings().notifications).toEqual({ question: true, done: false, failed: true, finished: true, epic: true, blocked: true })

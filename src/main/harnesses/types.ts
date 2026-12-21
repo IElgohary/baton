@@ -82,7 +82,17 @@ export type ParsedEvent =
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
 
-export interface SessionOpts { model: string; permission: Permission; resume?: string; addDirs?: string[] }
+export interface SessionOpts {
+  model: string
+  permission: Permission
+  resume?: string
+  addDirs?: string[]
+  /**
+   * MCP endpoint for this process. Never pass the token in process arguments (visible in ps).
+   * Use BATON_BROWSER_TOKEN in the environment, stdin, or a 0600 temp file deleted when the session ends.
+   */
+  browser?: { url: string }
+}
 
 /** One per session process. */
 export interface SessionParser {
@@ -107,6 +117,8 @@ export interface Harness {
   bin: string
   /** Extra environment variables for session processes. */
   env?: Record<string, string>
+  /** Browser support by permission. Omit this capability to disable browser access. */
+  browser?: { full: boolean; read: boolean }
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>

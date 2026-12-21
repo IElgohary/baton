@@ -219,7 +219,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   removeEpicWorktree: [id],
   // settings & harnesses
   getSettings: [],
-  saveSettings: [obj],
+  saveSettings: [(v) => obj(v) && opt(bool)((v as Record<string, unknown>).browserEnabled)],
   getRemoteAccess: [],
   listHarnesses: [opt(bool)],
   loginHarness: [str],
