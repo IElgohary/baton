@@ -1,5 +1,6 @@
 /**
- * Which API methods ask the renderer to refetch after they succeed.
+ * Which API methods ask the renderer to refetch after they succeed. Browser events are pushed directly
+ * by the browser host. Add future browser-only mutations to QUIET_METHODS to avoid a second push.
  *
  * Reads (`list*`/`get*`) never do. A method that only changes state the renderer already owns locally is
  * quiet too: `refreshLimits` returns the new snapshot in its own result, so emitting the renderer-wide
