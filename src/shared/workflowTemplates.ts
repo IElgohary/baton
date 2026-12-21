@@ -187,7 +187,7 @@ const QA: WorkflowTemplate = {
 
 If something is missing, do not pick and install things on your own. Discuss it with me first, one decision at a time, each as a question with your recommendation and the alternatives:
 - the test library and browser (reuse what the repository already uses where possible)
-- the review page: use the test library's own built-in HTML reporter (for Playwright, the `html` reporter, with per-test video, screenshot and error detail) written to the run's report folder, not a hand-written page; propose a custom one only if I ask for it
+- the review page: use the test library's own built-in HTML reporter (for Playwright, the html reporter, with per-test video, screenshot and error detail) written to the run's report folder, not a hand-written page; propose a custom one only if I ask for it
 - how the app boots for a test: which services it needs, how the database is seeded, and how each run gets its own database, port and storage (for example a temporary sqlite file instead of the shared database)
 - the locales and viewports that matter for this product
 - where runs, videos, screenshots and the review page are written (a folder that survives this card's worktree being removed, ignored by git)
