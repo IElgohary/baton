@@ -81,6 +81,8 @@ export type ParsedEvent =
   | { kind: 'usage'; usage: HarnessUsageEvent }
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
+  | { kind: 'approval'; id: string | number; message: string; detail?: string; reply: (action: 'accept' | 'decline' | 'cancel') => string }
+  | { kind: 'approval_resolved'; id: string | number }
 
 export interface SessionOpts { model: string; permission: Permission; resume?: string; addDirs?: string[] }
 
@@ -122,7 +124,7 @@ export interface Harness {
   sessionArgs(o: SessionOpts): string[]
   /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */
   encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
-  /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
+  /** Harness-specific permission notice prepended to the first turn; empty when permission is full. */
   promptNote?(permission: Permission): string
   parser(o: SessionOpts): SessionParser
 }

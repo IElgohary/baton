@@ -9,6 +9,7 @@ import { fake } from '../../test/fake-harness'
 import { createApi } from './api'
 import { createDb, type Db } from './db'
 import { createFinisher } from './finish'
+import { deriveEpicStatus } from '../shared/epicStatus'
 import { createGit } from './git'
 import { exec } from './proc'
 import { createRunner } from './runner'
@@ -63,11 +64,12 @@ function setup(o: { dbFile?: string } = {}) {
       worktreeRoot,
       push: () => {},
       notify: notesFn as never,
+      isFinishing: (id) => finisher.isFinishing(id),
       onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch(() => {}) }
     })
     finisher = createFinisher({
-      db: database, git, worktreeRoot, gh: async () => ({ code: 1, stdout: '', stderr: 'no gh in tests' }),
-      isActive: runner.isActive, push: () => {}, notify: notesFn as never, activeWaitMs: 200, verification
+      db: database, git, worktreeRoot,
+      isActive: runner.isActive, push: () => {}, notify: notesFn as never, activeWaitMs: 200, verification, onSettled: runner.pump
     })
     const api = createApi({
     limits: {} as never,
@@ -81,7 +83,7 @@ function setup(o: { dbFile?: string } = {}) {
   }
 
   const db = createDb(dbFile)
-  const boardId = db.createBoard('b', repo, 'main', 'fake', 'merge')
+  const boardId = db.createBoard('b', repo, 'main', 'fake')
   const columns = db.getBoard(boardId).columns
   const backlog = columns.find((c) => c.name === 'Backlog')!
   const build = columns.find((c) => c.name === 'Build')!
@@ -150,7 +152,7 @@ test('a [DONE] build and an approved read-only review are not verification evide
   s.moveToDone(id)
   expect(await s.finishFailed(id)).toMatch(/Required verification/)
   const t = s.db.getTask(id)
-  expect(t.merged_at).toBeNull()
+  expect(t.finished_at).toBeNull()
   expect(t.attention).toBe('failed')
   expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(mainHead)
   expect(finishedNotifications(s.notes)).toEqual([])
@@ -165,7 +167,7 @@ test('unexecuted and failing required checks each block auto-finish without any 
   const neverHead = sh(s.repo, 'rev-parse', 'HEAD')
   s.moveToDone(never.id)
   expect(await s.finishFailed(never.id)).toMatch(/not_run/)
-  expect(s.db.getTask(never.id).merged_at).toBeNull()
+  expect(s.db.getTask(never.id).finished_at).toBeNull()
   expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(neverHead)
   expect(existsSync(never.wt)).toBe(true)
 
@@ -176,10 +178,35 @@ test('unexecuted and failing required checks each block auto-finish without any 
   const failingHead = sh(s.repo, 'rev-parse', 'HEAD')
   s.moveToDone(failing.id)
   expect(await s.finishFailed(failing.id)).toMatch(/failed/)
-  expect(s.db.getTask(failing.id).merged_at).toBeNull()
+  expect(s.db.getTask(failing.id).finished_at).toBeNull()
   expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(failingHead)
   expect(existsSync(failing.wt)).toBe(true)
   expect(finishedNotifications(s.notes)).toEqual([])
+}, 30_000)
+
+test('a Done card whose finish failed keeps its epic open and its dependents waiting until it finishes', async () => {
+  const s = setup()
+  s.setChecks([check({ id: 'unit', name: 'Unit tests', args: ['-e', 'process.exit(1)'] })])
+  const epic = s.db.createEpic(s.boardId, 'E', '', '#000')
+  const blocker = await s.makeTask('blocker')
+  s.db.updateTask(blocker.id, { epic_id: epic })
+  await s.api.runTaskVerification(blocker.id)
+  const next = s.db.createTask(s.boardId, s.backlog.id, 'next')
+  s.db.setBlockers(next, [blocker.id])
+  const epicStatus = () => { const b = s.db.getBoard(s.boardId); return deriveEpicStatus(epic, b.columns, b.tasks) }
+
+  s.moveToDone(blocker.id)
+  expect(await s.finishFailed(blocker.id)).toMatch(/Required verification/)
+  s.runner.pump()
+  expect(s.db.getTask(next)).toMatchObject({ column_id: s.backlog.id, status: 'idle', blocked: true, auto_start: 1 })
+  expect(epicStatus()).toBe('in_progress')
+
+  await s.api.overrideTaskVerification(blocker.id, 'reviewed by hand')
+  await s.api.finishTask(blocker.id)
+  expect(epicStatus()).toBe('done')
+  await until(() => s.db.getTask(next).column_id !== s.backlog.id) // started by the finish itself
+  s.runner.stop(next)
+  await until(() => !s.runner.isActive(next))
 }, 30_000)
 
 test('new commits and dirty worktrees make evidence stale and block auto-finish', async () => {
@@ -205,7 +232,7 @@ test('new commits and dirty worktrees make evidence stale and block auto-finish'
   const headBefore = sh(s.repo, 'rev-parse', 'HEAD')
   s.moveToDone(committed.id)
   expect(await s.finishFailed(committed.id)).toMatch(/stale/)
-  expect(s.db.getTask(committed.id).merged_at).toBeNull()
+  expect(s.db.getTask(committed.id).finished_at).toBeNull()
   expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(headBefore)
 
   // Uncommitted change after a passing run at the current HEAD.
@@ -221,7 +248,7 @@ test('new commits and dirty worktrees make evidence stale and block auto-finish'
   const dirtyHead = sh(s.repo, 'rev-parse', 'HEAD')
   s.moveToDone(dirty.id)
   expect(await s.finishFailed(dirty.id)).toMatch(/uncommitted changes/)
-  expect(s.db.getTask(dirty.id).merged_at).toBeNull()
+  expect(s.db.getTask(dirty.id).finished_at).toBeNull()
   expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(dirtyHead)
 }, 30_000)
 
@@ -322,7 +349,7 @@ test('checks, outputs, stale state and overrides stay inspectable after an app r
     restarted.api.moveTask(overridden.id, s.done.id, 0)
     await until(() => reopened.getTask(overridden.id).finish_error !== null)
     expect(reopened.getTask(overridden.id).finish_error).toMatch(/Required verification/)
-    expect(reopened.getTask(overridden.id).merged_at).toBeNull()
+    expect(reopened.getTask(overridden.id).finished_at).toBeNull()
     expect(sh(s.repo, 'rev-parse', 'HEAD')).toBe(headBefore)
   } finally {
     reopened.close()

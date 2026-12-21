@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fakeClaude } from '../test/fake-harness'
+import { DatabaseSync } from 'node:sqlite'
 import { _electron, expect, test as base, type Page } from '@playwright/test'
 
 export { expect }
@@ -16,6 +17,12 @@ export type ClaudeQA = {
   signIn: (configDir: string) => void
 }
 
+type SavedTask = {
+  title: string
+  blockedBy?: number[]
+  workflow?: string
+}
+
 /**
  * Each test gets a hidden Baton window, temporary home and data folders, and isolated git repositories.
  * Agent CLI discovery is disabled except for tests that opt in to the fake Claude executable.
@@ -25,11 +32,33 @@ export const test = base.extend<{
   claude: ClaudeQA
   useFakeClaude: boolean
   repositoryPicker: { choose: () => Promise<void> }
+  dataDirectory: string
+  saveDraft: (epic: string, tasks: SavedTask[]) => Promise<void>
 }>({
   useFakeClaude: [false, { option: true }],
   repositoryPicker: async ({}, use) => use({ choose: async () => {} }),
-  claude: async ({ useFakeClaude }, use, info) => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'baton-qa-')))
+  // Load the saved-draft state that an agent would leave. All review and approval actions go through the UI.
+  saveDraft: async ({ page, dataDirectory }, use) => {
+    await use(async (epic, tasks) => {
+      const db = new DatabaseSync(join(dataDirectory, 'baton.db'))
+      try {
+        const workflowForEpic = db.prepare(
+          'SELECT workflows.id FROM workflows JOIN epics USING (board_id) WHERE epics.title = ? AND workflows.name = ?'
+        )
+        const draft = tasks.map((task) => {
+          const route = task.workflow && workflowForEpic.get(epic, task.workflow)
+          return { description: '', blockedBy: [], ...task, workflow: route ? Number(route.id) : task.workflow }
+        })
+        const result = db.prepare('UPDATE epics SET draft_json = ? WHERE title = ?').run(JSON.stringify(draft), epic)
+        expect(result.changes, 'the epic must already exist through the UI').toBe(1)
+      } finally {
+        db.close()
+      }
+      await page.reload()
+    })
+  },
+  claude: async ({ useFakeClaude, dataDirectory }, use, info) => {
+    const root = join(dataDirectory, '..')
     const bin = join(root, 'claude')
     const log = join(root, 'claude.jsonl')
     if (useFakeClaude) {
@@ -48,12 +77,19 @@ export const test = base.extend<{
       })
     } finally {
       if (useFakeClaude) await info.attach('fake Claude invocations', { path: log, contentType: 'application/x-ndjson' })
+    }
+  },
+  dataDirectory: async ({}, use) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'baton-qa-')))
+    try {
+      await use(join(root, 'data'))
+    } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     }
   },
   // `colorScheme` is Playwright's own option: test.use({ colorScheme: 'dark' }) for a dark check.
-  page: async ({ colorScheme, claude, repositoryPicker, useFakeClaude }, use, info) => {
-    const { root } = claude
+  page: async ({ colorScheme, dataDirectory, claude, repositoryPicker, useFakeClaude }, use, info) => {
+    const root = join(dataDirectory, '..')
     const repo = join(root, 'sample-repo')
     const home = join(root, 'home')
     const secondRepo = join(root, 'second-repo')
@@ -63,7 +99,7 @@ export const test = base.extend<{
     writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = QA\n\temail = qa@example.invalid\n')
     const { ELECTRON_RENDERER_URL: _url, ELECTRON_RUN_AS_NODE: _node, CLAUDE_CONFIG_DIR: _claude, ...inherited } = process.env
     const env = {
-      ...inherited, HOME: home, BATON_USER_DATA: join(root, 'data'), BATON_HEADLESS: '1',
+      ...inherited, HOME: home, BATON_USER_DATA: dataDirectory, BATON_HEADLESS: '1',
       PATH: useFakeClaude ? root + ':/usr/bin:/bin' : '/usr/bin:/bin', SHELL: '/usr/bin/false' // the login shell would bring the user's PATH, and their CLIs, back
     } as Record<string, string>
     for (const directory of [repo, secondRepo]) {
@@ -77,7 +113,7 @@ export const test = base.extend<{
     const videos = info.outputPath('video')
     const app = await _electron.launch({
       cwd: join(__dirname, '..'), env, colorScheme, recordVideo: { dir: videos, size },
-      args: ['.', '--use-mock-keychain', ...(process.env.CI && process.platform === 'linux' ? ['--no-sandbox'] : [])]
+      args: ['.', '--use-mock-keychain', '--lang=en-US', ...(process.env.CI && process.platform === 'linux' ? ['--no-sandbox'] : [])]
     })
     try {
       const page = await app.firstWindow()

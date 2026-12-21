@@ -4,6 +4,7 @@ import {
   EPIC_STATUS_LABELS,
   deriveEpicStatuses,
   isEpicStatus,
+  isTaskDone,
 } from '../../shared/epicStatus'
 import { type StorageLike, toggleEpicStatus } from './epicStatusFilter'
 
@@ -197,7 +198,7 @@ export function EpicSubsections({
             </button>
             {!isCollapsed &&
               rows.map(({ epic: e, epicTasks, attn }) => {
-                const done = epicTasks.filter((t) => doneColumnIds.has(t.column_id)).length
+                const done = epicTasks.filter((t) => isTaskDone(t, doneColumnIds)).length
                 return (
                   <div
                     key={e.id}
@@ -228,7 +229,7 @@ export function EpicSubsections({
                     </button>
                     <button
                       type="button"
-                      className="px-1.5 text-neutral-500 opacity-0 group-hover:opacity-100"
+                      className="px-1.5 text-neutral-500 md:opacity-0 group-hover:opacity-100"
                       title="Edit epic"
                       onClick={() => onEditEpic(e.id)}
                     >

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   derivedUsageEventId,
   hasReportedTokens,
@@ -133,11 +134,12 @@ export const pi: Harness = {
   },
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: only the read, grep, find and ls tools are available. You cannot edit files or run commands.)'
+    ? '(Effective permission: read-only. File writes are unavailable and no shell or network tool is available; the read, grep, find and ls tools can inspect files. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser() {
     let last: AssistantMessage | undefined // final assistant message of the current turn
+    let messageId = randomUUID()
     let sessionId: string | undefined
     return {
       startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
@@ -154,7 +156,7 @@ export const pi: Harness = {
             return []
           case 'message_update': {
             const u = e.assistantMessageEvent
-            if (u?.type === 'text_delta' && u.delta) return [{ kind: 'text', text: u.delta }]
+            if (u?.type === 'text_delta' && u.delta) return [{ kind: 'text', text: u.delta, messageId }]
             if (u?.type === 'thinking_delta' && u.delta) return [{ kind: 'thinking', text: u.delta }]
             return []
           }
@@ -162,16 +164,19 @@ export const pi: Harness = {
             if (e.message?.role === 'assistant') {
               const message: AssistantMessage = e.message
               last = message
+              const text = textOf(message.content)
+              const events: ParsedEvent[] = text ? [{ kind: 'message_end', text, messageId }] : []
+              messageId = randomUUID()
               // pi reports one usage block per assistant message; message_update.usage is a cumulative snapshot of
               // the same response, so only the completed message is an observation (incremental semantics).
               const tokens = normalizeTokenCounts(message)
               const charge = normalizeCharge(message)
-              if (!hasReportedTokens(tokens) && charge === null) return []
+              if (!hasReportedTokens(tokens) && charge === null) return events
               const responseId = message.responseId ?? message.id
               const eventId = responseId
                 ? `pi:${responseId}`
                 : derivedUsageEventId('pi', [sessionId, message.provider, message.model, message.timestamp, tokens, message.usage?.cost])
-              return [{
+              return [...events, {
                 kind: 'usage',
                 usage: normalizeHarnessUsage(message, {
                   eventId,
@@ -206,6 +211,7 @@ export const pi: Harness = {
               error: failed ? last?.errorMessage || (e.aborted ? 'Aborted' : 'The model returned an error') : undefined
             }
             last = undefined
+            messageId = randomUUID()
             return [ended]
           }
           case 'auto_retry_start':

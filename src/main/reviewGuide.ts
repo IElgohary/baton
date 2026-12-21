@@ -116,7 +116,7 @@ export function createReviewGuides(d: ReviewGuideDeps) {
         const settings = d.db.getSettings()
         const session = startSession({
           harness, bin, cwd: dir, model: opts.model, permission: 'read',
-          firstTurn: reviewGuidePrompt(context) + (harness.promptNote?.('read') ?? ''),
+          firstTurn: reviewGuidePrompt(context),
           maxTurns: settings.maxTurns,
           idleTimeoutMin: settings.idleTimeoutMin,
           spawn: d.spawn,
@@ -125,7 +125,10 @@ export function createReviewGuides(d: ReviewGuideDeps) {
           onArtifact: (a) => {
             if (a.name !== REVIEW_ARTIFACT) return
             if (parseReviewGuide(a.content)) guide = a.content
-            else problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+            else {
+              guide = null
+              problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+            }
           },
           usage: {
             attribution: buildPrReviewAttribution({ boardId, taskId: task.id, prNumber, prUrl: task.pr_url ?? null }),

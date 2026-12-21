@@ -68,7 +68,7 @@ export function Settings({ harnesses, reload, act }: Props) {
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-8 p-6">
+      <div className="mx-auto flex max-w-3xl flex-col gap-8 p-3 md:p-6">
         <h1 className="text-lg font-semibold">Settings</h1>
 
         <section>
@@ -235,7 +235,7 @@ export function HarnessCard({ h, override, act, onOverride, onChanged }: {
 
   return (
     <div className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <b>{h.name}</b>
         <span className="text-xs text-neutral-500">{h.added ? 'Claude Code account' : (h.version ?? '')}</span>
         <div className="flex-1" />

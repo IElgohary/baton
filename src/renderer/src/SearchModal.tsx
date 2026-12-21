@@ -185,13 +185,13 @@ export function SearchModal({
   const indexByKey = useMemo(() => new Map(selections.map((s, i) => [s.key, i])), [selections])
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 p-6 pt-[10vh]" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 md:p-6 md:pt-[10vh]" onMouseDown={onClose}>
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Search tickets and sessions"
         onMouseDown={(e) => e.stopPropagation()}
-        className="flex max-h-[75vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white shadow-2xl dark:border-neutral-800 dark:bg-neutral-900"
+        className="mobile-modal flex h-full max-h-full w-full max-w-2xl flex-col overflow-hidden md:h-auto md:max-h-[75vh] md:rounded-lg border border-neutral-200 bg-white shadow-2xl dark:border-neutral-800 dark:bg-neutral-900"
       >
         <div className="flex flex-col gap-2.5 border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
           <div className="flex items-center gap-2">

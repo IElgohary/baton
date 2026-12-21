@@ -33,7 +33,10 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
   obj(v) && Object.keys(v as object).every((k) => Object.hasOwn(fields, k)) &&
   Object.entries(fields).every(([k, c]) => c((v as Record<string, unknown>)[k]))
 
-const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
+const draftTask = shape({
+  title: str, description: str, blockedBy: arrayOf(index), blockedByCards: opt(arrayOf(id)),
+  workflow: opt((v) => (typeof v === 'number' ? id(v) : str(v)))
+})
 /** The shared validator rejects unknown keys, malformed dates, reversed ranges and empty filters. */
 const analyticsQuery: Check = (v) => {
   try {
@@ -134,7 +137,6 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   listBranches: [id],
   renameBoard: [id, str],
   updateBaseBranch: [id, str],
-  setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
   updateBoardVerification: [id, verificationConfig],
   updateBoardScripts: [id, scriptConfig],
   updateBoardScriptConfig: [id, scriptConfig],
@@ -150,6 +152,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   duplicateColumn: [id],
   updateColumn: [id, patch({
     name: str, is_done: flag, finish_on_enter: flag, trigger: triggerArg,
+    review_role: nullable(oneOf('review', 'pr-review')),
+    build_role: nullable(oneOf('build')),
     script: columnScript,
     verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
   })],
@@ -207,16 +211,22 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   dismissEpic: [id],
   listOverview: [],
   getBreakdown: [id],
+  listEpicSessions: [id],
+  getEpicSession: [id],
   startBreakdown: [id, str, str],
   startBrainstorm: [id, str, str],
+  sendEpicChat: [id, str, str, str],
   answerBreakdown: [id, str, attachmentIds],
   stopBreakdown: [id],
   discardDraft: [id],
   approveDraft: [id, arrayOf(draftTask), opt(bool), opt(nullable(id))],
-  addVerifyTask: [id],
-  addAdhocColumn: [id],
+  createEpicContextTask: [id],
+  reviewEpicTasksFromCard: [id],
   openEpicWorktree: [id],
   removeEpicWorktree: [id],
+  listEpicDesignVersions: [id],
+  getEpicDesignVersion: [id, id],
+  saveEpicDesign: [id, str, opt(str)],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],

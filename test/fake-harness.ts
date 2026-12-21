@@ -60,6 +60,7 @@ process.stdin.on('data', (c) => {
       else usage('uq-1', 100, 50, { semantics: 'cumulative' })
     }
     if (scenario === 'usageerror') usage('ue-1', 9, 4)
+    if (scenario === 'multidraft') out({ t: 'end', v: '<artifact name="tasks.json">first</artifact><artifact name="tasks.json">[{"title":"Final"}]</artifact>\\n[DONE]' })
     if (scenario === 'draft') {
       usage('draft-1', 100, 50, { semantics: 'cumulative' })
       out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([
@@ -69,6 +70,21 @@ process.stdin.on('data', (c) => {
       ? '<artifact name="tasks.json">\\n[{"title": "Fixed", "description": "show a \\\\"hint\\\\""}]\\n</artifact>\\n[DONE]'
       : '<artifact name="tasks.json">\\n[{"title": "Broken", "description": "show a "hint""}]\\n</artifact>\\n[DONE]' })
     if (scenario === 'echo') out({ t: 'end', v: first + '\\n[DONE]' })
+    if (scenario === 'stock-inconclusive') out({ t: 'end', v: 'Cannot determine whether the reported behavior is safe.\\n[INCONCLUSIVE] The required current-revision check output is unavailable, so this verdict depends on missing evidence.' })
+    if (scenario === 'stock-defect') out({ t: 'end', v: 'The change drops writes when the optional field is absent.\\n[FAILED] Preserve existing writes when the field is omitted.' })
+    if (scenario === 'epic-chat') {
+      if (resume) {
+        if (msg.includes('Include archived results')) {
+          out({ t: 'text', v: 'The original indexing task is in Backlog.' })
+          out({ t: 'end', v: 'The original indexing task is in Backlog.\\n[DONE]' })
+        } else out({ t: 'end', v: 'Missing the updated description.\\n[FAILED]' })
+      } else {
+        const artifacts = '<artifact name="epic.md">Include archived results</artifact>\\n<artifact name="tasks.json">' +
+          JSON.stringify([{ title: 'Archive API', blockedByCards: [1] }, { title: 'Archive QA', blockedBy: [0] }]) + '</artifact>'
+        out({ t: 'end', v: msg.includes('#1 Index records') && msg.includes('Backlog · idle')
+          ? artifacts + '\\n[DONE]' : 'Missing existing card context.\\n[FAILED]' })
+      }
+    }
     if (scenario === 'ok') out({ t: 'end', v: 'ok\\n[DONE]' })
     if (scenario === 'ask') out({ t: 'end', v: resume
       ? 'Using ' + first + '\\n<artifact name="choice.md">\\ncolor: ' + first + '\\n</artifact>\\n[DONE]'
@@ -82,6 +98,22 @@ process.stdin.on('data', (c) => {
         ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
         : 'I need a detail first.\\n[QUESTION] Which login providers?' })
     }
+    if (scenario === 'revisedepic' || scenario === 'revertedepic' || scenario === 'repeatedepic') {
+      const older = '<artifact name="epic.md">Older spec</artifact>'
+      const newer = '<artifact name="epic.md">Newer spec</artifact>'
+      if (scenario !== 'revisedepic') out({ t: 'text', v: older })
+      out({ t: 'text', v: newer })
+      if (scenario === 'repeatedepic') out({ t: 'text', v: newer })
+      const final = scenario === 'revisedepic' ? older + newer : scenario === 'revertedepic' ? older : newer
+      out({ t: 'end', v: final + '\\n[DONE]' })
+    }
+    if (scenario === 'repeatedepicsequence') {
+      const a = '<artifact name="epic.md">A</artifact>'
+      const b = '<artifact name="epic.md">B</artifact>'
+      out({ t: 'text', v: a + b + a })
+      out({ t: 'end', v: a + b + '\\n[DONE]' })
+    }
+    if (scenario === 'guideinvalid') out({ t: 'end', v: '<artifact name="review-guide.json">{"steps":[{"id":"step-1","title":"Read","description":"d","files":["a.ts"],"comments":[]}]}</artifact><artifact name="review-guide.json">invalid</artifact>[DONE]' })
     if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })
     if (scenario === 'guidelate') out({ t: 'end', v: msg.includes('review-guide.json artifact') ? '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' : 'I looked at the diff.\\n[DONE]' })
     if (scenario === 'chatty') out({ t: 'end', v: 'All set!\\n[DONE]' })

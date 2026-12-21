@@ -83,6 +83,7 @@ export function App() {
   const [boardId, setBoardId] = useState<number | null>(store.get())
   const [data, setData] = useState<BoardData | null>(null)
   const [view, setView] = useState<View>('board')
+  const [drawerOpen, setDrawerOpen] = useState(false)
   const [overview, setOverview] = useState<OverviewResponse>({ items: [], boards: [] })
   /** A card or epic to open once its board's data is the one on screen (from the Overview or Search). */
   const [pendingOpen, setPendingOpen] = useState<OverviewOpenTarget | null>(null)
@@ -170,9 +171,24 @@ export function App() {
   }, [act])
   useEffect(() => { loadHarnesses() }, [loadHarnesses])
 
+  useEffect(() => {
+    if (!drawerOpen) return
+    const close = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawerOpen(false) }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [drawerOpen])
+
+  function selectView(v: View, id?: number) {
+    setPendingOpen(null)
+    setOpenTaskTarget(null)
+    if (id !== undefined) setBoardId(id)
+    setView(v)
+    setDrawerOpen(false)
+  }
+
   async function newBoard() {
     const id = await act(call('newBoard'))
-    if (id) { setPendingOpen(null); setBoardId(id); setView('board') }
+    if (id) selectView('board', id)
   }
 
   // The sidebar's board summaries come from the same Overview response: no separate listBoards call.
@@ -188,15 +204,11 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full">
-      <Sidebar boards={boards} boardId={boardId} view={view} overview={overview} onNewBoard={newBoard}
-        onSearch={() => setSearchOpen(true)}
-        onSelect={(v, id) => {
-          setPendingOpen(null)
-          setOpenTaskTarget(null)
-          if (id !== undefined) setBoardId(id)
-          setView(v)
-        }}
+    <div className="flex h-full min-h-0 flex-col md:flex-row">
+      {drawerOpen && <button className="fixed inset-0 z-30 bg-black/40 md:hidden" aria-label="Close navigation" onClick={() => setDrawerOpen(false)} />}
+      <Sidebar mobileOpen={drawerOpen} onClose={() => setDrawerOpen(false)} boards={boards} boardId={boardId} view={view} overview={overview} onNewBoard={newBoard}
+        onSearch={() => { setDrawerOpen(false); setSearchOpen(true) }}
+        onSelect={selectView}
         epics={data && view === 'board' && (
           <div className="flex flex-col gap-0.5">
             <div className="nav-heading mb-1">
@@ -205,10 +217,10 @@ export function App() {
               <button title="New epic" className="text-base leading-none hover:text-neutral-900 dark:hover:text-neutral-100"
                 onClick={async () => {
                   const id = await act(call('createEpic', data.board.id, 'New epic'))
-                  if (id) setEditEpic(id)
+                  if (id) { setDrawerOpen(false); setEditEpic(id) }
                 }}>+</button>
             </div>
-            <button className="nav-item" aria-current={epicFilter === null ? 'page' : undefined} onClick={() => setEpicFilter(null)}>
+            <button className="nav-item" aria-current={epicFilter === null ? 'page' : undefined} onClick={() => { setEpicFilter(null); setDrawerOpen(false) }}>
               All tasks
             </button>
             <EpicSubsections
@@ -217,17 +229,26 @@ export function App() {
               collapsedStatuses={collapsedSubsections}
               epicFilter={epicFilter}
               onToggleCollapse={handleToggleSubsection}
-              onSelectEpic={handleSelectEpic}
-              onEditEpic={setEditEpic}
+              onSelectEpic={(id) => { handleSelectEpic(id); setDrawerOpen(false) }}
+              onEditEpic={(id) => { setEditEpic(id); setDrawerOpen(false) }}
             />
           </div>
         )} />
 
-      <main className="flex min-w-0 flex-1 flex-col">
+      <header className="mobile-app-header flex shrink-0 items-center justify-between gap-3 border-b border-neutral-200 bg-white px-4 py-2 dark:border-neutral-800 dark:bg-neutral-900 md:hidden">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="text-base font-bold tracking-tight">Baton</span>
+        </div>
+        <button className="btn-ghost ml-auto shrink-0" onClick={() => setSearchOpen(true)}>Search</button>
+        <button className="btn flex shrink-0 items-center gap-2" aria-expanded={drawerOpen} aria-controls="workspace-navigation" onClick={() => setDrawerOpen(true)}>
+          <span aria-hidden="true">☰</span> Boards{view === 'board' ? ' & epics' : ''}
+        </button>
+      </header>
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {error && (
-          <div className="flex items-start gap-2 bg-red-100 px-4 py-2 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
-            <span className="flex-1 whitespace-pre-wrap">{error}</span>
-            <button onClick={() => setError(null)}>✕</button>
+          <div role="alert" className="mobile-error flex items-start gap-2 bg-red-100 px-4 py-2 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
+            <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{error}</span>
+            <button className="btn-ghost" aria-label="Dismiss error" onClick={() => setError(null)}>✕</button>
           </div>
         )}
         {view === 'overview' ? (
@@ -239,7 +260,7 @@ export function App() {
         ) : view === 'prs' && data ? (
           <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskTarget({ taskId: id }); setView('board') }} />
         ) : data ? (
-          <Board data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} initialOpenTask={openTaskTarget} onInitialOpenTaskHandled={() => setOpenTaskTarget(null)} />
+          <Board onBrowseEpics={() => setDrawerOpen(true)} data={data} setData={setData} harnesses={harnesses} act={act} epicFilter={epicFilter} enabledStatuses={epicStatuses} initialOpenTask={openTaskTarget} onInitialOpenTaskHandled={() => setOpenTaskTarget(null)} onOpenEpic={setEditEpic} />
         ) : (
           <div className="m-auto text-center text-sm text-neutral-500">
             <p className="mb-3">No boards yet. A board points at a local git repository.</p>
@@ -247,6 +268,24 @@ export function App() {
           </div>
         )}
       </main>
+      <nav aria-label="Main navigation" className="mobile-bottom-nav grid shrink-0 grid-cols-5 border-t border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-900 md:hidden">
+        {([{ id: 'board', label: 'Board', icon: 'board' }, { id: 'overview', label: 'Overview', icon: 'inbox' }, { id: 'prs', label: 'PRs', icon: 'prs' }, { id: 'analytics', label: 'Analytics', icon: 'analytics' }, { id: 'settings', label: 'Settings', icon: 'settings' }] as const).map((item) => (
+          <button key={item.id} type="button" aria-current={view === item.id ? 'page' : undefined}
+            disabled={item.id === 'prs' && !data}
+            className="mobile-nav-item relative flex flex-col items-center justify-center gap-1 py-2 text-xs font-medium text-neutral-500 disabled:opacity-40"
+            onClick={() => selectView(item.id)}>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              {item.icon === 'board' && <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/></>}
+              {item.icon === 'inbox' && <><path d="M4 4h16l2 10v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5z"/><path d="M2 14h6l2 3h4l2-3h6"/></>}
+              {item.icon === 'prs' && <><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10m12 0V9a4 4 0 0 0-4-4h-2m2-2-2 2 2 2"/></>}
+              {item.icon === 'analytics' && <><path d="M3 3v18h18M7 17v-5m5 5V8m5 9V5"/></>}
+              {item.icon === 'settings' && <><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="8"/></>}
+            </svg>
+            {item.label}
+            {item.id === 'overview' && overview.items.some((i) => i.attention !== null) && <span className={`absolute top-1 left-[calc(50%+9px)] rounded-full px-1.5 text-[10px] text-white ${overview.items.some((i) => i.attention === 'question') ? 'bg-amber-600' : 'bg-indigo-600'}`}>{overview.items.filter((i) => i.attention !== null).length}</span>}
+          </button>
+        ))}
+      </nav>
       {searchOpen && (
         <SearchModal
           harnesses={harnesses}
@@ -302,7 +341,8 @@ export function App() {
       )}
       {(() => {
         const epic = data?.epics.find((e) => e.id === editEpic)
-        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act} onClose={() => setEditEpic(null)} />
+        return epic && <EpicDialog key={epic.id} epic={epic} columns={data?.columns ?? []} tasks={data?.tasks ?? []} workflows={data?.workflows ?? []} harnesses={harnesses} act={act}
+          onOpenTask={(taskId) => { setOpenTaskTarget({ taskId }); setView('board') }} onClose={() => setEditEpic(null)} />
       })()}
     </div>
   )
