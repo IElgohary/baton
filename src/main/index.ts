@@ -1,3 +1,4 @@
+import { createBrowserMcp } from './browser-mcp'
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -205,6 +206,9 @@ app.whenReady().then(async () => {
     })
   }
   await syncRemote()
+  const browserMcp = createBrowserMcp({ callTool: async () => ({ isError: true, content: [{ type: 'text', text: 'not implemented' }] }) })
+  try { await browserMcp.start() } catch (err) { console.error('Browser MCP startup failed', err) }
+  app.on('will-quit', () => { void browserMcp.close() })
 
   runner.pump() // tasks still queued from the last run
   // Cards in Done or archived keep no worktree (catches ones from older versions or a crash mid-finish).
