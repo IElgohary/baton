@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { validateTriggerShape } from './columns'
-import { agentsMdTaskDescription, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
+import { agentsMdTaskDescription, agentsMdTaskTitle, setupTaskDescription, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
 
 test('the built-in templates are Default, Review PR and QA', () => {
   expect(WORKFLOW_TEMPLATES.map((t) => t.name)).toEqual(['Default', 'Review PR', 'QA'])
@@ -70,4 +70,18 @@ test('PR guidance relies on Baton evidence and does not assume a branch or presc
   for (const s of t.stages.filter((s) => s.role === 'pr-review' || s.name === 'Draft comments')) {
     for (const r of s.agent!.runners) expect(r.prompt).not.toMatch(/gh pr view|gh pr diff|cannot run commands|do not try to run tests|run tests/i)
   }
+})
+
+test('only QA has setup work: its card agrees the tooling with you before building and documenting it', () => {
+  expect(WORKFLOW_TEMPLATES.filter((t) => t.setup).map((t) => t.id)).toEqual(['qa'])
+  const qa = workflowTemplate('qa')!
+  const text = setupTaskDescription(qa, 'QA')
+  expect(text).toContain('Discuss it with me first')
+  expect(text).toContain('qa-setup.md')
+  expect(text).toContain('built-in HTML reporter')
+  expect(text).toContain(qa.agentsMd)
+  expect(agentsMdTaskTitle(qa, 'QA')).toBe('Set up the QA workflow: test runner and AGENTS.md')
+  const plain = workflowTemplate('default')!
+  expect(setupTaskDescription(plain, 'D')).toBe(agentsMdTaskDescription(plain, 'D'))
+  expect(agentsMdTaskTitle(plain, 'D')).toBe("Add the D workflow's guidance to AGENTS.md")
 })

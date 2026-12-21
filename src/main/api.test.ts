@@ -1568,8 +1568,9 @@ test('createWorkflowFromTemplate starts the AGENTS.md card in Ad-hoc with the ch
 
   const { workflow, agentsMdTask } = api.createWorkflowFromTemplate(boardId, 'qa', 'QA', { harness: 'fake', model: ' big-model ' })
   const task = db.getTask(agentsMdTask!)
-  expect(task).toMatchObject({ column_id: adhoc.id, harness: 'fake', model: 'big-model', title: 'Add the QA workflow\'s guidance to AGENTS.md' })
+  expect(task).toMatchObject({ column_id: adhoc.id, harness: 'fake', model: 'big-model', title: 'Set up the QA workflow: test runner and AGENTS.md' })
   expect(task.description).toContain('## QA browser testing')
+  expect(task.description).toContain('Discuss it with me first')
   expect(task.description).toContain(`"${workflow.name}" workflow`)
   expect(onEnter).toEqual([agentsMdTask])
 

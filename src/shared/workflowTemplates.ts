@@ -52,6 +52,11 @@ export interface WorkflowTemplate {
   stages: TemplateStage[]
   /** The section this workflow's agents rely on, merged into the repository's AGENTS.md (adapted by an agent). */
   agentsMd: string
+  /**
+   * Infrastructure the workflow's prompts need and a repository may lack (e.g. an isolated test runner). When set, the
+   * AGENTS.md card first agrees the approach and dependencies with you, then builds it, instead of only documenting it.
+   */
+  setup?: string
 }
 
 const DEFAULT: WorkflowTemplate = {
@@ -190,7 +195,19 @@ const QA: WorkflowTemplate = {
 - Commit the tests to the card's branch before finishing Write tests.
 - Record a video of every scenario and keep screenshots, in the files folder the card's prompt names (it outlives the
   worktree): <how to point the test runner's output at a folder>. Link the run's review page in your artifacts as a Markdown link with its
-  absolute path, so it opens from the card.`
+  absolute path, so it opens from the card.`,
+  setup: `The QA stages need a way to run browser tests isolated, headless and with video. Check whether this repository already has one (a runner script, a test library, a shared fixture, an AGENTS.md section). Reuse what exists.
+
+If something is missing, do not pick and install things on your own. Discuss it with me first, one decision at a time, each as a question with your recommendation and the alternatives:
+- the test library and browser (reuse what the repository already uses where possible)
+- the review page: use the test library's own built-in HTML reporter (for Playwright, the html reporter, with per-test video, screenshot and error detail) written to the run's report folder, not a hand-written page; propose a custom one only if I ask for it
+- how the app boots for a test: which services it needs, how the database is seeded, and how each run gets its own database, port and storage (for example a temporary sqlite file instead of the shared database)
+- the locales and viewports that matter for this product
+- where runs, videos, screenshots and the review page are written (the files folder a QA card's prompt names outlives the worktree, so point the test runner's output there)
+- every new dependency, with its name and why, and anything that must be installed on the machine (browsers, Docker, services)
+- what cannot be tested here (third-party sites that need a login, real email delivery) and so is listed as "Not covered"
+
+When I have agreed, save the decisions as an artifact named qa-setup.md. Then build exactly that: install only the agreed dependencies, write one runner command that prints the absolute path of a single review page for the whole run (the library's built-in HTML report), a shared fixture and one sample black-box test, and the AGENTS.md section describing all of it. Prove it: run the sample test end to end, check that the review page shows its video and screenshot, that the temporary data is cleaned up, and that two runs started at the same time do not collide. Run the repository's existing tests too. Commit, and summarize what you added and anything left for a human.`
 }
 
 /** Built-in workflow templates, in the order the Add workflow dialog offers them. */
@@ -205,6 +222,30 @@ export function agentsMdTaskDescription(t: WorkflowTemplate, workflowName: strin
 Merge the section into this repository's AGENTS.md (create the file if it doesn't exist; if the repository keeps agent instructions in CLAUDE.md instead, add it there). Adapt it to this repository: replace every <placeholder> with the real commands, paths and conventions you find by reading the repository, drop lines that don't apply, and keep the heading so the workflow's prompts can refer to it. Keep the existing content; if a section already covers part of this, extend it rather than duplicating it. If something a line describes doesn't exist in this repository yet (for example an isolated test runner), say so in the section instead of inventing it.
 
 Only change that file. Commit it with a clear message, then summarize what you added and anything left for a human.
+
+---
+
+${t.agentsMd}
+`
+}
+
+/** The card title: a template with setup work says so. */
+export function agentsMdTaskTitle(t: WorkflowTemplate, workflowName: string): string {
+  return t.setup ? `Set up the ${workflowName} workflow: test runner and AGENTS.md` : `Add the ${workflowName} workflow's guidance to AGENTS.md`
+}
+
+/** The card's description: just the AGENTS.md merge, or, for a template with setup, the setup (discussed with you) first. */
+export function setupTaskDescription(t: WorkflowTemplate, workflowName: string): string {
+  if (!t.setup) return agentsMdTaskDescription(t, workflowName)
+  return `This board just added the "${workflowName}" workflow (template: ${t.name}). Its agents rely on tooling and on the AGENTS.md section below.
+
+## Step 1: agree the setup with me
+
+${t.setup}
+
+## Step 2: AGENTS.md
+
+Merge the section below into this repository's AGENTS.md (create the file if it doesn't exist; if the repository keeps agent instructions in CLAUDE.md instead, add it there). Replace every <placeholder> with the real, agreed commands and paths, drop lines that don't apply, and keep the heading so the workflow's prompts can refer to it. Keep the existing content; if a section already covers part of this, extend it rather than duplicating it. Only say something doesn't exist if we agreed not to build it.
 
 ---
 

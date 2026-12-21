@@ -9,7 +9,7 @@ import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
-import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
+import { agentsMdTaskTitle, setupTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, parseDraft, type Breakdowns } from './breakdown'
 import type { Browsers } from './browser'
@@ -564,7 +564,7 @@ export function createApi(d: ApiDeps) {
       const workflow = d.db.createWorkflowWithStages(boardId, name, stages)
       let agentsMdTask: number | null = null
       if (agentsMd && target) {
-        agentsMdTask = d.db.createTask(boardId, target.id, `Add the ${workflow.name} workflow's guidance to AGENTS.md`, agentsMdTaskDescription(template, workflow.name))
+        agentsMdTask = d.db.createTask(boardId, target.id, agentsMdTaskTitle(template, workflow.name), setupTaskDescription(template, workflow.name))
         d.db.updateTask(agentsMdTask, { harness: agentsMd.harness, model: agentsMd.model.trim() || null })
         d.db.setGuidance(workflow.id, agentsMdTask)
         d.runner.onEnter(agentsMdTask)
