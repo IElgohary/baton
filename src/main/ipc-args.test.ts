@@ -4,6 +4,12 @@ import { checkArgs } from './ipc-args'
 const fanout = { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null,
   runners: [{ harness: 'fake', model: 'a', prompt: 'one' }, { harness: 'fake', model: 'b', prompt: 'two' }] }
 
+test('settings IPC accepts a boolean or omitted browser toggle', () => {
+  expect(() => checkArgs('saveSettings', [{}])).not.toThrow()
+  expect(() => checkArgs('saveSettings', [{ browserEnabled: false }])).not.toThrow()
+  expect(() => checkArgs('saveSettings', [{ browserEnabled: 'false' }])).toThrow(/Invalid arguments/)
+})
+
 test('valid calls pass', () => {
   expect(() => checkArgs('listBoards', [])).not.toThrow()
   expect(() => checkArgs('moveTask', [3, 7, 0])).not.toThrow()
