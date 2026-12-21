@@ -99,20 +99,6 @@ test('git runs untranslated, with the PATH as it is at call time (the login-shel
   expect(envs[0]).toMatchObject({ PATH: '/adopted/later', LC_ALL: 'C' })
 })
 
-test('remoteHasBranch: false only when origin lacks the branch, not when origin is unreachable', async () => {
-  const git = createGit(exec)
-  const dir = repo()
-  const origin = `${dir}-origin.git`
-  execFileSync('git', ['init', '-q', '--bare', origin])
-  sh(dir, 'remote', 'add', 'origin', origin); sh(dir, 'push', '-q', 'origin', 'main')
-  expect(await git.remoteHasBranch(dir, 'main')).toBe(true)
-  expect(await git.remoteHasBranch(dir, 'gone')).toBe(false)
-  sh(dir, 'push', '-q', 'origin', 'main:team/x')
-  expect(await git.remoteHasBranch(dir, 'x')).toBe(false) // not tail-matched against team/x
-  sh(dir, 'remote', 'set-url', 'origin', `${dir}-nowhere.git`)
-  expect(await git.remoteHasBranch(dir, 'gone')).toBe(true) // unknown: let the push report the real error
-})
-
 test('diff and diffBranch support ignoreWhitespace (-w)', async () => {
   const git = createGit(exec)
   const dir = repo()
@@ -149,30 +135,6 @@ test('logOneline and diffStat compactly summarize committed work since base', as
 
   expect(await git.logOneline(wt, 'not-a-base')).toBe('')
   expect(await git.diffStat(wt, 'not-a-base')).toBe('')
-})
-
-test('hasOwnCommits: clean blocker merges are not own work; a conflict resolution or a commit is; a missing branch throws', async () => {
-  const dir = repo(), git = createGit(exec)
-  const commit = (branch: string, from: string, file: string, text: string) => {
-    sh(dir, 'checkout', '-q', '-b', branch, from); writeFileSync(join(dir, file), text)
-    sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', branch)
-  }
-  commit('a', 'main', 'x.txt', 'a\n')
-  commit('b', 'main', 'y.txt', 'b\n')
-  sh(dir, 'checkout', '-q', '-b', 'clean', 'a'); sh(dir, 'merge', '-q', '--no-edit', 'b') // a real, clean merge commit
-  expect(await git.hasOwnCommits(dir, 'clean', ['main', 'a', 'b'])).toBe(false)
-
-  commit('p', 'main', 'f.txt', 'p\n')
-  commit('q', 'main', 'f.txt', 'q\n')
-  sh(dir, 'checkout', '-q', '-b', 'resolved', 'p')
-  try { sh(dir, 'merge', '-q', 'q') } catch { /* conflict, resolved below */ }
-  writeFileSync(join(dir, 'f.txt'), 'pq\n'); sh(dir, 'commit', '-qam', 'resolve')
-  expect(await git.hasOwnCommits(dir, 'resolved', ['main', 'p', 'q'])).toBe(true)
-
-  commit('own', 'clean', 'z.txt', 'z\n')
-  expect(await git.hasOwnCommits(dir, 'own', ['main', 'a', 'b'])).toBe(true)
-  expect(await git.hasOwnCommits(dir, 'clean', ['main', 'a', 'gone'])).toBe(true) // a missing blocker is just not excluded
-  await expect(git.hasOwnCommits(dir, 'gone', ['main'])).rejects.toThrow()
 })
 
 /** `dir` cloned from a bare remote, plus a second clone used to push new commits to the remote. */

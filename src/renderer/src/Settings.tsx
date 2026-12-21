@@ -30,6 +30,11 @@ export function Settings({ harnesses, reload, act }: Props) {
   const [s, setS] = useState<SettingsT | null>(null)
   const [checking, setChecking] = useState(false)
   const [remote, setRemote] = useState<RemoteAccess | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [addType, setAddType] = useState<'claude'>('claude')
+  const [addName, setAddName] = useState('')
+  const [addError, setAddError] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
   const loadRemote = () => act(call('getRemoteAccess')).then((v) => v && setRemote(v))
   useEffect(() => { act(call('getSettings')).then((v) => v && setS(v)); loadRemote() }, [act]) // eslint-disable-line react-hooks/exhaustive-deps
   if (!s) return null
@@ -43,25 +48,62 @@ export function Settings({ harnesses, reload, act }: Props) {
     await reload(true)
     setChecking(false)
   }
+  async function handleAdd(e: React.FormEvent) {
+    e.preventDefault()
+    if (adding) return
+    setAdding(true)
+    setAddError(null)
+    try {
+      await call('addHarness', addType, addName.trim())
+      setAddOpen(false)
+      setAddName('')
+      await reload(true)
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setAdding(false)
+    }
+  }
   const int = (v: string, min: number, max: number) => Math.max(min, Math.min(max, Math.trunc(Number(v)) || min))
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-8 p-6">
+      <div className="mx-auto flex max-w-3xl flex-col gap-8 p-3 md:p-6">
         <h1 className="text-lg font-semibold">Settings</h1>
 
         <section>
-          <div className="mb-2 flex items-center">
+          <div className="mb-2 flex items-center gap-2">
             <h2 className="flex-1 font-semibold">Agents</h2>
+            <button className="btn" onClick={() => { setAddOpen(true); setAddError(null) }}>Add harness</button>
             <button className="btn" disabled={checking} onClick={recheck}>{checking ? 'Checking…' : '↻ Recheck'}</button>
           </div>
+          {addOpen && (
+            <form onSubmit={handleAdd} className="mb-2 flex flex-col gap-2 rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="flex flex-col gap-1 text-xs">
+                  Type
+                  <select aria-label="Harness type" className="input w-40" value={addType} onChange={(e) => setAddType(e.target.value as 'claude')}>
+                    <option value="claude">Claude Code</option>
+                  </select>
+                </label>
+                <label className="flex flex-1 flex-col gap-1 text-xs">
+                  Name
+                  <input aria-label="Harness name" className="input" maxLength={40} placeholder="Work" value={addName} onChange={(e) => setAddName(e.target.value)} />
+                </label>
+                <button type="submit" className="btn" disabled={adding}>{adding ? 'Adding…' : 'Add'}</button>
+                <button type="button" className="btn" disabled={adding} onClick={() => { setAddOpen(false); setAddName(''); setAddError(null) }}>Cancel</button>
+              </div>
+              {addError && <p className="text-xs text-red-600">{addError}</p>}
+            </form>
+          )}
           <div className="flex flex-col gap-2">
             {harnesses.map((h) => (
               <HarnessCard key={h.id} h={h} override={s.binPaths[h.id] ?? ''} act={act}
-                onOverride={(v) => save({ ...s, binPaths: { ...s.binPaths, [h.id]: v } }).then(recheck)} />
+                onOverride={(v) => save({ ...s, binPaths: { ...s.binPaths, [h.id]: v } }).then(recheck)}
+                onChanged={() => reload(true)} />
             ))}
           </div>
-          <p className="mt-2 text-xs text-neutral-500">“Sign in” opens the CLI in a terminal window. Finish signing in there, then press Recheck.</p>
+          <p className="mt-2 text-xs text-neutral-500">“Sign in” opens the CLI in a terminal window. For an added harness, choose its organization on Claude’s sign-in page. Finish signing in there, then press Recheck.</p>
         </section>
 
         <section>
@@ -159,27 +201,80 @@ function Row({ title, help, children }: { title: string; help: string; children:
 }
 
 /** One agent CLI: whether it's usable, and the rarely needed binary override folded away. */
-export function HarnessCard({ h, override, act, onOverride }: {
-  h: HarnessInfo; override: string; act: Act; onOverride: (path: string) => void
+export function HarnessCard({ h, override, act, onOverride, onChanged }: {
+  h: HarnessInfo; override: string; act: Act; onOverride: (path: string) => void; onChanged?: () => Promise<void> | void
 }) {
   const state = harnessState(h)
+  const [renaming, setRenaming] = useState(false)
+  const [renameVal, setRenameVal] = useState(h.name)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const showSignIn = h.added ? Boolean(h.path) : Boolean(h.path && !h.loggedIn)
+
+  async function handleRename(e: React.FormEvent) {
+    e.preventDefault()
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await call('renameHarness', h.id, renameVal.trim())
+      setRenaming(false)
+      await onChanged?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleRemove() {
+    if (busy || !confirm(`Remove harness “${h.name}”?`)) return
+    setBusy(true)
+    setError(null)
+    try {
+      await call('removeHarness', h.id)
+      await onChanged?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <b>{h.name}</b>
-        <span className="text-xs text-neutral-500">{h.version ?? ''}</span>
+        <span className="text-xs text-neutral-500">{h.added ? 'Claude Code account' : (h.version ?? '')}</span>
         <div className="flex-1" />
         <Pill tone={state.tone} label={state.label} />
-        {h.path && !h.loggedIn && <button className="btn" onClick={() => act(call('loginHarness', h.id))}>Sign in</button>}
+        {showSignIn && <button className="btn" onClick={() => act(call('loginHarness', h.id))}>Sign in</button>}
+        {h.added && !renaming && (
+          <>
+            <button className="btn" disabled={busy} onClick={() => { setRenaming(true); setRenameVal(h.name); setError(null) }}>Rename</button>
+            <button className="btn" disabled={busy} onClick={handleRemove}>Remove</button>
+          </>
+        )}
       </div>
+      {renaming && (
+        <form onSubmit={handleRename} className="mt-2 flex items-center gap-2">
+          <input aria-label={`Rename ${h.name}`} className="input flex-1" maxLength={40} value={renameVal} onChange={(e) => setRenameVal(e.target.value)} />
+          <button type="submit" className="btn" disabled={busy}>Save</button>
+          <button type="button" className="btn" disabled={busy} onClick={() => { setRenaming(false); setRenameVal(h.name); setError(null) }}>Cancel</button>
+        </form>
+      )}
       <div className="mt-1 truncate text-xs text-neutral-500" title={h.path ?? undefined}>
         {h.path ?? `“${h.bin}” was not found on your PATH.`}{h.authDetail ? ` · ${h.authDetail}` : ''}
       </div>
-      <details className="mt-2" open={override !== '' || !h.path}>
-        <summary className="cursor-pointer text-xs text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200">Use a different binary</summary>
-        <input aria-label={`${h.name} binary path`} className="input mt-1.5 font-mono" placeholder={h.bin} defaultValue={override}
-          onBlur={(e) => { const v = e.target.value.trim(); if (v !== override) onOverride(v) }} />
-      </details>
+      {error && <p className="mt-1 text-xs text-red-600">{error}</p>}
+      {!h.added && (
+        <details className="mt-2" open={override !== '' || !h.path}>
+          <summary className="cursor-pointer text-xs text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200">Use a different binary</summary>
+          <input aria-label={`${h.name} binary path`} className="input mt-1.5 font-mono" placeholder={h.bin} defaultValue={override}
+            onBlur={(e) => { const v = e.target.value.trim(); if (v !== override) onOverride(v) }} />
+        </details>
+      )}
     </div>
   )
 }

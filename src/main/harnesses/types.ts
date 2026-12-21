@@ -81,6 +81,8 @@ export type ParsedEvent =
   | { kind: 'usage'; usage: HarnessUsageEvent }
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
+  | { kind: 'approval'; id: string | number; message: string; detail?: string; reply: (action: 'accept' | 'decline' | 'cancel') => string }
+  | { kind: 'approval_resolved'; id: string | number }
 
 export interface SessionOpts {
   model: string
@@ -120,6 +122,8 @@ export interface Harness {
   env?: Record<string, string>
   /** Browser support by permission. Omit this capability to disable browser access. */
   browser?: { full: boolean; read: boolean }
+  /** Environment variables for every CLI call (probe, limits, sign-in), not only sessions. */
+  cliEnv?: Record<string, string>
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>
@@ -137,7 +141,7 @@ export interface Harness {
   sessionArgs(o: SessionOpts, env?: Readonly<Record<string, string | undefined>>): string[]
   /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */
   encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
-  /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
+  /** Harness-specific permission notice prepended to the first turn; empty when permission is full. With `browser`, the note for a session that has browser access (session-browser.ts appends only what differs). */
   promptNote?(permission: Permission, browser?: SessionOpts['browser']): string
   parser(o: SessionOpts): SessionParser
 }

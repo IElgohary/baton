@@ -178,7 +178,7 @@ export const antigravity: Harness = {
 
   promptNote: (permission) => permission !== 'full'
     // Under these deny rules only read_file works: list_dir / find_by_name / grep_search are blocked too.
-    ? '\n\n(Read-only session: shell commands, directory listing/search tools, file edits and MCP tools are blocked. Inspect the code with read_file — start from manifests and entry points and follow imports.)'
+    ? '(Effective permission: read-only. File writes and shell commands are blocked; list_dir, find_by_name and grep_search are also blocked. Use read_file to inspect files, and navigate from known files. No network restriction is configured here. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser() {

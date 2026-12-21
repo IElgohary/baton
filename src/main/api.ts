@@ -1,23 +1,26 @@
-import { randomUUID } from 'node:crypto'
-import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
-import { realpath, stat } from 'node:fs/promises'
+import { realpath, rm, stat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
-import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
+import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
+import { canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
-import { compactDraft, type Breakdowns } from './breakdown'
+import { compactDraft, parseDraft, type Breakdowns } from './breakdown'
 import type { Browsers } from './browser'
+import { EPIC_TASKS_ARTIFACT } from '../shared/types'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
+import { getHarnessesVersion, registerAdded, renameAdded, unregisterAdded } from './harnesses'
+import { claudeAccount } from './harnesses/claude'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Limits } from './limits'
 import type { PricingCatalogService } from './pricingCatalog'
@@ -38,11 +41,13 @@ export interface ApiDeps {
   browsers?: Pick<Browsers, 'destroy' | 'getState' | 'newTab' | 'closeTab' | 'selectTab' | 'navigate' | 'back' | 'forward' | 'reload' | 'view'>
   git: Git
   harnesses: Harness[]
+  /** Electron userData directory, used for per-harness config directories. */
+  userData?: string
   /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
   limits: Limits
   pricing?: PricingCatalogService
   billing?: ProviderBillingService
-  exec: (bin: string, args: string[]) => Promise<ExecResult>
+  exec: (bin: string, args: string[], opts?: { env?: Record<string, string> }) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
   pickAttachments?: () => Promise<string[]>
@@ -54,16 +59,6 @@ export interface ApiDeps {
   openTerminal: (argv: string[]) => Promise<void>
   remoteAccess?: () => RemoteAccess
 }
-
-export const NO_VERIFY_COLUMN = 'This board has no Ad-hoc ⚡ column for verify cards to wait in.'
-
-/** What a verify card asks for; it shows as the card's description, so it can be edited per epic. */
-export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this worktree has all of their branches merged.
-
-1. Run the project's build, type checks and tests. Fix anything broken by the combined work and commit the fixes.
-2. Report what you ran and the results.
-3. Ask the user to check the app by hand ([QUESTION]), listing what to look at.
-4. Once they confirm, list the epic's pull requests in the order they should be merged. Do not merge them.`
 
 const MAX_VERIFICATION_CHECKS = 100
 const MAX_OVERRIDE_REASON = 10_000
@@ -281,6 +276,16 @@ function assertScriptReferences(boardId: number, db: Db, next: BoardScriptConfig
  * Everything the renderer can call. Each key becomes an IPC channel (see index.ts).
  * Methods starting with "list" or "get" are reads; every other call tells the renderer to refetch.
  */
+function validateHarnessName(raw: string, existing: Harness[], excludeId?: string): string {
+  const name = raw.trim()
+  if (!name) throw new Error('Name cannot be empty')
+  if (name.length > 40) throw new Error('Name must be 40 characters or fewer')
+  const lower = name.toLowerCase()
+  const collision = existing.find((h) => h.id !== excludeId && h.name.toLowerCase() === lower)
+  if (collision) throw new Error(`A harness named "${collision.name}" already exists`)
+  return name
+}
+
 export function createApi(d: ApiDeps) {
   /** A planning (`epic-<id>`) or review-guide (`guide-<card>`) checkout whose session is still going. */
   const sessionDirInUse = (dir: string) => {
@@ -290,17 +295,27 @@ export function createApi(d: ApiDeps) {
     return b ? b.running || !!b.question : m[1] === 'guide' && !!d.reviewGuides?.isRunning(Number(m[2]))
   }
   let harnessCache: HarnessInfo[] | null = null
+  let cachedHarnessesVersion = -1
   const { resolveBin } = d
   const verificationSnapshot = (taskId: number) =>
     d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
 
-  /** The ⚡ column an epic's verify card waits in; an error the renderer turns into "create one?" if there is none. */
-  const verifyColumn = (epicId: number) => {
-    const epic = d.db.getEpic(epicId)
-    if (!epic) throw new Error(`Epic ${epicId} not found`)
-    const column = d.db.getBoard(epic.board_id).columns.find(isVerifyColumn)
-    if (!column) throw new Error(`${NO_VERIFY_COLUMN} Add one (Ad-hoc, with a ⚡ trigger) first.`)
-    return column
+  /**
+   * Keep the epic's combined card covering every card: extend the open one (it combines again), or create one when
+   * `create` is set and the epic has several cards. A card that builds on the combined card can't also feed it.
+   */
+  const includeInCombined = (epicId: number, create: boolean) => {
+    const { columns, tasks } = d.db.getBoard(d.db.getEpic(epicId)!.board_id)
+    const cards = tasks.filter((t) => t.epic_id === epicId)
+    const done = new Set(columns.filter((c) => c.is_done).map((c) => c.id))
+    const open = cards.filter((t) => t.uses_epic_context && !t.archived_at && !done.has(t.column_id)).sort((a, b) => b.id - a.id)[0]
+    if (open && !cards.some((t) => t.blocked_by.includes(open.id))) {
+      const missing = cards.filter((t) => !t.uses_epic_context && !open.blocked_by.includes(t.id)).map((t) => t.id)
+      if (!missing.length) return
+      d.db.setBlockers(open.id, [...open.blocked_by, ...missing])
+      d.db.setTaskState(open.id, { merge_base: null, auto_start: 0 })
+      d.runner.onEnter(open.id)
+    } else if (create && cards.length > 1) api.createEpicContextTask(epicId)
   }
 
   const requireAttachments = () => {
@@ -459,9 +474,7 @@ export function createApi(d: ApiDeps) {
       if (!dir) return null
       const root = await d.git.root(dir)
       if (!root) throw new Error(`${dir} is not inside a git repository`)
-      // PRs need a remote: default to them when there is one, local merges otherwise.
-      const mode: FinishMode = (await d.git.hasRemote(root)) ? 'pr' : 'merge'
-      return d.db.createBoard(basename(root), root, await d.git.defaultBranch(root), d.harnesses[0]?.id ?? '', mode)
+      return d.db.createBoard(basename(root), root, await d.git.defaultBranch(root), d.harnesses[0]?.id ?? '')
     },
     listBranches: (id: number) => d.git.branches(d.db.getBoard(id).board.repo_path),
     renameBoard: (id: number, name: string) => d.db.renameBoard(id, name.trim() || 'Untitled'),
@@ -469,10 +482,6 @@ export function createApi(d: ApiDeps) {
       const name = String(branch).trim()
       await d.git.assertBranch(d.db.getBoard(id).board.repo_path, name) // passed to git later: must be a real branch
       d.db.updateBoardBase(id, name)
-    },
-    setFinishMode(id: number, mode: FinishMode) {
-      if (!['merge', 'pr', 'publish', 'notify'].includes(mode)) throw new Error(`Unknown finish mode "${mode}"`)
-      d.db.setFinishMode(id, mode)
     },
     /** Explicit user-only mutation: agent text, artifacts and transcripts may never become trusted commands. */
     updateBoardVerification(boardId: number, config: BoardVerificationConfig): BoardVerificationConfig {
@@ -508,7 +517,7 @@ export function createApi(d: ApiDeps) {
         tasks.forEach((t) => { d.runner.forget(t.id); d.reviewGuides?.forget(t.id) }) // detach + kill every session before any row is deleted
         await Promise.all(tasks.map((t) => d.runner.waitForIdle(t.id))) // bounded: a stuck harness can't hang the delete
         await Promise.all(tasks.map((t) => d.finisher.cleanup(t.id).catch(() => {}))) // best-effort; refuses fast if still active
-        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // notify-mode combined epic worktrees
+        await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // combined epic worktrees
         tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
         epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
         await Promise.all(tasks.map((t) => d.browsers?.destroy(t.id)))
@@ -545,18 +554,19 @@ export function createApi(d: ApiDeps) {
       const maxConcurrency = d.db.getSettings().maxConcurrency
       const index = (key?: string) => key === undefined ? null : key === 'done' ? 'done' as const : template.stages.findIndex((s) => s.key === key)
       const stages = template.stages.map((st) => {
-        if (!st.agent) return { name: st.name, trigger: null, onSuccess: null, onFailure: null }
+        if (!st.agent) return { name: st.name, role: st.role, trigger: null, onSuccess: null, onFailure: null }
         const runners = st.agent.runners.map((r) => ({ harness, model: '', prompt: r.prompt })) // '' = the harness's default model
         const trigger = { ...runners[0], permission: st.agent.permission, ...(runners.length > 1 ? { runners } : {}) }
         // The same checks as a column edit: known harness, and a parallel group that fits the concurrency setting.
         validateTriggerShape({ ...trigger, onSuccess: null, onFailure: null }, { isHarness, maxConcurrency })
-        return { name: st.name, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
+        return { name: st.name, role: st.role, trigger, onSuccess: index(st.agent.onSuccess), onFailure: index(st.agent.onFailure) }
       })
       const workflow = d.db.createWorkflowWithStages(boardId, name, stages)
       let agentsMdTask: number | null = null
       if (agentsMd && target) {
         agentsMdTask = d.db.createTask(boardId, target.id, `Add the ${workflow.name} workflow's guidance to AGENTS.md`, agentsMdTaskDescription(template, workflow.name))
         d.db.updateTask(agentsMdTask, { harness: agentsMd.harness, model: agentsMd.model.trim() || null })
+        d.db.setGuidance(workflow.id, agentsMdTask)
         d.runner.onEnter(agentsMdTask)
       }
       return { workflow, agentsMdTask }
@@ -571,7 +581,11 @@ export function createApi(d: ApiDeps) {
     addColumn: (boardId: number, name: string, workflowId?: number | null) =>
       d.db.addColumn(boardId, name.trim() || 'New column', workflowId),
     duplicateColumn: (id: number) => d.db.duplicateColumn(id),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify'>>) {
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify' | 'review_role' | 'build_role'>>) {
+      if (patch.review_role !== undefined && patch.review_role !== null && patch.review_role !== 'review' && patch.review_role !== 'pr-review') {
+        throw new Error('Invalid review role')
+      }
+      if (patch.build_role != null && patch.build_role !== 'build') throw new Error('Invalid build role')
       const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
       if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
       const current = d.db.getColumn(id)
@@ -637,7 +651,10 @@ export function createApi(d: ApiDeps) {
         columnId = backlog.id
       }
       const id = d.db.createTask(boardId, columnId, title.trim() || 'Untitled', description, byColumn ? undefined : workflowId ?? undefined)
-      if (epic?.board_id === boardId) d.db.updateTask(id, { epic_id: epic.id })
+      if (epic?.board_id === boardId) {
+        d.db.updateTask(id, { epic_id: epic.id })
+        includeInCombined(epic.id, false)
+      }
       d.runner.onEnter(id)
       return id
     },
@@ -650,6 +667,7 @@ export function createApi(d: ApiDeps) {
         patch = { ...patch, branch: await validateNewBranch(board.repo_path, patch.branch) }
       }
       d.db.updateTask(id, patch)
+      if (patch.epic_id && !d.db.getTask(id).uses_epic_context) includeInCombined(patch.epic_id, false)
     },
     setBlockers(id: number, blockerIds: number[]) {
       d.db.setBlockers(id, blockerIds)
@@ -790,17 +808,18 @@ export function createApi(d: ApiDeps) {
       const { board } = d.db.getBoard(t.board_id)
       if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
+      const from = t.epic_base_sha ?? t.merge_base
       if (t.worktree_path && existsSync(t.worktree_path)) {
         // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
         // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
-        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
+        diff = await d.git.diff(t.worktree_path, board.base_branch, from ? { ...opts, from } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
-        // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
+        // Once the branch is merged, base...branch is empty: diff from the recorded baseline instead (legacy cards without
         // one keep the old moving-merge-base fallback).
-        diff = t.merge_base
-          ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
+        diff = from
+          ? await d.git.diffRange(board.repo_path, from, t.branch, opts)
           : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
       }
       return diff
@@ -832,10 +851,10 @@ export function createApi(d: ApiDeps) {
       if (!VIEWABLE.has(extname(path).toLowerCase())) throw new Error(`${basename(path)} can't be opened from Baton: only reports, images, videos, PDFs and text files`)
       let real: string
       try { real = await realpath(path) } catch { throw new Error(`${path} doesn't exist`) }
-      const roots = await Promise.all([d.db.getBoard(t.board_id).board.repo_path, t.worktree_path]
+      const roots = await Promise.all([d.db.getBoard(t.board_id).board.repo_path, t.worktree_path, d.attachments?.dirForTask(taskId)]
         .filter((r): r is string => Boolean(r))
         .map((r) => realpath(r).catch(() => null)))
-      if (!roots.some((r) => r && inside(r, real))) throw new Error('Only files inside this board\'s repository or the task\'s worktree can be opened')
+      if (!roots.some((r) => r && inside(r, real))) throw new Error('Only files inside this board\'s repository, the task\'s worktree or its files folder can be opened')
       if (!VIEWABLE.has(extname(real).toLowerCase())) throw new Error(`${basename(real)} can't be opened from Baton`)
       if (!(await stat(real)).isFile()) throw new Error(`${path} is not a file`)
       return d.openPath(real)
@@ -850,13 +869,17 @@ export function createApi(d: ApiDeps) {
     createEpic: (boardId: number, title: string, description = '', color = '#6366f1') =>
       d.db.createEpic(boardId, title.trim() || 'Untitled epic', description, color),
     updateEpic: (id: number, patch: { title?: string; description?: string; color?: string }) => d.db.updateEpic(id, patch),
-    /** Open a notify-mode epic's combined worktree (all finished task branches merged). */
+    /** Open an epic's combined worktree (all finished task branches merged). */
     openEpicWorktree(epicId: number) {
       const p = d.db.getEpic(epicId)?.worktree_path
       if (!p) throw new Error('This epic has no combined worktree')
       return d.openPath(p)
     },
     removeEpicWorktree: (epicId: number) => d.finisher.removeEpicWorktree(epicId),
+    listEpicDesignVersions: (epicId: number) => d.db.listEpicDesignVersions(epicId),
+    getEpicDesignVersion: (epicId: number, version: number) => d.db.getEpicDesignVersion(epicId, version),
+    saveEpicDesign: (epicId: number, content: string, changeNote = '') =>
+      d.db.saveEpicDesign(epicId, { content, author: 'user', changeNote }),
     async deleteEpic(id: number) {
       d.breakdowns.stop(id)
       d.attachments?.removeEpicFiles(id)
@@ -890,8 +913,19 @@ export function createApi(d: ApiDeps) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })
     },
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
+    listEpicSessions: (epicId: number) => d.db.listEpicSessions(epicId),
+    getEpicSession(sessionId: number) {
+      const session = d.db.getEpicSession(sessionId)
+      if (!session) return undefined
+      return {
+        ...session,
+        events: d.db.epicSessionEvents(sessionId),
+        artifacts: d.db.epicSessionArtifacts(sessionId),
+      }
+    },
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
+    sendEpicChat: (epicId: number, harness: string, model: string, text: string) => d.breakdowns.chat(epicId, harness, model, text),
     answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.breakdowns.answer(epicId, text.trim(), attachmentIds)
@@ -901,49 +935,49 @@ export function createApi(d: ApiDeps) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })
     },
-    /** Create the (possibly edited) draft's tasks in the first column or a chosen workflow's entry, plus a verify card if asked. */
-    approveDraft(epicId: number, draft: DraftTask[], verify = false, workflowId?: number | null) {
-      const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
-      if (!clean.length) throw new Error('The draft has no tasks')
-      if (workflowId !== undefined && workflowId !== null) {
-        const epic = d.db.getEpic(epicId)
-        if (!epic) throw new Error(`Epic ${epicId} not found`)
-        const workflow = d.db.getWorkflow(workflowId)
-        if (!workflow || workflow.board_id !== epic.board_id) throw new Error('Workflow is on another board')
-      }
-      if (verify) verifyColumn(epicId) // refuse before creating anything
-      d.db.setEpicState(epicId, { attention: null })
-      const ids = d.db.createTasksFromDraft(epicId, clean, workflowId)
-      ids.forEach((id) => d.runner.onEnter(id))
-      return verify ? [...ids, api.addVerifyTask(epicId)] : ids
-    },
-    /**
-     * A "Verify: <epic>" card blocked by every task in the epic. It waits in the Verify / Ad-hoc ⚡ column and runs
-     * once the whole epic is done, in a worktree with all of the epic's branches merged. Without such a column it is
-     * refused (the renderer offers addAdhocColumn first).
-     */
-    /** Add the default Ad-hoc ⚡ column (with the agent the board's ⚡ columns use), unless one already exists. */
-    addAdhocColumn(boardId: number) {
-      const { columns } = d.db.getBoard(boardId)
-      const existing = columns.find(isVerifyColumn)
-      if (existing) return existing.id
-      const harness = columns.find((c) => c.trigger)?.trigger?.harness ?? d.harnesses[0]?.id ?? ''
-      const id = d.db.addColumn(boardId, 'Ad-hoc')
-      d.db.updateColumn(id, { trigger: { harness, model: '', permission: 'full', prompt: ADHOC_PROMPT, onSuccess: null, onFailure: null } })
-      return id
-    },
-    addVerifyTask(epicId: number) {
+    createEpicContextTask(epicId: number) {
       const epic = d.db.getEpic(epicId)
       if (!epic) throw new Error(`Epic ${epicId} not found`)
-      const { tasks } = d.db.getBoard(epic.board_id)
-      const blockers = tasks.filter((t) => t.epic_id === epicId).map((t) => t.id)
-      if (!blockers.length) throw new Error('This epic has no tasks to verify yet')
-      const column = verifyColumn(epicId)
-      const id = d.db.createTask(epic.board_id, column.id, `Verify: ${epic.title}`, VERIFY_DESCRIPTION)
-      d.db.updateTask(id, { epic_id: epicId })
-      d.db.setBlockers(id, blockers)
+      const { columns, tasks } = d.db.getBoard(epic.board_id)
+      const backlog = columns.find((column) => column.shared_role === 'backlog')
+      if (!backlog) throw new Error('The board has no shared Backlog column')
+      const blockers = tasks.filter((task) => task.epic_id === epicId).map((task) => task.id)
+      if (!blockers.length) throw new Error('Add a task to the epic first.')
+      const id = d.db.createTask(epic.board_id, backlog.id, `Combined: ${epic.title}`,
+        'Combine the epic branches in this card’s checkout. Resolve any merge conflicts, run relevant checks, and commit the resolution.',
+        undefined, epicId, blockers)
       d.runner.onEnter(id)
       return id
+    },
+    reviewEpicTasksFromCard(taskId: number) {
+      const task = d.db.getTask(taskId)
+      const epic = task.uses_epic_context && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined
+      if (!epic) throw new Error('This card is not linked to an epic context')
+      if (epic.draft) throw new Error('Review or discard the existing epic draft before loading another proposal')
+      const session = d.breakdowns.get(epic.id)
+      if (session.running || session.question) throw new Error('Finish the epic’s current session before loading a proposal')
+      const proposal = d.db.listArtifacts(taskId).find((a) => a.name === EPIC_TASKS_ARTIFACT)
+      const draft = proposal && parseDraft(proposal.content)
+      if (!draft) throw new Error('The card has no usable tasks.json proposal')
+      d.db.setEpicDraft(epic.id, draft)
+      return epic.id
+    },
+    /**
+     * Create the (possibly edited) draft's tasks and the card that combines them. With `start`, each task starts at its
+     * own workflow's entry, else the entry of `workflowId` (default: the board's default workflow). Without, all wait in
+     * Backlog for the user.
+     */
+    approveDraft(epicId: number, draft: DraftTask[], start = false, workflowId?: number | null) {
+      const clean = compactDraft(draft) // drops blank rows, keeping dependencies on the right tasks
+      if (!clean.length) throw new Error('The draft has no tasks')
+      const epic = d.db.getEpic(epicId)
+      if (!epic) throw new Error(`Epic ${epicId} not found`)
+      if (workflowId != null && d.db.getWorkflow(workflowId)?.board_id !== epic.board_id) throw new Error('Workflow is on another board')
+      const ids = d.db.createTasksFromDraft(epicId, clean, workflowId ?? d.db.getDefaultWorkflow(epic.board_id)?.id, start)
+      d.db.setEpicState(epicId, { attention: null })
+      ids.forEach((id) => d.runner.onEnter(id))
+      includeInCombined(epicId, true)
+      return ids
     },
 
     // settings & harnesses
@@ -969,21 +1003,79 @@ export function createApi(d: ApiDeps) {
       harnessCache = null
     },
     async listHarnesses(refresh = false): Promise<HarnessInfo[]> {
-      if (harnessCache && !refresh) return harnessCache
+      const version = getHarnessesVersion()
+      if (harnessCache && !refresh && cachedHarnessesVersion === version) return harnessCache
+      const addedIds = new Set(d.db.listAddedHarnesses().map((r) => r.id))
       harnessCache = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = resolveBin(h.id)
-        const base = { id: h.id, name: h.name, bin: h.bin, path }
+        const base = { id: h.id, name: h.name, bin: h.bin, path, added: addedIds.has(h.id) }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
-        const p = await h.probe((args) => d.exec(path, args))
+        const p = await h.probe((args) => d.exec(path, args, h.cliEnv ? { env: { ...process.env as Record<string, string>, ...h.cliEnv } } : undefined))
         return { ...base, version: p.version, loggedIn: p.loggedIn, authDetail: p.detail, models: p.models }
       }))
+      cachedHarnessesVersion = version
       return harnessCache
+    },
+    async addHarness(type: string, name: string): Promise<string> {
+      if (type !== 'claude') throw new Error('Unknown harness type')
+      const trimmed = validateHarnessName(name, d.harnesses)
+      if (!d.userData) throw new Error('userData path is not configured')
+      const existingIds = new Set([
+        ...d.harnesses.map((h) => h.id),
+        ...d.db.listAddedHarnesses().map((r) => r.id)
+      ])
+      let id = `claude-${randomBytes(4).toString('hex')}`
+      while (existingIds.has(id)) {
+        id = `claude-${randomBytes(4).toString('hex')}`
+      }
+      const configDir = join(d.userData, 'harnesses', id)
+      d.db.addAddedHarness({ id, type: 'claude', name: trimmed, created_at: Date.now() })
+      try {
+        registerAdded(claudeAccount({ id, name: trimmed, configDir }))
+      } catch (err) {
+        d.db.removeAddedHarness(id)
+        throw err
+      }
+      harnessCache = null
+      return id
+    },
+    async renameHarness(id: string, name: string): Promise<void> {
+      const row = d.db.listAddedHarnesses().find((r) => r.id === id)
+      if (!row) {
+        if (d.harnesses.some((h) => h.id === id)) throw new Error('Built-in harnesses cannot be renamed')
+        throw new Error(`Harness "${id}" not found`)
+      }
+      const trimmed = validateHarnessName(name, d.harnesses, id)
+      d.db.renameAddedHarness(id, trimmed)
+      renameAdded(id, trimmed)
+      harnessCache = null
+    },
+    async removeHarness(id: string): Promise<void> {
+      const row = d.db.listAddedHarnesses().find((r) => r.id === id)
+      if (!row) {
+        if (d.harnesses.some((h) => h.id === id)) throw new Error('Built-in harnesses cannot be removed')
+        throw new Error(`Harness "${id}" not found`)
+      }
+      const boards = d.db.findBoardsUsingHarness(id)
+      if (boards.length > 0) {
+        throw new Error(`"${row.name}" is used by boards: ${boards.join(', ')}. Change those columns and cards first.`)
+      }
+      d.db.removeAddedHarness(id)
+      unregisterAdded(id)
+      d.limits.remove(id)
+      if (d.userData) {
+        await rm(join(d.userData, 'harnesses', id), { recursive: true, force: true })
+      }
+      harnessCache = null
     },
     async loginHarness(id: string) {
       const h = d.harnesses.find((x) => x.id === id)
       const path = resolveBin(id)
       if (!h || !path) throw new Error('Harness is not installed')
-      await d.openTerminal([path, ...h.loginArgs])
+      const envPrefix = h.cliEnv
+        ? ['/usr/bin/env', ...Object.entries(h.cliEnv).map(([k, v]) => `${k}=${v}`)]
+        : []
+      await d.openTerminal([...envPrefix, path, ...h.loginArgs])
     },
     // search
     listSearchResults: (query: string, opts?: SearchOptions) => d.db.search(query, opts)

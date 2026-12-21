@@ -1,7 +1,7 @@
 {
   "name": "baton",
   "productName": "Baton",
-  "version": "0.14.0",
+  "version": "0.16.0",
   "description": "A kanban board that hands each card from coding agent to coding agent, column by column.",
   "license": "MIT",
   "author": "ielgohary <15884858+IElgohary@users.noreply.github.com>",
@@ -35,6 +35,7 @@
     "test": "vitest run src",
     "e2e": "vitest run e2e",
     "icon": "electron scripts/icon.cjs",
+    "preqa": "node -e \"require('electron')\"",
     "qa": "electron-vite build --logLevel warn && playwright test -c qa",
     "smoke": "node scripts/smoke.mjs",
     "dist:mac": "electron-vite build && electron-builder --mac --publish never",

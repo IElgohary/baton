@@ -95,7 +95,7 @@ test.each(['full', 'read', 'bogus'] as const)('sessionArgs adds only Baton brows
 
 test('read-only prompt guidance leaves room for optional browser tools', () => {
   expect(claude.browser).toEqual({ full: true, read: true })
-  expect(claude.promptNote?.('read')).toContain('You cannot edit files or run commands.')
+  expect(claude.promptNote?.('read')).toContain('File writes are unavailable')
   expect(claude.promptNote?.('read')).not.toContain('only the Read')
 })
 
