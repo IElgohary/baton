@@ -404,6 +404,42 @@ export interface Breakdown {
   mode?: 'brainstorm' | 'breakdown'
 }
 
+/** Summary row for a persisted epic chat session. */
+export interface EpicSessionSummary {
+  id: number
+  epic_id: number
+  mode: string
+  harness_id: string
+  model: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  event_count: number
+}
+
+/** An artifact saved during an epic chat session (e.g. `epic.md`, `tasks.json`). */
+export interface EpicSessionArtifact {
+  id: number
+  session_id: number
+  name: string
+  content: string
+  created_at: string
+}
+
+/** Full persisted epic chat session with its ordered transcript events and artifacts. */
+export interface EpicSessionDetail {
+  id: number
+  epic_id: number
+  mode: string
+  harness_id: string
+  model: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  events: SessionEvent[]
+  artifacts: EpicSessionArtifact[]
+}
+
 /** A document an agent saved for the user and later steps (plan, report…). Same name = replaced. */
 export interface Artifact {
   id: number
@@ -440,7 +476,8 @@ export interface UploadAttachmentInput {
 /** One entry of a session transcript, normalized across harnesses. */
 export type SessionEvent =
   | { kind: 'user'; text: string; attachments?: Attachment[] } // a turn the app sent
-  | { kind: 'text'; text: string } // assistant text (streamed in chunks)
+  | { kind: 'text'; text: string; messageId?: string } // assistant text (streamed in chunks)
+  | { kind: 'message_end'; messageId: string; text: string } // complete text of one assistant message
   | { kind: 'thinking'; text: string } // assistant reasoning, when the harness streams it
   | { kind: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }
   | { kind: 'info'; text: string } // app notes, harness stderr

@@ -44,6 +44,7 @@ import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, Overv
 import { defaultWorkflow } from '../shared/workflows'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
+import { createArtifactTurn, type SessionArtifact } from './sessionArtifacts'
 import { MARK_START, buildRunSearchText, formatFtsSnippet, highlightTerms, makeHighlightedExcerpt, parseSearchQuery, toFtsPhrase, toLikeContains } from './search'
 import { blockerSummary } from '../shared/blockers'
 
@@ -617,7 +618,18 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
-  }
+  },
+  // 33: persist epic conversations and their artifacts
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK (mode IN ('brainstorm','breakdown')), harness_id TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT (datetime('now')), ended_at TEXT);
+    CREATE TABLE IF NOT EXISTS epic_session_events (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES epic_sessions(id) ON DELETE CASCADE, event TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS epic_session_artifacts (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES epic_sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE INDEX IF NOT EXISTS epic_sessions_epic ON epic_sessions(epic_id, id);
+    CREATE INDEX IF NOT EXISTS epic_session_events_session ON epic_session_events(session_id, id);`),
+  // 34: remember how far the epic artifact history has consumed the durable transcript.
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_session_artifact_checkpoints (
+    session_id INTEGER PRIMARY KEY REFERENCES epic_sessions(id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL DEFAULT 0
+  )`)
 ]
 
 /**
@@ -986,6 +998,41 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     db.exec('BEGIN')
     try { const r = fn(); db.exec('COMMIT'); return r } catch (e) { db.exec('ROLLBACK'); throw e }
   }
+  const addEpicSessionArtifact = (id: number, name: string, content: string) => void run(
+    'INSERT INTO epic_session_artifacts (session_id, name, content) SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM epic_sessions WHERE id = ?)',
+    id, name, content, id)
+  const commitEpicSessionArtifacts = (id: number, artifacts: SessionArtifact[]) => {
+    for (const { name, content } of artifacts) {
+      if (name === 'epic.md' || name === 'tasks.json') addEpicSessionArtifact(id, name, content)
+    }
+    run(`UPDATE epic_session_artifact_checkpoints
+      SET event_id = (SELECT COALESCE(MAX(id), 0) FROM epic_session_events WHERE session_id = ?)
+      WHERE session_id = ?`, id, id)
+  }
+  tx(() => {
+    // The transcript is written before artifact reconciliation, so even a force-quit can leave recoverable saves.
+    const pending = all<{ session_id: number; event_id: number }>(`
+      SELECT c.session_id, c.event_id FROM epic_session_artifact_checkpoints c
+      JOIN epic_sessions s ON s.id = c.session_id
+      WHERE s.status IN ('running', 'stopped', 'failed') AND EXISTS (
+        SELECT 1 FROM epic_session_events e WHERE e.session_id = c.session_id AND e.id > c.event_id
+      )`)
+    for (const { session_id, event_id } of pending) {
+      const artifacts: SessionArtifact[] = []
+      let turn = createArtifactTurn()
+      for (const { event } of all<{ event: string }>(
+        'SELECT event FROM epic_session_events WHERE session_id = ? AND id > ? ORDER BY id', session_id, event_id)) {
+        const parsed = JSON.parse(event) as SessionEvent
+        if (parsed.kind === 'turn_end') {
+          artifacts.push(...turn.artifacts(parsed.response))
+          turn = createArtifactTurn()
+        } else turn.record(parsed)
+      }
+      commitEpicSessionArtifacts(session_id, artifacts.concat(turn.artifacts()))
+    }
+    run("UPDATE epics SET attention = NULL WHERE attention = 'question' AND id IN (SELECT epic_id FROM epic_sessions WHERE status IN ('running', 'question'))")
+    run("UPDATE epic_sessions SET status = 'stopped', ended_at = datetime('now') WHERE status IN ('running', 'question')")
+  })
   // Drops legacy columns (the old events blob, log, prompt).
   const toRun = ({ events: _blob, log: _log, prompt: _prompt, ...r }: Row): Run => r as unknown as Run
   // Boards keep their scripts as JSON in the row; callers get the parsed config, never the raw column. A missing
@@ -1414,6 +1461,24 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
   return {
     close: () => db.close(),
+
+    createEpicSession: (epicId: number, mode: 'brainstorm' | 'breakdown', harnessId: string, model: string): number => tx(() => {
+      const id = Number(run("INSERT INTO epic_sessions (epic_id, mode, harness_id, model, status) VALUES (?, ?, ?, ?, 'running')", epicId, mode, harnessId, model).lastInsertRowid)
+      run('INSERT INTO epic_session_artifact_checkpoints (session_id) VALUES (?)', id)
+      return id
+    }),
+    setEpicSessionStatus: (id: number, status: 'running' | 'question' | 'done' | 'failed' | 'stopped') =>
+      void run("UPDATE epic_sessions SET status = ?, ended_at = CASE WHEN ? IN ('done', 'failed', 'stopped') THEN COALESCE(ended_at, datetime('now')) ELSE NULL END WHERE id = ?", status, status, id),
+    // A stopping process can still emit output after its epic or board has been deleted.
+    addEpicSessionEvent: (id: number, event: SessionEvent) => void run(
+      'INSERT INTO epic_session_events (session_id, event) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM epic_sessions WHERE id = ?)',
+      id, JSON.stringify(event), id),
+    addEpicSessionArtifact,
+    commitEpicSessionArtifacts: (id: number, artifacts: SessionArtifact[]) => tx(() => commitEpicSessionArtifacts(id, artifacts)),
+    listEpicSessions: (epicId: number) => all<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null; event_count: number }>('SELECT s.*, (SELECT count(*) FROM epic_session_events e WHERE e.session_id = s.id) AS event_count FROM epic_sessions s WHERE s.epic_id = ? ORDER BY s.id DESC', epicId),
+    getEpicSession: (id: number) => get<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null }>('SELECT * FROM epic_sessions WHERE id = ?', id),
+    epicSessionEvents: (id: number): SessionEvent[] => all<{ event: string }>('SELECT event FROM epic_session_events WHERE session_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
+    epicSessionArtifacts: (id: number) => all<{ id: number; session_id: number; name: string; content: string; created_at: string }>('SELECT id, session_id, name, content, created_at FROM epic_session_artifacts WHERE session_id = ? ORDER BY id', id),
 
     // settings
     getSettings: readSettings,

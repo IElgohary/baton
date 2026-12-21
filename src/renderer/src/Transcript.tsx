@@ -17,9 +17,19 @@ type Block =
 export function fold(events: SessionEvent[]): Block[] {
   const blocks: Block[] = []
   const tools = new Map<string, Extract<Block, { type: 'tool' }>>()
+  const messages = new Map<string, Extract<Block, { type: 'assistant' }>>()
   for (const e of events) {
     const last = blocks[blocks.length - 1]
-    if (e.kind === 'text') {
+    if (e.kind === 'message_end' || (e.kind === 'text' && e.messageId)) {
+      const id = e.messageId!
+      const message = messages.get(id)
+      if (message) message.text = e.kind === 'message_end' ? e.text : message.text + e.text
+      else if (e.text) {
+        const block = { type: 'assistant' as const, text: e.text }
+        messages.set(id, block)
+        blocks.push(block)
+      }
+    } else if (e.kind === 'text') {
       if (last?.type === 'assistant') last.text += e.text
       else blocks.push({ type: 'assistant', text: e.text })
     } else if (e.kind === 'thinking') {
@@ -33,7 +43,7 @@ export function fold(events: SessionEvent[]): Block[] {
     else if (e.kind === 'info') blocks.push({ type: 'info', text: e.text })
     else if (e.kind === 'question') blocks.push({ type: 'question', text: e.text })
     else if (e.kind === 'artifact') blocks.push({ type: 'artifact', name: e.name })
-    else blocks.push({ type: 'turn', ok: e.ok, error: e.error })
+    else if (e.kind === 'turn_end') blocks.push({ type: 'turn', ok: e.ok, error: e.error })
   }
   return blocks
 }
