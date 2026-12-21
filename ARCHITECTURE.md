@@ -244,9 +244,23 @@ The read-only permission must be **enforced by the harness**, not just requested
 | Harness | Session | Turn ends on | Read-only |
 |---|---|---|---|
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user`. With browser access, `--mcp-config` supplies only `baton_browser` and `--allowedTools mcp__baton_browser` approves its observe tools. Full-auto keeps `--permission-mode bypassPermissions` and the user’s other MCP servers when adding Baton. Claude Code expands `${BATON_BROWSER_TOKEN}` from the child environment into the HTTP Authorization header. |
-| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, `mcp_servers: {}` and apps, plugins, computer and browser use off (full-auto: `sandbox: 'danger-full-access'`, `approvalPolicy: 'on-request'`, with Codex's dangerous-command approvals accepted) |
+| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, apps, plugins, computer use and native browser use off, and `mcp_servers: {}`, which does not remove the user's own servers (see below). No Baton browser: full-auto only. |
 | pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
 | Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+
+Codex full-auto uses `sandbox: 'danger-full-access'` and `approvalPolicy: 'on-request'`, and Baton accepts
+its command and file approvals. When the session has a browser binding (see [Sessions](#sessions)), the
+thread config adds `mcp_servers.baton_browser` next to the user's own servers. `url` is the session's loopback
+endpoint. `bearer_token_env_var` names `BATON_BROWSER_TOKEN`, so the token itself never enters the config or
+argv. `default_tools_approval_mode: 'approve'` stops Codex from asking before each Baton tool call, because a
+headless session cannot answer that prompt. Codex 0.179.0 accepts all three keys.
+
+Read-only Codex sessions get no browser. Codex 0.179.0 merges a thread's `mcp_servers` into the servers from
+the user's `config.toml`; `mcp_servers: {}` removes none of them (checked with `mcpServerStatus/list`). A
+read-only session could therefore reach `baton_browser` only alongside the user's own MCP servers, which
+the card does not allow, so `browser: { full: true, read: false }` is set and the read-only config is unchanged.
+The user's own MCP servers still load into read-only Codex threads. That predates the browser and needs its
+own decision; this change does not widen it.
 
 ## Usage observations
 

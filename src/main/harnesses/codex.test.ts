@@ -51,9 +51,40 @@ test('after the thread exists, turns go straight out; startup resumes with the s
   const fresh = JSON.parse(codex.parser({ model: 'gpt-y', permission: 'read' }).startup![2])
   expect(fresh).toMatchObject({ method: 'thread/start', params: { approvalPolicy: 'never', sandbox: 'read-only', model: 'gpt-y' } })
   expect(fresh.params.threadId).toBeUndefined() // start, not resume
-  // fail closed: an unknown permission gets the read-only sandbox and no MCP/plugins
+  // An unknown permission gets the read-only sandbox and adds no MCP servers.
   const ro = JSON.parse(codex.parser({ model: '', permission: 'bogus' as never }).startup![2])
   expect(ro.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: {} } })
+})
+
+test.each([undefined, THREAD])('browser thread settings with resume id %s', (resume) => {
+  const token = 'fixture-secret-token'
+  const url = 'http://127.0.0.1:1234/mcp'
+  expect(codex.browser).toEqual({ full: true, read: false })
+
+  for (const permission of ['full', 'read', 'unknown'] as const) {
+    for (const browser of [undefined, { url, token }]) {
+      const opts: SessionOpts = { model: '', permission: permission as SessionOpts['permission'], resume, browser }
+      const { startup } = codex.parser(opts)
+      const full = permission === 'full'
+      expect(JSON.parse(startup![2])).toEqual({
+        id: 'thread',
+        method: resume ? 'thread/resume' : 'thread/start',
+        params: {
+          ...(resume ? { threadId: resume } : {}),
+          approvalPolicy: full ? 'on-request' : 'never',
+          sandbox: full ? 'danger-full-access' : 'read-only',
+          ...(!full ? { config: {
+            mcp_servers: {},
+            features: { apps: false, plugins: false, computer_use: false, browser_use: false }
+          } } : browser ? { config: {
+            mcp_servers: { baton_browser: { url, bearer_token_env_var: 'BATON_BROWSER_TOKEN', default_tools_approval_mode: 'approve' } }
+          } } : {})
+        }
+      })
+      expect(codex.sessionArgs(opts)).toEqual(['app-server'])
+      expect(startup!.join('\n')).not.toContain(token)
+    }
+  }
 })
 
 test('full access: command and file approvals (e.g. Codex flagging `rm -f` as dangerous) are accepted, other requests declined', () => {

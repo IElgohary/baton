@@ -13,8 +13,8 @@ import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harne
 
 const MAX_TOOL_OUTPUT = 20_000
 /**
- * Read-only: Codex's read-only sandbox (shell commands run but cannot write or reach the network), plus no
- * MCP servers, apps, plugins, computer or browser use, which act outside that sandbox.
+ * Codex merges MCP tables with its existing configuration. An empty table adds no servers but
+ * cannot clear inherited entries, so only full-auto sessions get Baton's browser.
  */
 const READ_ONLY_CONFIG = { mcp_servers: {}, features: { apps: false, plugins: false, computer_use: false, browser_use: false } }
 /** By its header bytes, not its name. */
@@ -175,6 +175,7 @@ export const codex: Harness = {
   name: 'Codex',
   bin: 'codex',
   loginArgs: ['login'],
+  browser: { full: true, read: false },
 
   async probe(run) {
     const [v, a, m] = await Promise.all([run(['--version']), run(['login', 'status']), run(['debug', 'models'])])
@@ -278,16 +279,26 @@ export const codex: Harness = {
   sessionArgs: () => ['app-server'],
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read. Don\'t work around it: describe the changes needed instead of making them.)'
+    ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read. Baton\'s browser is unavailable in this session. Don\'t work around it: describe the changes needed instead of making them.)'
     : '',
 
-  parser({ model, permission, resume }) {
+  parser({ model, permission, resume, browser }) {
     // Fail closed: anything but an explicit 'full' gets the read-only sandbox, and never asks: nobody can answer.
     const full = permission === 'full'
+    const config = !full ? READ_ONLY_CONFIG : browser ? {
+      mcp_servers: {
+        baton_browser: {
+          url: browser.url,
+          bearer_token_env_var: 'BATON_BROWSER_TOKEN',
+          // Baton's own server: run its tools without a prompt, since a headless session cannot answer one.
+          default_tools_approval_mode: 'approve'
+        }
+      }
+    } : undefined
     const settings = {
       approvalPolicy: full ? 'on-request' : 'never',
       sandbox: full ? 'danger-full-access' : 'read-only',
-      ...(full ? {} : { config: READ_ONLY_CONFIG }),
+      ...(config ? { config } : {}),
       ...(model ? { model } : {})
     }
     let thread: string | undefined
