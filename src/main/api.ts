@@ -13,6 +13,7 @@ import { agentsMdTaskTitle, setupTaskDescription, workflowTemplate } from '../sh
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, parseDraft, type Breakdowns } from './breakdown'
 import type { Browsers } from './browser'
+import type { BrowserStream } from './browser-stream'
 import { EPIC_TASKS_ARTIFACT } from '../shared/types'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -39,6 +40,8 @@ export interface ApiDeps {
   prs: Prs
   reviewGuides?: ReviewGuides
   browsers?: Pick<Browsers, 'destroy' | 'getState' | 'newTab' | 'closeTab' | 'selectTab' | 'navigate' | 'back' | 'forward' | 'reload' | 'view'>
+  /** Pointer, keyboard and scroll input for a card's page (the remote view and the desktop window both use it). */
+  browserInput?: Pick<BrowserStream, 'click' | 'type' | 'key' | 'scroll'>
   git: Git
   harnesses: Harness[]
   /** Electron userData directory, used for per-harness config directories. */
@@ -363,6 +366,10 @@ export function createApi(d: ApiDeps) {
     if (!d.browsers) throw new Error('The card browser is unavailable')
     return d.browsers
   }
+  const requireInput = () => {
+    if (!d.browserInput) throw new Error('The card browser is unavailable')
+    return d.browserInput
+  }
 
   const api = {
     getBrowserState(taskId: number) {
@@ -380,6 +387,11 @@ export function createApi(d: ApiDeps) {
     browserBack: (tabId: number) => requireBrowsers().back(tabId),
     browserForward: (tabId: number) => requireBrowsers().forward(tabId),
     browserReload: (tabId: number) => requireBrowsers().reload(tabId),
+    browserClick: (tabId: number, x: number, y: number) => requireInput().click(tabId, x, y),
+    browserType: (tabId: number, text: string) => requireInput().type(tabId, text),
+    browserKey: (tabId: number, key: string) => requireInput().key(tabId, key),
+    browserScroll: (tabId: number, x: number, y: number, deltaX: number, deltaY: number) =>
+      requireInput().scroll(tabId, x, y, deltaX, deltaY),
     // analytics (read-only: the get prefix keeps these from pushing a renderer-wide changed event)
     getGlobalAnalytics: (query: AnalyticsQuery = {}) => d.db.getAnalytics('global', null, query),
     getBoardAnalytics: (boardId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('board', boardId, query),

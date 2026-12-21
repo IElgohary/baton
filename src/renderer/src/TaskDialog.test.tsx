@@ -425,14 +425,14 @@ describe('TaskDialog side panel', () => {
       }
     })
 
-    it('shows the desktop-only note under the HTTP bridge without reading browser state', async () => {
+    it('shows the tabs and address bar under the HTTP bridge (remote view)', async () => {
       window.api = httpBridge()
       vi.spyOn(window.api, 'invoke').mockImplementation(invoke)
       vi.spyOn(window.api, 'on').mockImplementation(on)
       const container = await open()
-      expect(container.querySelector('[aria-label="Browser"][role="tabpanel"]')?.textContent)
-        .toBe('The live browser is only available in the Baton desktop app.')
-      expect(invoke).not.toHaveBeenCalledWith('getBrowserState', base.id)
+      const panel = container.querySelector('[aria-label="Browser"][role="tabpanel"]')!
+      expect(panel.querySelector('[aria-label="Address"]')).not.toBeNull()
+      expect(panel.textContent).not.toContain('only available in the Baton desktop app')
     })
   })
 

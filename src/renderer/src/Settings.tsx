@@ -167,7 +167,7 @@ export function Settings({ harnesses, reload, act }: Props) {
           <h2 className="font-semibold">Remote access</h2>
           <p className="mb-2 text-xs text-neutral-500">
             Open Baton in a browser on your other devices over Tailscale.
-            Anyone with the link can run agents on this computer, so open it only on your own devices.
+            Anyone with the link can run agents on this computer and see and drive logged-in pages in a card's browser, so open it only on your own devices.
           </p>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={s.remoteAccess} onChange={(e) => save({ ...s, remoteAccess: e.target.checked }).then(loadRemote)} />

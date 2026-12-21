@@ -13,6 +13,7 @@ import { createBreakdowns } from './breakdown'
 import { createBrowsers } from './browser'
 import { browserViewHandlers, createBrowserViewHost } from './browser-view'
 import { createBrowserTools } from './browser-tools'
+import { createBrowserStream } from './browser-stream'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
 import { MAX_DIFF_CHARS, createPrs } from './prs'
@@ -56,7 +57,7 @@ let remote: ReturnType<typeof createRemoteServer> | null = null
 let remoteError: string | null = null
 const rawPush = (e: PushEvent) => {
   win?.webContents.send('push', e)
-  if (e.type !== 'browser') remote?.push(e)
+  remote?.push(e)
 }
 
 /** The remote-access token, kept across restarts so a device's saved link keeps working. Delete the file to revoke. */
@@ -155,6 +156,7 @@ app.whenReady().then(async () => {
     }
   })
   const browserTools = createBrowserTools({ browsers })
+  const browserStream = createBrowserStream({ browsers })
   await browsers.sweep().catch((error) => console.error('Browser sweep failed', error))
   const browserMcp = createBrowserMcp({ callTool: browserTools.callTool })
   let browserUrl: string | undefined
@@ -216,7 +218,7 @@ app.whenReady().then(async () => {
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args, opts) => exec(bin, args, opts) })
   const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, browsers, git, harnesses, userData: app.getPath('userData'), exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, browsers, browserInput: browserStream, git, harnesses, userData: app.getPath('userData'), exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({
@@ -271,7 +273,7 @@ app.whenReady().then(async () => {
     if (!want) { remote?.close(); remote = null; remoteError = null; return }
     if (remote) return
     if (process.env.ELECTRON_RENDERER_URL) { remoteError = 'Remote access needs a built app (npm start), not the dev server.'; return }
-    const r = createRemoteServer({ token: remoteToken(), rendererDir: join(__dirname, '../renderer'), call })
+    const r = createRemoteServer({ token: remoteToken(), rendererDir: join(__dirname, '../renderer'), call, browser: browserStream })
     await new Promise<void>((resolve) => {
       r.server.once('listening', () => { remote = r; remoteError = null; resolve() })
       r.server.once('error', (e) => { remoteError = `Couldn't listen on port ${REMOTE_PORT}: ${e.message}`; resolve() })
