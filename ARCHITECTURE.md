@@ -198,6 +198,7 @@ The **Worktrees** view of a board's settings lists what is left: every card's an
 - `parser.turn`: optional; how a user turn is written when that depends on state learned from the CLI (Codex needs the thread id before it can send `turn/start`). A parser that does not know the state yet returns `[]` and emits the real line as a `reply` once it does.
 
 - `limits`: optional; returns normalized readings (and the kinds it cannot report) from an isolated, short-lived probe. It never touches a Baton session.
+- `cliEnv`: optional; extra environment variables passed to every CLI call (probe, limits, sign-in), used by added Claude Code accounts (`added_harnesses` table, `claudeAccount` factory, and in-place registry helpers in `harnesses/index.ts`) to isolate `CLAUDE_CONFIG_DIR` per account while keeping the built-in `claude` harness on `~/.claude`.
 
 The read-only permission must be **enforced by the harness**, not just requested in the prompt, and must fail closed.
 
