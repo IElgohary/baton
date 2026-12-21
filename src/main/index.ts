@@ -27,6 +27,7 @@ import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
+import type { SessionBrowser } from './session-browser'
 import { isAppUrl } from './security'
 import { createVerifier, evaluateTaskVerification } from './verify'
 import { createRemoteServer, REMOTE_PORT, tailscaleAddresses, type CallResult } from './remote'
@@ -139,6 +140,16 @@ app.whenReady().then(async () => {
     }
   })
   await browsers.sweep().catch((error) => console.error('Browser sweep failed', error))
+  const browserMcp = createBrowserMcp({ callTool: async () => ({ isError: true, content: [{ type: 'text', text: 'not implemented' }] }) })
+  let browserUrl: string | undefined
+  try { browserUrl = (await browserMcp.start()).url } catch (err) { console.error('Browser MCP startup failed', err) }
+  app.on('will-quit', () => { void browserMcp.close() })
+  const sessionBrowser: SessionBrowser = {
+    host: browsers,
+    mcp: browserMcp,
+    url: browserUrl,
+    enabled: () => db.getSettings().browserEnabled
+  }
   const git = createGit(exec)
   const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const verifier = createVerifier({ db, git, spawn, worktreeRoot })
@@ -149,7 +160,7 @@ app.whenReady().then(async () => {
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
   const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
+    db, harnesses, git, spawn, resolveBin, push, verifier, attachments, browser: sessionBrowser,
     onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
     notify,
     worktreeRoot
@@ -161,7 +172,7 @@ app.whenReady().then(async () => {
     return exec(bin, args, { cwd, timeoutMs: 120_000 })
   }
   const prs = createPrs({ gh, db, git })
-  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
+  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot, browser: sessionBrowser })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
   const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
@@ -231,9 +242,6 @@ app.whenReady().then(async () => {
     })
   }
   await syncRemote()
-  const browserMcp = createBrowserMcp({ callTool: async () => ({ isError: true, content: [{ type: 'text', text: 'not implemented' }] }) })
-  try { await browserMcp.start() } catch (err) { console.error('Browser MCP startup failed', err) }
-  app.on('will-quit', () => { void browserMcp.close() })
 
   runner.pump() // tasks still queued from the last run
   // Cards in Done or archived keep no worktree (catches ones from older versions or a crash mid-finish).

@@ -105,6 +105,7 @@ export interface SessionSpec {
   resume?: string
   /** Extra directories the harness may read (e.g. task/epic attachments). */
   addDirs?: string[]
+  browser?: { url: string; token: string }
   firstTurn: string
   /** Photos and documents sent on the first turn. */
   firstTurnAttachments?: HarnessAttachment[]
@@ -184,12 +185,20 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     }
   }
 
-  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs }
+  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs,
+    ...(s.browser && { browser: { url: s.browser.url } }) }
+  const env = { ...process.env, ...s.harness.env }
+  if (s.browser) {
+    env.BATON_BROWSER_TOKEN = s.browser.token
+    env.BATON_BROWSER_URL = s.browser.url
+  } else {
+    delete env.BATON_BROWSER_TOKEN
+    delete env.BATON_BROWSER_URL
+  }
   const parser = s.harness.parser(opts)
   const child = s.spawn(s.bin, s.harness.sessionArgs(opts), {
-
     cwd: s.cwd,
-    env: { ...process.env, ...s.harness.env },
+    env,
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: true // own process group, so kill(-pid) takes its children too
   })

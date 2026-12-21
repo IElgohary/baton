@@ -202,9 +202,22 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
-  expect(db.getSettings()).toEqual({ ...ok, billingModes: {} })
+  expect(db.getSettings()).toEqual({ ...ok, billingModes: {}, browserEnabled: true })
   api.saveSettings({ ...ok, maxFailureBounces: 0 })
   expect(db.getSettings().maxFailureBounces).toBe(0)
+})
+
+test('saveSettings accepts the browser toggle and preserves it for legacy callers', () => {
+  const { api } = setup()
+  const { browserEnabled, ...legacy } = api.getSettings()
+  expect(browserEnabled).toBe(true) // setup saves a legacy row without the field
+  api.saveSettings({ ...legacy, browserEnabled: false })
+  expect(api.getSettings().browserEnabled).toBe(false)
+  api.saveSettings(legacy)
+  expect(api.getSettings().browserEnabled).toBe(false)
+  expect(() => api.saveSettings({ ...legacy, browserEnabled: 'false' } as never)).toThrow(/Invalid settings/)
+  api.saveSettings({ ...legacy, browserEnabled: true })
+  expect(api.getSettings().browserEnabled).toBe(true)
 })
 
 test('opening a card marks only a finished one seen; a question, a failure or a block keeps asking', () => {

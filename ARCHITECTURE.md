@@ -80,6 +80,8 @@ The first turn is the column's rendered prompt, plus the harness's permission no
 - `<artifact name="…">…</artifact>` blocks are saved to the task.
 - If a turn ends without a marker (an early reply, background work, a blocked tool), Baton sends a "continue" turn, up to the max-turns setting.
 
+A card session gets browser access when **Let agents use Baton's browser** is enabled, the local MCP server is available, and its harness supports the session's permission. Fan-out children and review guides use read access. Epic brainstorm and breakdown sessions have no card. For every eligible process, Baton assigns a tab to a unique session key and issues a token bound to that card, session key and permission. The child receives `BATON_BROWSER_URL` and `BATON_BROWSER_TOKEN` in its environment. The token must stay out of process arguments. Baton revokes it and releases the tab binding when the process result settles, including on a question pause, stop or card deletion. A resumed process gets a fresh token and reuses the card's last tab when available. Turning the setting off applies to new processes.
+
 Each session runs in its own process group. Stop, card moves and idle timeouts send SIGTERM. Quitting the app sends SIGTERM, then SIGKILL to anything still running.
 
 ## Runner
