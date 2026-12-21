@@ -585,8 +585,9 @@ test.each([
   { adapter: codex, writeFails: false },
   { adapter: codex, writeFails: true },
   { adapter: pi, writeFails: false },
-  { adapter: claude, writeFails: false }
-])('keeps identical $adapter.id saves from separate messages (write fails: $writeFails)', async ({ adapter, writeFails }) => {
+  { adapter: claude, writeFails: false },
+  { adapter: claude, writeFails: false, finalOnly: true }
+])('keeps identical $adapter.id saves from separate messages (write fails: $writeFails, final only: $finalOnly)', async ({ adapter, writeFails, finalOnly }) => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-message-artifacts-')), 'db.sqlite')
   const db = createDb(file)
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', adapter.id), 'E', 'original', '#000')
@@ -596,7 +597,7 @@ test.each([
     { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: artifact } } },
     { type: 'assistant', message: { id: 'first', content: [{ type: 'text', text: artifact }] } },
     { type: 'stream_event', event: { type: 'message_stop' } },
-    { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: artifact }] } },
+    { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: finalOnly ? 'Saving the spec.\n' : artifact }] } },
     { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: '\n[DONE]' }] } },
     { type: 'result', subtype: 'success', result: artifact + '\n[DONE]' }
   ] : adapter.id === 'pi' ? [

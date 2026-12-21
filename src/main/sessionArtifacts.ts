@@ -37,9 +37,12 @@ export function createArtifactTurn() {
       else unlabelled += event.text
     },
     artifacts(response = '') {
-      // Harnesses with message IDs emit completions separately and repeat the last one in the turn response.
-      if (messages.size) return [...messages.values()].flatMap((text) => extractArtifacts(text).artifacts)
-      return mergeArtifacts(extractArtifacts(unlabelled).artifacts, extractArtifacts(response).artifacts)
+      const final = extractArtifacts(response).artifacts
+      if (!messages.size) return mergeArtifacts(extractArtifacts(unlabelled).artifacts, final)
+      // The turn response can finish a save that was missing from the last message's stream.
+      const perMessage = [...messages.values()].map((text) => extractArtifacts(text).artifacts)
+      const last = perMessage.pop()!
+      return perMessage.flat().concat(mergeArtifacts(last, final))
     }
   }
 }
