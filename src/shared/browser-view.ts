@@ -17,9 +17,6 @@ export interface BrowserViewBridge {
   detach(tabId: number): Promise<void>
 }
 
-/** The viewport the remote view renders at. Frames are this size, so a tap maps 1:1 to the page. */
-export const PHONE_VIEWPORT = { width: 390, height: 844 } as const
-
 /** One JPEG of a card's selected tab, pushed to remote viewers while someone watches. */
 export interface BrowserFrame {
   tabId: number

@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto'
 import type { WebContents } from 'electron'
-import { PHONE_VIEWPORT, type BrowserFrame, type BrowserKey } from '../shared/browser-view'
+import { type BrowserFrame, type BrowserKey } from '../shared/browser-view'
 import type { Browsers } from './browser'
+
+/** Most remote viewers per card. */
+export const MAX_VIEWERS = 4
 
 /** Frames per second while a remote viewer watches a card. */
 export const FRAME_INTERVAL_MS = 200
@@ -13,8 +16,10 @@ type Card = {
   listeners: Set<(frame: BrowserFrame) => void>
   timer?: ReturnType<typeof setInterval>
   busy: boolean
-  /** Tabs this stream has put into the phone viewport, so release can restore them. */
-  emulated: Set<number>
+  /** Called when the stream ends because the card's browser closed. */
+  ended: Set<() => void>
+  /** Tab being streamed and its frame size, so input is accepted only for it. */
+  active?: { tabId: number; width: number; height: number }
   /** Last frame digest per tab. Cleared when a viewer joins, so the newcomer gets a first frame. */
   sent: Map<number, string>
 }
@@ -39,7 +44,7 @@ const KEYS: Record<BrowserKey, { code: string; keyCode: number; text?: string }>
  * Maps a point in a frame's own pixels to the page's viewport pixels, clamped to the viewport.
  * Frames are captured at the viewport size, so this is the identity today; it stays correct if they differ.
  */
-export function toPagePoint(point: { x: number; y: number }, frame: Size, viewport: Size = PHONE_VIEWPORT) {
+export function toPagePoint(point: { x: number; y: number }, frame: Size, viewport: Size) {
   const clamp = (value: number, limit: number) => Math.min(Math.max(value, 0), limit)
   return {
     x: clamp((point.x * viewport.width) / frame.width, viewport.width),
@@ -61,38 +66,38 @@ function command(wc: WebContents) {
 export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: { browsers: Host; interval?: number }) {
   const cards = new Map<number, Card>()
 
-  function release(taskId: number, card: Card) {
+  function release(taskId: number, card: Card, ended = false) {
     if (card.timer) clearInterval(card.timer)
     if (cards.get(taskId) === card) cards.delete(taskId)
-    for (const tabId of card.emulated) {
-      try {
-        const wc = browsers.webContents(tabId)
-        if (!wc.isDestroyed()) void command(wc)('Emulation.clearDeviceMetricsOverride').catch(() => {})
-      } catch { /* the tab closed */ }
-    }
+    card.active = undefined
+    if (ended) for (const end of card.ended) end()
+    card.listeners.clear()
+    card.ended.clear()
   }
 
   async function capture(taskId: number, card: Card) {
     if (card.busy || cards.get(taskId) !== card) return
     card.busy = true
     try {
-      if (!browsers.live(taskId)) return release(taskId, card)
+      if (!browsers.live(taskId)) return release(taskId, card, true)
       const tab = browsers.getState(taskId).tabs.find((t) => t.lastActive)
       if (!tab) return
       const wc = browsers.webContents(tab.id)
       if (wc.isDestroyed()) return
       const cdp = command(wc)
-      if (!card.emulated.has(tab.id)) {
-        // The page lays out as a phone would, so the remote view shows the mobile version of the site.
-        await cdp('Emulation.setDeviceMetricsOverride', { ...PHONE_VIEWPORT, deviceScaleFactor: 1, mobile: true })
-        card.emulated.add(tab.id)
-      }
-      const { data } = await cdp('Page.captureScreenshot', { format: 'jpeg', quality: 60 })
+      // The page keeps whatever size the desktop and the agent gave it; the stream never changes it.
+      const { cssVisualViewport: view } = await cdp('Page.getLayoutMetrics')
+      const width = Math.round(view.clientWidth), height = Math.round(view.clientHeight)
+      if (!width || !height) return
+      const { data } = await cdp('Page.captureScreenshot', {
+        format: 'jpeg', quality: 60, clip: { x: view.pageX, y: view.pageY, width, height, scale: 1 }
+      })
       if (cards.get(taskId) !== card) return // every viewer left while the capture was in flight
       const digest = createHash('sha256').update(data).digest('base64')
       if (card.sent.get(tab.id) === digest) return // the page didn't change
       card.sent.set(tab.id, digest)
-      const frame: BrowserFrame = { tabId: tab.id, width: PHONE_VIEWPORT.width, height: PHONE_VIEWPORT.height, jpeg: data }
+      card.active = { tabId: tab.id, width, height }
+      const frame: BrowserFrame = { tabId: tab.id, width, height, jpeg: data }
       for (const listener of card.listeners) listener(frame)
     } catch {
       // A page can be mid-navigation or closing. The next tick captures again.
@@ -102,44 +107,53 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
   }
 
   /** Starts sending frames of the card's selected tab to `listener`. Returns the function that stops this viewer. */
-  function watch(taskId: number, listener: (frame: BrowserFrame) => void): () => void {
+  function watch(taskId: number, listener: (frame: BrowserFrame) => void, onEnd: () => void = () => {}): () => void {
     if (!browsers.live(taskId)) throw new Error(`No browser for card ${taskId}`)
     let card = cards.get(taskId)
     if (!card) {
-      const next: Card = { listeners: new Set(), busy: false, emulated: new Set(), sent: new Map() }
+      const next: Card = { listeners: new Set(), busy: false, ended: new Set(), sent: new Map() }
       next.timer = setInterval(() => void capture(taskId, next), interval)
       next.timer.unref()
       cards.set(taskId, next)
       card = next
     }
+    if (card.listeners.size >= MAX_VIEWERS) {
+      if (card.listeners.size === 0) release(taskId, card)
+      throw new Error('Too many viewers')
+    }
     const owned = card
     owned.sent.clear()
     owned.listeners.add(listener)
+    owned.ended.add(onEnd)
     return () => {
+      owned.ended.delete(onEnd)
       if (!owned.listeners.delete(listener)) return
       if (owned.listeners.size === 0) release(taskId, owned)
     }
   }
 
-  /** Runs `command` on the tab a click, key or scroll targets. Unknown tabs throw. */
-  const input = (tabId: number) => command(browsers.webContents(tabId))
+  /** The streamed tab a viewer may drive: only the selected tab of a card someone is watching, at its frame size. */
+  function target(tabId: number) {
+    for (const card of cards.values()) if (card.active?.tabId === tabId) return { cdp: command(browsers.webContents(tabId)), frame: card.active }
+    throw new Error('That tab is not being watched')
+  }
 
   async function click(tabId: number, x: number, y: number) {
-    const point = toPagePoint({ x, y }, PHONE_VIEWPORT)
-    const cdp = input(tabId)
+    const { cdp, frame } = target(tabId)
+    const point = toPagePoint({ x, y }, frame, frame)
     await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y })
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 })
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 })
   }
 
   async function type(tabId: number, text: string) {
-    if (text) await input(tabId)('Input.insertText', { text })
+    if (text) await target(tabId).cdp('Input.insertText', { text })
   }
 
   async function key(tabId: number, name: string) {
     if (!Object.hasOwn(KEYS, name)) throw new Error('Unsupported key')
     const { code, keyCode, text } = KEYS[name as BrowserKey]
-    const cdp = input(tabId)
+    const { cdp } = target(tabId)
     await cdp('Input.dispatchKeyEvent', {
       type: text ? 'keyDown' : 'rawKeyDown', key: name, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, text
     })
@@ -147,9 +161,10 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
   }
 
   async function scroll(tabId: number, x: number, y: number, deltaX: number, deltaY: number) {
-    const point = toPagePoint({ x, y }, PHONE_VIEWPORT)
+    const { cdp, frame } = target(tabId)
+    const point = toPagePoint({ x, y }, frame, frame)
     const clamp = (value: number) => Math.min(Math.max(value, -MAX_DELTA), MAX_DELTA)
-    await input(tabId)('Input.dispatchMouseEvent', { type: 'mouseWheel', x: point.x, y: point.y, deltaX: clamp(deltaX), deltaY: clamp(deltaY) })
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: point.x, y: point.y, deltaX: clamp(deltaX), deltaY: clamp(deltaY) })
   }
 
   return { watch, click, type, key, scroll }

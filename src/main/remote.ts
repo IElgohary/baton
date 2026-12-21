@@ -36,7 +36,7 @@ export type CallResult = { value?: unknown } | { error: string }
 
 /** Live view of a card's browser (see browser-stream.ts). `watch` throws for a card with no browser. */
 export interface RemoteBrowser {
-  watch(taskId: number, listener: (frame: BrowserFrame) => void): () => void
+  watch(taskId: number, listener: (frame: BrowserFrame) => void, onEnd?: () => void): () => void
 }
 
 /**
@@ -117,7 +117,10 @@ export function createRemoteServer(o: {
     if (!o.browser) return send(res, 404, 'Not found')
     let stop: () => void
     try {
-      stop = o.browser.watch(taskId, (frame) => { if (!res.writableEnded) res.write(`data: ${JSON.stringify(frame)}\n\n`) })
+      stop = o.browser.watch(taskId, (frame) => {
+        // A slow link skips frames instead of queueing them.
+        if (!res.writableEnded && !res.writableNeedDrain) res.write(`data: ${JSON.stringify(frame)}\n\n`)
+      }, () => res.end())
     } catch {
       return send(res, 404, 'No browser for this card')
     }
