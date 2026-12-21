@@ -145,7 +145,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-3xl flex-col gap-6 p-6">
+      <div className="mx-auto flex max-w-3xl flex-col gap-6 p-3 md:p-6">
         <h1 className="text-lg font-semibold">Overview</h1>
 
         <Section title="Needs you" count={needsYou.length} tone={ATTENTION.question.tone}>
@@ -155,9 +155,9 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
             const open = answering === key(i)
             return (
               <li key={key(i)} className="flex flex-col gap-2 p-3">
-                <div className="flex items-start gap-3">
+                <div className="flex flex-col gap-3 md:flex-row md:items-start">
                   <div className="min-w-0 flex-1">
-                    <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={() => onOpen(i)}>
+                    <button className="block max-w-full break-words text-left text-base font-medium md:truncate md:text-sm hover:underline" onClick={() => onOpen(i)}>
                       {i.title}
                     </button>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
@@ -168,7 +168,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                       <p className="mt-1.5 line-clamp-2 text-sm whitespace-pre-line text-neutral-600 dark:text-neutral-400">{plain(detail)}</p>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     {canAnswer && !open && (
                       <button className="btn-primary" onClick={() => setAnswering(key(i))}>Answer</button>
                     )}
@@ -197,9 +197,9 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
             const agent = harnesses.find((h) => h.id === (i.task.harness || i.column?.trigger?.harness))?.name ?? 'the default agent'
             return (
               <li key={key(i)} className="flex flex-col gap-2 p-3">
-                <div className="flex items-start gap-3">
+                <div className="flex flex-col gap-3 md:flex-row md:items-start">
                   <div className="min-w-0 flex-1">
-                    <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={() => onOpen(i)}>
+                    <button className="block max-w-full break-words text-left text-base font-medium md:truncate md:text-sm hover:underline" onClick={() => onOpen(i)}>
                       {i.title}
                     </button>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
@@ -207,7 +207,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                       <span className="truncate">{where(i)}</span>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     <button className="btn" onClick={() => run('open', i)}>Open</button>
                     <button className="btn" onClick={() => run('stop', i)}>Stop</button>
                     <button className="btn" aria-expanded={open} onClick={() => setSteering(open ? null : key(i))}>Steer</button>
@@ -225,9 +225,9 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
         <Section title="Active epics" count={activeEpics.length} tone="neutral">
           {groupRows(activeEpics, (e) => (
             <li key={key(e)} className="flex flex-col gap-2 p-3">
-              <div className="flex items-start gap-3">
+              <div className="flex flex-col gap-3 md:flex-row md:items-start">
                 <div className="min-w-0 flex-1">
-                  <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={() => onOpen(e)}>
+                  <button className="block max-w-full break-words text-left text-base font-medium md:truncate md:text-sm hover:underline" onClick={() => onOpen(e)}>
                     {e.title}
                   </button>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
@@ -235,7 +235,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                     <span className="truncate">{e.board.name} · {e.done}/{e.total}</span>
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   <button className="btn" onClick={() => run('open', e)}>Open</button>
                   {e.live && <button className="btn" onClick={() => run('stop', e)}>Stop</button>}
                 </div>
@@ -248,9 +248,9 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
           {groupRows(failed, (i) => {
             const detail = detailOf(i)
             return (
-              <li key={key(i)} className="flex items-start gap-3 p-3">
+              <li key={key(i)} className="flex flex-col gap-3 p-3 md:flex-row md:items-start">
                 <div className="min-w-0 flex-1">
-                  <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={() => onOpen(i)}>
+                  <button className="block max-w-full break-words text-left text-base font-medium md:truncate md:text-sm hover:underline" onClick={() => onOpen(i)}>
                     {i.title}
                   </button>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
@@ -261,7 +261,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                     <p className="mt-1.5 line-clamp-2 text-sm whitespace-pre-line text-neutral-600 dark:text-neutral-400">{plain(detail)}</p>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   {i.kind === 'task' && (
                     <button className="btn" onClick={() => run('retry', i)}>Run again</button>
                   )}
@@ -275,9 +275,9 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
 
         <Section title="Finished" count={finished.length} tone={ATTENTION.done.tone}>
           {groupRows(finished, (i) => (
-            <li key={key(i)} className="flex items-start gap-3 p-3">
+            <li key={key(i)} className="flex flex-col gap-3 p-3 md:flex-row md:items-start">
               <div className="min-w-0 flex-1">
-                <button className="block max-w-full truncate text-left text-sm font-medium hover:underline" onClick={() => onOpen(i)}>
+                <button className="block max-w-full break-words text-left text-base font-medium md:truncate md:text-sm hover:underline" onClick={() => onOpen(i)}>
                   {i.title}
                 </button>
                 <div className="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-500">
@@ -285,7 +285,7 @@ export function Overview({ overview, harnesses = [], act, onOpen }: Props) {
                   <span className="truncate">{where(i)}</span>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 <button className="btn" onClick={() => run('open', i)}>Open</button>
                 <button className="btn-ghost" title="Remove from the Overview" onClick={() => dismiss(i)}>Dismiss</button>
               </div>

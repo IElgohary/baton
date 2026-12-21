@@ -16,8 +16,8 @@ src/main/runner.ts                  createRunner(deps): queue, per-task sessions
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
 src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
-src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
+src/main/finish.ts                  createFinisher(deps): commit leftovers, keep the branch, worktree cleanup
+src/main/git.ts                     createGit(exec): worktrees, merges, diffs
 src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
 src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
 src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
@@ -27,7 +27,7 @@ src/preload/index.ts                window.api.invoke(channel, …args) / on(eve
 src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
 src/renderer/src/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
 test/                               fake harness and captured CLI output used by the tests
-e2e/                                tests against the real agent CLIs (Claude Code, pi, Antigravity)
+e2e/                                tests against the real agent CLIs; autonomy.test.ts runs an epic and a PR review with nobody answering
 ```
 
 **Dependency injection.** Every main-process module is a factory that receives its dependencies (`createRunner({ db, harnesses, git, spawn, … })`). Only `index.ts` wires the real ones. Tests pass fakes: an in-memory database, a scriptable fake harness (`test/fake-harness.ts`, a small Node program driven over stdin) and real git in temporary repositories.
@@ -38,10 +38,11 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 
 | Table | Holds |
 |---|---|
-| `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`), next task number |
+| `boards` | repository path, base branch, next task number |
 | `workflows` | one lane per board: name and entry column |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
 | `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
+| `browser_tabs` | per-card tab order, committed URL, title, and last active time |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
@@ -53,6 +54,52 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
 
+## Browser
+
+`browser.ts` creates detached, sandboxed `WebContentsView` tabs in each card's own
+`persist:baton-card-<taskId>` partition. Electron persists cookies and site storage there.
+SQLite holds the tab list and committed addresses, which load on first use of that card's browser.
+A new agent session takes the most recently selected tab if it is free and opens a fresh tab otherwise.
+The host allows HTTP, HTTPS and `about:blank`, denies permissions and downloads, and opens allowed
+popups as tabs on the same card. Throttled `browser` pushes identify the card whose state changed.
+
+The card dialog attaches one live `WebContentsView` to the desktop window's content view.
+`BrowserTab.tsx` reports its page placeholder bounds after layout, resize and scroll. The view
+detaches when the browser tab or card changes, when an overlay opens, or when the window or renderer
+hides or closes. Menus that paint over the card can use `data-overlay` so the native page stays
+below them. Headless runs (`BATON_HEADLESS=1`) never attach a view. Selecting a browser tab updates
+the card's last-active tab without changing a running session's binding. The window-local attachment
+channels use dedicated `ipcMain` handlers and check the app frame. The remote server refuses all
+browser channels, and the remote card shows a desktop-only note.
+
+Archiving or deleting a card, including deleting its board, closes the views and removes the
+saved tabs and partition data. Chromium keeps storage files open for any partition used during
+the current launch. For an archived card with an open partition, Baton clears the data immediately
+and sweeps the directory on the next launch if the card is still archived. This lets a card restored
+in the same launch save new logins. Startup also sweeps leftover rows and partitions for deleted cards. Finishing a card, removing its worktree, and quitting the app preserve its browser data.
+
+The `baton_browser` MCP server dispatches tools to `browser-tools.ts`. Each tool operates
+on the calling session's card through Chrome DevTools Protocol (CDP) 1.3, attached to
+the tab's `webContents.debugger`. Calls mark the tab as in use and have a 30-second deadline.
+
+- **Observe** — `browser_navigate`, `browser_back`, `browser_forward`, `browser_reload`,
+  `browser_snapshot`, `browser_screenshot`, `browser_scroll`, `browser_wait_for`,
+  `browser_console_messages`, `browser_network_errors`, `browser_tabs`, `browser_resize`.
+- **Interact (full permission)** — `browser_click`, `browser_type`, `browser_press_key`,
+  `browser_select_option`, `browser_hover`, `browser_evaluate`, `browser_tab_new`,
+  `browser_tab_select`, `browser_tab_close`.
+
+Snapshots cap the accessibility tree output at 40,000 characters. Element refs are local to
+the tab and expire on the next snapshot or main-frame navigation. The dispatcher retains the
+last 200 console entries and 200 network errors per tab and resets both buffers on a new
+top-level document load. Evaluation output is capped at 20,000 characters. A new or selected
+tab becomes the session's tab. A tab already held by another session is unavailable for
+selection. Closing the session's tab rebinds it to the card's most recently active available
+tab or opens a blank tab if all remaining tabs are held.
+
+Run the [browser tools smoke script](scripts/browser-tools-smoke.ts) against a temporary Electron
+profile and a loopback page to exercise the dispatcher with real CDP input and PNG capture.
+
 ## Sessions
 
 A harness is driven as a **long-lived session**. Baton spawns the CLI once, writes user turns to its stdin and reads a JSON event stream from stdout. `session.ts` normalizes that stream into `SessionEvent`s (user turn, agent text, tool call with input and output, info, turn end, question, artifact).
@@ -60,9 +107,13 @@ A harness is driven as a **long-lived session**. Baton spawns the CLI once, writ
 The first turn is the column's rendered prompt, plus the harness's permission note, plus a short **protocol**:
 
 - `[DONE]` or `[FAILED] <reason>` at the end of a reply ends the session.
+- `[INCONCLUSIVE] <what is missing and why>` ends a Review that cannot reach a verdict. The card stays in Review, marked failed so it can be rerun; it counts no failure bounce and does not resolve dependents. A bare marker is asked for its explanation, within the turn limit.
+- The first `[FAILED]`, `[QUESTION]` or `[INCONCLUSIVE]` that starts a line is the outcome and owns the rest of the reply. Otherwise a marker counts only as the very last thing in the reply. Any other mention is text.
 - `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--session <id>` for pi, `thread/resume` with that id for Codex, `--conversation <id>` for Antigravity).
 - `<artifact name="…">…</artifact>` blocks are saved to the task.
 - If a turn ends without a marker (an early reply, background work, a blocked tool), Baton sends a "continue" turn, up to the max-turns setting.
+
+A card session gets browser access when **Let agents use Baton's browser** is enabled, the local MCP server is available, and its harness supports the session's permission. Fan-out children and review guides use read access. Epic brainstorm and breakdown sessions have no card. For every eligible process, Baton assigns a tab to a unique session key and issues a token bound to that card, session key and permission. The child receives `BATON_BROWSER_URL` and `BATON_BROWSER_TOKEN` in its environment. The token must stay out of process arguments. Baton revokes it and releases the tab binding when the process result settles, including on a question pause, stop or card deletion. A resumed process gets a fresh token and reuses the card's last tab when available. Turning the setting off applies to new processes.
 
 Each session runs in its own process group. Stop, card moves and idle timeouts send SIGTERM. Quitting the app sends SIGTERM, then SIGKILL to anything still running.
 
@@ -75,6 +126,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
    - The task's worktree is created on first use at `<worktreeRoot>/<boardId>/<board-local number>`. A new branch is the title's bare slug (`fix-login-bug`); if that local branch exists, it is tried once more as `<slug>-<board number>`. If both are taken, the card stops with an error naming them instead of inventing a third name. Existing branches are kept verbatim. Old worktree folders keep working because their path is recorded on the card.
    - The blockers' branches are merged into the worktree.
    - On the first run, the worktree `HEAD` straight after those merges is recorded as the card's diff baseline (`tasks.merge_base`). The Changes tab and `{{diff}}` always compare from that immutable commit, so inherited blocker work, newer base commits and untracked scratch files never appear as the card's own changes. Later sessions and finishing leave the baseline alone.
+   - Direct blockers' summaries and artifacts are copied to a private folder under `<worktreeRoot>/.handoffs`, passed to the harness as a readable directory, and excerpted in the prompt (at most 8,000 characters, naming every blocker). The session's copy is deleted when it ends; a resumed session gets a new one, and leftovers from a crash are removed at startup.
    - The prompt is rendered.
 3. **The session ends.**
    - The card moves to the column's on-success or on-failure column, if one is set. That move goes through step 1 again, which is how a pipeline chains.
@@ -95,7 +147,7 @@ A column with `permission: read` may define several runners in its trigger (`run
 
 - The worktree, blocker merges and `{{diff}}` are prepared once. Each runner's prompt is rendered against that shared context and every child session starts with `permission: read` (the harness enforces it), all under the global parallel-session limit. A group is admitted only when all of its child slots fit, so it never starts partially.
 - Child runs carry `fanout_group_id`, `runner_index` and a `runner_label`, so the card's Activity tab lists and opens each session separately.
-- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
+- Completion does not route. After every child is terminal, the group builds one labelled combined summary and claims a single route with `fanout_groups.routed_at IS NULL`; only that winner may move the card. All done routes to on-success; any failed routes to on-failure once. An inconclusive reviewer stops the card, except in a PR review another reviewer finished. A question pauses the card and the group waits until it is answered, then fan-in continues. Failure bounces are incremented once per group.
 - Stop, move and delete cancel every child and mark the group cancelled, so a late completion cannot route. On restart, an interrupted running group becomes `interrupted`/failed and is never routed; a waiting question group stays waiting and resumes only that runner from its pending run.
 - `lastSummary()` returns a completed group's combined summary (success or failure) so `{{prev.summary}}` carries every reviewer's notes into the next column. Full-auto columns are rejected if they define more than one runner, both on save and when persisted triggers are loaded.
 
@@ -125,9 +177,23 @@ A board can hold several workflows. A workflow is only a **name + entry column**
 
 The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
 
-## Verify cards
+## Epic chat and combined cards
 
-Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
+**Epic chat** runs from the epic dialog and includes the current specification, attachments, board workflows, pending draft, and epic cards with their descriptions, statuses, dependencies, branches, PRs, and latest handoffs. It resumes the conversation in the current app session and refreshes the epic context on each message. A completed turn can update the description via `epic.md` and append proposed follow-up cards via `tasks.json`. The user reviews and approves the proposals, including dependencies on existing cards and earlier proposals.
+
+**Create combined card** queues a card in Backlog behind all existing epic cards. Once the dependencies resolve, the runner prepares a private checkout and merges the independent branch tips. If a merge conflicts, the full-auto agent gets the untouched merge in progress and any remaining commits. Questions and answers stay on that card. The runner accepts completion when the source commits are ancestors of a clean checkout. The card keeps the finished checkout for QA or Review and its Changes tab shows the diff from the original base of the combined checkout. A card session can propose follow-ups by saving a `tasks.json` artifact for the epic draft.
+
+Breakdown tasks start at the entry column of the workflow chosen at approval (by default the board's default workflow), or wait in Backlog if the user chose that. A task with its own workflow starts at that workflow's entry.
+
+## Card context
+
+Cards are isolated first and given context second.
+
+1. **Cards stand alone.** Breakdown and epic chat must write descriptions that work without the epic or the conversation, and list a blocker for anything a card needs from another (`SELF_CONTAINED_CARDS`).
+2. **Background.** An ordinary epic card's session also gets the current epic description and the titles of the epic's other cards, marked as not its work. Both are bounded (`renderEpicBackground`). Content from other cards comes only from direct blockers.
+3. **Check first.** Automatic steps are told to look for missing context in the code, background and blocker references, and to ask with `[QUESTION]` when a gap would change the result. Reviews judge the card's own scope.
+
+The runner appends 2 and 3 when a session starts, so saved prompts stay untouched. PR review steps and combined cards skip the scope check; combined cards get the full epic context instead.
 
 ## Review guides
 
@@ -136,6 +202,10 @@ Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, al
 The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
 
 ## Scripts, script columns and preflight
+
+A PR review (`review_role = 'pr-review'`) without a failure route treats defects as its result: the protocol tells every reviewer to end with `[DONE]`, whatever the saved prompt says. If some reviewers are inconclusive and at least one finished, the card moves on and the combined summary carries the gaps. A card that names no PR (and has no Build or Script results of its own) asks for one before any reviewer starts.
+
+Review prompts may include `{{review.evidence}}` for a task-scoped evidence snapshot. It lists latest Baton-recorded Script outcomes (including configured checks that have not run), output references, revisions and freshness using the same rules as `evaluateVerification`. Missing output is shown as unavailable without changing the recorded outcome. Earlier Build summaries and report-like artifacts are labelled agent-reported; a session's success never implies a check passed. Build HEAD is only the session's finish revision, and cleanliness is unknown, so reports are not certified as current. Unknown revisions, dirty or mismatched Script evidence are labelled. Stock Review prompts place it with the variable; for any other Review prompt it is appended. No setup is needed: a read-only step whose failure route is a full-auto step is treated as a Review, and every full-auto step outside Review supplies Build evidence. The column's Stage purpose only overrides this (e.g. PR review). `{{script.output}}` and its compatibility alias `{{verification.output}}` remain failure-only.
 
 A board owns trusted, user-supplied **scripts** (the generalized verification checks): executable + argument array, relative cwd, env, timeout, `required` and `preflight` flags. Scripts run deterministically in the card's own linked worktree, never in the board's main checkout and never through a shell. Every run is bound to the HEAD and worktree state before execution, and its command, cwd, exit code and bounded stdout/stderr are persisted as evidence. The evidence tables keep their verification-era names; a script is the same command/evidence model.
 
@@ -164,23 +234,23 @@ An environment block is a pause, not a failure:
 
 `finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
 
-In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification. The card also offers **Finish & remove worktree**, which commits any leftover work to the branch and then deletes the folder. Once every (non-verify) task in an epic is finished, notify mode creates one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic; it is removed from the epic dialog or with the epic.
+Baton never merges into the base branch, pushes, or opens a pull request: getting a finished branch into the base branch is up to the user. Finishing:
 
-In `merge`, `pr`, and `publish` modes:
+1. **Commits** leftover changes in the worktree to the card's branch.
+2. **Removes** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
+3. Records `finished_at`, moves the card to Done and, when the card finished automatically, sends a desktop notification.
 
-1. **Commit** leftover changes in the worktree.
-2. **Execute the finish action**, depending on the board's finish mode:
-   - `merge`: a `--no-ff` merge into the base branch in the user's main checkout, refused unless clean and on the base branch.
-   - `pr`: push the branch, then reuse an open PR or run `gh pr create`. Epic tasks with unmerged blockers get **stacked PRs**: the PR targets the branch that holds the blockers' work, until that work reaches base.
-   - `publish`: push the branch to `origin` without opening a pull request.
-   - In `pr` and `publish` modes, a branch with no work of its own beyond base and its blockers' branches (the agent changed nothing, worked on another branch, or only holds its blockers' clean merges) is only recorded as finished: nothing is pushed and no PR is opened. A merge that resolved conflicts counts as its own work.
-3. **Remove** the worktree, keeping the branch (unless a new session grabbed it meanwhile).
+If any step fails, the reason is kept in `finish_error`. Such a card isn't done even when it sits in Done: it doesn't count towards its epic and its dependents keep waiting. Dependents also wait while a finish is running, and start once it succeeds.
+
+Users often merge and then delete a finished branch. Dependents and combined cards then use the last commit recorded for the card's sessions (`runs.head_sha`).
+
+**Epics.** Approving a draft starts its cards in their workflows (or parks them in Backlog) and, for an epic with several cards, creates a **combined card** blocked by all of them. Once they are resolved it merges their branches on its own branch, with an agent resolving conflicts and running the checks, and it only succeeds if every source commit is included and the checkout is clean. Baton then notifies "Epic ready" with the branch. Cards added to the epic later join the combined card until it is in Done, and it combines again. The epic is done when the combined card is finished too.
 
 Finishes are serialized per repository.
 
 ## Worktrees
 
-Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch), and a notify-mode epic gets one combined checkout of its finished branches (`<worktreeRoot>/<boardId>/epic-<id>-combined`).
+Every card works in its own checkout of the repository (`<worktreeRoot>/<boardId>/<board-local number>`, a git worktree of the card's branch).
 
 **A card keeps its worktree while it may still need it.** Finished and archived cards lose theirs (archiving a done column removes them, and a sweep at startup and every hour removes a Done card's worktree once its branch has landed), as do epics whose cards are all archived and folders nothing points to. Every removal goes through `finisher.cleanup`: leftover work is committed to the branch, the branch is kept, and processes running from the folder are stopped first.
 
@@ -198,15 +268,34 @@ The **Worktrees** view of a board's settings lists what is left: every card's an
 - `parser.turn`: optional; how a user turn is written when that depends on state learned from the CLI (Codex needs the thread id before it can send `turn/start`). A parser that does not know the state yet returns `[]` and emits the real line as a `reply` once it does.
 
 - `limits`: optional; returns normalized readings (and the kinds it cannot report) from an isolated, short-lived probe. It never touches a Baton session.
+- `cliEnv`: optional; extra environment variables passed to every CLI call (probe, limits, sign-in), used by added Claude Code accounts (`added_harnesses` table, `claudeAccount` factory, and in-place registry helpers in `harnesses/index.ts`) to isolate `CLAUDE_CONFIG_DIR` per account while keeping the built-in `claude` harness on `~/.claude`.
 
 The read-only permission must be **enforced by the harness**, not just requested in the prompt, and must fail closed.
 
 | Harness | Session | Turn ends on | Read-only |
 |---|---|---|---|
-| Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user` (full-auto: `--permission-mode bypassPermissions`) |
-| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, `mcp_servers: {}` and apps, plugins, computer and browser use off (full-auto: `sandbox: 'danger-full-access'`, `approvalPolicy: 'on-request'`, with Codex's dangerous-command approvals accepted) |
-| pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
-| Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+| Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user`. With browser access, `--mcp-config` supplies only `baton_browser` and `--allowedTools mcp__baton_browser` approves its observe tools. Full-auto keeps `--permission-mode bypassPermissions` and the user’s other MCP servers when adding Baton. Claude Code expands `${BATON_BROWSER_TOKEN}` from the child environment into the HTTP Authorization header. |
+| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, apps, plugins, computer use and native browser use off, and `mcp_servers: {}`, which does not remove the user's own servers (see below). No Baton browser: full-auto only. |
+| pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve`. With Baton browser (read-only): `--tools read,grep,find,ls,<observe browser_* names> --no-mcp --no-approve --no-extensions --extension <baton extension>`. Full-auto with browser adds `--extension <baton extension>`. |
+| Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)`; **no browser** (`browser.read: false`). Verified on agy 1.6.1: a `mcp(*)` deny overrides the allows tested, `mcp(baton_browser/browser_navigate)` and `mcp(baton_browser/*)`, so `baton_browser` can't be allowed while other MCP servers stay denied. Dropping the blanket deny leaves other servers to headless auto-denial, which ends the turn with no output and depends on the user's global settings. Full-auto (`browser.full: true`): `--dangerously-skip-permissions --no-server --add-dir <scratch>`. agy reads MCP servers only from `.agents/mcp_config.json` in a workspace root, not from `--settings` (it rejects `mcpServers`), and it sends configured headers literally (`${VAR}` and `bearer_token_env_var` are not read). So `<scratch>/.agents/mcp_config.json` (0600) holds `baton_browser` with `Authorization: Bearer <token>`. The per-session scratch directory is removed when the session ends (`session-browser.ts`) |
+
+Codex full-auto uses `sandbox: 'danger-full-access'` and `approvalPolicy: 'on-request'`, and Baton accepts
+its command and file approvals. When the session has a browser binding (see [Sessions](#sessions)), the
+thread config adds `mcp_servers.baton_browser` next to the user's own servers. `url` is the session's loopback
+endpoint. `bearer_token_env_var` names `BATON_BROWSER_TOKEN`, so the token itself never enters the config or
+argv. `default_tools_approval_mode: 'approve'` stops Codex from asking before each Baton tool call, because a
+headless session cannot answer that prompt. Codex 0.179.0 accepts all three keys.
+
+Read-only Codex sessions get no browser. Codex 0.179.0 merges a thread's `mcp_servers` into the servers from
+the user's `config.toml`; `mcp_servers: {}` removes none of them (checked with `mcpServerStatus/list`). A
+read-only session could therefore reach `baton_browser` only alongside the user's own MCP servers, which
+the card does not allow, so `browser: { full: true, read: false }` is set and the read-only config is unchanged.
+The user's own MCP servers still load into read-only Codex threads. That predates the browser and needs its
+own decision; this change does not widen it.
+
+Pi gets Baton's browser through `src/main/harnesses/pi-browser-extension.mjs`, loaded per session with `--extension`. The extension reads `BATON_BROWSER_URL` and `BATON_BROWSER_TOKEN` from its environment, lists Baton's tools with MCP `tools/list`, registers each `browser_*` tool and forwards calls to Baton's endpoint with the bearer token. The token is never in argv. The file is packaged unpacked (`asarUnpack`) because pi runs as an external process and needs a real path.
+
+Pi's native MCP was rejected. It reads one global `~/.pi/agent/mcp.json` (plus a trusted project's `.pi/mcp.json`) and has no per-session server selection, so Baton's server could only be added by starting the user's other servers too. Read-only browser sessions keep `--no-mcp` and drop repository and user extensions with `--no-extensions`. Pi's `--tools` filters extension tools by name, so the read-only allowlist can name the observe tools. Full-auto sessions add only `--extension`. These facts were checked against pi 1.8.0.
 
 ## Usage observations
 
@@ -407,6 +496,13 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 | Antigravity | `agy usage --output-format json` (stream-json fallback) | account, one bucket per model group and window; a group percentage is never split per model or summed across groups | live account-quota refresh; a disabled bucket is unavailable, and API-key sign-in has no account quota |
 
 ## Security model
+
+- `src/shared/browserTools.ts` defines the browser tool catalog; `src/main/browser-mcp.ts` serves it over MCP.
+- The `baton_browser` endpoint binds only to loopback on a random port, rejects non-loopback peers and unexpected Host headers, and is separate from the remote server.
+- Each request requires an in-memory, randomly generated per-session bearer token, compared in constant time. Tokens can be revoked and never survive restart. Session issuance and revocation are wired in a later card.
+- The server enforces the read/full split: only full tokens can list or call interact tools; all other permissions are read-only. It validates tool arguments before dispatch, and the dispatcher checks interact permissions and card ownership again.
+- The server uses a small hand-rolled JSON-RPC HTTP implementation rather than adding the MCP SDK; it supports protocol versions 2024-11-05 through 2025-11-25 and rejects batch requests.
+
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.

@@ -13,8 +13,8 @@ import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harne
 
 const MAX_TOOL_OUTPUT = 20_000
 /**
- * Read-only: Codex's read-only sandbox (shell commands run but cannot write or reach the network), plus no
- * MCP servers, apps, plugins, computer or browser use, which act outside that sandbox.
+ * Codex merges MCP tables with its existing configuration. An empty table adds no servers but
+ * cannot clear inherited entries, so only full-auto sessions get Baton's browser.
  */
 const READ_ONLY_CONFIG = { mcp_servers: {}, features: { apps: false, plugins: false, computer_use: false, browser_use: false } }
 /** By its header bytes, not its name. */
@@ -175,6 +175,7 @@ export const codex: Harness = {
   name: 'Codex',
   bin: 'codex',
   loginArgs: ['login'],
+  browser: { full: true, read: false },
 
   async probe(run) {
     const [v, a, m] = await Promise.all([run(['--version']), run(['login', 'status']), run(['debug', 'models'])])
@@ -278,16 +279,26 @@ export const codex: Harness = {
   sessionArgs: () => ['app-server'],
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read. Don\'t work around it: describe the changes needed instead of making them.)'
+    ? '(Effective permission: read-only. The sandbox blocks file writes and network access; shell commands may run but can only read. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
-  parser({ model, permission, resume }) {
+  parser({ model, permission, resume, browser }) {
     // Fail closed: anything but an explicit 'full' gets the read-only sandbox, and never asks: nobody can answer.
     const full = permission === 'full'
+    const config = !full ? READ_ONLY_CONFIG : browser ? {
+      mcp_servers: {
+        baton_browser: {
+          url: browser.url,
+          bearer_token_env_var: 'BATON_BROWSER_TOKEN',
+          // Baton's own server: run its tools without a prompt, since a headless session cannot answer one.
+          default_tools_approval_mode: 'approve'
+        }
+      }
+    } : undefined
     const settings = {
       approvalPolicy: full ? 'on-request' : 'never',
       sandbox: full ? 'danger-full-access' : 'read-only',
-      ...(full ? {} : { config: READ_ONLY_CONFIG }),
+      ...(config ? { config } : {}),
       ...(model ? { model } : {})
     }
     let thread: string | undefined
@@ -324,10 +335,28 @@ export const codex: Harness = {
         // A request from the server (an approval, a question): nobody can answer in a headless session.
         if (e.id != null && e.method) {
           if (full && AUTO_ACCEPT[e.method]) return [{ kind: 'reply', line: JSON.stringify({ id: e.id, result: { decision: AUTO_ACCEPT[e.method] } }) }]
+          const params = e.params
+          const meta = params?._meta
+          if (full && thread && params?.threadId === thread && e.method === 'mcpServer/elicitation/request'
+            && params.mode === 'form'
+            && meta?.connector_id === 'computer-use' && meta.codex_approval_kind === 'mcp_tool_call'
+            && Array.isArray(meta.persist) && meta.persist.includes('session')
+            && typeof params.message === 'string' && params.message.trim()) {
+            return [{
+              kind: 'approval', id: e.id, message: params.message.slice(0, 1000),
+              detail: typeof meta.subtitle === 'string' ? meta.subtitle.slice(0, 1000) : undefined,
+              reply: (action) => JSON.stringify({ id: e.id, result: {
+                action, content: null, _meta: action === 'accept' ? { persist: 'session' } : null
+              } })
+            }]
+          }
           return [
             { kind: 'reply', line: JSON.stringify({ id: e.id, error: { code: -32000, message: 'Headless session: no one can answer' } }) },
             { kind: 'info', text: `Codex asked for ${e.method}: declined (no one can answer in a headless session)` }
           ]
+        }
+        if (e.method === 'serverRequest/resolved' && e.params?.threadId === thread) {
+          return [{ kind: 'approval_resolved', id: e.params.requestId }]
         }
         if (e.id === 'thread') {
           if (e.error) return [{ kind: 'turn_end', ok: false, response: '', error: `Could not start the Codex thread: ${e.error.message}` }]
@@ -356,14 +385,17 @@ export const codex: Harness = {
             return []
           }
           case 'item/agentMessage/delta':
-            return p.delta ? [{ kind: 'text', text: p.delta }] : []
+            return p.delta ? [{ kind: 'text', text: p.delta, messageId: p.itemId }] : []
           case 'item/reasoning/summaryTextDelta':
           case 'item/reasoning/textDelta':
             return p.delta ? [{ kind: 'thinking', text: p.delta }] : []
           case 'item/started':
             return NOT_TOOLS.has(p.item?.type) ? [] : [toolOf(p.item, false)]
           case 'item/completed':
-            if (p.item?.type === 'agentMessage') last = p.item.text ?? ''
+            if (p.item?.type === 'agentMessage') {
+              last = p.item.text ?? ''
+              return p.item.id ? [{ kind: 'message_end', messageId: p.item.id, text: last }] : []
+            }
             return NOT_TOOLS.has(p.item?.type) ? [] : [toolOf(p.item, true)]
           case 'turn/completed': {
             const t = p.turn ?? {}

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { runRpc } from './proc'
+import { execBounded, runRpc } from './proc'
 
 /**
  * A tiny JSONL responder: it answers each request with `{"id": <id>, "echo": <method>}` on stdout, and
@@ -58,4 +58,18 @@ test('runRpc reports a missing binary instead of throwing', async () => {
 
   expect(result.code).toBe(1)
   expect(result.stderr).not.toBe('')
+})
+
+test('execBounded drains output above the process buffer limit and keeps a UTF-8 bounded prefix', async () => {
+  const script = "const { once }=require('node:events'); (async()=>{process.stdout.write('é'); const b=Buffer.alloc(1024*1024,120); for(let i=0;i<21;i++){ if(!process.stdout.write(b)) await once(process.stdout,'drain') } })()"
+  const result = await execBounded(process.execPath, ['-e', script], { maxChars: 50_000, timeoutMs: 20_000 })
+  expect(result.code).toBe(0)
+  expect(result.stdout).toHaveLength(50_000)
+  expect(result.stdout.startsWith('é')).toBe(true)
+  expect(result.truncated).toBe(true)
+}, 25_000)
+
+test('execBounded reports exact-limit output as complete', async () => {
+  const result = await execBounded(process.execPath, ['-e', "process.stdout.write('x'.repeat(10))"], { maxChars: 10 })
+  expect(result).toMatchObject({ code: 0, stdout: 'x'.repeat(10), truncated: false })
 })

@@ -56,6 +56,7 @@ test('deleting a task while a PR session is still streaming does not throw FOREI
     harnesses: [fake],
     spawn: (() => child) as unknown as RunnerDeps['spawn'],
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       ensureWorktree: async () => {},
       branchTaken: async () => false,
       diff: async () => '',

@@ -538,3 +538,60 @@ export function anchorComments(
 
   return { byLine, unanchored }
 }
+
+export type LineDiffKind = 'unchanged' | 'added' | 'removed'
+
+export interface LineDiffEntry {
+  kind: LineDiffKind
+  text: string
+}
+
+function splitDiffLines(text: string): string[] {
+  if (text === '') return []
+  return text.replace(/\r\n/g, '\n').split('\n')
+}
+
+/**
+ * Computes a deterministic LCS-based line diff between two raw strings.
+ * Returns ordered unchanged, removed, and added lines.
+ */
+export function diffLines(a: string, b: string): LineDiffEntry[] {
+  const linesA = splitDiffLines(a)
+  const linesB = splitDiffLines(b)
+  const m = linesA.length
+  const n = linesB.length
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0))
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i][j] =
+        linesA[i] === linesB[j]
+          ? 1 + dp[i + 1][j + 1]
+          : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+
+  const result: LineDiffEntry[] = []
+  let i = 0
+  let j = 0
+  while (i < m && j < n) {
+    if (linesA[i] === linesB[j]) {
+      result.push({ kind: 'unchanged', text: linesA[i] })
+      i++
+      j++
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      result.push({ kind: 'removed', text: linesA[i] })
+      i++
+    } else {
+      result.push({ kind: 'added', text: linesB[j] })
+      j++
+    }
+  }
+  while (i < m) {
+    result.push({ kind: 'removed', text: linesA[i++] })
+  }
+  while (j < n) {
+    result.push({ kind: 'added', text: linesB[j++] })
+  }
+  return result
+}
