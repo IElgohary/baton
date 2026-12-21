@@ -1490,6 +1490,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     listEpicSessions: (epicId: number) => all<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null; event_count: number }>('SELECT s.*, (SELECT count(*) FROM epic_session_events e WHERE e.session_id = s.id) AS event_count FROM epic_sessions s WHERE s.epic_id = ? ORDER BY s.id DESC', epicId),
     getEpicSession: (id: number) => get<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null }>('SELECT * FROM epic_sessions WHERE id = ?', id),
     epicSessionEvents: (id: number): SessionEvent[] => all<{ event: string }>('SELECT event FROM epic_session_events WHERE session_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
+    epicSessionArtifacts: (id: number) => all<{ id: number; session_id: number; name: string; content: string; created_at: string }>('SELECT id, session_id, name, content, created_at FROM epic_session_artifacts WHERE session_id = ? ORDER BY id', id),
 
     saveEpicDesign(epicId: number, input: SaveEpicDesignInput): EpicDesignVersion {
       if (!input.content || !input.content.trim()) throw new Error('Design document content cannot be empty')
