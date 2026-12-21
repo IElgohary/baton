@@ -617,8 +617,23 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
+  },
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS added_harnesses (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`)
   }
 ]
+
+export interface AddedHarnessRow {
+  id: string
+  type: string
+  name: string
+  created_at: number
+}
 
 /**
  * The task lifecycle: which status may follow which. Only the runner changes statuses (and recover(), after a
@@ -2979,6 +2994,27 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
       results.sort((a, b) => b.score - a.score || b.sortId - a.sortId)
       return results.slice(0, limit).map((r) => r.item)
+    },
+
+    listAddedHarnesses(): AddedHarnessRow[] {
+      return db.prepare('SELECT id, type, name, created_at FROM added_harnesses ORDER BY created_at ASC, rowid ASC').all() as unknown as AddedHarnessRow[]
+    },
+
+    addAddedHarness(row: AddedHarnessRow): void {
+      db.prepare('INSERT INTO added_harnesses (id, type, name, created_at) VALUES (?, ?, ?, ?)').run(
+        row.id,
+        row.type,
+        row.name,
+        row.created_at
+      )
+    },
+
+    renameAddedHarness(id: string, name: string): void {
+      db.prepare('UPDATE added_harnesses SET name = ? WHERE id = ?').run(name, id)
+    },
+
+    removeAddedHarness(id: string): void {
+      db.prepare('DELETE FROM added_harnesses WHERE id = ?').run(id)
     }
   }
 }

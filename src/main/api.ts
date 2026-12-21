@@ -17,6 +17,7 @@ import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
+import { getHarnessesVersion } from './harnesses'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Limits } from './limits'
 import type { PricingCatalogService } from './pricingCatalog'
@@ -40,7 +41,7 @@ export interface ApiDeps {
   limits: Limits
   pricing?: PricingCatalogService
   billing?: ProviderBillingService
-  exec: (bin: string, args: string[]) => Promise<ExecResult>
+  exec: (bin: string, args: string[], opts?: { env?: Record<string, string> }) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
   pickAttachments?: () => Promise<string[]>
@@ -288,6 +289,7 @@ export function createApi(d: ApiDeps) {
     return b ? b.running || !!b.question : m[1] === 'guide' && !!d.reviewGuides?.isRunning(Number(m[2]))
   }
   let harnessCache: HarnessInfo[] | null = null
+  let cachedHarnessesVersion = -1
   const { resolveBin } = d
   const verificationSnapshot = (taskId: number) =>
     d.verification ? d.verification(taskId) : evaluateTaskVerification({ db: d.db, git: d.git }, taskId)
@@ -942,21 +944,26 @@ export function createApi(d: ApiDeps) {
       harnessCache = null
     },
     async listHarnesses(refresh = false): Promise<HarnessInfo[]> {
-      if (harnessCache && !refresh) return harnessCache
+      const version = getHarnessesVersion()
+      if (harnessCache && !refresh && cachedHarnessesVersion === version) return harnessCache
       harnessCache = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = resolveBin(h.id)
         const base = { id: h.id, name: h.name, bin: h.bin, path }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
-        const p = await h.probe((args) => d.exec(path, args))
+        const p = await h.probe((args) => d.exec(path, args, h.cliEnv ? { env: { ...process.env as Record<string, string>, ...h.cliEnv } } : undefined))
         return { ...base, version: p.version, loggedIn: p.loggedIn, authDetail: p.detail, models: p.models }
       }))
+      cachedHarnessesVersion = version
       return harnessCache
     },
     async loginHarness(id: string) {
       const h = d.harnesses.find((x) => x.id === id)
       const path = resolveBin(id)
       if (!h || !path) throw new Error('Harness is not installed')
-      await d.openTerminal([path, ...h.loginArgs])
+      const envPrefix = h.cliEnv
+        ? ['/usr/bin/env', ...Object.entries(h.cliEnv).map(([k, v]) => `${k}=${v}`)]
+        : []
+      await d.openTerminal([...envPrefix, path, ...h.loginArgs])
     },
     // search
     listSearchResults: (query: string, opts?: SearchOptions) => d.db.search(query, opts)

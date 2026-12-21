@@ -23,9 +23,9 @@ export interface LimitsDeps {
   /** Absolute path of a harness binary, or null if it is not installed. */
   resolveBin: (harnessId: string) => string | null
   /** Command execution used to build the `RunBin` passed to the harness capability. */
-  exec: (bin: string, args: string[]) => Promise<ExecResult>
+  exec: (bin: string, args: string[], opts?: { env?: Record<string, string> }) => Promise<ExecResult>
   /** Request/response process used by harnesses whose limits need one (Codex app-server, pi RPC). */
-  runRpc?: (bin: string, args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
+  runRpc?: (bin: string, args: string[], lines: string[], opts?: { timeoutMs?: number; env?: Record<string, string> }) => Promise<ExecResult>
   /** Injectable clock, primarily for tests. */
   now?: () => Date
   /** Age after which the last successful value is stale. Defaults to five minutes. */
@@ -67,12 +67,16 @@ function isPreferred(candidate: LimitRecord, current: LimitRecord): boolean {
 
 export function createLimits(d: LimitsDeps) {
   const staleAfterMs = d.staleAfterMs ?? DEFAULT_LIMIT_STALE_AFTER_MS
-  const states = new Map<string, HarnessState>(
-    d.harnesses.map((harness) => [
-      harness.id,
-      { readings: [], unavailable: [], checkedAt: null, hasSuccess: false, failure: null, requested: 0, applied: 0 }
-    ])
-  )
+  const states = new Map<string, HarnessState>()
+
+  function stateFor(harnessId: string): HarnessState {
+    let state = states.get(harnessId)
+    if (!state) {
+      state = { readings: [], unavailable: [], checkedAt: null, hasSuccess: false, failure: null, requested: 0, applied: 0 }
+      states.set(harnessId, state)
+    }
+    return state
+  }
 
   function clock(): Date {
     return d.now ? d.now() : new Date()
@@ -93,7 +97,7 @@ export function createLimits(d: LimitsDeps) {
   }
 
   function snapshotFor(harness: Harness): HarnessLimitsSnapshot {
-    const state = states.get(harness.id)!
+    const state = stateFor(harness.id)
     const status = statusOf(state)
     const error = errorOf(state)
     return {
@@ -172,7 +176,7 @@ export function createLimits(d: LimitsDeps) {
   }
 
   async function refreshOne(harness: Harness): Promise<HarnessLimitsSnapshot> {
-    const state = states.get(harness.id)!
+    const state = stateFor(harness.id)
     const sequence = ++state.requested
 
     // Only the newest completed request may replace the snapshot. A slower, older request finishing after
@@ -207,9 +211,10 @@ export function createLimits(d: LimitsDeps) {
     }
 
     try {
+      const cliEnv = harness.cliEnv ? { ...process.env as Record<string, string>, ...harness.cliEnv } : undefined
       const report = await harness.limits(
-        (args) => d.exec(bin, args),
-        (args, lines, opts) => (d.runRpc ?? runRpcProcess)(bin, args, lines, opts)
+        (args) => (cliEnv ? d.exec(bin, args, { env: cliEnv }) : d.exec(bin, args)),
+        (args, lines, opts) => (d.runRpc ?? runRpcProcess)(bin, args, lines, cliEnv ? { ...opts, env: cliEnv } : opts)
       )
       const { readings, unavailable } = normalizeReport(report)
       // "Available with nothing to show" is a bug, not a reading: demand data or an explanation.
