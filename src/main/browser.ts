@@ -264,6 +264,11 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
     emit(tab.row.task_id)
   }
 
+  /** Whether the card can show a browser: it is live, not closing, and not being destroyed. */
+  function live(taskId: number): boolean {
+    return ensure(taskId) !== undefined
+  }
+
   function getState(taskId: number): BrowserState {
     const card = ensure(taskId)
     if (!card) return { tabs: [] }
@@ -366,7 +371,7 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
   }
 
   return {
-    assignTab, tabFor, bindTab, releaseSession, view, webContents, getState, newTab, closeTab, selectTab, navigate,
+    assignTab, tabFor, bindTab, releaseSession, view, webContents, getState, live, newTab, closeTab, selectTab, navigate,
     onTabCreated(listener: (tabId: number) => void) {
       tabCreated.add(listener)
       return () => { tabCreated.delete(listener) }

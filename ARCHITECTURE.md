@@ -69,8 +69,11 @@ detaches when the browser tab or card changes, when an overlay opens, or when th
 hides or closes. Menus that paint over the card can use `data-overlay` so the native page stays
 below them. Headless runs (`BATON_HEADLESS=1`) never attach a view. Selecting a browser tab updates
 the card's last-active tab without changing a running session's binding. The window-local attachment
-channels use dedicated `ipcMain` handlers and check the app frame. The remote server refuses all
-browser channels, and the remote card shows a desktop-only note.
+channels use dedicated `ipcMain` handlers and check the app frame. The remote server refuses the window-attached view channels. Remote clients instead watch
+`GET /browser/<cardId>/stream` (JPEG frames of the card's selected tab, captured only while someone watches, at most
+4 viewers per card, closed when the card's browser closes) and send input through `browserClick`, `browserType`,
+`browserKey` and `browserScroll`, which `browser-stream.ts` accepts only for the tab currently streamed. The stream never
+resizes the shared page. The MCP server stays loopback-only and unreachable remotely.
 
 Archiving or deleting a card, including deleting its board, closes the views and removes the
 saved tabs and partition data. Chromium keeps storage files open for any partition used during

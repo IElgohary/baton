@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { BrowserViewBridge, BrowserViewRect } from '../../shared/browser-view'
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type WheelEvent } from 'react'
+import { BROWSER_KEYS, type BrowserFrame, type BrowserViewBridge, type BrowserViewRect } from '../../shared/browser-view'
 import type { BrowserState, BrowserTabState } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 
@@ -103,7 +103,141 @@ function AddressBar({ tab, act }: { tab: BrowserTabState; act: Act }) {
   )
 }
 
-function DesktopBrowser({ taskId, archived, bridge, act }: { taskId: number; archived: boolean; bridge: BrowserViewBridge; act: Act }) {
+const MAX_SCROLL_DELTA = 10_000
+const SENTINEL = '\u200B'
+const clampDelta = (value: number) =>
+  Number.isFinite(value) ? Math.min(Math.max(value, -MAX_SCROLL_DELTA), MAX_SCROLL_DELTA) : 0
+
+/**
+ * Where a pointer landed in the frame's own pixels. The frame is drawn at full width, so the image's rectangle
+ * maps straight onto the frame size. Points outside the image are clamped to its edge.
+ */
+export function framePoint(
+  rect: { left: number; top: number; width: number; height: number },
+  frame: { width: number; height: number },
+  clientX: number,
+  clientY: number
+) {
+  if (rect.width <= 0 || rect.height <= 0 || frame.width <= 0 || frame.height <= 0 ||
+    !Number.isFinite(clientX) || !Number.isFinite(clientY)) return null
+  const clamp = (value: number, limit: number) => Math.min(Math.max(value, 0), limit)
+  return {
+    x: clamp(((clientX - rect.left) * frame.width) / rect.width, frame.width),
+    y: clamp(((clientY - rect.top) * frame.height) / rect.height, frame.height)
+  }
+}
+
+/** The page as JPEG frames from the server, with taps, typing and scrolling sent back. Used when there's no desktop window. */
+function RemotePage({ taskId, tabId, act }: { taskId: number; tabId: number; act: Act }) {
+  const [frame, setFrame] = useState<BrowserFrame>()
+  const [offline, setOffline] = useState(false)
+  const typing = useRef<HTMLInputElement>(null)
+  const queue = useRef<Promise<unknown>>(Promise.resolve())
+  // Taps and scrolls share one gesture record: a finger that moved is a scroll, not a click.
+  const gesture = useRef<{ x: number; y: number; moved: boolean } | null>(null)
+  const current = frame?.tabId === tabId ? frame : undefined
+
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') { setOffline(true); return }
+    const source = new EventSource(`/browser/${taskId}/stream`)
+    source.onopen = () => setOffline(false)
+    source.onmessage = (event) => { setFrame(JSON.parse(event.data) as BrowserFrame); setOffline(false) }
+    source.onerror = () => setOffline(true)
+    return () => source.close()
+  }, [taskId])
+
+  // Inputs run one after another, so typed text and keys arrive in the order they were made.
+  const send = (request: () => Promise<unknown>) => {
+    queue.current = queue.current.then(() => act(request()), () => act(request()))
+  }
+  const pointIn = (element: HTMLElement, clientX: number, clientY: number) =>
+    current ? framePoint(element.getBoundingClientRect(), current, clientX, clientY) : null
+
+  function onPointerDown(event: PointerEvent<HTMLImageElement>) {
+    gesture.current = { x: event.clientX, y: event.clientY, moved: false }
+  }
+  function onPointerMove(event: PointerEvent<HTMLImageElement>) {
+    const start = gesture.current
+    if (!start || !current || event.pointerType !== 'touch') return
+    const element = event.currentTarget
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) return
+    start.moved = true
+    // Dragging a finger up/left scrolls the page down/right, as it does on the phone.
+    const dx = clampDelta(((start.x - event.clientX) * current.width) / rect.width)
+    const dy = clampDelta(((start.y - event.clientY) * current.height) / rect.height)
+    const point = framePoint(rect, current, event.clientX, event.clientY)
+    start.x = event.clientX
+    start.y = event.clientY
+    if (point) send(() => call('browserScroll', current.tabId, point.x, point.y, dx, dy))
+  }
+  function onPointerCancel() {
+    gesture.current = null
+  }
+  function onClick(event: MouseEvent<HTMLImageElement>) {
+    const moved = event.detail !== 0 && gesture.current?.moved
+    gesture.current = null
+    if (!current || moved) return
+    // Focus while the tap is still a user gesture, so the phone opens its keyboard without scrolling the container.
+    typing.current?.focus({ preventScroll: true })
+    const point = pointIn(event.currentTarget, event.clientX, event.clientY)
+    if (point) send(() => call('browserClick', current.tabId, point.x, point.y))
+  }
+  function onWheel(event: WheelEvent<HTMLImageElement>) {
+    if (!current) return
+    const point = pointIn(event.currentTarget, event.clientX, event.clientY)
+    if (point) {
+      send(() => call('browserScroll', current.tabId, point.x, point.y, clampDelta(event.deltaX), clampDelta(event.deltaY)))
+    }
+  }
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-neutral-50 dark:bg-neutral-950">
+      {offline && (
+        <p role="status" className="bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          The live page is unavailable. Reload Baton to reconnect.
+        </p>
+      )}
+      {current ? (
+        <img alt="Live page" src={`data:image/jpeg;base64,${current.jpeg}`} draggable={false}
+          className="block h-auto w-full touch-none select-none"
+          onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerCancel={onPointerCancel}
+          onClick={onClick} onWheel={onWheel} />
+      ) : (
+        !offline && <p className="p-4 text-sm text-neutral-500">Connecting to the live page…</p>
+      )}
+      <input ref={typing} aria-label="Type into the page" className="sr-only" defaultValue={SENTINEL}
+        autoCapitalize="off" autoComplete="off" autoCorrect="off" spellCheck={false}
+        onFocus={(event) => {
+          const input = event.currentTarget
+          if (!input.value) input.value = SENTINEL
+          input.setSelectionRange(input.value.length, input.value.length)
+        }}
+        onInput={(event) => {
+          // Keep one sentinel character so Android IME Backspace fires onInput when it deletes the sentinel.
+          const raw = event.currentTarget.value
+          event.currentTarget.value = SENTINEL
+          if (!current) return
+          if (raw === '') {
+            send(() => call('browserKey', current.tabId, 'Backspace'))
+            return
+          }
+          const text = raw.replaceAll(SENTINEL, '')
+          if (text) send(() => call('browserType', current.tabId, text))
+        }}
+        onKeyDown={(event) => {
+          if (!current || !(BROWSER_KEYS as readonly string[]).includes(event.key)) return
+          event.preventDefault()
+          send(() => call('browserKey', current.tabId, event.key as (typeof BROWSER_KEYS)[number]))
+        }} />
+    </div>
+  )
+}
+
+function CardBrowser({ taskId, archived, act, renderPage }: {
+  taskId: number; archived: boolean; act: Act; renderPage: (tabId: number) => ReactNode
+}) {
   const [state, setState] = useState<BrowserState>()
   const selected = state?.tabs.find((tab) => tab.lastActive) ?? state?.tabs[0]
   useEffect(() => {
@@ -165,13 +299,16 @@ function DesktopBrowser({ taskId, archived, bridge, act }: { taskId: number; arc
           Agent is using the browser
         </p>
       )}
-      <LivePage tabId={selected.id} bridge={bridge} act={act} />
+      {renderPage(selected.id)}
     </>
   )
 }
 
 export function BrowserTab({ taskId, archived, act }: { taskId: number; archived: boolean; act: Act }) {
+  // The desktop window shows the native page; a browser client gets the same page as frames it can tap.
   const bridge = window.api?.browserView
-  if (!bridge) return <p className="p-4 text-sm text-neutral-500">The live browser is only available in the Baton desktop app.</p>
-  return <DesktopBrowser key={taskId} taskId={taskId} archived={archived} bridge={bridge} act={act} />
+  return (
+    <CardBrowser key={taskId} taskId={taskId} archived={archived} act={act} renderPage={(tabId) =>
+      bridge ? <LivePage tabId={tabId} bridge={bridge} act={act} /> : <RemotePage taskId={taskId} tabId={tabId} act={act} />} />
+  )
 }

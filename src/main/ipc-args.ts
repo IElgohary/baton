@@ -1,5 +1,6 @@
 import type { Api } from './api'
 import { validateAnalyticsQuery } from '../shared/analytics'
+import { BROWSER_KEYS } from '../shared/browser-view'
 
 /**
  * Argument checks for every API method, run before the method on each IPC call. Renderer input is untrusted:
@@ -21,6 +22,10 @@ const queryStr: Check = (v) => typeof v === 'string' && v.length <= MAX_QUERY
 const url: Check = (v) => typeof v === 'string' && v.length <= 2048
 const base64Str: Check = (v) => typeof v === 'string' && v.length <= MAX_ATTACHMENT_BASE64
 const bool: Check = (v) => typeof v === 'boolean'
+/** Pointer position in the remote view's frame, in pixels. */
+const coordinate: Check = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 16_384
+const scrollDelta: Check = (v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 10_000
+const typedText: Check = (v) => typeof v === 'string' && v.length <= 1000
 const color: Check = (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
 const obj: Check = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
 const opt = (c: Check): Check => (v) => v === undefined || c(v)
@@ -143,6 +148,10 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   browserBack: [id],
   browserForward: [id],
   browserReload: [id],
+  browserClick: [id, coordinate, coordinate],
+  browserType: [id, typedText],
+  browserKey: [id, oneOf(...BROWSER_KEYS)],
+  browserScroll: [id, coordinate, coordinate, scrollDelta, scrollDelta],
   newBoard: [],
   listBranches: [id],
   renameBoard: [id, str],
