@@ -37,11 +37,15 @@ export function startCardSession(browser: SessionBrowser | undefined, taskId: nu
     token = browser.mcp.issueToken({ taskId, sessionKey, permission })
     const note = permission === 'read'
       ? 'You can only observe: navigate, snapshot, screenshot, scroll, wait, read console/network errors.'
-      : "To check UI work, start the dev server from your worktree, open `http://localhost:<port>`, take a snapshot or screenshot and confirm it renders and behaves before reporting [DONE]. If a page needs a login, ask the user with [QUESTION] to sign in in the card's Browser tab."
+      : "If a page needs a login, ask the user with [QUESTION] to sign in in the card's Browser tab."
+    // The runner already put the harness's plain promptNote into firstTurn, so add only what the browser changes.
+    const plainNote = spec.harness.promptNote?.(permission) ?? ''
+    const browserAwareNote = spec.harness.promptNote?.(permission, { url: browser.url }) ?? ''
+    const harnessBrowserNote = browserAwareNote === plainNote ? '' : browserAwareNote
     const session = startSession({
       ...spec,
       browser: { url: browser.url, token },
-      firstTurn: spec.firstTurn + browserNote + '\n' + note
+      firstTurn: spec.firstTurn + browserNote + '\n' + note + harnessBrowserNote
     })
     return { ...session, result: session.result.finally(release) }
   } catch (error) {

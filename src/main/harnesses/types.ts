@@ -133,6 +133,6 @@ export interface Harness {
   /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */
   encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
   /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
-  promptNote?(permission: Permission): string
+  promptNote?(permission: Permission, browser?: SessionOpts['browser']): string
   parser(o: SessionOpts): SessionParser
 }

@@ -1,3 +1,5 @@
+import { join, sep } from 'node:path'
+import { OBSERVE_TOOLS } from '../../shared/browserTools'
 import {
   derivedUsageEventId,
   hasReportedTokens,
@@ -10,8 +12,21 @@ import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits
 import { numberFrom, unavailable } from './limits-util'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
-/** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
-const READ_ONLY_ARGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve']
+const READ_TOOLS = ['read', 'grep', 'find', 'ls']
+const READ_ONLY_ARGS = ['--tools', READ_TOOLS.join(','), '--no-mcp', '--no-approve']
+// Explicit extensions still load with discovery disabled. Only allow the observer subset.
+const READ_BROWSER_ARGS = [
+  '--tools', [...READ_TOOLS, ...OBSERVE_TOOLS].join(','), '--no-mcp', '--no-approve', '--no-extensions'
+]
+
+function browserExtensionPath() {
+  const file = 'pi-browser-extension.mjs'
+  // Electron runs the bundled main from out/main. The external CLI needs a real filesystem path.
+  return process.versions.electron
+    ? join(__dirname, '../../src/main/harnesses', file).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`)
+    : join(__dirname, file)
+}
+
 const MAX_TOOL_OUTPUT = 20_000
 /** Extension dialogs block pi until answered; nobody can answer in a headless session. */
 const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
@@ -56,6 +71,7 @@ export const pi: Harness = {
   id: 'pi',
   name: 'pi',
   bin: 'pi',
+  browser: { full: true, read: true },
   loginArgs: [], // interactive pi; sign in with /login
 
   async probe(run) {
@@ -113,13 +129,14 @@ export const pi: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume }) {
+  sessionArgs({ model, permission, resume, browser }) {
     return [
       '--mode', 'rpc',
       ...(model ? ['--model', model] : []),
       ...(resume ? ['--session', resume] : []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set. pi never asks before tool calls.
-      ...(permission === 'full' ? [] : READ_ONLY_ARGS)
+      ...(permission === 'full' ? [] : browser ? READ_BROWSER_ARGS : READ_ONLY_ARGS),
+      ...(browser ? ['--extension', browserExtensionPath()] : [])
     ]
   },
 
@@ -132,9 +149,16 @@ export const pi: Harness = {
     return JSON.stringify(images.length > 0 ? { type: 'prompt', message: text, images } : { type: 'prompt', message: text })
   },
 
-  promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: only the read, grep, find and ls tools are available. You cannot edit files or run commands.)'
-    : '',
+  promptNote(permission, browser) {
+    if (browser) {
+      return permission === 'full'
+        ? '\n\n(Use the browser_* tools, such as browser_navigate, browser_snapshot, browser_click and browser_screenshot, to observe and interact with your Baton browser tab.)'
+        : '\n\n(Read-only browser access: use browser_navigate, browser_snapshot, browser_screenshot and the other observe tools. Filesystem access is limited to read, grep, find and ls.)'
+    }
+    return permission !== 'full'
+      ? '\n\n(Read-only session: filesystem tools are limited to read, grep, find and ls. You cannot edit files or run commands.)'
+      : ''
+  },
 
   parser() {
     let last: AssistantMessage | undefined // final assistant message of the current turn
