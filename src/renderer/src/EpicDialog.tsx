@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicSessionArtifact, EpicSessionDetail, EpicSessionSummary, HarnessInfo, Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
+import { Markdown } from './Markdown'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -26,6 +27,12 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
+  const [sessions, setSessions] = useState<EpicSessionSummary[]>([])
+  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null)
+  const [selectedSession, setSelectedSession] = useState<EpicSessionDetail | null>(null)
+  const [sessionLoading, setSessionLoading] = useState(false)
+  const [sessionError, setSessionError] = useState<string | null>(null)
+  const sessionReqRef = useRef(0)
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
@@ -57,6 +64,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     const load = () => {
       act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
       act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+      act(call('listEpicSessions', epic.id)).then((s) => s && setSessions(s))
     }
     load()
     return onPush((e) => {
@@ -64,6 +72,35 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
+
+  const openSession = (id: number) => {
+    const req = ++sessionReqRef.current
+    setSelectedSessionId(id)
+    setSelectedSession(null)
+    setSessionError(null)
+    setSessionLoading(true)
+    act(call('getEpicSession', id)).then((detail) => {
+      if (req !== sessionReqRef.current) return
+      setSessionLoading(false)
+      if (!detail) {
+        setSessionError('Session not found.')
+        return
+      }
+      setSelectedSession(detail)
+    }).catch((err) => {
+      if (req !== sessionReqRef.current) return
+      setSessionLoading(false)
+      setSessionError(err instanceof Error ? err.message : 'Failed to load session.')
+    })
+  }
+
+  const closeSession = () => {
+    ++sessionReqRef.current
+    setSelectedSessionId(null)
+    setSelectedSession(null)
+    setSessionError(null)
+    setSessionLoading(false)
+  }
 
   const uploadEpicFiles = async (files: File[]) => {
     const added = await uploadFiles(act, files, (f) => call('addEpicAttachment', epic.id, f))
@@ -223,6 +260,56 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
           )}
         </section>
 
+        <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-sm font-semibold">Sessions</span>
+            {selectedSessionId !== null && (
+              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={closeSession}>← Back</button>
+            )}
+          </div>
+          {selectedSessionId === null ? (
+            sessions.length === 0 ? (
+              <p className="text-xs text-neutral-500">No chat sessions yet</p>
+            ) : (
+              <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {sessions.map((s) => (
+                  <li key={s.id}>
+                    <button type="button" className="flex w-full items-center justify-between gap-3 py-2 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900" onClick={() => openSession(s.id)}>
+                      <span className="font-medium">{formatSessionMode(s.mode)}</span>
+                      <span className="text-neutral-500">{formatSessionTime(s.started_at)}</span>
+                      <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] dark:bg-neutral-800">{s.status}</span>
+                      <span className="text-neutral-500">{s.event_count} events</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : sessionLoading ? (
+            <p className="text-xs text-neutral-500">Loading session…</p>
+          ) : sessionError ? (
+            <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{sessionError}</div>
+          ) : selectedSession ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+                <span className="font-medium text-neutral-800 dark:text-neutral-200">{formatSessionMode(selectedSession.mode)}</span>
+                <span>{formatSessionTime(selectedSession.started_at)}</span>
+                <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{selectedSession.status}</span>
+              </div>
+              <div className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+                <Transcript events={selectedSession.events} live={false} />
+              </div>
+              {selectedSession.artifacts.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="text-xs font-semibold">Saved artifacts</div>
+                  {selectedSession.artifacts.map((a) => (
+                    <SessionArtifactView key={a.id} artifact={a} />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </section>
+
         {draft && (
           <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
             <div className="mb-2 flex items-center">
@@ -291,5 +378,43 @@ function DraftTaskDescription({ value, onChange }: { value: string; onChange: (v
       placeholder="Description"
       onChange={(e) => onChange(e.target.value)}
     />
+  )
+}
+
+function formatSessionMode(mode: string): string {
+  if (mode === 'brainstorm') return 'Brainstorm'
+  if (mode === 'breakdown') return 'Breakdown'
+  return mode
+}
+
+function formatSessionTime(ts: string): string {
+  const iso = ts.includes('T') ? ts : ts.replace(' ', 'T') + (ts.endsWith('Z') ? '' : 'Z')
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? ts : d.toLocaleString()
+}
+
+function formatTasksJson(content: string): string {
+  try {
+    return JSON.stringify(JSON.parse(content), null, 2)
+  } catch {
+    return content
+  }
+}
+
+function SessionArtifactView({ artifact }: { artifact: EpicSessionArtifact }) {
+  return (
+    <div className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
+      <div className="mb-1 flex items-center justify-between text-xs text-neutral-500">
+        <span className="font-mono font-medium text-neutral-700 dark:text-neutral-300">{artifact.name}</span>
+        <span>{formatSessionTime(artifact.created_at)}</span>
+      </div>
+      {artifact.name === 'epic.md' ? (
+        <Markdown text={artifact.content} />
+      ) : (
+        <pre className="overflow-x-auto rounded bg-neutral-50 p-2 text-xs dark:bg-neutral-900">
+          {artifact.name === 'tasks.json' ? formatTasksJson(artifact.content) : artifact.content}
+        </pre>
+      )}
+    </div>
   )
 }

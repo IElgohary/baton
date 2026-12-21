@@ -404,6 +404,42 @@ export interface Breakdown {
   mode?: 'brainstorm' | 'breakdown'
 }
 
+/** Summary row for a persisted epic chat session. */
+export interface EpicSessionSummary {
+  id: number
+  epic_id: number
+  mode: string
+  harness_id: string
+  model: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  event_count: number
+}
+
+/** An artifact saved during an epic chat session (e.g. `epic.md`, `tasks.json`). */
+export interface EpicSessionArtifact {
+  id: number
+  session_id: number
+  name: string
+  content: string
+  created_at: string
+}
+
+/** Full persisted epic chat session with its ordered transcript events and artifacts. */
+export interface EpicSessionDetail {
+  id: number
+  epic_id: number
+  mode: string
+  harness_id: string
+  model: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  events: SessionEvent[]
+  artifacts: EpicSessionArtifact[]
+}
+
 /** A document an agent saved for the user and later steps (plan, report…). Same name = replaced. */
 export interface Artifact {
   id: number
