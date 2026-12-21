@@ -481,9 +481,10 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                   <textarea
                     id="design-doc-editor"
                     rows={12}
+                    disabled={designSaving}
                     value={designDraft}
                     onChange={(e) => setDesignDraft(e.target.value)}
-                    className="w-full rounded border border-neutral-300 bg-white p-2 font-mono text-xs dark:border-neutral-700 dark:bg-neutral-900"
+                    className="w-full rounded border border-neutral-300 bg-white p-2 font-mono text-xs disabled:opacity-60 dark:border-neutral-700 dark:bg-neutral-900"
                   />
                 </div>
                 <div className="flex flex-col gap-1">
@@ -504,10 +505,11 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                 <input
                   id="design-change-note"
                   type="text"
+                  disabled={designSaving}
                   value={designChangeNote}
                   onChange={(e) => setDesignChangeNote(e.target.value)}
                   placeholder="Briefly describe what changed"
-                  className="w-full rounded border border-neutral-300 bg-white px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-900"
+                  className="w-full rounded border border-neutral-300 bg-white px-2.5 py-1.5 text-xs disabled:opacity-60 dark:border-neutral-700 dark:bg-neutral-900"
                 />
               </div>
               <div className="flex items-center justify-end gap-2">
