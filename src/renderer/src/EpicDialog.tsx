@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicSessionArtifact, EpicSessionDetail, EpicSessionSummary, HarnessInfo, Workflow } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSessionArtifact, EpicSessionDetail, EpicSessionSummary, HarnessInfo, Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
@@ -33,6 +33,19 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [sessionLoading, setSessionLoading] = useState(false)
   const [sessionError, setSessionError] = useState<string | null>(null)
   const sessionReqRef = useRef(0)
+  const sessionsRef = useRef<HTMLElement>(null)
+  const [designVersions, setDesignVersions] = useState<EpicDesignVersionMeta[]>([])
+  const [designListLoading, setDesignListLoading] = useState(false)
+  const [designListError, setDesignListError] = useState<string | null>(null)
+  const [selectedDesignVersionNum, setSelectedDesignVersionNum] = useState<number | null>(null)
+  const [selectedDesignVersion, setSelectedDesignVersion] = useState<EpicDesignVersion | null>(null)
+  const [designVersionLoading, setDesignVersionLoading] = useState(false)
+  const [designVersionError, setDesignVersionError] = useState<string | null>(null)
+  const [showDesignSource, setShowDesignSource] = useState(false)
+  const designListReqRef = useRef(0)
+  const designVersionReqRef = useRef(0)
+  const selectedDesignVersionNumRef = useRef<number | null>(null)
+  selectedDesignVersionNumRef.current = selectedDesignVersionNum
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
@@ -61,10 +74,71 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   }, [epic.description])
 
   useEffect(() => {
+    setSelectedDesignVersionNum(null)
+    setSelectedDesignVersion(null)
+    setDesignVersions([])
+    setDesignListError(null)
+    setDesignVersionError(null)
+    ++designListReqRef.current
+    ++designVersionReqRef.current
+  }, [epic.id])
+
+  const loadDesignVersion = (versionNum: number) => {
+    const req = ++designVersionReqRef.current
+    setDesignVersionLoading(true)
+    setDesignVersionError(null)
+    act(call('getEpicDesignVersion', epic.id, versionNum)).then((doc) => {
+      if (req !== designVersionReqRef.current) return
+      setDesignVersionLoading(false)
+      if (!doc) {
+        setSelectedDesignVersion(null)
+        setDesignVersionError(`Design version v${versionNum} not found.`)
+        return
+      }
+      setSelectedDesignVersion(doc)
+    }).catch((err) => {
+      if (req !== designVersionReqRef.current) return
+      setDesignVersionLoading(false)
+      setSelectedDesignVersion(null)
+      setDesignVersionError(err instanceof Error ? err.message : 'Failed to load design version.')
+    })
+  }
+
+  const selectDesignVersion = (versionNum: number | null) => {
+    setSelectedDesignVersionNum(versionNum)
+    const target = versionNum ?? designVersions[0]?.version
+    if (target !== undefined) loadDesignVersion(target)
+  }
+
+  useEffect(() => {
     const load = () => {
       act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
       act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
       act(call('listEpicSessions', epic.id)).then((s) => s && setSessions(s))
+      const listReq = ++designListReqRef.current
+      setDesignListLoading(true)
+      setDesignListError(null)
+      act(call('listEpicDesignVersions', epic.id)).then((versions) => {
+        if (listReq !== designListReqRef.current) return
+        setDesignListLoading(false)
+        if (!versions) return
+        setDesignVersions(versions)
+        if (versions.length === 0) {
+          ++designVersionReqRef.current
+          setSelectedDesignVersion(null)
+          setDesignVersionError(null)
+          return
+        }
+        const pinned = selectedDesignVersionNumRef.current
+        const hasPinned = pinned !== null && versions.some((v) => v.version === pinned)
+        if (pinned !== null && !hasPinned) setSelectedDesignVersionNum(null)
+        const target = hasPinned ? pinned : versions[0].version
+        loadDesignVersion(target)
+      }).catch((err) => {
+        if (listReq !== designListReqRef.current) return
+        setDesignListLoading(false)
+        setDesignListError(err instanceof Error ? err.message : 'Failed to load design versions.')
+      })
     }
     load()
     return onPush((e) => {
@@ -261,6 +335,108 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
         </section>
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">Design</span>
+            {designVersions.length > 0 && (
+              <button
+                type="button"
+                aria-pressed={showDesignSource}
+                className="btn px-2 py-0.5 text-xs"
+                onClick={() => setShowDesignSource((v) => !v)}
+              >
+                {showDesignSource ? 'Rendered' : 'Source'}
+              </button>
+            )}
+          </div>
+          {designListLoading && designVersions.length === 0 ? (
+            <p className="text-xs text-neutral-500">Loading design doc…</p>
+          ) : designListError ? (
+            <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designListError}</div>
+          ) : designVersions.length === 0 ? (
+            <p className="text-xs text-neutral-500">No design doc yet</p>
+          ) : (() => {
+            const latestVersion = designVersions[0]
+            const activeVersionNum = selectedDesignVersionNum ?? latestVersion.version
+            const isOlder = activeVersionNum !== latestVersion.version
+            const activeMeta = designVersions.find((v) => v.version === activeVersionNum) ?? latestVersion
+            return (
+              <div className="flex flex-col gap-3">
+                {isOlder && (
+                  <div className="flex items-center justify-between gap-2 rounded bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+                    <span>Viewing v{activeVersionNum} (not latest)</span>
+                    <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => selectDesignVersion(null)}>
+                      Back to latest (v{latestVersion.version})
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500">
+                  <span>
+                    v{activeMeta.version} · by {activeMeta.author} · {formatSessionTime(activeMeta.created_at)}
+                    {activeMeta.change_note ? ` · ${activeMeta.change_note}` : ''}
+                  </span>
+                  {activeMeta.author === 'agent' && activeMeta.session_id !== null && (
+                    <button
+                      type="button"
+                      className="text-indigo-600 hover:underline dark:text-indigo-400"
+                      onClick={() => {
+                        openSession(activeMeta.session_id!)
+                        sessionsRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+                      }}
+                    >
+                      View session
+                    </button>
+                  )}
+                </div>
+
+                {designVersionLoading ? (
+                  <p className="text-xs text-neutral-500">Loading v{activeVersionNum}…</p>
+                ) : designVersionError ? (
+                  <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designVersionError}</div>
+                ) : selectedDesignVersion ? (
+                  showDesignSource ? (
+                    <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-neutral-50 p-3 font-mono text-xs dark:bg-neutral-900">
+                      {selectedDesignVersion.content}
+                    </pre>
+                  ) : (
+                    <div className="rounded border border-neutral-200 p-3 dark:border-neutral-800">
+                      <Markdown text={selectedDesignVersion.content} />
+                    </div>
+                  )
+                ) : null}
+
+                <div className="border-t border-neutral-200 pt-2 dark:border-neutral-800">
+                  <div className="mb-1 text-xs font-semibold text-neutral-600 dark:text-neutral-400">Versions</div>
+                  <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {designVersions.map((v) => {
+                      const selected = v.version === activeVersionNum
+                      return (
+                        <li key={v.version}>
+                          <button
+                            type="button"
+                            className={`flex w-full flex-wrap items-center justify-between gap-2 py-1.5 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${selected ? 'font-semibold text-neutral-900 dark:text-neutral-100' : 'text-neutral-600 dark:text-neutral-400'}`}
+                            onClick={() => selectDesignVersion(v.version === latestVersion.version ? null : v.version)}
+                          >
+                            <span className="flex items-center gap-2">
+                              <span>v{v.version}</span>
+                              <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] font-normal dark:bg-neutral-800">
+                                {v.author === 'agent' ? 'Agent' : 'User'}
+                              </span>
+                              {v.change_note && <span className="font-normal text-neutral-500">{v.change_note}</span>}
+                            </span>
+                            <span className="font-normal text-neutral-500">{formatSessionTime(v.created_at)}</span>
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              </div>
+            )
+          })()}
+        </section>
+
+        <section ref={sessionsRef} className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 flex items-center justify-between">
             <span className="text-sm font-semibold">Sessions</span>
             {selectedSessionId !== null && (

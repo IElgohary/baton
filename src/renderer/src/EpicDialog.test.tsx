@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { Breakdown, DraftTask, Epic, EpicSessionSummary, PushEvent } from '../../shared/types'
+import type { Breakdown, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSessionSummary, PushEvent } from '../../shared/types'
 import type { Act } from './api'
 import { EpicDialog } from './EpicDialog'
+import { Markdown } from './Markdown'
 import { flushDom, mountDom, typeInto } from './testDom'
 
 const baseEpic: Epic = {
@@ -280,5 +281,176 @@ describe('EpicDialog session history', () => {
     for (const cb of listeners) cb({ type: 'changed' })
     await flushDom()
     expect(mounted.container.querySelectorAll('ul button')).toHaveLength(3)
+  })
+})
+
+describe('EpicDialog design doc', () => {
+  it('shows empty state when no design doc exists', async () => {
+    (window as unknown as { api: unknown }).api = {
+      invoke: vi.fn(async (method: string) => {
+        if (method === 'getBreakdown') return { running: false, events: [], error: null, question: null } satisfies Breakdown
+        if (method === 'listEpicAttachments') return []
+        if (method === 'listEpicSessions') return []
+        if (method === 'listEpicDesignVersions') return []
+        return undefined
+      }),
+      on: vi.fn(() => () => {}),
+    }
+
+    mounted = await mountDom(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />
+    )
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('No design doc yet')
+    const buttons = [...mounted.container.querySelectorAll('button')].map((b) => b.textContent)
+    expect(buttons).not.toContain('Source')
+  })
+
+  it('shows latest version with metadata, switches to older version, toggles source, links to session, and refreshes on changed', async () => {
+    const listeners = new Set<(e: PushEvent) => void>()
+    let versionsMeta: EpicDesignVersionMeta[] = [
+      { version: 3, author: 'agent', change_note: 'added diagram', session_id: 42, created_at: '2025-01-02T10:00:00Z' },
+      { version: 2, author: 'user', change_note: 'refined scope', session_id: null, created_at: '2025-01-01T12:00:00Z' },
+    ]
+    const versionDocs: Record<number, EpicDesignVersion> = {
+      3: { id: 30, epic_id: baseEpic.id, ...versionsMeta[0], content: '## Architecture\n\nLatest **design**' },
+      2: { id: 20, epic_id: baseEpic.id, ...versionsMeta[1], content: '## Context\n\nOlder *draft*' },
+    }
+    const sessions: EpicSessionSummary[] = [
+      { id: 42, epic_id: baseEpic.id, mode: 'brainstorm', harness_id: 'fake', model: 'm1', status: 'done', started_at: '2025-01-02T09:50:00Z', ended_at: '2025-01-02T10:00:00Z', event_count: 1 },
+    ]
+
+    ;(window as unknown as { api: unknown }).api = {
+      invoke: vi.fn(async (method: string, ...args: unknown[]) => {
+        if (method === 'getBreakdown') return { running: false, events: [], error: null, question: null } satisfies Breakdown
+        if (method === 'listEpicAttachments') return []
+        if (method === 'listEpicSessions') return sessions
+        if (method === 'listEpicDesignVersions') return versionsMeta
+        if (method === 'getEpicDesignVersion') return versionDocs[args[1] as number] ?? null
+        if (method === 'getEpicSession') {
+          return {
+            ...sessions[0],
+            events: [{ kind: 'text', text: 'Agent session transcript' }],
+            artifacts: [],
+          }
+        }
+        return undefined
+      }),
+      on: vi.fn((cb: (e: PushEvent) => void) => {
+        listeners.add(cb)
+        return () => listeners.delete(cb)
+      }),
+    }
+
+    mounted = await mountDom(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />
+    )
+    await flushDom()
+
+    // Latest version metadata and rendered content
+    expect(mounted.container.textContent).toContain('v3 · by agent ·')
+    expect(mounted.container.textContent).toContain('added diagram')
+    expect(mounted.container.textContent).toContain('Latest design')
+    expect(mounted.container.textContent).toContain('Agent')
+    expect(mounted.container.textContent).toContain('User')
+
+    // Toggle raw source
+    const sourceBtn = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent === 'Source')!
+    sourceBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushDom()
+    expect(mounted.container.querySelector('pre')?.textContent).toContain('Latest **design**')
+
+    // Toggle back to rendered
+    const renderedBtn = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent === 'Rendered')!
+    renderedBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushDom()
+
+    // Click "View session" link to open read-only session transcript
+    const viewSessionBtn = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent === 'View session')!
+    viewSessionBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushDom()
+    expect(mounted.container.textContent).toContain('Agent session transcript')
+
+    // Switch to older version v2
+    const v2Btn = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('v2') && b.textContent?.includes('refined scope'))!
+    v2Btn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushDom()
+    expect(mounted.container.textContent).toContain('Viewing v2 (not latest)')
+    expect(mounted.container.textContent).toContain('Older draft')
+
+    // Refresh on changed push event preserves explicitly selected older version v2
+    versionsMeta = [
+      { version: 4, author: 'user', change_note: 'new v4', session_id: null, created_at: '2025-01-03T10:00:00Z' },
+      ...versionsMeta,
+    ]
+    versionDocs[4] = { id: 40, epic_id: baseEpic.id, ...versionsMeta[0], content: '## V4\n\nNewest' }
+    for (const cb of listeners) cb({ type: 'changed' })
+    await flushDom()
+    expect(mounted.container.textContent).toContain('Viewing v2 (not latest)')
+    expect(mounted.container.textContent).toContain('Older draft')
+
+    // Return to latest (now v4)
+    const backLatestBtn = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('Back to latest (v4)'))!
+    backLatestBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushDom()
+    expect(mounted.container.textContent).not.toContain('Viewing v2 (not latest)')
+    expect(mounted.container.textContent).toContain('Newest')
+  })
+
+  it('ignores stale version responses when switching quickly', async () => {
+    const versionsMeta: EpicDesignVersionMeta[] = [
+      { version: 2, author: 'user', change_note: 'v2 note', session_id: null, created_at: '2025-01-02T10:00:00Z' },
+      { version: 1, author: 'user', change_note: 'v1 note', session_id: null, created_at: '2025-01-01T10:00:00Z' },
+    ]
+    let resolveV2!: (doc: EpicDesignVersion) => void
+    let resolveV1!: (doc: EpicDesignVersion) => void
+    let v2Calls = 0
+
+    ;(window as unknown as { api: unknown }).api = {
+      invoke: vi.fn((method: string, ...args: unknown[]) => {
+        if (method === 'getBreakdown') return Promise.resolve({ running: false, events: [], error: null, question: null } satisfies Breakdown)
+        if (method === 'listEpicAttachments') return Promise.resolve([])
+        if (method === 'listEpicSessions') return Promise.resolve([])
+        if (method === 'listEpicDesignVersions') return Promise.resolve(versionsMeta)
+        if (method === 'getEpicDesignVersion') {
+          const ver = args[1] as number
+          if (ver === 2) {
+            v2Calls++
+            if (v2Calls === 1) return new Promise<EpicDesignVersion>((r) => { resolveV2 = r })
+          }
+          if (ver === 1) return new Promise<EpicDesignVersion>((r) => { resolveV1 = r })
+        }
+        return Promise.resolve(undefined)
+      }),
+      on: vi.fn(() => () => {}),
+    }
+
+    mounted = await mountDom(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />
+    )
+    await flushDom()
+
+    // Select v1 before v2 resolves
+    const v1Btn = [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('v1') && b.textContent?.includes('v1 note'))!
+    v1Btn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushDom()
+
+    resolveV1({ id: 10, epic_id: baseEpic.id, ...versionsMeta[1], content: 'Version 1 content' })
+    await flushDom()
+    resolveV2({ id: 20, epic_id: baseEpic.id, ...versionsMeta[0], content: 'Stale Version 2 content' })
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('Version 1 content')
+    expect(mounted.container.textContent).not.toContain('Stale Version 2 content')
+  })
+
+  it('keeps Mermaid source readable when diagram rendering fails', async () => {
+    mounted = await mountDom(
+      <Markdown text={'```mermaid\ninvalid %%% diagram syntax\n```'} />
+    )
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('invalid %%% diagram syntax')
   })
 })
