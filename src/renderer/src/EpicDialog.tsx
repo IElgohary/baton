@@ -135,7 +135,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     }
     const latestVersionNum = designVersions[0].version
     setDesignEditLoading(true)
-    act(call('getEpicDesignVersion', epic.id, latestVersionNum)).then((v) => {
+    call('getEpicDesignVersion', epic.id, latestVersionNum).then((v) => {
       if (req !== designEditReqRef.current) return
       setDesignEditLoading(false)
       if (!v) {
@@ -168,7 +168,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     const req = ++designEditReqRef.current
     setDesignSaving(true)
     setDesignEditError(null)
-    act(call('saveEpicDesign', epic.id, designDraft, designChangeNote.trim())).then((saved) => {
+    call('saveEpicDesign', epic.id, designDraft, designChangeNote.trim()).then((saved) => {
       if (req !== designEditReqRef.current) return
       setDesignSaving(false)
       if (!saved) {
@@ -177,6 +177,9 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       }
       ++designListReqRef.current
       ++designVersionReqRef.current
+      setDesignListLoading(false)
+      setDesignListError(null)
+      setDesignVersionLoading(false)
       const meta: EpicDesignVersionMeta = {
         version: saved.version,
         epic_id: saved.epic_id,
