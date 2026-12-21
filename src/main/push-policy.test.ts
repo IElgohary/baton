@@ -18,3 +18,9 @@ test('board mutations still emit the renderer-wide changed event', () => {
 test('a limits refresh returns its own snapshot instead of emitting changed', () => {
   expect(emitsChanged('refreshLimits')).toBe(false)
 })
+
+test('browser mutations use browser pushes', () => {
+  for (const name of ['browserNewTab', 'browserCloseTab', 'browserSelectTab', 'browserNavigate', 'browserBack', 'browserForward', 'browserReload']) {
+    expect(emitsChanged(name), name).toBe(false)
+  }
+})

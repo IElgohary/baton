@@ -35,7 +35,7 @@ export interface ApiDeps {
   finisher: Finisher
   prs: Prs
   reviewGuides?: ReviewGuides
-  browsers?: Pick<Browsers, 'destroy'>
+  browsers?: Pick<Browsers, 'destroy' | 'getState' | 'newTab' | 'closeTab' | 'selectTab' | 'navigate' | 'back' | 'forward' | 'reload' | 'view'>
   git: Git
   harnesses: Harness[]
   /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
@@ -344,7 +344,27 @@ export function createApi(d: ApiDeps) {
     return name
   }
 
+  const requireBrowsers = () => {
+    if (!d.browsers) throw new Error('The card browser is unavailable')
+    return d.browsers
+  }
+
   const api = {
+    getBrowserState(taskId: number) {
+      d.db.getTask(taskId)
+      return requireBrowsers().getState(taskId)
+    },
+    browserNewTab: (taskId: number, url?: string) => requireBrowsers().newTab(taskId, url),
+    browserCloseTab(tabId: number) {
+      const browsers = requireBrowsers()
+      browsers.view(tabId) // Require a live tab, as the other tab actions do.
+      browsers.closeTab(tabId)
+    },
+    browserSelectTab: (tabId: number) => requireBrowsers().selectTab(tabId),
+    browserNavigate: (tabId: number, url: string) => requireBrowsers().navigate(tabId, url),
+    browserBack: (tabId: number) => requireBrowsers().back(tabId),
+    browserForward: (tabId: number) => requireBrowsers().forward(tabId),
+    browserReload: (tabId: number) => requireBrowsers().reload(tabId),
     // analytics (read-only: the get prefix keeps these from pushing a renderer-wide changed event)
     getGlobalAnalytics: (query: AnalyticsQuery = {}) => d.db.getAnalytics('global', null, query),
     getBoardAnalytics: (boardId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('board', boardId, query),

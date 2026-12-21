@@ -1,9 +1,11 @@
+import type { BrowserViewBridge } from '../../shared/browser-view'
 import type { Api } from '../../main/api'
 import type { PushEvent } from '../../shared/types'
 
 declare global {
   interface Window {
     api: {
+      browserView?: BrowserViewBridge
       invoke(channel: string, ...args: unknown[]): Promise<unknown>
       on(cb: (e: PushEvent) => void): () => void
     }
