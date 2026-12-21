@@ -276,6 +276,8 @@ export const claude: Harness = {
     let lastResultCharge: Charge = null // the previous result's cumulative cost, for the incremental fallback
     // Usage arrives mirrored on stream records: one entry per API message, final usage winning over partials.
     const messages = new Map<string, { usage: TokenCounts | null; final: boolean; timestamp: string | null }>()
+    const streamingMessages = new Map<string | null, string>()
+    const assistantText = new Map<string, string>()
     const names = new Map<string, string>() // tool_use id → tool name, for its result
     return {
       line(line): ParsedEvent[] {
@@ -292,14 +294,17 @@ export const claude: Harness = {
             return []
           case 'stream_event': {
             const ev = e.event
+            const parent = e.parent_tool_use_id ?? null
             if (ev?.type === 'message_start' && ev.message) {
               const id = ev.message.id ?? e.api_message_id
               if (id) {
+                streamingMessages.set(parent, id)
                 // Do not take the initial (partial) usage: `message_delta` carries the final counts.
                 if (!messages.has(id)) messages.set(id, { usage: null, final: false, timestamp: null })
                 latestModel = usableModel(ev.message.model) ?? latestModel
               }
             }
+            if (ev?.type === 'message_stop') streamingMessages.delete(parent)
             if (ev?.type === 'message_delta' && ev.usage) {
               const id = e.api_message_id ?? ev.message?.id ?? e.uuid
               if (id) {
@@ -310,11 +315,14 @@ export const claude: Harness = {
               }
             }
             const d = ev?.type === 'content_block_delta' ? ev.delta : undefined
-            if (d?.type === 'text_delta' && d.text) return [{ kind: 'text', text: d.text }]
+            if (d?.type === 'text_delta' && d.text) {
+              const messageId = e.api_message_id ?? streamingMessages.get(parent)
+              return [{ kind: 'text', text: d.text, ...(messageId ? { messageId } : {}) }]
+            }
             if (d?.type === 'thinking_delta' && d.thinking) return [{ kind: 'thinking', text: d.thinking }]
             return []
           }
-          case 'assistant': { // complete messages: text already streamed above, so only tool calls
+          case 'assistant': {
             latestModel = usableModel(e.message?.model) ?? latestModel
             const timestamp = usageTimestamp(e.timestamp)
             if (timestamp) lastTimestamp = timestamp
@@ -325,10 +333,21 @@ export const claude: Harness = {
               record.timestamp ??= timestamp
               messages.set(id, record)
             }
-            return (e.message?.content as Block[] ?? []).filter((b) => b.type === 'tool_use').map((b): ParsedEvent => {
+            const content = e.message?.content as Block[] | undefined
+            const events: ParsedEvent[] = []
+            const text = textOf(content)
+            if (id && text) {
+              // Claude can publish individual completed content blocks under the same API message ID.
+              const complete = (assistantText.get(id) ?? '') + text
+              assistantText.set(id, complete)
+              events.push({ kind: 'message_end', messageId: id, text: complete })
+            }
+            for (const b of content ?? []) {
+              if (b.type !== 'tool_use') continue
               names.set(b.id!, b.name!)
-              return { kind: 'tool', id: b.id!, name: b.name!, input: b.input, done: false }
-            })
+              events.push({ kind: 'tool', id: b.id!, name: b.name!, input: b.input, done: false })
+            }
+            return events
           }
           case 'user': {
             const content = e.message?.content
@@ -397,6 +416,8 @@ export const claude: Harness = {
               })
             }
             messages.clear()
+            streamingMessages.clear()
+            assistantText.clear()
             events.push({ kind: 'turn_end', ok, response, error: ok ? undefined : response || e.errors?.join('\n') || e.subtype })
             return events
           }

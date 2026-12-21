@@ -97,6 +97,16 @@ describe('createReviewGuides', () => {
     expect(db.runEvents(db.listRuns(id)[0].id).filter((e) => e.kind === 'user')).toHaveLength(2)
   })
 
+  test('rejects an invalid replacement after a valid guide', async () => {
+    const { db, id, guides } = setup()
+    await guides.start(1, 42, { harness: 'fake', model: 'guideinvalid' })
+    await until(() => db.listRuns(id)[0]?.ended_at != null)
+    const [run] = db.listRuns(id)
+    expect(run.ok).toBe(0)
+    expect(db.runEvents(run.id).filter((e) => e.kind === 'user').length).toBeGreaterThan(1)
+    expect(db.listArtifacts(id)).toHaveLength(0)
+  })
+
   test('a guide that never comes fails on the card, with the reason', async () => {
     const { db, id, guides } = setup()
     await guides.start(1, 42, { harness: 'fake', model: 'chatty' }) // "All set!" and nothing else

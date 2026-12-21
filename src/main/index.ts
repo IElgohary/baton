@@ -216,17 +216,21 @@ app.whenReady().then(async () => {
     if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount() && !verifier.activeCount())) return
     quitting = true
     e.preventDefault()
-    runner.killAll()
-    breakdowns.killAll()
-    reviewGuides.killAll()
-    verifier.killAll()
+    const stopAgents = (force: boolean) => {
+      for (const stop of [
+        () => runner.killAll({ force }),
+        () => breakdowns.killAll({ force }),
+        () => reviewGuides.killAll({ force }),
+        () => force ? verifier.forceKillAll() : verifier.killAll()
+      ]) {
+        try { stop() } catch (e) { console.error('Could not stop agents during quit', e) }
+      }
+    }
     setTimeout(() => {
-      runner.killAll({ force: true })
-      breakdowns.killAll({ force: true })
-      reviewGuides.killAll({ force: true })
-      verifier.forceKillAll()
+      stopAgents(true)
       app.quit()
     }, 1500)
+    stopAgents(false)
   })
 
   // Packaged builds get build/icon.icns from the bundle; in dev, show it in the Dock/window too.
