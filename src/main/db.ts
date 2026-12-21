@@ -40,7 +40,7 @@ import {
 } from '../shared/analytics'
 import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/pricing'
 import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
-import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
+import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SaveEpicDesignInput, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
@@ -629,6 +629,18 @@ const STEPS: Step[] = [
   ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_session_artifact_checkpoints (
     session_id INTEGER PRIMARY KEY REFERENCES epic_sessions(id) ON DELETE CASCADE,
     event_id INTEGER NOT NULL DEFAULT 0
+  )`),
+  // 35: append-only versioned technical design documents for epics
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_design_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('user','agent')),
+    change_note TEXT NOT NULL DEFAULT '',
+    session_id INTEGER REFERENCES epic_sessions(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (epic_id, version)
   )`)
 ]
 
@@ -1479,6 +1491,28 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     getEpicSession: (id: number) => get<{ id: number; epic_id: number; mode: string; harness_id: string; model: string; status: string; started_at: string; ended_at: string | null }>('SELECT * FROM epic_sessions WHERE id = ?', id),
     epicSessionEvents: (id: number): SessionEvent[] => all<{ event: string }>('SELECT event FROM epic_session_events WHERE session_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
     epicSessionArtifacts: (id: number) => all<{ id: number; session_id: number; name: string; content: string; created_at: string }>('SELECT id, session_id, name, content, created_at FROM epic_session_artifacts WHERE session_id = ? ORDER BY id', id),
+
+    saveEpicDesign(epicId: number, input: SaveEpicDesignInput): EpicDesignVersion {
+      if (!input.content || !input.content.trim()) throw new Error('Design document content cannot be empty')
+      return tx(() => {
+        const row = get<{ next: number }>('SELECT COALESCE(MAX(version), 0) + 1 AS next FROM epic_design_versions WHERE epic_id = ?', epicId)
+        const version = row?.next ?? 1
+        const id = Number(run(
+          'INSERT INTO epic_design_versions (epic_id, version, content, author, change_note, session_id) VALUES (?, ?, ?, ?, ?, ?)',
+          epicId, version, input.content, input.author, input.changeNote ?? '', input.sessionId ?? null
+        ).lastInsertRowid)
+        return get<EpicDesignVersion>('SELECT * FROM epic_design_versions WHERE id = ?', id)!
+      })
+    },
+    listEpicDesignVersions: (epicId: number): EpicDesignVersionMeta[] =>
+      all<EpicDesignVersionMeta>(
+        'SELECT version, author, change_note, session_id, created_at FROM epic_design_versions WHERE epic_id = ? ORDER BY version DESC',
+        epicId
+      ),
+    getEpicDesignVersion: (epicId: number, version: number): EpicDesignVersion | null =>
+      get<EpicDesignVersion>('SELECT * FROM epic_design_versions WHERE epic_id = ? AND version = ?', epicId, version) ?? null,
+    getEpicDesign: (epicId: number): EpicDesignVersion | null =>
+      get<EpicDesignVersion>('SELECT * FROM epic_design_versions WHERE epic_id = ? ORDER BY version DESC LIMIT 1', epicId) ?? null,
 
     // settings
     getSettings: readSettings,

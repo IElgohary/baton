@@ -812,3 +812,45 @@ export interface EpicSearchResult {
 
 export type SearchResult = TaskSearchResult | EpicSearchResult
 
+export type EpicDesignAuthor = 'user' | 'agent'
+
+export interface EpicDesignVersion {
+  id: number
+  epic_id: number
+  version: number
+  content: string
+  author: EpicDesignAuthor
+  change_note: string
+  session_id: number | null
+  created_at: string
+}
+
+export interface EpicDesignVersionMeta {
+  version: number
+  author: EpicDesignAuthor
+  change_note: string
+  session_id: number | null
+  created_at: string
+}
+
+export interface SaveEpicDesignInput {
+  content: string
+  author: EpicDesignAuthor
+  changeNote?: string
+  sessionId?: number | null
+}
+
+/** Skeleton Markdown template for an epic's technical design document. */
+export const DESIGN_DOC_TEMPLATE = `## Context and problem
+
+## Architecture or approach
+
+## Diagrams
+
+## Trade-offs and alternatives considered
+
+## Decisions made
+
+## Open questions
+`
+
