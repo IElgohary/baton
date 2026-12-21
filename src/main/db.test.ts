@@ -691,7 +691,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2358,6 +2358,123 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
   upgraded.close()
+})
+
+test('epic sessions retain ordered events and recover interrupted sessions', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'epic-history-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('b', '/repo', 'main', 'fake')
+  const epic = db.createEpic(board, 'Epic', 'description', '#000')
+  const otherEpic = db.createEpic(board, 'Other epic', '', '#000')
+  const resumedEpic = db.createEpic(board, 'Resumed epic', '', '#000')
+  const first = db.createEpicSession(epic, 'brainstorm', 'fake', 'model')
+  db.addEpicSessionEvent(first, { kind: 'text', text: 'first' })
+  db.addEpicSessionEvent(first, { kind: 'user', text: 'answer' })
+  db.addEpicSessionArtifact(first, 'epic.md', 'one')
+  db.addEpicSessionArtifact(first, 'epic.md', 'two')
+  db.setEpicSessionStatus(first, 'done')
+  const completed = db.getEpicSession(first)
+  const second = db.createEpicSession(epic, 'breakdown', 'fake', 'model')
+  db.setEpicSessionStatus(second, 'question')
+  db.setEpicState(epic, { attention: 'question' })
+  db.setEpicState(otherEpic, { attention: 'failed' })
+  const third = db.createEpicSession(epic, 'breakdown', 'fake', 'model')
+  const resumed = db.createEpicSession(resumedEpic, 'brainstorm', 'fake', 'model')
+  db.setEpicState(resumedEpic, { attention: 'question' }) // Interrupted after marking the answer's turn running.
+  expect(db.listEpicSessions(epic).map(s => [s.id, s.status, s.event_count])).toEqual([
+    [third, 'running', 0], [second, 'question', 0], [first, 'done', 2]
+  ])
+  db.close()
+  db = createDb(file)
+  expect(db.getEpicSession(second)).toMatchObject({ status: 'stopped', ended_at: expect.any(String) })
+  expect(db.getEpicSession(third)).toMatchObject({ status: 'stopped', ended_at: expect.any(String) })
+  expect(db.getEpic(epic)?.attention).toBeNull()
+  expect(db.getEpicSession(resumed)).toMatchObject({ status: 'stopped', ended_at: expect.any(String) })
+  expect(db.getEpic(resumedEpic)?.attention).toBeNull()
+  expect(db.getEpic(otherEpic)?.attention).toBe('failed')
+  expect(db.getEpicSession(first)).toEqual(completed)
+  expect(db.epicSessionEvents(first)).toEqual([{ kind: 'text', text: 'first' }, { kind: 'user', text: 'answer' }])
+  db.close()
+  const raw = new DatabaseSync(file)
+  expect(raw.prepare('SELECT name, content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(first)).toEqual([
+    { name: 'epic.md', content: 'one' }, { name: 'epic.md', content: 'two' }
+  ])
+  raw.close()
+})
+
+test.each(['running', 'stopped'] as const)('recovers uncommitted artifact saves from a %s session once', (status) => {
+  const file = join(mkdtempSync(join(tmpdir(), 'epic-artifact-recovery-')), 'db.sqlite')
+  let db = createDb(file)
+  const epic = db.createEpic(db.createBoard('b', '/repo', 'main', 'fake'), 'Epic', 'published', '#000')
+  const id = db.createEpicSession(epic, 'brainstorm', 'fake', 'model')
+  db.addEpicSessionEvent(id, { kind: 'turn_end', ok: true, response: '<artifact name="epic.md">committed</artifact>' })
+  db.commitEpicSessionArtifacts(id, [{ name: 'epic.md', content: 'committed' }])
+  db.addEpicSessionEvent(id, { kind: 'user', text: 'keep going' })
+  db.addEpicSessionEvent(id, { kind: 'text', text: '<artifact name="epic.md">streamed</arti' })
+  db.addEpicSessionEvent(id, { kind: 'text', text: 'fact><artifact name="tasks.json">draft</artifact><artifact name="epic.md">incomplete' })
+  db.setEpicSessionStatus(id, status)
+  db.close()
+  for (let restart = 0; restart < 2; restart++) {
+    db = createDb(file)
+    expect(db.getEpicSession(id)?.status).toBe('stopped')
+    expect(db.getEpic(epic)?.description).toBe('published')
+    db.close()
+    const raw = new DatabaseSync(file)
+    expect(raw.prepare('SELECT name, content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(id)).toEqual([
+      { name: 'epic.md', content: 'committed' },
+      { name: 'epic.md', content: 'streamed' },
+      { name: 'tasks.json', content: 'draft' }
+    ])
+    raw.close()
+  }
+})
+
+test('epic session migration preserves existing epics and is idempotent', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'epic-migrate-')), 'db.sqlite')
+  let db = createDb(file)
+  const epic = db.createEpic(db.createBoard('b', '/repo', 'main', 'fake'), 'Epic', 'original', '#000')
+  db.setEpicDraft(epic, [{ title: 'Task', description: '', blockedBy: [] }])
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('DROP TABLE epic_session_artifact_checkpoints; DROP TABLE epic_session_artifacts; DROP TABLE epic_session_events; DROP TABLE epic_sessions; PRAGMA user_version = 32')
+  raw.close()
+  for (const replay of [false, true]) {
+    if (replay) {
+      const raw = new DatabaseSync(file)
+      raw.exec('PRAGMA user_version = 32')
+      raw.close()
+    }
+    db = createDb(file)
+    expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
+    db.close()
+    const upgraded = new DatabaseSync(file)
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 34 })
+    expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
+    expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
+    expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
+    expect(upgraded.prepare('SELECT * FROM epic_session_artifact_checkpoints').all()).toEqual([])
+    upgraded.close()
+  }
+})
+
+test.each(['epic', 'board'])('late epic session writes after %s deletion are dropped', (deleted) => {
+  const file = join(mkdtempSync(join(tmpdir(), 'epic-deletion-')), 'db.sqlite')
+  const db = createDb(file)
+  const board = db.createBoard('b', '/repo', 'main', 'fake')
+  const epic = db.createEpic(board, 'Epic', '', '#000')
+  const id = db.createEpicSession(epic, 'brainstorm', 'fake', 'model')
+  db.addEpicSessionEvent(id, { kind: 'text', text: 'before deletion' })
+  db.addEpicSessionArtifact(id, 'epic.md', 'before deletion')
+  if (deleted === 'epic') db.deleteEpic(epic)
+  else db.deleteBoard(board)
+  db.addEpicSessionEvent(id, { kind: 'text', text: 'late output' })
+  db.addEpicSessionArtifact(id, 'epic.md', 'late save')
+  expect(db.getEpicSession(id)).toBeUndefined()
+  expect(db.epicSessionEvents(id)).toEqual([])
+  db.close()
+  const raw = new DatabaseSync(file)
+  expect(raw.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
+  raw.close()
 })

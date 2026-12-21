@@ -440,7 +440,8 @@ export interface UploadAttachmentInput {
 /** One entry of a session transcript, normalized across harnesses. */
 export type SessionEvent =
   | { kind: 'user'; text: string; attachments?: Attachment[] } // a turn the app sent
-  | { kind: 'text'; text: string } // assistant text (streamed in chunks)
+  | { kind: 'text'; text: string; messageId?: string } // assistant text (streamed in chunks)
+  | { kind: 'message_end'; messageId: string; text: string } // complete text of one assistant message
   | { kind: 'thinking'; text: string } // assistant reasoning, when the harness streams it
   | { kind: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }
   | { kind: 'info'; text: string } // app notes, harness stderr
