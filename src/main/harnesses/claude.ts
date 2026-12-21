@@ -265,7 +265,7 @@ export const claude: Harness = {
   },
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: only the Read, Grep and Glob tools are available. You cannot edit files or run commands.)'
+    ? '(Effective permission: read-only. File writes are unavailable; no command or network tool is available. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser() {

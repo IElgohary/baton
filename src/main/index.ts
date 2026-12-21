@@ -10,7 +10,7 @@ import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
-import { createPrs } from './prs'
+import { MAX_DIFF_CHARS, createPrs } from './prs'
 import { createReviewGuides } from './reviewGuide'
 import { createDb } from './db'
 import { onProcessError } from './crash'
@@ -19,7 +19,7 @@ import { harnesses } from './harnesses'
 import { createLimits } from './limits'
 import { createPricingCatalog } from './pricingCatalog'
 import { createProviderBillingService } from './providerBilling'
-import { adoptLoginShellPath, exec, which } from './proc'
+import { adoptLoginShellPath, exec, execBounded, which } from './proc'
 import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
@@ -112,7 +112,7 @@ app.whenReady().then(async () => {
     })
     n.show()
   }
-  const { push } = createEpicWatcher({ db, push: rawPush, notify })
+  const { push } = createEpicWatcher({ db, push: rawPush, notify, isFinishing: (id) => finisher.isFinishing(id) })
   const git = createGit(exec)
   const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const verifier = createVerifier({ db, git, spawn, worktreeRoot })
@@ -120,25 +120,44 @@ app.whenReady().then(async () => {
     const h = harnesses.find((x) => x.id === id)
     return h ? which(db.getSettings().binPaths[id] || h.bin) : null
   }
-  // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
-  // for the card's session to stop. The callback runs only after both exist.
-  const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
-    onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
-    notify,
-    worktreeRoot
-  })
-  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot })
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
     if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.' }
     return exec(bin, args, { cwd, timeoutMs: 120_000 })
   }
-  const prs = createPrs({ gh, db, git })
+  const prs = createPrs({ gh, ghDiff: async (args, cwd) => {
+    const bin = which('gh')
+    if (!bin) return { code: 127, stdout: '', stderr: 'GitHub CLI (gh) not found on PATH. Install it and run `gh auth login`.', truncated: false }
+    return execBounded(bin, args, { cwd, timeoutMs: 120_000, maxChars: MAX_DIFF_CHARS })
+  }, db, git })
+  // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
+  // for the card's session to stop. The callback runs only after both exist.
+  const runner = createRunner({
+    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
+    collectPrReviewEvidence: (repoPath, number) => prs.collectReviewEvidence(repoPath, number),
+    approve: async (taskTitle, prompt, signal) => {
+      if (!win || win.isDestroyed() || signal.aborted) return false
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        message: prompt.message,
+        detail: [taskTitle, prompt.detail].filter(Boolean).join('\n\n'),
+        buttons: ['Deny', 'Allow for this session'],
+        defaultId: 0,
+        cancelId: 0,
+        signal
+      })
+      return response === 1
+    },
+    onFinishColumn: (id) => { finisher.finish(id, { auto: true }).catch((e) => console.error('finish failed', e.message)) },
+    isFinishing: (id) => finisher.isFinishing(id),
+    notify,
+    worktreeRoot
+  })
+  const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot })
   const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
-  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, gh, verification: liveVerification })
+  const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, verification: liveVerification, onSettled: runner.pump })
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
   const billing = createProviderBillingService(db)
   const api = createApi({

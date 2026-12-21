@@ -1,3 +1,4 @@
+import { workflowTemplate } from '../shared/workflowTemplates'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +14,7 @@ import {
   type UsageObservation
 } from '../shared/analytics'
 import type { VerificationCheck } from '../shared/types'
-import { createDb, LEGACY_STOCK_BUILD_PROMPT, STOCK_BUILD_PROMPT } from './db'
+import { createDb, LEGACY_STOCK_BUILD_PROMPT, LEGACY_STOCK_REVIEW_PROMPT, PREVIOUS_STOCK_REVIEW_PROMPT, STOCK_BUILD_PROMPT } from './db'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import type { Attention, Breakdown } from '../shared/types'
 
@@ -476,49 +477,76 @@ test('listBoards counts the cards and epics wanting attention (not archived card
   expect(db.listBoards()[0]).toMatchObject({ attention: 2, questions: 1 })
 })
 
-test('all four finish modes persist on createBoard and setFinishMode', () => {
-  const db = createDb(':memory:')
-  const modes = ['merge', 'pr', 'publish', 'notify'] as const
-  for (const mode of modes) {
-    const id = db.createBoard(`b-${mode}`, '/r', 'main', 'h', mode)
-    expect(db.getBoard(id).board.finish_mode).toBe(mode)
-    db.setFinishMode(id, mode)
-    expect(db.getBoard(id).board.finish_mode).toBe(mode)
-  }
-  const id = db.createBoard('b', '/r', 'main', 'h', 'merge')
-  db.setFinishMode(id, 'notify')
-  expect(db.getBoard(id).board.finish_mode).toBe('notify')
-  db.setFinishMode(id, 'publish')
-  expect(db.getBoard(id).board.finish_mode).toBe('publish')
-})
-
-test('upgrade adds published_at/finished_at and keeps existing boards\' finish modes', () => {
+test('upgrade rewrites unedited Review PR prompts and leaves edited ones, and ones with a failure route, alone', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
   let db = createDb(file)
-  const merged = db.createBoard('merged', '/r', 'main', 'h', 'merge')
-  const pr = db.createBoard('pr', '/r', 'main', 'h', 'pr')
-  const col = db.getBoard(merged).columns[1]
-  const task = db.createTask(merged, col.id, 't')
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const fixed = workflowTemplate('pr-review')!.stages[0].agent!.runners.map((r) => r.prompt)
+  const old = fixed.map((p) => p.replace('Defects you find are the result of this review, not a failure: report them and end with [DONE].',
+    'Reserve [FAILED] for an actionable defect Build can fix; the task then follows this stage\'s failure route.'))
+  const runners = [...old.slice(0, 3), `${old[3]} In French.`].map((prompt) => ({ harness: 'h', model: '', prompt }))
+  const stage = (onFailure: number | null) => {
+    const id = db.addColumn(board, 'PR')
+    db.updateColumn(id, { review_role: 'pr-review', trigger: { ...runners[0], permission: 'read', onSuccess: null, onFailure, runners } })
+    return id
+  }
+  const plain = stage(null), routed = stage(db.getBoard(board).columns[2].id)
   db.close()
-  const raw = new DatabaseSync(file) // simulate a DB from before step 6 ran
-  raw.exec('ALTER TABLE tasks DROP COLUMN published_at; ALTER TABLE tasks DROP COLUMN finished_at; PRAGMA user_version = 5')
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 43')
   raw.close()
   db = createDb(file)
-  expect([db.getBoard(merged).board.finish_mode, db.getBoard(pr).board.finish_mode]).toEqual(['merge', 'pr'])
-  const t = db.getTask(task)
-  expect([t.published_at, t.finished_at]).toEqual([null, null])
-  db.setTaskState(task, { published_at: 'now', finished_at: 'later' })
-  expect(db.getTask(task)).toMatchObject({ published_at: 'now', finished_at: 'later' })
+  const prompts = (id: number) => db.getColumn(id)!.trigger!.runners!.map((r) => r.prompt)
+  expect(prompts(plain)).toEqual([...fixed.slice(0, 3), `${old[3]} In French.`])
+  expect(db.getColumn(plain)!.trigger!.prompt).toBe(fixed[0])
+  expect(prompts(routed)).toEqual(runners.map((r) => r.prompt))
+  db.close()
 })
 
-test('setTaskState sets and clears published_at and finished_at', () => {
+test('upgrade to notify only: old deliveries count as finished, verification failures still wait for the user', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'x.db')
+  let db = createDb(file)
+  const board = db.createBoard('b', '/r', 'main', 'h')
+  const { columns } = db.getBoard(board)
+  const done = columns.find((c) => c.is_done)!.id, backlog = columns[0].id
+  const card = (column: number) => { const id = db.createTask(board, column, 't'); db.setTaskState(id, { branch: `b-${id}` }); return id }
+  const merged = card(done), published = card(done), pr = card(done), reopenedPr = card(backlog), reviewPr = card(done)
+  const failed = card(done), unverified = card(done), uncombined = card(done), untouched = card(backlog)
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec(`UPDATE boards SET finish_mode = 'merge';
+    UPDATE tasks SET merged_at = '2026-01-01' WHERE id = ${merged};
+    UPDATE tasks SET published_at = '2026-01-02' WHERE id = ${published};
+    UPDATE tasks SET pr_url = 'u' WHERE id IN (${pr}, ${reopenedPr});
+    UPDATE tasks SET pr_url = 'u', pr_number = 3 WHERE id = ${reviewPr};
+    UPDATE tasks SET finish_error = 'git push failed' WHERE id IN (${failed}, ${uncombined});
+    UPDATE tasks SET uses_epic_context = 1 WHERE id = ${uncombined};
+    UPDATE tasks SET finish_error = 'Required verification has not passed for this revision: x' WHERE id = ${unverified};
+    PRAGMA user_version = 42`)
+  raw.close()
+  db = createDb(file)
+  const state = (id: number) => { const t = db.getTask(id); return [t.finished_at, t.finish_error] }
+  expect(state(merged)).toEqual(['2026-01-01', null])
+  expect(state(published)).toEqual(['2026-01-02', null])
+  expect(state(pr)).toEqual([expect.any(String), null])
+  expect(state(failed)).toEqual([expect.any(String), null])
+  for (const id of [reopenedPr, reviewPr, untouched]) expect(state(id)).toEqual([null, null])
+  expect(state(unverified)).toEqual([null, expect.stringMatching(/^Required verification/)])
+  expect(state(uncombined)).toEqual([null, 'git push failed'])
+  db.close()
+  const after = new DatabaseSync(file)
+  expect(after.prepare('SELECT DISTINCT finish_mode FROM boards').all()).toEqual([{ finish_mode: 'notify' }])
+  after.close()
+})
+
+test('setTaskState sets and clears finished_at', () => {
   const { db, id, cols } = setup()
   const task = db.createTask(id, cols[0].id, 't')
-  expect(db.getTask(task)).toMatchObject({ published_at: null, finished_at: null })
-  db.setTaskState(task, { published_at: '2024-01-01', finished_at: '2024-01-02' })
-  expect(db.getTask(task)).toMatchObject({ published_at: '2024-01-01', finished_at: '2024-01-02' })
-  db.setTaskState(task, { published_at: null, finished_at: null })
-  expect(db.getTask(task)).toMatchObject({ published_at: null, finished_at: null })
+  expect(db.getTask(task)).toMatchObject({ finished_at: null })
+  db.setTaskState(task, { finished_at: '2024-01-02' })
+  expect(db.getTask(task)).toMatchObject({ finished_at: '2024-01-02' })
+  db.setTaskState(task, { finished_at: null })
+  expect(db.getTask(task)).toMatchObject({ finished_at: null })
 })
 
 test('getSettings defaults maxFailureBounces to 3 on fresh and legacy databases', () => {
@@ -600,6 +628,20 @@ test('migrating from PRAGMA user_version = 24 adds nullable checkout identity to
   db2.close()
 })
 
+test('an inconclusive outcome survives closing and reopening the database', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'db.sqlite')
+  const first = createDb(file)
+  const board = first.createBoard('b', '/repo', 'main', 'h')
+  const column = first.getBoard(board).columns[1]
+  const task = first.createTask(board, column.id, 't')
+  const run = first.createRun({ task_id: task, column_id: column.id, harness: 'h', model: '' })
+  first.finishRun(run, false, 'No staging logs; without them production behavior cannot be verified.', undefined, 'inconclusive')
+  first.close()
+  const second = createDb(file)
+  expect(second.getRun(run)).toMatchObject({ ok: 0, outcome: 'inconclusive', summary: 'No staging logs; without them production behavior cannot be verified.' })
+  second.close()
+})
+
 test('a task stores its own harness/model; null means use the column', () => {
   const db = createDb(':memory:')
   const boardId = db.createBoard('b', '/repo', 'main', 'h')
@@ -671,6 +713,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     DROP TABLE usage_cumulative_checkpoints;
     DROP TABLE usage_collection_state;
     DROP TABLE usage_observations;
+    ALTER TABLE tasks DROP COLUMN uses_epic_context;
     PRAGMA user_version = 12;`)
   raw.close()
 
@@ -691,11 +734,12 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(35)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(47)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
-  expect(db.getTask(task).title).toBe('existing card')
+  expect(db.getTask(task)).toMatchObject({ title: 'existing card' })
+  expect(db.getTask(task).uses_epic_context).toBeUndefined()
   expect(db.getUsageCollectionState().status).toBe('not_started')
   expect(db.usageObservationsForBoard(board)).toEqual([])
   db.close()
@@ -1827,10 +1871,10 @@ const verificationCheck = (id: string, patch: Partial<VerificationCheck> = {}): 
 
 const fileDb = () => join(mkdtempSync(join(tmpdir(), 'baton-verification-')), 'db.sqlite')
 
-test('verification migration keeps existing boards, columns, tasks and finish modes untouched', () => {
+test('verification migration keeps existing boards, columns and tasks untouched', () => {
   const file = fileDb()
   let db = createDb(file)
-  const boardId = db.createBoard('legacy', '/repo', 'main', 'h', 'pr')
+  const boardId = db.createBoard('legacy', '/repo', 'main', 'h')
   const backlog = db.getBoard(boardId).columns[0]
   db.createTask(boardId, backlog.id, 'existing card')
   const before = db.getBoard(boardId)
@@ -1847,7 +1891,7 @@ test('verification migration keeps existing boards, columns, tasks and finish mo
 
   db = createDb(file)
   const after = db.getBoard(boardId)
-  expect(after.board).toMatchObject({ verification_required: 0, verification_checks: [], finish_mode: 'pr' })
+  expect(after.board).toMatchObject({ verification_required: 0, verification_checks: [] })
   expect(after.columns).toEqual(before.columns)
   expect(after.tasks).toEqual(before.tasks)
   expect(db.listBoards()[0]).toMatchObject({ verification_required: 0, verification_checks: [] })
@@ -2189,9 +2233,127 @@ test('a new board has shared Backlog/Done and one default workflow owning the ot
   expect(workflow).toMatchObject({ board_id: id, name: 'Default', entry_column_id: cols[1].id })
   expect(cols[0]).toMatchObject({ shared_role: 'backlog', workflow_id: null })
   expect(cols[4]).toMatchObject({ shared_role: 'done', workflow_id: null })
+  expect(cols[3].review_role).toBe('review')
   for (const c of [cols[1], cols[2], cols[3], cols[5]]) expect(c.workflow_id).toBe(workflow.id)
   expect(db.getDefaultWorkflow(id)?.id).toBe(workflow.id)
   expect(db.workflowEntryColumn(workflow.id)?.name).toBe('Plan')
+})
+
+test('Review stage purpose survives workflow creation, renaming and copying', () => {
+  const { db, id } = setup()
+  const workflow = db.createWorkflowWithStages(id, 'PR review', [{
+    name: 'Initial name', role: 'pr-review', trigger: null, onSuccess: null, onFailure: null
+  }])
+  const stageId = workflow.entry_column_id
+  expect(db.getColumn(stageId)?.review_role).toBe('pr-review')
+  db.updateColumn(stageId, { name: 'Renamed reviewer' })
+  expect(db.getColumn(stageId)?.review_role).toBe('pr-review')
+  const copy = db.duplicateColumn(stageId)
+  expect(db.getColumn(copy)?.review_role).toBe('pr-review')
+})
+
+test('the Review role migration marks customized stock Review prompts without changing their saved prompt', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-review-role-')), 'db.sqlite')
+  const db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const cols = db.getBoard(id).columns
+  const stage = cols.find((column) => column.review_role === 'review')!
+  const customPrompt = `${stage.trigger!.prompt}\n\nTeam-specific checklist: verify backward compatibility.`
+  db.updateColumn(stage.id, { trigger: { ...stage.trigger!, prompt: customPrompt }, review_role: null })
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 35')
+  raw.close()
+  const reopened = createDb(file)
+  expect(reopened.getColumn(stage.id)?.review_role).toBe('review')
+  expect(reopened.getColumn(stage.id)?.trigger?.prompt).toBe(customPrompt)
+  reopened.close()
+})
+
+test('review role migrations recognize both historical stock prompts and PR fan-out without changing custom prompts', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-review-history-')), 'db.sqlite')
+  let db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const cols = db.getBoard(id).columns
+  const stock = cols.find((c) => c.review_role === 'review')!
+  const build = cols.find((c) => c.name === 'Build')!
+  const custom = cols.find((c) => c.name === 'Plan')!
+  const prStage = db.addColumn(id, 'Old PR review')
+  const legacy = { ...stock.trigger!, prompt: LEGACY_STOCK_REVIEW_PROMPT }
+  const previous = { ...stock.trigger!, prompt: PREVIOUS_STOCK_REVIEW_PROMPT }
+  const fanout = { ...stock.trigger!, prompt: 'The card names a pull request.', runners: [
+    { harness: 'antigravity', model: '', prompt: 'The card names a pull request. correctness' },
+    { harness: 'antigravity', model: '', prompt: 'The card names a pull request. conventions' }
+  ] }
+  const customText = 'Custom reviewer checklist stays verbatim.'
+  const customTrigger = { ...custom.trigger!, prompt: customText }
+  db.updateColumn(custom.id, { trigger: customTrigger })
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.prepare('UPDATE columns SET trigger_json = ?, review_role = NULL WHERE id = ?').run(JSON.stringify(legacy), stock.id)
+  raw.prepare('UPDATE columns SET trigger_json = ?, review_role = NULL WHERE id = ?').run(JSON.stringify(previous), build.id)
+  raw.prepare('UPDATE columns SET trigger_json = ?, review_role = NULL WHERE id = ?').run(JSON.stringify(fanout), prStage)
+  raw.exec('PRAGMA user_version = 33')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getColumn(stock.id)?.review_role).toBe('review')
+  expect(db.getColumn(stock.id)?.trigger?.prompt).toBe(LEGACY_STOCK_REVIEW_PROMPT)
+  expect(db.getColumn(build.id)?.review_role).toBe('review')
+  expect(db.getColumn(build.id)?.trigger?.prompt).toBe(PREVIOUS_STOCK_REVIEW_PROMPT)
+  expect(db.getColumn(prStage)?.review_role).toBe('pr-review')
+  expect(db.getColumn(custom.id)?.review_role).toBeNull()
+  expect(db.getColumn(custom.id)?.trigger?.prompt).toBe(customText)
+  db.close()
+
+  db = createDb(file)
+  expect(db.getColumn(stock.id)?.review_role).toBe('review')
+  expect(db.getColumn(build.id)?.review_role).toBe('review')
+  expect(db.getColumn(prStage)?.review_role).toBe('pr-review')
+  expect(db.getColumn(custom.id)?.trigger?.prompt).toBe(customText)
+  db.close()
+})
+
+test('work already done by a custom full-auto step becomes Build evidence on upgrade, a Plan run does not', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-build-runs-')), 'db.sqlite')
+  let db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const [, plan, build] = db.getBoard(id).columns
+  const custom = db.addColumn(id, 'Write it')
+  db.updateColumn(custom, { trigger: { ...build.trigger!, prompt: 'Mine', onSuccess: null, onFailure: null } })
+  const task = db.createTask(id, custom, 'existing work')
+  const runs = [custom, plan.id].map((column_id) => db.createRun({ task_id: task, column_id, model: '', harness: 'antigravity' }))
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 41')
+  raw.close()
+  db = createDb(file)
+  expect(runs.map((run) => db.getRun(run)?.build_role)).toEqual(['build', null])
+  expect(db.getColumn(custom)?.trigger?.prompt).toBe('Mine')
+  db.close()
+})
+
+test('a customized legacy Build stage gains provenance without rewriting saved prompts', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-build-role-')), 'db.sqlite')
+  let db = createDb(file)
+  const id = db.createBoard('b', '/repo', 'main', 'antigravity')
+  const [, plan, build, review] = db.getBoard(id).columns
+  db.updateColumn(build.id, { name: 'Implement', trigger: { ...build.trigger!, prompt: 'Custom implementation instructions' }, build_role: null })
+  db.updateColumn(review.id, { trigger: { ...review.trigger!, prompt: 'Custom review instructions' }, review_role: null })
+  const task = db.createTask(id, build.id, 'existing work')
+  const runs = [plan, build, review].map((column) => db.createRun({ task_id: task, column_id: column.id, model: '', harness: 'antigravity' }))
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('PRAGMA user_version = 40')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getColumn(build.id)).toMatchObject({ build_role: 'build', trigger: { prompt: 'Custom implementation instructions' } })
+  expect(db.getColumn(review.id)).toMatchObject({ review_role: 'review', trigger: { prompt: 'Custom review instructions' } })
+  expect(runs.map((run) => db.getRun(run)?.build_role)).toEqual([null, 'build', null])
+  db.close()
 })
 
 test('workflow names, ownership and shared columns are validated', () => {
@@ -2234,10 +2396,36 @@ test('moving a card from shared Backlog into a lane assigns that workflow; movin
   expect(db.nextTriggerColumn(id, cols[0].position, quick.id)?.id).toBe(quick.entry_column_id)
 })
 
+test('deleting an empty final stage preserves cards and history outside the workflow', () => {
+  const { db, id, cols } = setup()
+  const [backlog, plan, , , done] = cols
+  const quick = db.createWorkflow(id, 'Quick Task', 'Quick Task')
+  const finished = db.createTask(id, quick.entry_column_id, 'Finished quick ticket')
+  const run = db.createRun({ task_id: finished, column_id: quick.entry_column_id, harness: 'h', model: '' })
+  db.finishRun(run, true, 'Done')
+  db.moveTask(finished, done.id, 0)
+  db.archiveDone(done.id)
+
+  const parked = db.createTask(id, backlog.id, 'Parked quick ticket', '', quick.id)
+  const other = db.createTask(id, backlog.id, 'Default ticket')
+  db.setBlockers(parked, [other])
+
+  db.deleteColumn(quick.entry_column_id)
+
+  expect(db.getColumn(quick.entry_column_id)).toBeUndefined()
+  expect(db.getWorkflow(quick.id)).toBeUndefined()
+  expect(db.getTask(finished)).toMatchObject({
+    column_id: done.id, archived_at: expect.any(String), workflow_id: null
+  })
+  expect(db.lastSummary(finished)).toBe('Done')
+  expect(db.getTask(parked)).toMatchObject({ column_id: backlog.id, workflow_id: null, blocked_by: [other], auto_start: 0 })
+  expect(db.getTask(other).workflow_id).toBe(plan.workflow_id)
+})
+
 test('migration from version 20 adds one Default workflow without changing columns, routes, tasks or positions', () => {
   const file = fileDb()
   let db = createDb(file)
-  const boardId = db.createBoard('legacy', '/repo', 'main', 'h', 'pr')
+  const boardId = db.createBoard('legacy', '/repo', 'main', 'h')
   const cols = db.getBoard(boardId).columns
   db.createTask(boardId, cols[0].id, 'first')
   db.createTask(boardId, cols[0].id, 'second')
@@ -2358,7 +2546,7 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(35)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(47)
   upgraded.close()
 })
 
@@ -2438,19 +2626,19 @@ test('epic session migration preserves existing epics and is idempotent', () => 
   db.setEpicDraft(epic, [{ title: 'Task', description: '', blockedBy: [] }])
   db.close()
   const raw = new DatabaseSync(file)
-  raw.exec('DROP TABLE epic_session_artifact_checkpoints; DROP TABLE epic_session_artifacts; DROP TABLE epic_session_events; DROP TABLE epic_sessions; PRAGMA user_version = 32')
+  raw.exec('DROP TABLE epic_session_artifact_checkpoints; DROP TABLE epic_session_artifacts; DROP TABLE epic_session_events; DROP TABLE epic_sessions; PRAGMA user_version = 44')
   raw.close()
   for (const replay of [false, true]) {
     if (replay) {
       const raw = new DatabaseSync(file)
-      raw.exec('PRAGMA user_version = 32')
+      raw.exec('PRAGMA user_version = 44')
       raw.close()
     }
     db = createDb(file)
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 35 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 47 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])

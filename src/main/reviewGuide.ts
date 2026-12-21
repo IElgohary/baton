@@ -116,7 +116,7 @@ export function createReviewGuides(d: ReviewGuideDeps) {
         const settings = d.db.getSettings()
         const session = startSession({
           harness, bin, cwd: dir, model: opts.model, permission: 'read',
-          firstTurn: reviewGuidePrompt(context) + (harness.promptNote?.('read') ?? ''),
+          firstTurn: reviewGuidePrompt(context),
           maxTurns: settings.maxTurns,
           idleTimeoutMin: settings.idleTimeoutMin,
           spawn: d.spawn,

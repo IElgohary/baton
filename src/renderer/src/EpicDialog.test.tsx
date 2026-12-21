@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
+import { act } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DESIGN_DOC_TEMPLATE, type Breakdown, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionSummary, type PushEvent } from '../../shared/types'
+import { DESIGN_DOC_TEMPLATE, type Breakdown, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionSummary, type PushEvent, type Task } from '../../shared/types'
 import type { Act } from './api'
 import { EpicDialog } from './EpicDialog'
 import { Markdown } from './Markdown'
@@ -51,6 +52,19 @@ describe('EpicDialog combined worktree', () => {
     )
     expect(html).not.toContain('Combined worktree')
   })
+})
+
+it('lists the epic cards that could not finish and opens them', async () => {
+  window.api = { invoke: vi.fn(async (channel: string) => channel === 'getBreakdown'
+    ? { running: false, events: [], error: null, question: null } : []), on: () => () => {} } as never
+  const card = { id: 4, number: 12, title: 'Due dates', epic_id: baseEpic.id, finish_error: 'folder in use' } as Task
+  const opened = vi.fn()
+  mounted = await mountDom(<EpicDialog epic={baseEpic} columns={[]} tasks={[card, { ...card, id: 5, number: 13, finish_error: null }]}
+    harnesses={[]} act={passAct} onOpenTask={opened} onClose={() => {}} />)
+  const status = mounted.container.querySelector('[role="status"]')!
+  expect(status.textContent).toBe("1 card couldn't finish:#12 Due dates")
+  await act(async () => status.querySelector('button')!.click())
+  expect(opened).toHaveBeenCalledWith(4)
 })
 
 describe('EpicDialog proposed tasks scrolling', () => {
@@ -714,5 +728,74 @@ describe('EpicDialog design doc', () => {
     expect(mounted.container.textContent).toContain('Save failed on server')
     expect((mounted.container.querySelector('#design-doc-editor') as HTMLTextAreaElement).value).toBe(DESIGN_DOC_TEMPLATE)
     mounted.unmount()
+  })
+})
+
+describe('EpicDialog per-task workflow', () => {
+  const column = (id: number, name: string) => ({ id, board_id: 1, name, position: id, is_done: 0, finish_on_enter: 0, trigger: null }) as never
+  const workflows = [
+    { id: 1, board_id: 1, name: 'Default', entry_column_id: 10 },
+    { id: 2, board_id: 1, name: 'QA', entry_column_id: 20 },
+  ]
+  const open = async (draft: DraftTask[], lanes = workflows) => {
+    const invoke = vi.fn(async (channel: string, ..._args: unknown[]) => {
+      if (channel === 'getBreakdown') return { running: false, events: [], error: null, question: null } satisfies Breakdown
+      return channel === 'listEpicAttachments' || channel === 'approveDraft' ? [] : undefined
+    })
+    window.api = { invoke, on: () => () => {} }
+    vi.stubGlobal('confirm', () => true)
+    mounted = await mountDom(
+      <EpicDialog epic={{ ...baseEpic, draft }} columns={[column(10, 'Plan'), column(20, 'Write tests')]} workflows={lanes}
+        harnesses={[]} act={passAct} onClose={() => {}} />
+    )
+    await flushDom()
+    const select = (i: number) => mounted!.container.querySelector(`[aria-label="Task ${i} workflow"]`) as HTMLSelectElement | null
+    const create = () => [...mounted!.container.querySelectorAll('button')].find((b) => b.textContent?.startsWith('Create '))!
+    const choose = async (i: number, value: string) => {
+      await act(async () => {
+        select(i)!.value = value
+        select(i)!.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    }
+    return { invoke, select, create, choose }
+  }
+
+  it('shows each choice, and approves the edited one', async () => {
+    const { invoke, select, create, choose } = await open([
+      { title: 'code', description: '', blockedBy: [] }, { title: 'tests', description: '', blockedBy: [0], workflow: 2 },
+    ])
+    expect([select(1)!.value, select(2)!.value]).toEqual(['', '2'])
+    expect([...select(2)!.options].map((o) => o.text)).toEqual(['Same as above (Default)', 'Default → Plan', 'QA → Write tests'])
+    await choose(1, '2')
+    await choose(2, '')
+    await act(async () => create().click())
+    await flushDom()
+    const call = invoke.mock.calls.find(([channel]) => channel === 'approveDraft')!
+    expect((call[2] as DraftTask[]).map((t) => t.workflow)).toEqual([2, undefined])
+    expect((call[2] as DraftTask[])[1].blockedBy).toEqual([0])
+  })
+
+  it('starts the tasks, or parks them in Backlog', async () => {
+    for (const [label, start] of [['Create & start 1 task', true], ['Create in Backlog', false]] as const) {
+      const { invoke } = await open([{ title: 'code', description: '', blockedBy: [] }], workflows.slice(0, 1))
+      const button = [...mounted!.container.querySelectorAll('button')].find((b) => b.textContent === label)!
+      await act(async () => button.click())
+      await flushDom()
+      expect(invoke.mock.calls.find(([channel]) => channel === 'approveDraft')![3]).toBe(start)
+      await mounted!.unmount()
+    }
+  })
+
+  it('flags an unavailable workflow and blocks creation until it is changed', async () => {
+    const { select, create, choose } = await open([{ title: 'tests', description: '', blockedBy: [], workflow: 99 }])
+    expect(select(1)!.selectedOptions[0].text).toBe('Unavailable: 99')
+    expect(create().disabled).toBe(true)
+    await choose(1, '')
+    expect(create().disabled).toBe(false)
+  })
+
+  it('shows no picker on a board with one workflow', async () => {
+    const { select } = await open([{ title: 'a', description: '', blockedBy: [] }], [workflows[0]])
+    expect(select(1)).toBeNull()
   })
 })

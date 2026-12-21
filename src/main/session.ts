@@ -10,13 +10,14 @@ import type { Harness, HarnessAttachment } from './harnesses/types'
 export type Spawn = (bin: string, args: string[], opts: SpawnOptions) => ChildProcess
 
 /** Instructions appended to a session's first turn: how the agent reports back. Harness-agnostic. */
-export function protocol({ questions }: { questions: boolean }): string {
+export function protocol({ questions, inconclusive = false, prReview = false }: { questions: boolean; inconclusive?: boolean; prReview?: boolean }): string {
   return `
 
 ---
 How this session works (you are running inside a kanban app, not a chat):
 - Keep working until this step is completely finished. Then end your final reply with a line containing only [DONE].
-  If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.
+  If it cannot be done, end your reply with a line starting with [FAILED] followed by the reason.${inconclusive && !prReview ? ' Reserve [FAILED] for an actionable defect.' : ''}
+${inconclusive ? '- If you cannot reach a verdict because evidence is missing, end with a line starting with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict. This must be a nonempty explanation. First read what you can yourself in your working directory: a truncated excerpt is not missing evidence.' : ''}
 ${questions
     ? `- If you need a decision or information from the user, end your reply with a line containing only [QUESTION],
   followed by your question. Your session pauses until the user answers; the answer arrives as the next message.`
@@ -25,7 +26,9 @@ ${questions
 <artifact name="plan.md">
 …full content…
 </artifact>
-  Saving again with the same name replaces it. Artifacts are stored by the app, not in the repository.`
+  Saving again with the same name replaces it. Artifacts are stored by the app, not in the repository.${prReview ? `
+- This step reviews a pull request. Defects you find are its result, not a failure: report them and end with [DONE],
+  however serious they are. Use [FAILED] only if the review itself could not run.` : ''}`
 }
 
 /** Sent when a turn ends without a marker (early reply, background work, blocked tool…). */
@@ -34,23 +37,24 @@ export const CONTINUE_PROMPT =
   'When everything is finished, end your reply with a line containing only [DONE] ([FAILED] <reason> if it cannot be done, ' +
   'or [QUESTION] followed by your question if you need the user and questions are allowed).'
 
-export type Marker = { type: 'done' | 'failed' | 'question'; text: string }
+export type Marker = { type: 'done' | 'failed' | 'question' | 'inconclusive'; text: string }
 
-/** The [DONE] / [FAILED] / [QUESTION] marker at the end of a reply; null if there is none yet. */
+/**
+ * One rule: the first [FAILED] / [QUESTION] / [INCONCLUSIVE] that starts a line is the outcome and owns everything after
+ * it, even a later [DONE]. Without one, a marker counts only as the very last thing in the reply.
+ */
 export function markerOf(response: string): Marker | null {
-  const trimEnd = (s: string) => s.replace(/[`*_\s]+$/, '')
-  const t = trimEnd(response.trim())
-  if (t.endsWith('[DONE]')) return { type: 'done', text: trimEnd(t.slice(0, -6)).trim() }
-  const f = t.lastIndexOf('[FAILED]')
-  if (f >= 0 && !t.slice(f).includes('\n')) {
-    return { type: 'failed', text: [t.slice(0, f).trim(), t.slice(f + 8).trim()].filter(Boolean).join('\n') || 'Agent reported failure' }
-  }
-  const q = t.lastIndexOf('[QUESTION]')
-  if (q >= 0) {
-    // The question usually follows the marker, but models also write it first and end with a bare [QUESTION].
-    const after = t.slice(q + 10).replace(/^[\s:*`_]+/, '').trim()
-    const question = after || trimEnd(t.slice(0, q)).trim()
-    if (question) return { type: 'question', text: question }
+  const text = response.trim()
+  const closingLine = /^[ \t]*[*_`]{0,3}\[(FAILED|QUESTION|INCONCLUSIVE)\][*_`]{0,3}(?=[\s:]|$)/m.exec(text)
+  const marker = closingLine ?? /[*_`]{0,3}\[(DONE|FAILED|QUESTION|INCONCLUSIVE)\][*_`\s]*$/.exec(text)
+  if (!marker) return null
+  const before = text.slice(0, marker.index).trim()
+  const explanation = text.slice(marker.index + marker[0].length).replace(/^\s*:?\s*/, '').trim()
+  switch (marker[1]) {
+    case 'DONE': return { type: 'done', text: before }
+    case 'FAILED': return { type: 'failed', text: [before, explanation].filter(Boolean).join('\n') || 'Agent reported failure' }
+    case 'QUESTION': return explanation || before ? { type: 'question', text: explanation || before } : null
+    case 'INCONCLUSIVE': return { type: 'inconclusive', text: explanation ? [before, explanation].filter(Boolean).join('\n') : '' }
   }
   return null
 }
@@ -99,6 +103,7 @@ export interface SessionSpec {
   /** Extra directories the harness may read (e.g. task/epic attachments). */
   addDirs?: string[]
   firstTurn: string
+  continuePrompt?: string
   /** Photos and documents sent on the first turn. */
   firstTurnAttachments?: HarnessAttachment[]
   maxTurns: number
@@ -114,6 +119,7 @@ export interface SessionSpec {
   keepArtifactHistory?: boolean
   /** Commit a reconciled turn and its transcript checkpoint before publishing artifact events. */
   onArtifactBatch?: (artifacts: SessionArtifact[]) => void
+  approve?: (prompt: { message: string; detail?: string }, signal: AbortSignal) => Promise<boolean>
   /** Before accepting [DONE]: return a message to send back instead (e.g. a required artifact is invalid). */
   onDone?: (summary: string) => string | null
   /** When set, harness usage events are enriched with attribution/identity and persisted immediately. */
@@ -201,9 +207,15 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let killReason: string | null = null
   let exited = false
-  child.on('exit', () => { exited = true })
+  const approvals = new Map<string | number, AbortController>()
+  const closeApprovals = () => {
+    for (const pending of approvals.values()) pending.abort()
+    approvals.clear()
+  }
+  child.on('exit', () => { exited = true; closeApprovals() })
   const kill = (reason: string) => {
     killReason ??= reason
+    closeApprovals()
     if (exited) return // pid may already belong to another process
     killGroup(child.pid, 'SIGTERM')
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGKILL') }, 5000).unref()
@@ -270,12 +282,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   const end = (o: Marker) => {
     if (outcome) return
     outcome = o
+    closeApprovals()
     if (o.type === 'question') emit({ kind: 'question', text: o.text })
     child.stdin!.end()
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
   const onTurnEnd = (e: Extract<SessionEvent, { kind: 'turn_end' }>) => {
     if (outcome || (killReason && !s.keepArtifactHistory)) return
+    closeApprovals()
     const streamed = extractArtifacts(turnText)
     const final = extractArtifacts(e.response)
     // Reconcile before appending history: the final reply can reveal earlier saves missing from the stream.
@@ -291,6 +305,10 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     }
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
     const m = markerOf(final.rest || streamed.rest)
+    if (m?.type === 'inconclusive' && !m.text.trim()) {
+      if (turns >= s.maxTurns) return end({ type: 'failed', text: `Missing-evidence explanation was not provided within the ${s.maxTurns}-turn limit.` })
+      return send('Please report what evidence is missing and why it prevents you from reaching a verdict, then end with a line starting with [INCONCLUSIVE] followed by that explanation.')
+    }
     const fix = m?.type === 'done' && turns < s.maxTurns && s.onDone
       ? safe('onDone', () => s.onDone!(m.text), null)
       : null
@@ -299,7 +317,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     if (turns >= s.maxTurns) {
       return end({ type: 'failed', text: `Not finished after ${turns} turns. Last reply:\n${e.response.trim() || '(empty)'}` })
     }
-    send(CONTINUE_PROMPT)
+    send(s.continuePrompt ?? CONTINUE_PROMPT)
   }
 
   let buf = ''
@@ -314,6 +332,28 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       }
       if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
+      if (e.kind === 'approval_resolved') {
+        approvals.get(e.id)?.abort()
+        approvals.delete(e.id)
+        continue
+      }
+      if (e.kind === 'approval') {
+        if (exited || outcome || killReason || approvals.has(e.id)) continue
+        const pending = new AbortController()
+        approvals.set(e.id, pending)
+        const respond = (action: 'accept' | 'decline' | 'cancel') => {
+          if (pending.signal.aborted) return
+          approvals.delete(e.id)
+          child.stdin!.write(e.reply(action) + '\n')
+          safe('onEvent', () => s.onEvent({ kind: 'info', text: `Computer Use approval: ${action}` }), undefined)
+          touch()
+        }
+        void Promise.resolve().then(async () => {
+          if (pending.signal.aborted || !s.approve) return 'cancel' as const
+          return await s.approve(e, pending.signal) ? 'accept' as const : 'decline' as const
+        }).then(respond, () => respond('cancel'))
+        continue
+      }
       if (e.kind === 'text') turnText += e.text
       if (s.keepArtifactHistory && !outcome) artifactTurn.record(e)
       if (e.kind === 'message_end' && !s.keepArtifactHistory) continue
@@ -337,13 +377,16 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   })
 
   for (const line of parser.startup ?? []) child.stdin!.write(line + '\n')
-  send(s.firstTurn, s.firstTurnAttachments)
+  const permissionNote = s.harness.promptNote?.(s.permission) ?? ''
+  send(permissionNote ? `${permissionNote.trim()}\n\n${s.firstTurn}` : s.firstTurn, s.firstTurnAttachments)
   const result = new Promise<number | null>((resolve) => {
     child.on('error', (e) => { stderr += e.message; resolve(null) })
     child.on('close', (c) => resolve(c))
     // 'close' waits for every holder of the pipes; a helper the CLI left running can hold them forever.
     child.on('exit', () => setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy() }, 3000).unref())
   }).then((code): Marker => {
+    exited = true
+    closeApprovals()
     clearTimeout(idle)
     onLine(buf)
     if (eventFailure) return eventFailure
@@ -357,6 +400,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     }
   })
   /** SIGKILL right now (app quitting: the delayed SIGKILL in kill() would never fire). */
-  const forceKill = () => { if (!exited) killGroup(child.pid, 'SIGKILL') }
+  const forceKill = () => {
+    closeApprovals()
+    if (!exited) killGroup(child.pid, 'SIGKILL')
+  }
   return { kill, forceKill, result }
 }

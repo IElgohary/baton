@@ -134,7 +134,7 @@ export const pi: Harness = {
   },
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: only the read, grep, find and ls tools are available. You cannot edit files or run commands.)'
+    ? '(Effective permission: read-only. File writes are unavailable and no shell or network tool is available; the read, grep, find and ls tools can inspect files. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser() {

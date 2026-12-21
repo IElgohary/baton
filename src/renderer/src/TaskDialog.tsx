@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
+import { EPIC_TASKS_ARTIFACT } from '../../shared/types'
 import type {
   Artifact,
   Attachment,
@@ -14,7 +15,8 @@ import type {
   Run,
   SessionEvent,
   Task,
-  TaskVerification
+  TaskVerification,
+  Workflow
 } from '../../shared/types'
 import { call, onPush, type Act } from './api'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
@@ -28,6 +30,7 @@ import { EMPTY_USAGE_FILTERS, usageQuery, formatMoney, formatTokens } from './Us
 import { UsageAtGlance } from './UsageAtGlance'
 import { VerificationPanel, VerificationOutputViewer } from './VerificationPanel'
 import { verificationGate } from './status'
+import { useMobileLayout } from './useMobileLayout'
 
 interface Props {
   task: Task
@@ -35,6 +38,7 @@ interface Props {
   /** All tasks on the board (for picking blockers). */
   tasks: Task[]
   columns: Column[]
+  workflows?: Workflow[]
   epics: Epic[]
   /** For the card's own harness/model picker. */
   harnesses?: HarnessInfo[]
@@ -57,7 +61,9 @@ interface Props {
   focusArtifactName?: string | null
   focusNonce?: number
   act: Act
+  onOpenEpic?: (id: number) => void
   onOpenReviewGuide?: (artifactName: string) => void
+  onMoveColumn?: (columnId: number) => void
   onClose: () => void
 }
 
@@ -140,6 +146,7 @@ export function TaskDialog({
   board,
   tasks,
   columns,
+  workflows = [],
   epics,
   harnesses = [],
   attachments: initialAttachments,
@@ -155,9 +162,13 @@ export function TaskDialog({
   focusArtifactName = null,
   focusNonce = 0,
   act,
+  onOpenEpic,
   onOpenReviewGuide,
+  onMoveColumn,
   onClose
 }: Props) {
+  const mobile = useMobileLayout()
+  const [moving, setMoving] = useState(false)
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState(task.description)
   const [branch, setBranch] = useState(task.branch ?? '')
@@ -402,6 +413,15 @@ export function TaskDialog({
     if (await act(call('deleteTask', task.id).then(() => true))) onClose()
   }
 
+  const columnTasks = tasks.filter((t) => t.column_id === task.column_id && !t.archived_at).sort((a, b) => a.position - b.position)
+  const taskIndex = columnTasks.findIndex((t) => t.id === task.id)
+  async function move(columnId: number, index: number) {
+    setMoving(true)
+    const moved = await act(call('moveTask', task.id, columnId, index).then(() => true))
+    if (moved) onMoveColumn?.(columnId)
+    setMoving(false)
+  }
+
   const hasPrReviewSection = task.pr_number != null || (task.pr_comment_drafts?.length ?? 0) > 0
   const hasChangesTab = Boolean(task.branch || hasPrReviewSection || primaryGuide)
   const tabs: { id: Tab; label: string; count?: number }[] = [
@@ -413,13 +433,13 @@ export function TaskDialog({
 
   return (
     <aside ref={panel} role="dialog" aria-label={task.title}
-      className={`flex h-full shrink-0 flex-col border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-900 ${wide ? 'w-[min(960px,70vw)]' : 'w-[min(600px,50vw)]'}`}>
+      className={`mobile-task-panel flex h-full shrink-0 flex-col border-l border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-900 ${wide ? 'w-[min(960px,70vw)]' : 'w-[min(600px,50vw)]'}`}>
       <header className="flex flex-col gap-3 border-b border-neutral-200 px-4 pt-3 pb-0 dark:border-neutral-800">
         <div className="flex items-start gap-2">
           <input aria-label="Title" className="min-w-0 flex-1 rounded bg-transparent px-1 py-0.5 text-base font-semibold outline-none hover:bg-neutral-100 focus:bg-neutral-100 dark:hover:bg-neutral-800 dark:focus:bg-neutral-800"
             value={title} onChange={(e) => setTitle(e.target.value)} onBlur={saveTitle}
             onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
-          <button className="btn-ghost px-1.5" title={wide ? 'Narrower' : 'Wider'} onClick={() => setWide(!wide)}>{wide ? '⇥' : '⇤'}</button>
+          <button className="btn-ghost hidden px-1.5 md:block" title={wide ? 'Narrower' : 'Wider'} onClick={() => setWide(!wide)}>{wide ? '⇥' : '⇤'}</button>
           <button className="btn-ghost px-1.5" aria-label="Close" title="Close (Esc)" onClick={close}>✕</button>
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-neutral-500">
@@ -436,6 +456,24 @@ export function TaskDialog({
           </>}
         </div>
 
+        {mobile && columns.length > 0 && (
+          <div className="flex items-center gap-2">
+            <label className="min-w-0 flex-1">
+              <span className="sr-only">Move task to column</span>
+              <select className="input" value="" disabled={moving} onChange={(e) => {
+                const id = Number(e.target.value)
+                if (id) void move(id, tasks.filter((t) => t.column_id === id && !t.archived_at && t.id !== task.id).length)
+              }}>
+                <option value="" disabled>Move to…</option>
+                {columns.filter((c) => c.id !== task.column_id || task.archived_at).map((c) => <option key={c.id} value={c.id}>{workflows.length > 1 && c.workflow_id != null ? `${workflows.find((w) => w.id === c.workflow_id)?.name ?? ''} · ` : ''}{c.name}</option>)}
+              </select>
+            </label>
+            {!task.archived_at && <>
+              <button className="btn min-w-11" aria-label="Move task up" disabled={moving || taskIndex <= 0} onClick={() => void move(task.column_id, taskIndex - 1)}>↑</button>
+              <button className="btn min-w-11" aria-label="Move task down" disabled={moving || taskIndex < 0 || taskIndex >= columnTasks.length - 1} onClick={() => void move(task.column_id, taskIndex + 1)}>↓</button>
+            </>}
+          </div>
+        )}
         <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} verification={verification}
           guide={task.pr_number != null ? {
             exists: primaryGuide !== null,
@@ -443,10 +481,10 @@ export function TaskDialog({
             onStarted: () => setTab('activity')
           } : undefined} />
 
-        <nav className="-mb-px flex gap-4 text-sm" role="tablist">
+        <nav className="-mb-px flex gap-4 overflow-x-auto text-sm" role="tablist">
           {tabs.map((t) => (
             <button key={t.id} role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}
-              className={`border-b-2 pb-2 ${tab === t.id ? 'border-indigo-500 font-medium text-neutral-900 dark:text-neutral-100' : 'border-transparent text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'}`}>
+              className={`shrink-0 border-b-2 pb-2 ${tab === t.id ? 'border-indigo-500 font-medium text-neutral-900 dark:text-neutral-100' : 'border-transparent text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'}`}>
               {t.label}{t.count ? <span className="ml-1 text-xs text-neutral-400">{t.count}</span> : null}
             </button>
           ))}
@@ -495,6 +533,13 @@ export function TaskDialog({
             <Blockers task={task} tasks={tasks} act={act} />
           </div>
           <AgentPicker task={task} column={column} harnesses={harnesses} act={act} />
+          {task.uses_epic_context && task.epic_id !== null && (
+            <p className="text-xs text-neutral-500">
+              {task.epic_base_sha
+                ? 'This worktree contains the combined epic changes from when you created the card. Move it into QA or Review to check the whole epic.'
+                : 'New sessions include the epic’s latest description, attachments, and cards.'}
+            </p>
+          )}
 
           <div className="border-t border-neutral-200 pt-3 dark:border-neutral-800">
             <h2 className="mb-2 text-sm font-semibold">Usage and cost</h2>
@@ -539,6 +584,12 @@ export function TaskDialog({
 
         <div role="tabpanel" hidden={tab !== 'artifacts'}>
           {primaryGuide && <div className="mb-3"><GuideBanner guide={primaryGuide} onOpen={onOpenReviewGuide} /></div>}
+          {task.uses_epic_context && task.epic_id !== null && onOpenEpic && artifacts.some((artifact) => artifact.name === EPIC_TASKS_ARTIFACT) && (
+            <button className="btn mb-3" disabled={busy} onClick={async () => {
+              const epicId = await act(call('reviewEpicTasksFromCard', task.id))
+              if (epicId !== undefined) onOpenEpic(epicId)
+            }}>Review proposed epic tasks</button>
+          )}
           {artifacts.length === 0 && <p className="text-sm text-neutral-500">No artifacts yet. Agents save plans, reviews and other documents here.</p>}
           {artifacts.map((x) => (
             <ArtifactView
@@ -584,7 +635,7 @@ export function TaskDialog({
                 act={act}
                 verification={verification}
                 diff={diff}
-                layout={diffLayout}
+                layout={mobile ? 'unified' : diffLayout}
                 onLayoutChange={changeDiffLayout}
                 viewedFiles={viewedFiles}
                 onToggleViewed={toggleFileViewed}
@@ -598,7 +649,7 @@ export function TaskDialog({
         )}
       </div>
 
-      <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
+      <footer className="mobile-task-footer border-t border-neutral-200 p-3 dark:border-neutral-800">
         {task.status === 'blocked'
           ? <p className="text-xs text-amber-700 dark:text-amber-300">This card is environment-blocked. Resolve the blocker, then press Resume above; Resume reruns preflight before continuing.</p>
           : <Composer task={task} question={question} questionLabel={questionRun?.runner_label ?? null} hasSession={runs.length > 0}
@@ -626,13 +677,15 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
   // A PR-review card follows someone's PR: pushing to it is deliberate (Changes tab), not the headline action.
   const gate = verificationGate(board, verification)
   const blocked = task.status === 'blocked'
-  const finishCandidate = !busy && !blocked && task.branch && canFinishAgain(board, task)
-  const canRun = !busy && !blocked && column?.trigger
+  const combining = task.uses_epic_context && !task.merge_base
+  const finishCandidate = !busy && !blocked && !combining && task.branch && canFinishAgain(task)
+  const canRun = !busy && !blocked && (combining ? !column?.is_done : column?.trigger)
   if (!busy && !finishCandidate && !canRun && !guide && !task.finish_error && !blocked) return null
+  const queueMessage = combining && task.blocked ? 'Waiting for the epic tasks to finish…' : 'Waiting for a free slot…'
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? 'Waiting for a free slot…' : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
+        {busy && <span className="flex-1 text-sm text-neutral-500">{task.status === 'queued' ? queueMessage : task.status === 'waiting' ? 'Waiting for your answer below' : `Working in ${column?.name ?? 'this column'}…`}</span>}
         {busy && <button className="btn" onClick={() => act(call('stopTask', task.id))}>■ Stop</button>}
         {guide && (
           <button className="btn" disabled={guiding || !guide.harness} title="A read-only session in its own checkout of the PR head; your card's session is not touched"
@@ -645,12 +698,12 @@ function PrimaryAction({ task, board, column, busy, act, verification, guide }: 
               title="Rerun preflight first, then continue this step">Resume</button>
           </>
         )}
-        {canRun && <button className="btn" title={`Continue the ${column!.name} session on the current worktree`} onClick={() => act(call('retryTask', task.id))}>↻ Run {column!.name} again</button>}
+        {canRun && <button className="btn" title="Continue on the current worktree" onClick={() => act(call('retryTask', task.id))}>{combining ? 'Resume combining' : `↻ Run ${column!.name} again`}</button>}
         {finishCandidate && (
           <button className="btn-primary" disabled={working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined}
             onClick={async () => { setWorking(true); await act(call('finishTask', task.id)); setWorking(false) }}>
-            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+            {working ? 'Finishing…' : '✓ Finish'}
           </button>
         )}
       </div>
@@ -784,7 +837,7 @@ function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, 
         {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
         <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
         <span className="flex-1" />
-        {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
+        {live ? <Pill tone="running" label="Live" /> : run.outcome === 'inconclusive' ? <Pill tone="attention" label="Inconclusive" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
         <span className="text-xs text-neutral-500">{run.started_at} UTC</span>
       </summary>
       <div className="border-t border-neutral-200 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">
@@ -911,8 +964,8 @@ export function HarnessModelPicker({
 }) {
   const models = harnesses.find((h) => h.id === harness)?.models ?? []
   return (
-    <div className="flex gap-3">
-      <label className="w-56">
+    <div className="flex flex-wrap gap-3 md:flex-nowrap">
+      <label className="w-full md:w-56">
         <span className="label">Agent</span>
         <select className="input" value={harness} onChange={(e) => onHarnessChange(e.target.value)}>
           {emptyOptionLabel !== undefined && <option value="">{emptyOptionLabel}</option>}
@@ -957,7 +1010,7 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
   const set = (ids: number[]) => act(call('setBlockers', task.id, ids))
   const candidates = tasks.filter((t) => t.id !== task.id && !task.blocked_by.includes(t.id))
   return (
-    <div className="flex-1">
+    <div className="min-w-0 flex-1">
       <span className="label">Blocked by</span>
       <div className="flex flex-wrap items-center gap-1.5">
         {task.blocked_by.map((id) => {
@@ -971,7 +1024,7 @@ function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act: Act })
           )
         })}
         {candidates.length > 0 && (
-          <select className="input w-auto text-xs" value="" onChange={(e) => e.target.value && set([...task.blocked_by, Number(e.target.value)])}>
+          <select className="input max-w-full w-auto text-xs" value="" onChange={(e) => e.target.value && set([...task.blocked_by, Number(e.target.value)])}>
             <option value="">+ Add blocker…</option>
             {candidates.map((t) => <option key={t.id} value={t.id}>#{t.number} {t.title}</option>)}
           </select>
@@ -1082,27 +1135,9 @@ export function Composer({ task, question, questionLabel, hasSession, agent, act
 
 const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
-/**
- * Finished cards don't offer finishing again, except a PR (updated with new commits) and a card worked on since
- * (it has a worktree again: finishing saves that work and removes it).
- */
-export function canFinishAgain(board: Pick<Board, 'finish_mode'>, task: Pick<Task, 'merged_at' | 'published_at' | 'finished_at' | 'pr_url' | 'worktree_path'>): boolean {
-  if (board.finish_mode === 'pr' || task.worktree_path) return true
-  return !(task.merged_at || task.published_at || task.finished_at)
-}
-
-export function finishButtonLabel(board: Pick<Board, 'finish_mode' | 'base_branch'>, task: Pick<Task, 'pr_url'> & { pr_number?: number | null }): string {
-  if (task.pr_number != null) return '✓ Finish' // following someone's PR: pushing is a Changes-tab action
-  switch (board.finish_mode) {
-    case 'pr':
-      return task.pr_url ? '⇡ Update PR' : '⇡ Open PR'
-    case 'merge':
-      return `⇡ Merge into ${board.base_branch}`
-    case 'publish':
-      return '⇡ Publish branch'
-    case 'notify':
-      return '✓ Finish'
-  }
+/** A finished card only offers finishing again once it was worked on since (it has a worktree again). */
+export function canFinishAgain(task: Pick<Task, 'finished_at' | 'worktree_path'>): boolean {
+  return !task.finished_at || !!task.worktree_path
 }
 
 /** Read-only PR context shown above the diff: the PR description, then its comments and reviews. */
@@ -1209,7 +1244,7 @@ export function ChangesTab({
     <div className="flex flex-col gap-3">
       <FinishPanel task={task} board={board} busy={busy} act={act} verification={verification} />
 
-      <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+      <div className="hidden rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800 md:flex"
         role="group" aria-label="Diff layout">
         {(['unified', 'split'] as const).map((option) => (
           <button
@@ -1295,7 +1330,7 @@ export function ChangesTab({
   )
 }
 
-/** Finishing: deliver per the board (merge / PR / publish / notify), remove the worktree, move to Done. */
+/** Finishing: commit leftover work to the branch, remove the worktree, move to Done. */
 export function FinishPanel({ task, board, busy, act, verification }: {
   task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
 }) {
@@ -1307,22 +1342,20 @@ export function FinishPanel({ task, board, busy, act, verification }: {
       This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
     </div>
   )
-  if (!task.branch) return null // never ran: nothing to finish
+  if (!task.branch || (task.uses_epic_context && !task.merge_base)) return null
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold">Finish</span>
-        {task.merged_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ merged into {board.base_branch}</span>}
         {task.pr_url && (
           <button className="text-xs text-purple-700 underline dark:text-purple-300" onClick={() => act(call('openPr', task.id))}>{task.pr_url}</button>
         )}
-        {task.published_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ pushed to origin/{task.branch}</span>}
         {task.finished_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ finished</span>}
         <div className="flex-1" />
-        {canFinishAgain(board, task) && (
+        {canFinishAgain(task) && (
           <button className="btn-primary" disabled={busy || working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
-            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+            {working ? 'Finishing…' : '✓ Finish'}
           </button>
         )}
       </div>

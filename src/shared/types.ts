@@ -19,16 +19,11 @@ export interface Trigger {
   runners?: AgentRunnerConfig[]
 }
 
-/** How a finished task gets into the base branch: a local merge, a pull request, a pushed branch (publish), or
- * nothing at all (notify only). */
-export type FinishMode = 'merge' | 'pr' | 'publish' | 'notify'
-
 export interface Board {
   id: number
   name: string
   repo_path: string
   base_branch: string
-  finish_mode: FinishMode
   /** 1 = every required board script must pass before the board's cards can be considered verified. */
   verification_required: number
   /** Script terminology alias of `verification_required`; the two always carry the same value. */
@@ -212,7 +207,7 @@ export interface Column {
   name: string
   position: number
   is_done: number
-  /** 1 = finish cards that enter this column (merged, PR'd, published or just notified, per the board's finish mode). */
+  /** 1 = finish cards that enter this column (see finish.ts). */
   finish_on_enter: number
   trigger: Trigger | null
   /** Deterministic board scripts run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
@@ -223,6 +218,9 @@ export interface Column {
   workflow_id?: number | null
   /** Set on the board's shared Backlog/Done columns; null on workflow-owned stages. */
   shared_role?: SharedColumnRole | null
+  /** Stable stage purpose; survives renames and prompt customization. */
+  review_role?: 'review' | 'pr-review' | null
+  build_role?: 'build' | null
 }
 
 export interface Task {
@@ -231,6 +229,10 @@ export interface Task {
   /** Board-local, user-facing number (#1, #2…): assigned on creation and never reused. */
   number: number
   epic_id: number | null
+  /** Include the linked epic and its cards in agent sessions. */
+  uses_epic_context?: boolean
+  /** Base commit from before the epic branches were combined for this card. */
+  epic_base_sha?: string
   column_id: number
   /** The workflow this card belongs to (metadata; routing still follows the column chain). */
   workflow_id?: number | null
@@ -248,24 +250,20 @@ export interface Task {
   blocked_by: number[]
   /** A blocker is still unresolved (computed). */
   blocked: boolean
-  /** No longer holds up dependents: its latest session succeeded, or it sits in a done column (computed). */
+  /** No longer holds up dependents: its latest session succeeded or it sits in a done column, and no finish failed (computed). */
   resolved: boolean
   /** 1 = once unblocked, move to the next ⚡ column and start (cleared when that happens or you move the card). */
   auto_start: number
-  /** Set once finished by a local merge. */
-  merged_at: string | null
   /**
    * The card's immutable diff baseline: the worktree commit (base plus blocker context) its own changes are measured
    * from. Recorded once when the card first runs; finishing never replaces it.
    */
   merge_base: string | null
-  /** Set once finished by opening a pull request. */
+  /** The pull request the card is linked to (or, on older cards, was finished with). */
   pr_url: string | null
   /** PR number when the card was created from a pull request. */
   pr_number: number | null
-  /** Set once finished by pushing the branch (publish mode). */
-  published_at: string | null
-  /** Set once a finish ran in notify mode: the card is done, nothing was merged, pushed or opened. */
+  /** Set once finished: leftover work is committed, the worktree removed and the branch kept. */
   finished_at: string | null
   /** This card's harness, overriding its ⚡ column's (null = the column's). */
   harness: string | null
@@ -371,11 +369,17 @@ export interface InboxItem {
   detail: string | null
 }
 
-/** A task proposed by "Break down", before the user approves it. `blockedBy` = indexes into the draft. */
+export const EPIC_TASKS_ARTIFACT = 'tasks.json'
+
+/** A proposed epic task before approval. `blockedBy` = indexes into the draft. */
 export interface DraftTask {
   title: string
   description: string
   blockedBy: number[]
+  /** Board-local numbers of existing blocker cards in the same epic. */
+  blockedByCards?: number[]
+  /** The workflow this task starts in (its id, or text the agent wrote that isn't one). Absent: the one chosen at approval. */
+  workflow?: number | string
 }
 
 export type EpicStatus = 'created' | 'ready' | 'in_progress' | 'done'
@@ -386,7 +390,7 @@ export interface Epic {
   title: string
   description: string
   color: string
-  /** Notify-mode only: one worktree holding every finished task branch merged, for reviewing the whole epic. */
+  /** One worktree holding every finished task branch merged, for reviewing the whole epic. */
   worktree_path: string | null
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null
@@ -401,7 +405,7 @@ export interface Breakdown {
   error: string | null
   /** Set while the session is paused on a [QUESTION], waiting for `answer()`. */
   question: string | null
-  mode?: 'brainstorm' | 'breakdown'
+  mode?: 'brainstorm' | 'breakdown' | 'chat'
 }
 
 /** Summary row for a persisted epic chat session. */
@@ -496,6 +500,7 @@ export interface Run {
   started_at: string
   ended_at: string | null
   ok: number | null
+  outcome?: 'done' | 'failed' | 'inconclusive' | null
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
@@ -509,10 +514,12 @@ export interface Run {
   runner_index: number | null
   /** Human label shown in the card's activity list. */
   runner_label: string | null
+  /** Captured when the session starts; survives later stage renames. */
+  build_role?: 'build' | null
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
-export type FanoutOutcome = 'done' | 'failed'
+export type FanoutOutcome = 'done' | 'failed' | 'inconclusive'
 
 /** One fan-out execution: several read-only runners on the same card and worktree, with a single route decision. */
 export interface FanoutGroup {

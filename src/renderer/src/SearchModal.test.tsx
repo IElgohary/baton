@@ -81,7 +81,7 @@ describe('SearchModal helpers and rendering', () => {
 
   it('deep-links TaskDialog into the targeted session run or artifact', () => {
     const board: Board = {
-      id: 1, name: 'Baton', repo_path: '/repo', base_branch: 'main', finish_mode: 'merge',
+      id: 1, name: 'Baton', repo_path: '/repo', base_branch: 'main', 
       verification_required: 0, verification_checks: []
     }
     const columns: Column[] = [
@@ -91,7 +91,7 @@ describe('SearchModal helpers and rendering', () => {
     const task: Task = {
       id: 12, number: 3, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Search card', description: '',
       branch: null, worktree_path: null, status: 'idle', artifacts: 2, blocked_by: [], blocked: false, resolved: false,
-      auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null, published_at: null,
+      auto_start: 0, merge_base: null, pr_url: null, pr_number: null, 
       finished_at: null, harness: null, model: null, finish_error: null, archived_at: '2026-12-13T00:00:00Z',
       attention: null, failure_bounces: 0, blocker: null, pr_comment_drafts: null
     }

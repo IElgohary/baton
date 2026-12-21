@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   buildPrReviewAttribution,
@@ -6,15 +6,19 @@ import {
   type TicketChatTrigger
 } from '../shared/analytics'
 import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, Run, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
+import { STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
+import { bounded, collectReviewEvidence } from '../shared/reviewEvidence'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
-import type { Db } from './db'
+import { LEGACY_STOCK_REVIEW_PROMPT, PREVIOUS_STOCK_REVIEW_PROMPT, type Db } from './db'
+import { renderEpicBackground, renderEpicContext, REVIEW_SCOPE_CHECK, SCOPE_CHECK } from './epicContext'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { protocol, startSession, type Marker, type Spawn } from './session'
+import { CONTINUE_PROMPT, protocol, startSession, type Marker, type SessionSpec, type Spawn } from './session'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
+import type { PrReviewEvidence } from './prs'
 import type { Verifier } from './verify'
 
 export interface RunnerDeps {
@@ -22,8 +26,9 @@ export interface RunnerDeps {
   harnesses: Harness[]
   /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
-  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'>
+  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'branchSha' | 'independentCommits' | 'hasRef' | 'isAncestor' | 'logOneline' | 'diffStat'> & Partial<Pick<Git, 'remoteUrl'>>
   spawn: Spawn
+  approve?: (taskTitle: string, ...args: Parameters<NonNullable<SessionSpec['approve']>>) => Promise<boolean>
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
   worktreeRoot: string
@@ -32,10 +37,114 @@ export interface RunnerDeps {
   push: (e: PushEvent) => void
   /** Desktop notification (e.g. the agent asked a question). */
   notify?: (kind: NotifyKind, title: string, body: string) => void
-  /** A card entered a column with a finish action (merge / PR). */
+  /** A card entered a done column: finish it. */
   onFinishColumn?: (taskId: number) => void
+  /** True while a card's finish is running: its dependents wait for the outcome. */
+  isFinishing?: (taskId: number) => boolean
   /** Hard cap on how long `waitForIdle` waits for a killed session to actually exit. */
   stopWaitMs?: number
+  /** Read-only GitHub evidence collector. Optional for isolated runner tests. */
+  collectPrReviewEvidence?: (repoPath: string, number: number) => Promise<PrReviewEvidence>
+}
+
+function needsCombinedCheckout(task: Task): boolean {
+  return Boolean(task.uses_epic_context && !task.merge_base)
+}
+
+function isReviewStage(column: Column): boolean {
+  return column.review_role === 'review' || column.review_role === 'pr-review'
+}
+
+/** Full-auto work outside Review. A one-off session in a read-only stage (say, a question in Plan) is not the build. */
+function isBuildWork(column: Column, permission: 'read' | 'full'): boolean {
+  return permission === 'full' && !isReviewStage(column) && column.trigger?.permission !== 'read'
+}
+
+function reviewPrompt(column: Column, prompt: string): string {
+  return isReviewStage(column) && (prompt === LEGACY_STOCK_REVIEW_PROMPT || prompt === PREVIOUS_STOCK_REVIEW_PROMPT)
+    ? STOCK_REVIEW_PROMPT : prompt
+}
+
+/** PR reviews are about someone's PR and combined cards about the whole epic, so neither is held to one card's scope. */
+function scopeCheck(column: Column, task: Task): string {
+  if (!column.trigger || column.review_role === 'pr-review' || task.uses_epic_context) return ''
+  return isReviewStage(column) ? REVIEW_SCOPE_CHECK : SCOPE_CHECK
+}
+
+/** A PR review whose findings are its result. One with its own failure route still sends defects there. */
+const isPrReport = (column: Column) => column.review_role === 'pr-review' && !column.trigger?.onFailure
+
+const ASK_FOR_PR = 'Which pull request should I review? Reply with its number or its GitHub link.'
+
+type PrReference = { number: number | null; repo: string | null; source: string; reason?: string }
+/**
+ * The PR a card is about, from its most authoritative source only: the linked PR, then PR URLs, then "PR 12", then
+ * "#12", then a bare number. Weaker matches are ignored, so "Fix 2 bugs" never competes with the card's linked PR.
+ */
+function prReferences(task: Task): PrReference[] {
+  const urls = (text: string, linked: boolean): PrReference[] => {
+    const source = linked ? 'linked PR URL' : 'card PR URL'
+    const m = text.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i)
+    if (!m) return linked ? [{ repo: null, number: null, source, reason: 'The linked PR URL is not a supported GitHub pull request URL.' }] : []
+    const number = Number(m[2])
+    return Number.isSafeInteger(number) && number > 0
+      ? [{ repo: m[1].toLowerCase().replace(/\.git$/, ''), number, source }]
+      : [{ repo: null, number: null, source, reason: 'PR URL must contain a positive safe integer number.' }]
+  }
+  if (task.pr_number != null && !(Number.isSafeInteger(task.pr_number) && task.pr_number > 0)) {
+    return [{ number: null, repo: null, source: 'linked PR number', reason: 'The linked PR number is not a positive safe integer.' }]
+  }
+  const text = `${task.title}\n${task.description}`
+  const numbers = (source: string, value: string, pattern: RegExp): PrReference[] =>
+    [...value.matchAll(pattern)].map((m) => Number(m[1])).filter((n) => Number.isSafeInteger(n) && n > 0).map((number) => ({ number, repo: null, source }))
+  const tiers: (() => PrReference[])[] = [
+    () => [
+      ...(task.pr_number != null ? [{ number: task.pr_number, repo: null, source: 'linked PR number' }] : []),
+      ...(task.pr_url ? urls(task.pr_url, true) : [])
+    ],
+    () => [...text.matchAll(/https?:\/\/github\.com\/[^\s<>"')\]]+/gi)].flatMap((m) => urls(m[0].replace(/[.,;]+$/, ''), false)),
+    () => numbers('card PR number', text, /\b(?:PR|pull request)(?:[ \t]+number)?[ \t:#]*(\d+)\b/gi),
+    () => numbers('card number', text, /(?:^|[\s([])#(\d+)\b/g),
+    () => [
+      ...numbers('card title number', task.title, /(?:^|\s)(\d+)(?=\s|$|[:.,])/g),
+      ...numbers('card description number', task.description, /^\s*(\d+)\s*$/g)
+    ]
+  ]
+  for (const tier of tiers) {
+    const found = tier()
+    if (found.length) return found
+  }
+  return []
+}
+
+function githubRepoFromRemote(remote: string): string | null {
+  const match = remote.trim().match(/^(?:(?:https?|ssh):\/\/github\.com\/|git@github\.com:)([^/]+\/[^/]+?)(?:\.git)?\/?$/i)
+  return match?.[1]?.toLowerCase() ?? null
+}
+
+function boundReviewText(value: string, max: number, label: string): string {
+  if (value.length <= max) return value
+  return `${value.slice(0, max)}\n\n[${label} truncated; ${value.length - max} characters omitted.]`
+}
+
+function renderPrEvidence(e: PrReviewEvidence): string {
+  const part = <T,>(name: string, value: { available: true; value: T } | { available: false; reason: string }, render: (v: T) => string, cap = 8_000) =>
+    value.available ? `### ${name}\n${boundReviewText(render(value.value), cap, `GitHub ${name.toLowerCase()}`)}` : `### ${name}\nUnavailable: ${value.reason}`
+  return [
+    `Source: GitHub PR #${e.requestedNumber}`,
+    part('Identity', e.identity, (v) => `PR #${v.number}${v.url ? ` — ${v.url}` : ''}`),
+    `### Metadata\n${(['title', 'description', 'headRefName', 'baseRefName'] as const).map((key) => {
+      const labels = { title: 'Title', description: 'Description', headRefName: 'Head branch', baseRefName: 'Base branch' }
+      const field = e.metadata[key]
+      return field.available ? `${labels[key]}: ${boundReviewText(field.value || (key === 'description' ? '(empty)' : ''), key === 'description' ? 4_000 : 512, labels[key])}` : `${labels[key]} unavailable: ${bounded(field.reason, 512)}`
+    }).join('\n')}`,
+    part('Changed files', e.changedFiles, (v) => v.length ? v.map((f) => `- ${f}`).join('\n') : '(none)', 5_000),
+    part('Checks', e.checks, (v) => v.length ? v.map((c) => `- ${c.name ?? '(unnamed)'}: ${c.conclusion ?? c.state ?? c.status ?? 'unknown'}${c.url ? ` — ${c.url}` : ''}`).join('\n') : '(no checks reported)', 5_000),
+    part('Diff', e.diff, (v) => v || '(empty diff)', 18_000),
+    `Head revision: ${e.revision.status}${e.revision.headRefOid ? ` (${e.revision.headRefOid})` : ''}${e.revision.observedHeadRefOid ? `; observed ${e.revision.observedHeadRefOid}` : ''}${e.revision.reason ? `; ${e.revision.reason}` : ''}`,
+    `Freshness: ${e.revision.status === 'verified' ? 'head unchanged during evidence collection' : e.revision.status === 'changed' ? 'stale; head changed during evidence collection' : 'unknown; head revision could not be verified'}`,
+    e.diffTruncated ? 'Notice: GitHub diff was truncated by the collector.' : ''
+  ].filter(Boolean).join('\n\n')
 }
 
 /** Fills `{{a.b}}` placeholders; unknown ones become ''. */
@@ -53,6 +162,65 @@ function renderHandoff(summary: string, log: string, stat: string): string {
     `### Commits since the base branch\n\n${log.trim() || '(no commits)'}`,
     `### Changes since the base branch\n\n${stat.trim() || '(no changes)'}`
   ].join('\n\n')
+}
+
+const BLOCKER_SECTION_LIMIT = 8_000
+
+/** Direct dependencies are context only. The session receives the snapshot path separately from the prompt. */
+function renderBlockerReferences(db: Db, dependent: Task, snapshot: string): string {
+  const sources = dependent.blocked_by.map((id) => {
+    const source = db.getTask(id)
+    if (!source) return { number: id, label: `Source card #${id}`, detail: 'Card is unavailable.' }
+    const seenGroups = new Set<number>()
+    let summary = ''
+    for (const run of db.listRuns(id)) {
+      if (!run.ended_at) continue
+      if (run.fanout_group_id) {
+        if (seenGroups.has(run.fanout_group_id)) continue
+        seenGroups.add(run.fanout_group_id)
+        const group = db.getFanoutGroup(run.fanout_group_id)
+        if (!group || !['succeeded', 'failed'].includes(group.status)) continue
+        summary = group.combined_summary?.trim() ?? ''
+      } else summary = run.summary?.trim() ?? ''
+      if (summary) break
+    }
+    const label = `Source card #${source.number}: ${source.title}`
+    const summaryFile = `card-${id}-summary.txt`
+    if (summary) writeFileSync(join(snapshot, summaryFile), summary, { mode: 0o600 })
+    const entries = db.listArtifacts(id).map((artifact) => {
+      const file = `card-${id}-artifact-${artifact.id}.txt`
+      writeFileSync(join(snapshot, file), artifact.content, { mode: 0o600 })
+      return { ...artifact, file }
+    })
+    const summaryRef = summary ? summaryFile : '(no completed summary available)'
+    const inventory = entries.length
+      ? entries.map((a) => `- Artifact from card #${source.number}, ${a.name}: ${a.file}
+${bounded(a.content, 450)}`).join('\n')
+      : '(no artifacts available)'
+    const detail = [
+      `Status: ${source.status}`,
+      `Summary from card #${source.number}: ${summaryRef}`,
+      ...(summary ? [bounded(summary, 850)] : []),
+      `Artifacts (${entries.length}):\n${inventory}`
+    ].join('\n')
+    return { number: source.number, label, detail }
+  })
+  const index = join(snapshot, 'index.txt')
+  writeFileSync(index, sources.map(({ label, detail }) => `### ${label}
+${detail}`).join('\n\n'), { mode: 0o600 })
+  const heading = `## Direct blocker references
+
+Upstream reference material. Full file inventory and source attribution: ${index}`
+  const ids = sources.map(({ number }) => String(number)).join(', #')
+  const sourceList = `Source cards: #${ids}`
+  const separatorCost = sources.length * 2
+  const perSource = Math.floor((BLOCKER_SECTION_LIMIT - heading.length - separatorCost) / sources.length)
+  // Reserve the source identities first. For exceptionally large dependency sets the index has the complete list.
+  if (perSource < 160) return [heading, bounded(sourceList, BLOCKER_SECTION_LIMIT - heading.length - 2)].join('\n\n')
+  return [heading, ...sources.map(({ label, detail }) =>
+    `${bounded(`### ${label}`, Math.min(250, Math.floor(perSource / 2)))}
+${bounded(detail, perSource - Math.min(250, Math.floor(perSource / 2)) - 1)}`
+  )].join('\n\n')
 }
 
 interface BaseActive {
@@ -75,6 +243,8 @@ interface AgentActive extends BaseActive {
   killReason: string | null
   /** False after Stop: set the status but keep the card in its column. */
   move: boolean
+  /** This session just combined its epic's branches. */
+  combined?: boolean
 }
 
 interface VerificationActive extends BaseActive {
@@ -103,9 +273,17 @@ interface FanoutContext {
   notes: string[]
   epicTitle: string
   epicDescription: string
+  epicContext: string
+  epicAttachments: HarnessAttachment[]
+  addDirs?: string[]
+  filesDir: string
   artifacts: { name: string; content: string }[]
   diff: string
   prevSummary: string
+  blockerReferences: string
+  blockerDirs: string[]
+  reviewEvidence: string
+  scriptOutput: string
   maxTurns: number
   idleTimeoutMin: number
 }
@@ -146,6 +324,37 @@ export function createRunner(d: RunnerDeps) {
   const idleWaiters = new Map<number, Set<(idle: boolean) => void>>() // taskId → waiters for its session to exit
 
   const changed = () => d.push({ type: 'changed' })
+
+  /** Combined cards get the whole epic; every other epic card gets its background, minus what its prompts already show. */
+  function epicContextFor(task: Task, prompts: string[]): string {
+    const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
+    if (!epic) return ''
+    return task.uses_epic_context ? renderEpicContext(d.db, epic, task)
+      : renderEpicBackground(d.db, epic, task, !prompts.every((p) => /{{\s*epic\.description\s*}}/.test(p)))
+  }
+
+  /** A column with its purpose worked out: a read-only step that sends failures back to a full-auto step is a Review. */
+  function stageOf(columnId: number): Column | undefined {
+    const col = d.db.getColumn(columnId)
+    if (!col || isReviewStage(col) || col.trigger?.permission !== 'read' || col.trigger.onFailure == null) return col
+    return d.db.getColumn(col.trigger.onFailure)?.trigger?.permission === 'full' ? { ...col, review_role: 'review' } : col
+  }
+
+  // Sessions delete their own copies when they end; anything here was left behind by a crash or a forced quit.
+  const handoffRoot = join(d.worktreeRoot, '.handoffs')
+  removeBlockerSnapshot(handoffRoot)
+
+  function createBlockerSnapshot(task: Task) {
+    if (!task.blocked_by.length) return undefined
+    mkdirSync(handoffRoot, { recursive: true, mode: 0o700 })
+    return mkdtempSync(join(handoffRoot, `card-${task.id}-`))
+  }
+
+  function removeBlockerSnapshot(path: string | undefined) {
+    if (!path) return
+    try { rmSync(path, { recursive: true, force: true }) }
+    catch (error) { console.error('Could not remove blocker snapshot', error) }
+  }
 
   /** Wake every `waitForIdle` caller once the task's session has actually finished. */
   function releaseIdle(taskId: number) {
@@ -312,7 +521,8 @@ export function createRunner(d: RunnerDeps) {
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger || columnScript(col)) d.db.enqueue(taskId, resume, null, [], correction, origin)
+    if (!resume && (col?.trigger || columnScript(col))) d.db.waitForGuidance(taskId)
+    if (col && (col.trigger || columnScript(col) || (!col.is_done && needsCombinedCheckout(task)))) d.db.enqueue(taskId, resume, null, [], correction, origin)
     else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
       if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
       d.db.setStatus(taskId, 'idle')
@@ -321,6 +531,9 @@ export function createRunner(d: RunnerDeps) {
     if (col?.is_done && !col.trigger && !columnScript(col)) d.onFinishColumn?.(taskId) // entering Done finishes the card
     pump() // also advances/starts dependents this card may have just unblocked
   }
+
+  /** A blocker in Done may still fail to finish; the finisher pumps again once it's settled. */
+  const blockerFinishing = (taskId: number) => d.db.getTask(taskId).blocked_by.some((id) => d.isFinishing?.(id))
 
   let advancing = false
   /**
@@ -334,6 +547,7 @@ export function createRunner(d: RunnerDeps) {
     try {
       for (const id of d.db.readyToAdvance()) {
         const t = d.db.getTask(id)
+        if (blockerFinishing(id)) continue
         const col = d.db.getColumn(t.column_id)!
         // A card parked in shared Backlog starts at its own workflow's entry, never at another lane's first stage.
         const entry = col.shared_role === 'backlog' && t.workflow_id != null ? d.db.workflowEntryColumn(t.workflow_id) : undefined
@@ -362,18 +576,21 @@ export function createRunner(d: RunnerDeps) {
   function neededSlots(q: Queued) {
     const task = d.db.getTask(q.taskId)
     const col = d.db.getColumn(task.column_id)
-    if (!col?.trigger) return 1
+    if (!col?.trigger || needsCombinedCheckout(task)) return 1
     if (q.resume && d.db.pendingRun(q.taskId)?.fanout_group_id) return 1
     return Math.max(1, runnerConfigs(col.trigger).length)
   }
 
   function pump() {
     if (closing || paused) return
+    for (const g of d.db.releaseFailedGuidance()) {
+      d.notify?.('failed', `Continuing without: ${g.title}`, `${g.waiting} card${g.waiting === 1 ? '' : 's'} waiting for it will run without this guidance.`)
+    }
     advanceReady()
     const max = Math.max(1, d.db.getSettings().maxConcurrency)
     // A group is admitted atomically: if all of its child slots don't fit, it stays queued as a whole.
     for (;;) {
-      const q = d.db.queued().find((x) => !active.has(x.taskId) && !d.db.isBlocked(x.taskId)
+      const q = d.db.queued().find((x) => !active.has(x.taskId) && !d.db.isBlocked(x.taskId) && !blockerFinishing(x.taskId)
         && slotsUsed() + neededSlots(x) <= max)
       if (!q) break
       d.db.setStatus(q.taskId, 'running') // off the queue now, even if start() throws early
@@ -381,10 +598,46 @@ export function createRunner(d: RunnerDeps) {
     }
   }
 
+  /** Where `{{card.files}}` points: the card's own folder, created only for prompts that use it, deleted with the card. */
+  function cardFilesDir(taskId: number, prompts: string[]): string {
+    const dir = d.attachments?.dirForTask(taskId)
+    if (!dir || !prompts.some((p) => /{{\s*card\.files\s*}}/.test(p))) return ''
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  /** The card has Build or Script results of its own, so a PR review has something to judge without a PR. */
+  const hasRecordedWork = (taskId: number) => d.db.listTaskVerificationEvidence(taskId).length > 0
+    || d.db.listRuns(taskId).some((run) => run.build_role === 'build' && run.ended_at)
+
+  const lacksPr = (task: Task) => prReferences(task).length === 0 && !hasRecordedWork(task.id)
+
+  /** A PR review without a PR asks for it before any reviewer starts; the answer is added to the card. */
+  function askForPr(task: Task, col: Column) {
+    const trigger = col.trigger!
+    const runId = d.db.createRun({ task_id: task.id, column_id: col.id, harness: trigger.harness, model: trigger.model })
+    d.db.setRunQuestion(runId, ASK_FOR_PR)
+    d.db.setStatus(task.id, 'waiting')
+    d.db.setTaskState(task.id, { attention: 'question' })
+    d.notify?.('question', `Question: ${task.title}`, ASK_FOR_PR)
+    changed()
+  }
+
   async function start(q: Queued) {
+    const asked = q.resume ? d.db.pendingRun(q.taskId) : undefined
+    if (asked?.question === ASK_FOR_PR) {
+      const task = d.db.getTask(q.taskId)
+      if (q.message && lacksPr(task)) d.db.updateTask(task.id, { description: `${task.description}\n\nPR: ${q.message.trim()}`.trim() })
+      if (q.message) d.db.appendEvent(asked.id, { kind: 'user', text: q.message })
+      d.db.setRunQuestion(asked.id, null)
+      d.db.finishRun(asked.id, true, ASK_FOR_PR)
+      q = { taskId: q.taskId, resume: false, message: undefined }
+    }
     // Verification columns run deterministic checks, never an agent session.
     const initial = d.db.getTask(q.taskId)
     const initialCol = d.db.getColumn(initial.column_id)
+    if (needsCombinedCheckout(initial)) return startSingle(q)
+    if (initialCol?.trigger && initialCol.review_role === 'pr-review' && q.message === undefined && !q.resume && lacksPr(initial)) return askForPr(initial, initialCol)
     if (initialCol && columnScript(initialCol)) return startScriptColumn(initial, initialCol)
     const fresh = q.message !== undefined && !q.resume
     const pending = q.resume ? d.db.pendingRun(q.taskId) : undefined
@@ -417,6 +670,7 @@ export function createRunner(d: RunnerDeps) {
 
   async function startSingle({ taskId, resume, message, attachmentIds = [], correction = false, trigger: origin }: Queued) {
     let a: AgentActive | undefined // set once the session's run exists
+    let blockerDir: string | undefined
     let resumeTurnCompleted = false
     const record = (event: SessionEvent) => {
       if (!a || a.detached) return
@@ -426,18 +680,19 @@ export function createRunner(d: RunnerDeps) {
 
     try {
       const task = d.db.getTask(taskId)
-      const col = d.db.getColumn(task.column_id)
+      const col = stageOf(task.column_id)
+      const combining = needsCombinedCheckout(task)
       const isPrSession = task.pr_number != null
       // The user's own message (an answer, a follow-up, or a new session's instruction) runs in any column.
       const fromUser = message !== undefined
       const fresh = fromUser && !resume // "New session": the message is the instruction, nothing is resumed
-      if (!col || (!col.trigger && !isPrSession && !fromUser)) { // trigger removed while queued
+      if (!col || (!col.trigger && !isPrSession && !fromUser && !combining)) { // trigger removed while queued
         d.db.setStatus(taskId, 'idle')
         return changed()
       }
       // An automatic Review -> Build bounce resumes the original builder. The failed reviewer is the newest run;
       // capture it before creating the correction's run row so its summary can be part of the first turn.
-      const correctionStart = correction && !resume && !fromUser && col.trigger?.permission === 'full'
+      const correctionStart = !combining && correction && !resume && !fromUser && col.trigger?.permission === 'full'
       const priorRuns = correctionStart ? d.db.listRuns(taskId) : []
       const [failedReview, ...olderRuns] = priorRuns
       const builder = olderRuns.find((run) => run.column_id === col.id && run.ended_at && run.fanout_group_id === null)
@@ -452,7 +707,7 @@ export function createRunner(d: RunnerDeps) {
       // The card's harness/model wins. A model carries over from the column or last run only if the harness matches.
       const harnessId = task.harness || col.trigger?.harness || last?.harness ||
         (d.harnesses.find((h) => d.resolveBin(h.id)) ?? d.harnesses[0])?.id || ''
-      const trigger = col.trigger && !fresh
+      const trigger = col.trigger && !fresh && !combining
         ? { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
         : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : harnessId === col.trigger?.harness ? col.trigger.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
       const { board } = d.db.getBoard(task.board_id)
@@ -472,7 +727,7 @@ export function createRunner(d: RunnerDeps) {
 
       // A write-enabled agent step must not spend tokens in a broken environment. Prepare the same checkout and
       // blocker merges a session would use, run only the environment gates, and create no run/session until they pass.
-      const needsPreflight = trigger.permission === 'full' && preflightScripts(scriptsOf(board)).length > 0
+      const needsPreflight = trigger.permission === 'full' && !(combining && last?.session_id) && preflightScripts(scriptsOf(board)).length > 0
       const previousBlocker = task.blocker
       let preflight: PreflightActive | undefined
       let prepared: { branch: string; worktree: string; notes: string[]; conflicted: boolean; events: SessionEvent[] } | undefined
@@ -495,7 +750,7 @@ export function createRunner(d: RunnerDeps) {
         d.db.setTaskState(taskId, { branch, worktree_path: worktree })
         await prepareCorrection(worktree)
         const events: SessionEvent[] = []
-        const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, true, (event) => events.push(event))
+        const { notes, conflicted } = await mergeBlockers(task.uses_epic_context ? [] : task.blocked_by, worktree, true, (event) => events.push(event))
         if (preflight.cancelled) {
           active.delete(taskId)
           releaseIdle(taskId)
@@ -546,14 +801,14 @@ export function createRunner(d: RunnerDeps) {
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
-      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
+      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       // A new session the user started stays in its column; everything else routes like the column says.
-      a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
+      a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: !combining && (Boolean(col.trigger) || fresh), updateStatus: true, move: !combining && Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
-      // New work isn't merged yet; auto-start has done its job once a session runs. The card's diff baseline
+      // New work isn't finished yet; auto-start has done its job once a session runs. The card's diff baseline
       // (`merge_base`) is deliberately kept: it is the immutable point its own changes are measured from.
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0 })
+      d.db.setTaskState(taskId, { finished_at: null, finish_error: null, auto_start: 0 })
       changed()
 
       const harness = d.harnesses.find((h) => h.id === trigger.harness)
@@ -584,7 +839,7 @@ export function createRunner(d: RunnerDeps) {
         await d.git.ensureWorktree(board.repo_path, board.base_branch, branch, worktree)
         d.db.setTaskState(taskId, { branch, worktree_path: worktree })
         await prepareCorrection(worktree)
-        const merged = await mergeBlockers(task.blocked_by, worktree, trigger.permission === 'full', record)
+        const merged = await mergeBlockers(task.uses_epic_context ? [] : task.blocked_by, worktree, trigger.permission === 'full', record)
         notes = merged.notes
         conflicted = merged.conflicted
       }
@@ -594,22 +849,34 @@ export function createRunner(d: RunnerDeps) {
       // recorded once and kept, so the card's own changes accumulate across sessions while inherited blocker work
       // stays out. A baseline that no longer exists / no longer contains this worktree is replaced with the current
       // worktree state, never compared against a moving merge-base (which could expose unrelated changes).
-      const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const combination = combining ? await prepareCombinedCheckout(task, board, worktree, record) : null
+      if (a.killReason) throw new Error(a.killReason)
+      const baseline = combining ? null : await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
+      const reviewSnapshot = !combining && isReviewStage(col) ? await collectReviewSnapshot(taskId, task, col, worktree, board, reviewBase) : null
+      const reviewEvidence = reviewSnapshot?.text ?? ''
       const taskAtts = d.attachments?.resolveTask(taskId) ?? []
       const epicAtts = task.epic_id ? (d.attachments?.resolveEpic(task.epic_id) ?? []) : []
       const msgAtts = attachmentIds.length ? (d.attachments?.resolveByIds(attachmentIds) ?? []) : []
       const contextAtts = dedupeAttachments(epicAtts, taskAtts)
+      const epicContext = epicContextFor(task, [trigger.prompt])
       // For a resumed session, only task/epic attachments not yet sent in this run's transcript are new.
       const sentInReuse = reuse ? new Set(d.db.sentAttachmentIds(reuse.id)) : null
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
-      const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
+      const filesDir = cardFilesDir(taskId, [trigger.prompt])
+      const attachmentDirs = d.attachments?.readDirs(taskId, task.epic_id) ?? []
       const renderPrompt = async () => {
-        let prompt = render(trigger.prompt, {
+        const template = reviewPrompt(col, trigger.prompt)
+        const usesDiff = /{{\s*diff\s*}}/.test(template)
+        const diff = reviewSnapshot?.diff ?? (usesDiff || (!combining && task.epic_base_sha)
+          ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined)
+          : '')
+        let prompt = render(template, {
           'task.title': task.title,
           'task.description': task.description,
           'task.attachments': taskAttSection,
@@ -617,6 +884,7 @@ export function createRunner(d: RunnerDeps) {
           'epic.description': epic?.description ?? '',
           'epic.attachments': epicAttSection,
           'prev.summary': d.db.lastSummary(taskId),
+          'review.evidence': reviewEvidence ? `## Runtime review evidence\n\n${reviewEvidence}` : '',
           // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
           'script.output': formatScriptOutput({
             checks: scriptsOf(board),
@@ -632,20 +900,23 @@ export function createRunner(d: RunnerDeps) {
           branch,
           base: board.base_branch,
           worktree,
-          diff: trigger.prompt.includes('{{diff}}') ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined) : '',
+          'card.files': filesDir,
+          diff,
           artifacts: artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
           ...Object.fromEntries(artifacts.map((x) => [`artifact.${x.name}`, x.content]))
         })
         if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
-        return prompt
+        const combinedPatch = task.epic_base_sha && !combining && !reviewSnapshot && !usesDiff ? `## Combined epic changes\n\n${diff}` : ''
+        return [prompt, epicContext, scopeCheck(col, task), combinedPatch].filter(Boolean).join('\n\n')
       }
-      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })
+      const singleReview = !combining && Boolean(col.trigger && (col.trigger.runners?.length ?? 1) <= 1 && isReviewStage(col))
+      const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: singleReview, prReview: isPrReport(col) })
       // A resumed session already knows the rules; a fresh one (nothing to resume) needs them with the answer.
       // PR sessions always get a concise draft/approval rules reminder so the gate stays active.
       const prompt = correctionStart ? '' : await renderPrompt()
       const buildFreshBuilderTurn = async () => `${await renderPrompt()}${rules}\n\n${handoff}`
-      const context = formatUserTurn(`Task: ${task.title}\n\n${task.description}`, contextAtts)
+      const context = formatUserTurn([`Task: ${task.title}\n\n${task.description}`, epicContext].filter(Boolean).join('\n\n'), contextAtts)
       const newContextSection = reuse ? formatAttachmentsSection('Newly attached files', newContextAtts) : ''
       const rawUserTurnText = message !== undefined ? formatUserTurn(message, msgAtts) : ''
       const userTurnText = newContextSection
@@ -684,6 +955,13 @@ export function createRunner(d: RunnerDeps) {
                   : `${prompt}\n\nMessage from the user:\n${userTurnText}${rules}`)
             : (reuse ? `Run this step again on the current state of the worktree.\n\n${prompt}` : prompt + rules)
       }
+      if (combination) firstTurn += `\n\n${combination.instructions}`
+      const dependent = d.db.getTask(taskId)
+      blockerDir = createBlockerSnapshot(dependent)
+      const blockerReferences = blockerDir ? renderBlockerReferences(d.db, dependent, blockerDir) : ''
+      const addDirs = [...new Set([...attachmentDirs, ...(blockerDir ? [blockerDir] : [])])]
+      if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
+      if (reviewEvidence && !firstTurn.includes(reviewEvidence)) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
       const firstTurnAttachments: HarnessAttachment[] =
         reuse ? dedupeAttachments(newContextAtts, msgAtts) : dedupeAttachments(contextAtts, msgAtts)
 
@@ -711,10 +989,12 @@ export function createRunner(d: RunnerDeps) {
         resume: reuse?.session_id ?? (resumingCorrection ? builder!.session_id ?? undefined : undefined),
         addDirs,
         firstTurn,
+        continuePrompt: singleReview ? `${CONTINUE_PROMPT} If you cannot reach a verdict because evidence is missing, end with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict.` : undefined,
         firstTurnAttachments,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        approve: d.approve?.bind(null, task.title),
         onEvent: record,
         onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(runId, id) },
         onArtifact: (x) => {
@@ -737,7 +1017,17 @@ export function createRunner(d: RunnerDeps) {
       a.stop = session.kill
       a.forceStop = session.forceKill
       if (a.killReason) session.kill(a.killReason) // killed while starting
-      const result = await session.result
+      let result = await session.result
+      if (combination && result.type === 'done' && !a.killReason && !a.detached) {
+        const tip = await d.git.headSha(worktree)
+        const includes = await Promise.all(combination.heads.map((sha) => d.git.isAncestor(worktree, sha, tip)))
+        if (includes.some((included) => !included) || await d.git.isDirty(worktree)) {
+          result = { type: 'failed', text: 'The combined checkout is incomplete. Finish merging the source commits and commit the resolution in this card before running it again.' }
+        } else if (!a.killReason && !a.detached) {
+          d.db.setTaskState(taskId, { merge_base: tip })
+          a.combined = true
+        }
+      }
 
       // A correction resumes the builder's stored harness session. If that session is gone, the harness can fail
       // before completing a single turn. Finish that attempt quietly and try exactly one fresh builder instead.
@@ -770,19 +1060,20 @@ export function createRunner(d: RunnerDeps) {
       // The failed resume belongs to the same step: record it without routing the card or counting a bounce.
       d.db.finishRun(resumeActive.runId, false, resumeSummary, identity ?? undefined)
       // One fresh builder, never a resume, so it cannot trigger this fallback again. Its own failure routes normally.
-      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
+      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       a = { kind: 'agent', detached: false, stop: null, forceStop: null, runId: freshRunId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
       active.set(taskId, a)
       record({ kind: 'info', text: `${resumeSummary}. Started a fresh builder instead.` })
       record({ kind: 'info', text: `Started ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const fallbackSession = startSession({
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
-        firstTurn: fallbackTurn,
+        firstTurn: blockerReferences ? `${fallbackTurn}\n\n${blockerReferences}` : fallbackTurn,
         addDirs,
         firstTurnAttachments,
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        approve: d.approve?.bind(null, task.title),
         onEvent: record,
         onSessionId: (id) => { if (!a?.detached) d.db.setRunSession(freshRunId, id) },
         onArtifact: (x) => {
@@ -823,6 +1114,8 @@ export function createRunner(d: RunnerDeps) {
       }
       record({ kind: 'info', text: msg })
       await finish(taskId, a, { type: 'failed', text: msg })
+    } finally {
+      removeBlockerSnapshot(blockerDir)
     }
   }
 
@@ -853,9 +1146,10 @@ export function createRunner(d: RunnerDeps) {
    */
   async function startFanout({ taskId, resume, message }: Queued) {
     let a: FanoutActive | undefined
+    let blockerDir: string | undefined
     try {
       const task = d.db.getTask(taskId)
-      const col = d.db.getColumn(task.column_id)
+      const col = stageOf(task.column_id)
       if (!col?.trigger) {
         d.db.setStatus(taskId, 'idle')
         return changed()
@@ -893,7 +1187,7 @@ export function createRunner(d: RunnerDeps) {
         groupId, children, outcomes: new Map(), cancelled: false, killReason: null, context: null
       }
       active.set(taskId, a)
-      d.db.setTaskState(taskId, { merged_at: null, published_at: null, finished_at: null, auto_start: 0, attention: null })
+      d.db.setTaskState(taskId, { finished_at: null, finish_error: null, auto_start: 0, attention: null })
       changed()
 
       if (resuming) {
@@ -908,7 +1202,7 @@ export function createRunner(d: RunnerDeps) {
           } else if (run.ended_at !== null) {
             child.live = false
             child.terminal = true
-            a!.outcomes.set(child.index, { type: run.ok ? 'done' : 'failed', text: run.summary ?? '' })
+            a!.outcomes.set(child.index, { type: run.outcome === 'inconclusive' ? 'inconclusive' : (run.outcome === 'failed' || run.outcome === 'done' ? run.outcome : run.ok ? 'done' : 'failed'), text: run.summary ?? '' })
           } else {
             child.live = false
           }
@@ -938,25 +1232,37 @@ export function createRunner(d: RunnerDeps) {
       d.db.setTaskState(taskId, { branch, worktree_path: worktree })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
-      const { notes, conflicted } = await mergeBlockers(task.blocked_by, worktree, false, (e) => {
+      const { notes, conflicted } = await mergeBlockers(task.uses_epic_context ? [] : task.blocked_by, worktree, false, (e) => {
         for (const child of a!.children) recordFanout(taskId, child, e)
       })
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
       const baseline = await ensureBaseline(taskId, board.repo_path, worktree, conflicted)
+      const reviewBase = task.epic_base_sha ?? baseline
 
       const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
       const artifacts = d.db.listArtifacts(taskId)
       const prevSummary = d.db.lastSummary(taskId)
-      const diff = effective.some((c) => c.prompt.includes('{{diff}}'))
-        ? await d.git.diff(worktree, board.base_branch, baseline ? { from: baseline } : undefined)
-        : ''
+      const reviewSnapshot = isReviewStage(col) ? await collectReviewSnapshot(taskId, d.db.getTask(taskId), col, worktree, board, reviewBase) : null
+      const diff = reviewSnapshot?.diff ?? (task.epic_base_sha || effective.some((c) => /{{\s*diff\s*}}/.test(c.prompt))
+        ? await d.git.diff(worktree, board.base_branch, reviewBase ? { from: reviewBase } : undefined)
+        : '')
       if (a!.cancelled) return abortFanoutStart(taskId, a!)
 
+      const dependent = d.db.getTask(taskId)
+      blockerDir = createBlockerSnapshot(dependent)
+      const blockerReferences = blockerDir ? renderBlockerReferences(d.db, dependent, blockerDir) : ''
       a!.context = {
         task: d.db.getTask(taskId), column: col, boardName: board.name, baseBranch: board.base_branch,
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
+        epicContext: [epicContextFor(task, effective.map((c) => c.prompt)), scopeCheck(col, task)].filter(Boolean).join('\n\n'),
+        epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
+        addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
+        filesDir: cardFilesDir(taskId, effective.map((c) => c.prompt)),
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
-        diff, prevSummary, maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
+        diff, prevSummary, blockerReferences, blockerDirs: blockerDir ? [blockerDir] : [],
+        reviewEvidence: reviewSnapshot?.text ?? '',
+        scriptOutput: formatScriptOutput({ checks: scriptsOf(board), evidence: d.db.listTaskVerificationEvidence(taskId) }),
+        maxTurns: settings.maxTurns, idleTimeoutMin: settings.idleTimeoutMin
       }
 
       const toStart = resuming
@@ -984,11 +1290,14 @@ export function createRunner(d: RunnerDeps) {
         a.outcomes.set(child.index, { type: 'failed', text: msg })
       }
       maybeFinishFanout(taskId, a)
+    } finally {
+      removeBlockerSnapshot(blockerDir)
     }
   }
 
-  async function launchFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, answer?: string) {
-    const ctx = a.context
+  async function launchFanoutChild(taskId: number, a: FanoutActive, child: FanoutChild, answer?: string, refresh = false) {
+    let ctx = a.context
+    let blockerDir: string | undefined
     if (!ctx) return
     const run = child.runId ? d.db.getRun(child.runId) : undefined
     const reuse = run?.session_id && run.harness === child.config.harness ? run : undefined
@@ -1006,40 +1315,60 @@ export function createRunner(d: RunnerDeps) {
     a.outcomes.delete(child.index)
 
     try {
+      if (refresh) {
+        const task = d.db.getTask(taskId)
+        const board = d.db.getBoard(task.board_id).board
+        const review = isReviewStage(ctx.column)
+          ? await collectReviewSnapshot(taskId, task, ctx.column, ctx.worktree, board, task.epic_base_sha ?? task.merge_base)
+          : null
+        if (a.cancelled) throw new Error(a.killReason ?? 'Review cancelled')
+        blockerDir = createBlockerSnapshot(task)
+        ctx = {
+          ...ctx, task, diff: review?.diff ?? ctx.diff, reviewEvidence: review?.text ?? ctx.reviewEvidence,
+          blockerReferences: blockerDir ? renderBlockerReferences(d.db, task, blockerDir) : '',
+          blockerDirs: blockerDir ? [blockerDir] : []
+        }
+      }
+
       const harness = d.harnesses.find((h) => h.id === child.config.harness)
       if (!harness) throw new Error(`Unknown harness "${child.config.harness}"`)
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
 
-      const prompt = render(child.config.prompt, {
+      const basePrompt = render(reviewPrompt(ctx.column, child.config.prompt), {
         'task.title': ctx.task.title,
         'task.description': ctx.task.description,
         'epic.title': ctx.epicTitle,
         'epic.description': ctx.epicDescription,
         'prev.summary': ctx.prevSummary,
-        'script.output': formatScriptOutput({
-          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
-          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
-        }),
-        'verification.output': formatScriptOutput({
-          checks: scriptsOf(d.db.getBoard(ctx.task.board_id).board),
-          evidence: d.db.listTaskVerificationEvidence(ctx.task.id)
-        }),
+        'review.evidence': ctx.reviewEvidence ? `## Runtime review evidence\n\n${ctx.reviewEvidence}` : '',
+        'script.output': ctx.scriptOutput,
+        'verification.output': ctx.scriptOutput,
         'column.name': ctx.column.name,
         'board.name': ctx.boardName,
         branch: ctx.branch,
         base: ctx.baseBranch,
         worktree: ctx.worktree,
+        'card.files': ctx.filesDir,
         diff: ctx.diff,
         artifacts: ctx.artifacts.map((x) => `### ${x.name}\n\n${x.content}`).join('\n\n'),
         ...Object.fromEntries(ctx.artifacts.map((x) => [`artifact.${x.name}`, x.content]))
       })
-      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + (harness.promptNote?.('read') ?? '') + protocol({ questions: true })
+      const combinedPatch = ctx.task.epic_base_sha && !isReviewStage(ctx.column) && !/{{\s*diff\s*}}/.test(child.config.prompt) ? `## Combined epic changes\n\n${ctx.diff}` : ''
+      const prompt = [basePrompt, ctx.epicContext, combinedPatch, formatAttachmentsSection('Attached files for this epic', ctx.epicAttachments)].filter(Boolean).join('\n\n')
+      const reviewGroup = isReviewStage(ctx.column)
+      const rules = (ctx.notes.length ? `\n\n${ctx.notes.join('\n')}` : '') + protocol({ questions: true, inconclusive: reviewGroup, prReview: isPrReport(ctx.column) })
       const firstTurn = answer !== undefined
         ? (reuse ? answer : `${prompt}\n\nYou asked the user: ${asked ?? ''}\nTheir answer: ${answer}${rules}`)
         : resuming && reuse
           ? `Run this step again on the current state of the worktree.\n\n${prompt}`
           : prompt + rules
+      const withBlockerReferences = ctx.blockerReferences
+        ? `${firstTurn}\n\n${ctx.blockerReferences}`
+        : firstTurn
+      const withEvidence = ctx.reviewEvidence && !withBlockerReferences.includes(ctx.reviewEvidence)
+        ? `${withBlockerReferences}\n\n## Runtime review evidence\n\n${ctx.reviewEvidence}`
+        : withBlockerReferences
 
       recordFanout(taskId, child, {
         kind: 'info',
@@ -1048,9 +1377,12 @@ export function createRunner(d: RunnerDeps) {
       const session = startSession({
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
-        firstTurn,
+        addDirs: [...new Set([...(ctx.addDirs ?? []), ...ctx.blockerDirs])],
+        firstTurnAttachments: ctx.epicAttachments,
+        firstTurn: withEvidence,
         maxTurns: ctx.maxTurns,
         idleTimeoutMin: ctx.idleTimeoutMin,
+        continuePrompt: reviewGroup ? `${CONTINUE_PROMPT} If you cannot reach a verdict because evidence is missing, end with [INCONCLUSIVE] followed by what evidence is missing and why it prevents a verdict.` : undefined,
         spawn: d.spawn,
         onEvent: (e) => recordFanout(taskId, child, e),
         onSessionId: (id) => d.db.setRunSession(child.runId, id),
@@ -1079,6 +1411,8 @@ export function createRunner(d: RunnerDeps) {
       const msg = e instanceof Error ? e.message : String(e)
       recordFanout(taskId, child, { kind: 'info', text: msg })
       finishFanoutChild(taskId, a, child, { type: 'failed', text: msg })
+    } finally {
+      removeBlockerSnapshot(blockerDir)
     }
   }
 
@@ -1116,7 +1450,11 @@ export function createRunner(d: RunnerDeps) {
     child.terminal = true
     const ok = o.type === 'done'
     d.db.setRunQuestion(child.runId, null) // a retried question must not leave a stale prompt behind
-    d.db.finishRun(child.runId, ok, o.text)
+    d.db.finishRun(child.runId, ok, o.text, undefined, o.type === 'inconclusive' ? 'inconclusive' : undefined)
+    if (o.type === 'inconclusive') {
+      const event = { kind: 'info' as const, text: `Inconclusive: ${o.text}` }
+      if (d.db.appendEvent(child.runId, event)) d.push({ type: 'session', runId: child.runId, taskId, event })
+    }
     a.outcomes.set(child.index, o)
     maybeFinishFanout(taskId, a)
   }
@@ -1147,13 +1485,16 @@ export function createRunner(d: RunnerDeps) {
     }
 
     const failed = a.children.some((c) => a.outcomes.get(c.index)?.type === 'failed')
+    // One reviewer's gap doesn't hold up a PR review the others finished: the summary carries it to the next step.
+    const partial = d.db.getColumn(a.columnId)?.review_role === 'pr-review' && a.children.some((c) => a.outcomes.get(c.index)?.type === 'done')
+    const inconclusive = !failed && !partial && a.children.some((c) => a.outcomes.get(c.index)?.type === 'inconclusive')
     const summary = a.children.map((c) => {
       const o = a.outcomes.get(c.index)
-      return `## ${c.label}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : 'Done')}`
+      return `## ${c.label}${o?.type === 'inconclusive' ? ' — Inconclusive' : ''}\n${o?.text || (o?.type === 'failed' ? 'Agent reported failure' : o?.type === 'inconclusive' ? 'Evidence missing; no verdict' : 'Done')}`
     }).join('\n\n')
     const claimed = d.db.finalizeFanoutGroup(a.groupId, {
-      status: failed ? 'failed' : 'succeeded',
-      outcome: failed ? 'failed' : 'done',
+      status: failed || inconclusive ? 'failed' : 'succeeded',
+      outcome: failed ? 'failed' : inconclusive ? 'inconclusive' : 'done',
       combined_summary: summary
     })
     if (!claimed) {
@@ -1162,7 +1503,7 @@ export function createRunner(d: RunnerDeps) {
       pump()
       return
     }
-    routeFanout(taskId, a, !failed, summary)
+    routeFanout(taskId, a, failed ? 'failed' : inconclusive ? 'inconclusive' : 'done', summary)
   }
 
   function maybeFinishCancelledFanout(taskId: number, a: FanoutActive) {
@@ -1172,14 +1513,15 @@ export function createRunner(d: RunnerDeps) {
     pump()
   }
 
-  function routeFanout(taskId: number, a: FanoutActive, ok: boolean, summary: string) {
+  function routeFanout(taskId: number, a: FanoutActive, outcome: 'done' | 'failed' | 'inconclusive', summary: string) {
     if (active.get(taskId) === a) active.delete(taskId)
     try {
       if (!a.updateStatus) return
       const task = d.db.getTask(taskId)
+      const ok = outcome === 'done'
       d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
       const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
-      const next = ok ? trigger?.onSuccess : trigger?.onFailure
+      const next = outcome === 'inconclusive' ? undefined : ok ? trigger?.onSuccess : trigger?.onFailure
       const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
       let to = nextCol?.board_id === task.board_id ? nextCol : undefined
       if (!ok && to) {
@@ -1200,6 +1542,10 @@ export function createRunner(d: RunnerDeps) {
           d.db.setFanoutGroup(a.groupId, { combined_summary: summary })
         }
       }
+      if (outcome === 'inconclusive') {
+        d.db.setTaskState(taskId, { attention: 'failed' })
+        d.notify?.('failed', `Failed: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: Inconclusive review\n${summary}`)
+      }
       if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
         d.db.setTaskState(taskId, { failure_bounces: 0 })
       }
@@ -1207,7 +1553,7 @@ export function createRunner(d: RunnerDeps) {
         d.db.moveTask(taskId, to.id, Number.MAX_SAFE_INTEGER)
         enter(taskId, false, !ok && to.trigger?.permission === 'full' && Boolean(d.db.lastRun(taskId, to.id)))
       }
-      if (!to?.trigger && !columnScript(to) && !to?.is_done) {
+      if (outcome !== 'inconclusive' && !to?.trigger && !columnScript(to) && !to?.is_done) {
         d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
         d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`,
           `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
@@ -1226,7 +1572,7 @@ export function createRunner(d: RunnerDeps) {
       changed()
       return pump()
     }
-    await launchFanoutChild(taskId, a, child, text)
+    await launchFanoutChild(taskId, a, child, text, true)
   }
 
   /**
@@ -1246,6 +1592,63 @@ export function createRunner(d: RunnerDeps) {
     return head
   }
 
+  async function prepareCombinedCheckout(task: Task, board: Board, worktree: string, record: (e: SessionEvent) => void) {
+    const base = task.epic_base_sha ?? await d.git.headSha(worktree)
+    if (!base) throw new Error('Could not read the combined card’s base revision.')
+    if (!task.epic_base_sha) d.db.setTaskState(task.id, { epic_base_sha: base })
+    const sources = new Map<string, Task>()
+    for (const id of task.blocked_by) {
+      const card = d.db.getTask(id)
+      if (!card.branch) continue // completed manual card with no code
+      if (card.worktree_path && existsSync(card.worktree_path) && await d.git.isDirty(card.worktree_path)) {
+        if (active.has(card.id)) throw new Error(`Card #${card.number} is still being worked on. Let it finish before combining its branch.`)
+        await d.git.commitAll(card.worktree_path, `Baton: uncommitted work from "${card.title}"`)
+      }
+      let sha = await d.git.branchSha(board.repo_path, card.branch)
+      if (!sha) { // merged and deleted, usually: its last commit is then already in base
+        sha = d.db.lastHeadSha(card.id, card.branch) ?? ''
+        if (!sha || !(await d.git.hasRef(board.repo_path, `${sha}^{commit}`))) {
+          throw new Error(`Card #${card.number}'s branch ${card.branch} is gone and its commits can't be found. Restore the branch, or remove the card from this card's blockers if its work is already in ${board.base_branch}.`)
+        }
+        record({ kind: 'info', text: `Branch ${card.branch} is gone: using card #${card.number}'s last recorded commit ${sha.slice(0, 12)}.` })
+      }
+      if (!sources.has(sha)) sources.set(sha, card)
+    }
+    const independent = await d.git.independentCommits(board.repo_path, [base, ...sources.keys()])
+    const head = await d.git.headSha(worktree)
+    let mergeInProgress = await d.git.hasRef(worktree, 'MERGE_HEAD')
+    const remaining: string[] = []
+    for (const [sha, card] of sources) {
+      if (!independent.has(sha) || await d.git.isAncestor(worktree, sha, head)) continue
+      if (mergeInProgress) {
+        if (await d.git.isAncestor(worktree, sha, 'MERGE_HEAD')) continue
+        remaining.push(`- Card #${card.number}, commit ${sha}`)
+        continue
+      }
+      const merged = await d.git.merge(worktree, sha)
+      if (merged.ok) continue
+      if (!merged.conflicts.length) throw new Error(`Could not merge card #${card.number}: ${merged.error}`)
+      mergeInProgress = true
+      record({ kind: 'info', text: `Merging card #${card.number} conflicted in ${merged.conflicts.join(', ')}.` })
+    }
+    const instructions = [
+      '## Combine the epic branches',
+      'Work in this card’s checkout. Preserve the intended changes from each source card. Ask the user if the resolution depends on a product decision.',
+      mergeInProgress ? 'Resolve the merge in progress and commit it before starting another merge.' : '',
+      remaining.length ? `Then merge these commits in order and resolve any conflicts:\n${remaining.join('\n')}` : '',
+      'Run checks relevant to the combined changes. Leave a clean, committed worktree and report the results.'
+    ].filter(Boolean).join('\n\n')
+    return { heads: [...independent, base], instructions }
+  }
+
+  /** `b` is a workflow's AGENTS.md card and this worktree already holds the section it adds. */
+  function hasGuidance(b: Task, worktree: string): boolean {
+    const heading = b.description.match(/^## .+$/m)?.[0]
+    return heading !== undefined && d.db.isGuidance(b.id) && ['AGENTS.md', 'CLAUDE.md'].some((f) => {
+      try { return readFileSync(join(worktree, f), 'utf8').includes(heading) } catch { return false }
+    })
+  }
+
   /**
    * Bring blockers' work into this task's worktree: merge each blocker branch (committing a blocker's leftover
    * uncommitted work first). Runs at every session start; already-merged branches are a no-op. Returns notes for
@@ -1260,7 +1663,15 @@ export function createRunner(d: RunnerDeps) {
         await d.git.commitAll(b.worktree_path, `Baton: uncommitted work from "${b.title}"`)
           .catch((e) => record({ kind: 'info', text: `Could not commit ${b.branch}'s leftover changes: ${e.message}` }))
       }
-      const r = await d.git.merge(worktree, b.branch)
+      let r = await d.git.merge(worktree, b.branch)
+      if (!r.ok && !r.conflicts.length) { // the user may have merged and deleted the branch
+        const sha = d.db.lastHeadSha(b.id, b.branch)
+        if (sha) r = await d.git.merge(worktree, sha)
+      }
+      if (!r.ok && hasGuidance(b, worktree)) { // squash-merged into the base: the worktree already has it
+        if (r.conflicts.length) await d.git.abortMerge(worktree)
+        continue
+      }
       if (r.ok) {
         if (r.changed) record({ kind: 'info', text: `Merged blocker branch ${b.branch} ("${b.title}")` })
       } else if (r.conflicts.length && canResolve) {
@@ -1312,7 +1723,7 @@ export function createRunner(d: RunnerDeps) {
 
       const fresh = d.db.getTask(taskId)
       // A deterministic step cannot ask an agent to resolve conflicts, so a conflicting blocker merge is aborted.
-      await mergeBlockers(fresh.blocked_by, worktree, false, () => {})
+      await mergeBlockers(fresh.uses_epic_context ? [] : fresh.blocked_by, worktree, false, () => {})
       if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })
 
       const script = columnScript(col)
@@ -1452,6 +1863,121 @@ export function createRunner(d: RunnerDeps) {
     return identity
   }
 
+  function reviewEvidenceFor(taskId: number, board: Board, currentSha: string, isDirty: boolean | null): string {
+    const gaps: string[] = []
+    let scripts = [] as ReturnType<typeof scriptsOf>
+    let evidence = [] as ReturnType<Db['listTaskVerificationEvidence']>
+    let buildRuns: Run[] = []
+    let buildArtifacts: ReturnType<Db['listArtifacts']> = []
+    try { scripts = scriptsOf(board) } catch (e) { gaps.push(`Script definitions unavailable: ${String(e)}`) }
+    try { evidence = d.db.listTaskVerificationEvidence(taskId) } catch (e) { gaps.push(`Recorded Script results unavailable: ${String(e)}`) }
+    try {
+      buildRuns = d.db.listRuns(taskId).filter((run) => run.build_role === 'build')
+    } catch (e) { gaps.push(`Build run summaries unavailable: ${String(e)}`) }
+    try { buildArtifacts = d.db.listArtifacts(taskId) } catch (e) { gaps.push(`Build artifacts unavailable: ${String(e)}`) }
+    return [collectReviewEvidence({ scripts, evidence, currentSha, isDirty, buildRuns, buildArtifacts }), ...gaps].join('\n\n')
+  }
+
+  async function collectReviewSnapshot(taskId: number, task: Task, column: Column, worktree: string, board: Board, baseline: string | null): Promise<{ text: string; diff: string }> {
+    const activeRun = active.get(taskId)
+    if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
+    const sections: string[] = []
+    let reviewDiff = ''
+    const refs = column.review_role === 'pr-review' || task.pr_number != null || task.pr_url ? prReferences(task) : []
+    const invalidRefs = refs.filter((r) => r.reason)
+    const numbers = [...new Set(refs.map((r) => r.number).filter((n): n is number => n !== null))]
+    const repos = [...new Set(refs.map((r) => r.repo).filter((r): r is string => !!r))]
+    if (invalidRefs.length) {
+      sections.push(`## GitHub PR evidence\nUnavailable: ${invalidRefs.map((r) => r.reason).join(' ')}`)
+    } else if (numbers.length > 1) {
+      sections.push(`## GitHub PR evidence\nUnavailable: conflicting PR references were found (${numbers.map((n) => `#${n}`).join(', ')}).`)
+    } else if (repos.length > 1) {
+      sections.push(`## GitHub PR evidence\nUnavailable: PR URLs refer to different repositories (${repos.join(', ')}).`)
+    } else if (numbers.length === 1 && d.collectPrReviewEvidence) {
+      const num = numbers[0]
+      try {
+        let canLookup = true
+        if (repos.length === 1) {
+          const remote = await d.git.remoteUrl?.(board.repo_path)
+          const boardRepo = remote ? githubRepoFromRemote(remote) : null
+          if (!boardRepo) {
+            sections.push(`## GitHub PR evidence\nUnavailable: could not verify that PR URL repository ${repos[0]} matches this board's GitHub remote; no PR lookup was made.`)
+            canLookup = false
+          } else if (boardRepo !== repos[0]) {
+            sections.push(`## GitHub PR evidence\nUnavailable: PR URL repository ${repos[0]} does not match this board's repository ${boardRepo}; no PR lookup was made.`)
+            canLookup = false
+          }
+        }
+        if (canLookup) {
+          const evidence = await d.collectPrReviewEvidence(board.repo_path, num)
+          if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
+          const identity = evidence.identity.available ? evidence.identity.value : null
+          const responseRepo = identity?.url?.match(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/i)
+          const mismatch = identity !== null && (identity.number !== num || (responseRepo != null && Number(responseRepo[2]) !== num))
+          const repoMismatch = repos.length === 1 && identity?.url &&
+            (!responseRepo || repos[0] !== responseRepo[1].toLowerCase().replace(/\.git$/, ''))
+          if (mismatch) {
+            sections.push(`## GitHub PR evidence\nUnavailable: GitHub returned PR identity ${identity?.number ?? '(missing)'} for requested #${num}.`)
+          } else if (repoMismatch) {
+            sections.push(`## GitHub PR evidence\nUnavailable: GitHub returned a URL that does not match requested ${repos[0]}.`)
+          } else {
+            if (evidence.diff.available) reviewDiff = boundReviewText(evidence.diff.value, 18_000, 'GitHub diff')
+            sections.push(`## GitHub PR evidence\n${renderPrEvidence(evidence)}`)
+          }
+        }
+      } catch (error) {
+        if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw error
+        sections.push(`## GitHub PR evidence\nUnavailable: retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    } else if (numbers.length === 1 && !d.collectPrReviewEvidence) {
+      sections.push('## GitHub PR evidence\nUnavailable: the GitHub PR evidence collector is not configured.')
+    } else if (column.review_role === 'pr-review') {
+      sections.push(`## GitHub PR evidence\nUnavailable: no unambiguous PR identity was found. Add a GitHub PR URL or a positive PR number to the card title or description, or link the card to a PR.`)
+    }
+
+    // A PR review judges the PR's diff, not the checkout's, but still gets what this card's own Build and Scripts recorded.
+    const prOnly = column.review_role === 'pr-review'
+    const recorded = !prOnly || hasRecordedWork(taskId)
+    if (recorded) {
+      try {
+        let currentSha = ''
+        let dirty: boolean | null = null
+        try { currentSha = await d.git.headSha(worktree) } catch { /* revision is unknown */ }
+        try { dirty = await d.git.isDirty(worktree) } catch { /* cleanliness is unknown */ }
+        const localEvidence = reviewEvidenceFor(taskId, board, currentSha, dirty)
+        let diffSection = ''
+        if (prOnly) { /* the PR diff above is the one under review */ }
+        else if (!baseline) diffSection = '### Baseline-scoped diff\nUnavailable: no valid checkout baseline was recorded; an unrelated base-branch diff was not substituted.'
+        else {
+          try {
+            const diff = await d.git.diff(worktree, board.base_branch, { from: baseline })
+            reviewDiff = diff
+            const boundedDiff = boundReviewText(diff, 18_000, 'Local diff')
+            reviewDiff = boundedDiff
+            // A cut-off excerpt is not missing evidence: the reviewer runs in this checkout and can read the rest.
+            let readMore = ''
+            if (boundedDiff !== diff || /diff truncated/i.test(diff)) {
+              let stat = ''
+              try { stat = await d.git.diffStat(worktree, baseline) } catch { /* the file list is a convenience */ }
+              readMore = `Notice: this diff excerpt is truncated. Your working directory is this checkout: read the full change there (git diff ${baseline}, or open the changed files) before judging.\n${stat ? `Changed files:\n${stat}\n` : ''}`
+            }
+            diffSection = `### Baseline-scoped diff\nSource: local checkout\nBaseline: ${baseline}\nCurrent revision: ${currentSha || 'unknown'}\nFreshness: ${dirty === true ? 'dirty worktree; diff may include uncommitted changes' : dirty === false ? 'checkout clean' : 'unknown (worktree cleanliness unavailable)'}\n${readMore}${boundedDiff || '(no changes since baseline)'}`
+          } catch (error) { diffSection = `### Baseline-scoped diff\nUnavailable: ${error instanceof Error ? error.message : String(error)}` }
+        }
+        sections.push(`## Local checkout evidence\nCheckout revision: ${currentSha || 'unknown'}\nWorktree: ${dirty === true ? 'dirty' : dirty === false ? 'clean' : 'unknown (cleanliness unavailable)'}\n\n${[diffSection, localEvidence].filter(Boolean).join('\n\n')}`)
+      } catch (error) {
+        sections.push(`## Local checkout evidence\nUnavailable: local evidence retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return finishReviewSnapshot(sections, reviewDiff)
+  }
+
+  function finishReviewSnapshot(sections: string[], diff: string): { text: string; diff: string } {
+    const body = sections.length ? sections.join('\n\n') : 'No review evidence sources were available.'
+    const cap = 75_000
+    return { text: body.length <= cap ? body : `${body.slice(0, cap)}\n\n[Review evidence truncated: remaining content omitted to fit the prompt limit.]`, diff }
+  }
+
   async function checkCorrectionCompatibility(
     task: Task, builder: Run | undefined, worktree: string, harness: string, model: string
   ): Promise<string> {
@@ -1487,6 +2013,7 @@ export function createRunner(d: RunnerDeps) {
         const identity = await checkoutIdentity(taskId)
         if (a.detached) return
         const ok = o.type === 'done' && !a.killReason
+        const inconclusive = o.type === 'inconclusive' && !a.killReason
         let summary = a.killReason ?? (o.type === 'question' ? 'Stopped' : o.text)
         // Re-read after the await: the card may have moved or been deleted while we were finishing. Never write a
         // status or route for a task that is gone or no longer sits in the session's column.
@@ -1496,7 +2023,7 @@ export function createRunner(d: RunnerDeps) {
         if (a.updateStatus && task && task.column_id === a.columnId) {
           d.db.setStatus(taskId, ok ? 'succeeded' : 'failed')
           const trigger = a.route ? d.db.getColumn(a.columnId)?.trigger : undefined
-          const next = ok ? trigger?.onSuccess : trigger?.onFailure
+          const next = inconclusive ? undefined : ok ? trigger?.onSuccess : trigger?.onFailure
           const nextCol = next && a.move && task.column_id === a.columnId ? d.db.getColumn(next) : undefined
           let to = nextCol?.board_id === task.board_id ? nextCol : undefined
           if (!ok && to) {
@@ -1514,7 +2041,11 @@ export function createRunner(d: RunnerDeps) {
           if (ok && (!to || (!to.trigger && !columnScript(to)) || to.is_done || to.finish_on_enter)) {
             d.db.setTaskState(taskId, { failure_bounces: 0 })
           }
-          d.db.finishRun(a.runId, ok, summary, identity)
+          d.db.finishRun(a.runId, ok, summary, identity, inconclusive ? 'inconclusive' : undefined)
+          if (inconclusive) {
+            const event = { kind: 'info' as const, text: `Inconclusive: ${summary}` }
+            if (d.db.appendEvent(a.runId, event)) d.push({ type: 'session', runId: a.runId, taskId, event })
+          }
           if (to) {
             // An automatic failed step bouncing into a full-auto column resumes that column's earlier session
             // (the builder), never the failing step's own session.
@@ -1531,8 +2062,10 @@ export function createRunner(d: RunnerDeps) {
           // The card stops here and waits for the user, unless it moved on to another step or to a finish
           // column (the finisher notifies). Stopped by the user: they know.
           if (!a.killReason && !to?.trigger && !columnScript(to) && !to?.is_done) {
-            d.db.setTaskState(taskId, { attention: ok ? 'done' : 'failed' })
-            d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
+            d.db.setTaskState(taskId, { attention: inconclusive ? 'failed' : ok ? 'done' : 'failed' })
+            const epic = a.combined && task.epic_id !== null ? d.db.getEpic(task.epic_id) : undefined
+            if (epic) d.notify?.('epic', `Epic ready: ${epic.title}`, `All its work is on ${task.branch}. ${summary}`)
+            else d.notify?.(ok ? 'done' : 'failed', `${ok ? 'Done' : 'Failed'}: ${task.title}`, `${d.db.getColumn(a.columnId)?.name ?? ''}: ${summary}`)
           }
         } else {
           d.db.finishRun(a.runId, ok, summary, identity)
