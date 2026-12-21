@@ -113,6 +113,15 @@ export function Settings({ harnesses, reload, act }: Props) {
         </section>
 
         <section>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={s.browserEnabled} aria-describedby="browser-enabled-help"
+              onChange={(e) => save({ ...s, browserEnabled: e.target.checked })} />
+            Let agents use Baton's browser
+          </label>
+          <p id="browser-enabled-help" className="mt-1 text-xs text-neutral-500">Applies to new sessions.</p>
+        </section>
+
+        <section>
           <h2 className="font-semibold">Remote access</h2>
           <p className="mb-2 text-xs text-neutral-500">
             Open Baton in a browser on your other devices over Tailscale.

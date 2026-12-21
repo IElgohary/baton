@@ -202,9 +202,22 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
-  expect(db.getSettings()).toEqual({ ...ok, billingModes: {} })
+  expect(db.getSettings()).toEqual({ ...ok, billingModes: {}, browserEnabled: true })
   api.saveSettings({ ...ok, maxFailureBounces: 0 })
   expect(db.getSettings().maxFailureBounces).toBe(0)
+})
+
+test('saveSettings accepts the browser toggle and preserves it for legacy callers', () => {
+  const { api } = setup()
+  const { browserEnabled, ...legacy } = api.getSettings()
+  expect(browserEnabled).toBe(true) // setup saves a legacy row without the field
+  api.saveSettings({ ...legacy, browserEnabled: false })
+  expect(api.getSettings().browserEnabled).toBe(false)
+  api.saveSettings(legacy)
+  expect(api.getSettings().browserEnabled).toBe(false)
+  expect(() => api.saveSettings({ ...legacy, browserEnabled: 'false' } as never)).toThrow(/Invalid settings/)
+  api.saveSettings({ ...legacy, browserEnabled: true })
+  expect(api.getSettings().browserEnabled).toBe(true)
 })
 
 test('opening a card marks only a finished one seen; a question, a failure or a block keeps asking', () => {
@@ -1533,3 +1546,50 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(count()).toBe(before)
 })
 
+
+test('browser teardown follows archive and deletion, while finish and worktree removal preserve browsers', async () => {
+  const destroyed: number[] = []
+  const { db, api, boardId, col } = setup({
+    runner: {
+      forget: () => {}, waitForIdle: async () => {}, pause: () => {}, resume: () => {}, pump: () => {}
+    } as never,
+    finisher: { finish: async () => {}, cleanup: async () => {}, removeDone: async () => {} } as never,
+    browsers: {
+      async destroy(id) {
+        expect(db.getTask(id).id).toBe(id) // SQLite cascades only after the browser is torn down.
+        destroyed.push(id)
+        db.deleteBrowserTabs(id)
+      }
+    }
+  })
+  try {
+    const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+    const archive = db.createTask(boardId, done.id, 'archive')
+    const waiting = db.createTask(boardId, done.id, 'waiting')
+    db.setStatus(waiting, 'queued')
+    const remove = db.createTask(boardId, col.id, 'delete')
+    const keep = db.createTask(boardId, col.id, 'keep')
+    for (const id of [archive, waiting, remove, keep]) db.insertBrowserTab(id, 0)
+
+    await api.finishTask(keep)
+    await api.removeWorktree(keep)
+    await api.purgeWorktrees(boardId)
+    expect(destroyed).toEqual([])
+    expect(db.listBrowserTabs(keep)).toHaveLength(1)
+
+    expect(await api.archiveDone(done.id)).toBe(1)
+    expect(destroyed.splice(0)).toEqual([archive])
+    expect(db.listBrowserTabs(archive)).toEqual([])
+    expect(db.listBrowserTabs(waiting)).toHaveLength(1)
+
+    await api.deleteTask(remove)
+    expect(destroyed.splice(0)).toEqual([remove])
+    expect(db.listBrowserTabs(remove)).toEqual([])
+
+    await api.deleteBoard(boardId)
+    expect(new Set(destroyed)).toEqual(new Set([archive, waiting, keep]))
+    expect(db.browserTaskIds()).toEqual([])
+  } finally {
+    db.close()
+  }
+})
