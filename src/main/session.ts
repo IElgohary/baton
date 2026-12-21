@@ -1,4 +1,4 @@
-import { extractArtifacts, mergeArtifacts, type SessionArtifact } from './sessionArtifacts'
+import { createArtifactTurn, extractArtifacts, type SessionArtifact } from './sessionArtifacts'
 export { extractArtifacts } from './sessionArtifacts'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { ActivityAttribution, UsageObservation } from '../shared/analytics'
@@ -222,18 +222,27 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
+  let artifactTurn = createArtifactTurn()
   const saveArtifact = (x: { name: string; content: string }) => {
     safe('onArtifact', () => s.onArtifact(x), undefined)
     safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
   }
-  const saveArtifactBatch = (artifacts: SessionArtifact[]) => {
-    safe('onArtifactBatch', () => s.onArtifactBatch?.(artifacts), undefined)
+  const saveArtifactBatch = (artifacts: SessionArtifact[]): Marker | null => {
+    try {
+      s.onArtifactBatch?.(artifacts)
+    } catch (e) {
+      const text = `Could not persist epic session artifacts: ${e instanceof Error ? e.message : String(e)}`
+      safe('onEvent', () => s.onEvent({ kind: 'info', text }), undefined)
+      return { type: 'failed', text }
+    }
     for (const artifact of artifacts) saveArtifact(artifact)
+    return null
   }
   let outcome: Marker | null = null
   const send = (text: string, attachments?: HarnessAttachment[]) => {
     turns++
     turnText = ''
+    artifactTurn = createArtifactTurn()
     safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
     for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
@@ -251,11 +260,13 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     const final = extractArtifacts(e.response)
     // Reconcile before appending history: the final reply can reveal earlier saves missing from the stream.
     const saved = s.keepArtifactHistory
-      ? mergeArtifacts(streamed.artifacts, final.artifacts)
+      ? artifactTurn.artifacts(e.response)
       : [...new Map([...streamed.artifacts, ...final.artifacts].map((x) => [x.name, x])).values()]
-    saveArtifactBatch(saved)
+    const failure = saveArtifactBatch(saved)
+    if (failure) return end(failure)
     if (killReason) {
       turnText = '' // The exit handler only saves stream output that did not reach a turn boundary.
+      artifactTurn = createArtifactTurn()
       return
     }
     if (!e.ok && e.error) return end({ type: 'failed', text: e.error })
@@ -284,6 +295,8 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       if (e.kind === 'usage') { recordUsage(e.usage); continue }
       if (e.kind === 'reply') { if (!outcome) child.stdin!.write(e.line + '\n'); continue }
       if (e.kind === 'text') turnText += e.text
+      if (s.keepArtifactHistory && !outcome) artifactTurn.record(e)
+      if (e.kind === 'message_end' && !s.keepArtifactHistory) continue
       // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
       safe('onEvent', () => s.onEvent(e), undefined)
       if (e.kind === 'turn_end') onTurnEnd(e)
@@ -314,7 +327,8 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     clearTimeout(idle)
     onLine(buf)
     if (!outcome && s.keepArtifactHistory) {
-      saveArtifactBatch(extractArtifacts(turnText).artifacts)
+      const failure = saveArtifactBatch(artifactTurn.artifacts())
+      if (failure) return failure
     }
     return outcome ?? {
       type: 'failed',

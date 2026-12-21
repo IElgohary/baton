@@ -1,3 +1,5 @@
+import type { SessionEvent } from '../shared/types'
+
 export interface SessionArtifact { name: string; content: string }
 
 const ARTIFACT = /<artifact\s+name\s*=\s*"([^"]+)"\s*>\n?([\s\S]*?)\n?<\/artifact>/g
@@ -10,7 +12,7 @@ export function extractArtifacts(text: string): { artifacts: SessionArtifact[]; 
 }
 
 /** The completed reply may replay the last streamed message and finish saves missing from its deltas. */
-export function mergeArtifacts(streamed: SessionArtifact[], final: SessionArtifact[]): SessionArtifact[] {
+function mergeArtifacts(streamed: SessionArtifact[], final: SessionArtifact[]): SessionArtifact[] {
   let streamIndex = streamed.length - 1
   // Match from the end to anchor the reply to the latest occurrence, even when earlier messages saved identical content.
   for (let i = final.length - 1; i >= 0 && streamIndex >= 0; i--) {
@@ -21,4 +23,23 @@ export function mergeArtifacts(streamed: SessionArtifact[], final: SessionArtifa
   }
   // If there is overlap, the reply supplies the matched suffix in order. Otherwise it contains new saves.
   return streamed.slice(0, streamIndex + 1).concat(final)
+}
+
+/** Collect a turn's saves from either identified messages or legacy unlabelled output. */
+export function createArtifactTurn() {
+  const messages = new Map<string, string>()
+  let unlabelled = ''
+  return {
+    record(event: SessionEvent) {
+      if (event.kind === 'message_end') messages.set(event.messageId, event.text)
+      if (event.kind !== 'text') return
+      if (event.messageId) messages.set(event.messageId, (messages.get(event.messageId) ?? '') + event.text)
+      else unlabelled += event.text
+    },
+    artifacts(response = '') {
+      // Codex emits each completed message separately. Its turn response repeats the last completion.
+      if (messages.size) return [...messages.values()].flatMap((text) => extractArtifacts(text).artifacts)
+      return mergeArtifacts(extractArtifacts(unlabelled).artifacts, extractArtifacts(response).artifacts)
+    }
+  }
 }

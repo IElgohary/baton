@@ -44,7 +44,7 @@ import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, Overv
 import { defaultWorkflow } from '../shared/workflows'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
-import { extractArtifacts, mergeArtifacts, type SessionArtifact } from './sessionArtifacts'
+import { createArtifactTurn, type SessionArtifact } from './sessionArtifacts'
 import { MARK_START, buildRunSearchText, formatFtsSnippet, highlightTerms, makeHighlightedExcerpt, parseSearchQuery, toFtsPhrase, toLikeContains } from './search'
 import { blockerSummary } from '../shared/blockers'
 
@@ -1014,22 +1014,21 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     const pending = all<{ session_id: number; event_id: number }>(`
       SELECT c.session_id, c.event_id FROM epic_session_artifact_checkpoints c
       JOIN epic_sessions s ON s.id = c.session_id
-      WHERE s.status IN ('running', 'stopped') AND EXISTS (
+      WHERE s.status IN ('running', 'stopped', 'failed') AND EXISTS (
         SELECT 1 FROM epic_session_events e WHERE e.session_id = c.session_id AND e.id > c.event_id
       )`)
     for (const { session_id, event_id } of pending) {
       const artifacts: SessionArtifact[] = []
-      let text = ''
+      let turn = createArtifactTurn()
       for (const { event } of all<{ event: string }>(
         'SELECT event FROM epic_session_events WHERE session_id = ? AND id > ? ORDER BY id', session_id, event_id)) {
         const parsed = JSON.parse(event) as SessionEvent
-        if (parsed.kind === 'text') text += parsed.text
         if (parsed.kind === 'turn_end') {
-          artifacts.push(...mergeArtifacts(extractArtifacts(text).artifacts, extractArtifacts(parsed.response).artifacts))
-          text = ''
-        }
+          artifacts.push(...turn.artifacts(parsed.response))
+          turn = createArtifactTurn()
+        } else turn.record(parsed)
       }
-      commitEpicSessionArtifacts(session_id, artifacts.concat(extractArtifacts(text).artifacts))
+      commitEpicSessionArtifacts(session_id, artifacts.concat(turn.artifacts()))
     }
     run("UPDATE epics SET attention = NULL WHERE attention = 'question' AND id IN (SELECT epic_id FROM epic_sessions WHERE status IN ('running', 'question'))")
     run("UPDATE epic_sessions SET status = 'stopped', ended_at = datetime('now') WHERE status IN ('running', 'question')")

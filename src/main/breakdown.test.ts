@@ -3,12 +3,13 @@ import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { createAttachments } from './attachments'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import { codex } from './harnesses/codex'
 import type { HarnessAttachment } from './harnesses/types'
 
 /** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
@@ -548,4 +549,54 @@ test.each([
     .toEqual(revisions.map((content) => ({ content })))
   raw.close()
   db.close()
+})
+
+test.each([false, true])('keeps identical Codex saves from separate messages (write fails: %s)', async (writeFails) => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-codex-artifacts-')), 'db.sqlite')
+  const db = createDb(file)
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'codex'), 'E', 'original', '#000')
+  const artifact = '<artifact name="epic.md">same spec</artifact>'
+  const notifications = [
+    { method: 'item/agentMessage/delta', params: { itemId: 'first', delta: artifact } },
+    { method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', text: artifact } } },
+    { method: 'item/completed', params: { item: { id: 'last', type: 'agentMessage', text: artifact + '\n[DONE]' } } },
+    { method: 'turn/completed', params: { turn: { status: 'completed' } } }
+  ]
+  const output = notifications.map((event) => JSON.stringify(event) + '\n').join('')
+  const harness = { ...codex, sessionArgs: () => [
+    '-e', `process.stdin.once('data', () => process.stdout.write(${JSON.stringify(output)}))`
+  ] }
+  const commit = vi.spyOn(db, 'commitEpicSessionArtifacts')
+  if (writeFails) commit.mockImplementationOnce(() => { throw new Error('write unavailable') })
+  const bd = createBreakdowns({
+    ...checkouts(), db, harnesses: [harness], resolveBin: () => process.execPath, spawn, push: () => {}
+  })
+  bd.startBrainstorm(epic, 'codex', 'model')
+  await waitFor(() => !bd.get(epic).running)
+
+  const [session] = db.listEpicSessions(epic)
+  expect(session.status).toBe(writeFails ? 'failed' : 'done')
+  expect(commit).toHaveBeenCalledTimes(1)
+  expect(db.getEpic(epic)?.description).toBe(writeFails ? 'original' : 'same spec')
+  if (writeFails) {
+    expect(bd.get(epic).error).toContain('Could not persist epic session artifacts: write unavailable')
+    expect(db.epicSessionEvents(session.id)).toContainEqual({
+      kind: 'info', text: 'Could not persist epic session artifacts: write unavailable'
+    })
+  }
+  db.close()
+
+  const readArtifacts = () => {
+    const raw = new DatabaseSync(file)
+    const rows = raw.prepare('SELECT content FROM epic_session_artifacts WHERE session_id = ? ORDER BY id').all(session.id)
+    raw.close()
+    return rows
+  }
+  if (writeFails) expect(readArtifacts()).toEqual([])
+  for (let reopen = 0; reopen < 2; reopen++) {
+    const reopened = createDb(file)
+    expect(reopened.getEpicSession(session.id)?.status).toBe(session.status)
+    reopened.close()
+    expect(readArtifacts()).toEqual([{ content: 'same spec' }, { content: 'same spec' }])
+  }
 })
