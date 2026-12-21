@@ -165,3 +165,61 @@ export const fake: Harness = {
   })
 }
 
+
+// Claude's CLI wire format, for the real Electron app in browser QA. All state is under its temporary data folder.
+export function fakeClaude(node: string, root: string): string {
+  return `#!${node}
+const { appendFileSync, existsSync, mkdirSync, writeFileSync } = require('node:fs')
+const { join, basename } = require('node:path')
+const { createInterface } = require('node:readline')
+const args = process.argv.slice(2)
+const root = ${JSON.stringify(root)}
+const configDir = process.env.CLAUDE_CONFIG_DIR ?? null
+const config = configDir ?? join(root, 'home', '.claude')
+const login = join(config, 'fake-login')
+const out = (value) => console.log(JSON.stringify(value))
+appendFileSync(join(root, 'claude.jsonl'), JSON.stringify({ args, configDir, pid: process.pid }) + '\\n')
+
+if (args.includes('--version')) {
+  console.log('2.1.100 (Claude Code)')
+} else if (args[0] === 'auth' && args[1] === 'login') {
+  mkdirSync(config, { recursive: true })
+  writeFileSync(login, '')
+} else if (args[0] === 'auth' && args[1] === 'status') {
+  const loggedIn = configDir === null || existsSync(login)
+  out({ loggedIn, ...(loggedIn && {
+    email: 'qa@example.invalid',
+    orgName: configDir === null ? 'Built-in Organization' : 'QA Organization ' + basename(configDir)
+  }) })
+} else if (args.includes('stream-json') && args.includes('--input-format')) {
+  const session_id = '00000000-0000-4000-8000-' + String(process.pid).padStart(12, '0')
+  const model = 'claude-sonnet-4-5-20250929'
+  const usage = { input_tokens: 100, output_tokens: 20 }
+  const send = (result, type) => {
+    if (type === 'assistant') {
+      out({ type, session_id, message: { model, usage, content: [{ type: 'text', text: result }] } })
+    } else {
+      out({ type, subtype: 'success', session_id, result, usage, total_cost_usd: 0.01, duration_ms: 100 })
+    }
+  }
+  out({ type: 'system', subtype: 'init', session_id, model })
+  const input = createInterface({ input: process.stdin })
+  input.on('close', () => process.exit(0))
+  input.on('line', (line) => {
+    const prompt = JSON.stringify(JSON.parse(line))
+    send('Fake Claude is running', 'assistant')
+    if (prompt.includes('Hold for concurrent QA')) {
+      const timer = setInterval(() => {
+        if (!existsSync(join(root, 'release-sessions'))) return
+        clearInterval(timer)
+        send('Fake Claude finished [DONE]', 'result')
+      }, 50)
+    } else {
+      send('Fake Claude finished [DONE]', 'result')
+    }
+  })
+} else {
+  process.exitCode = 1
+}
+`
+}

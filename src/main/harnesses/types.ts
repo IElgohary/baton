@@ -107,6 +107,8 @@ export interface Harness {
   bin: string
   /** Extra environment variables for session processes. */
   env?: Record<string, string>
+  /** Environment variables for every CLI call (probe, limits, sign-in), not only sessions. */
+  cliEnv?: Record<string, string>
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
   probe(run: RunBin): Promise<Probe>

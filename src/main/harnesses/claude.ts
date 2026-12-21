@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import {
   hasReportedTokens,
   normalizeHarnessUsage,
@@ -403,6 +404,38 @@ export const claude: Harness = {
           default:
             return []
         }
+      }
+    }
+  }
+}
+
+export function generateClaudeHarnessId(): string {
+  return `claude-${randomBytes(4).toString('hex')}`
+}
+
+export function claudeAccount({ id, name, configDir }: { id: string; name: string; configDir: string }): Harness {
+  return {
+    ...claude,
+    id,
+    name,
+    env: { ...claude.env, CLAUDE_CONFIG_DIR: configDir },
+    cliEnv: { CLAUDE_CONFIG_DIR: configDir },
+    async probe(run) {
+      const [v, a] = await Promise.all([run(['--version']), run(['auth', 'status'])])
+      let auth: { loggedIn?: boolean; authMethod?: string; orgName?: string } = {}
+      try { auth = JSON.parse(a.stdout) } catch { /* not signed in, or an old CLI */ }
+      const loggedIn = auth.loggedIn === true
+      const orgName = typeof auth.orgName === 'string' ? auth.orgName.trim() : ''
+      const detail = !loggedIn
+        ? 'Not signed in'
+        : orgName
+          ? `Signed in to ${orgName}`
+          : `Signed in (${auth.authMethod ?? 'unknown method'})`
+      return {
+        version: v.code === 0 ? v.stdout.trim() : null,
+        loggedIn,
+        detail,
+        models: loggedIn ? MODELS : []
       }
     }
   }
