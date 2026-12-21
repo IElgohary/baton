@@ -1533,3 +1533,55 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(count()).toBe(before)
 })
 
+test('listEpicSessions and getEpicSession return sessions newest first with ordered events and artifacts', () => {
+  const { db, api, boardId } = setup()
+  const epicId = db.createEpic(boardId, 'History epic', 'desc', '#6366f1')
+  expect(api.listEpicSessions(epicId)).toEqual([])
+  expect(api.getEpicSession(999999)).toBeUndefined()
+
+  const firstId = db.createEpicSession(epicId, 'brainstorm', 'fake', 'm1')
+  db.addEpicSessionEvent(firstId, { kind: 'text', text: 'First question?' })
+  db.addEpicSessionEvent(firstId, { kind: 'user', text: 'User answer' })
+  db.addEpicSessionArtifact(firstId, 'epic.md', '# Draft 1')
+  db.addEpicSessionArtifact(firstId, 'epic.md', '# Draft 2')
+  db.setEpicSessionStatus(firstId, 'done')
+
+  const secondId = db.createEpicSession(epicId, 'breakdown', 'fake', 'm2')
+  db.addEpicSessionEvent(secondId, { kind: 'text', text: 'Breaking down' })
+  db.addEpicSessionArtifact(secondId, 'tasks.json', '[{"title":"Task 1"}]')
+  db.setEpicSessionStatus(secondId, 'done')
+
+  const list = api.listEpicSessions(epicId)
+  expect(list.map((s) => [s.id, s.mode, s.status, s.event_count])).toEqual([
+    [secondId, 'breakdown', 'done', 1],
+    [firstId, 'brainstorm', 'done', 2],
+  ])
+
+  const firstDetail = api.getEpicSession(firstId)!
+  expect(firstDetail.events).toEqual([
+    { kind: 'text', text: 'First question?' },
+    { kind: 'user', text: 'User answer' },
+  ])
+  expect(firstDetail.artifacts.map((a) => [a.name, a.content])).toEqual([
+    ['epic.md', '# Draft 1'],
+    ['epic.md', '# Draft 2'],
+  ])
+})
+
+test('saveEpicDesign forces user author, stores change note, and lists/fetches versions', () => {
+  const { db, api, boardId } = setup()
+  const epicId = db.createEpic(boardId, 'Design epic', '', '#6366f1')
+
+  expect(api.listEpicDesignVersions(epicId)).toEqual([])
+  expect(api.getEpicDesignVersion(epicId, 1)).toBeNull()
+  expect(() => api.saveEpicDesign(epicId, '   ')).toThrow(/empty/i)
+
+  const v1 = api.saveEpicDesign(epicId, '## Context and problem\n\nFirst draft', 'initial')
+  const v2 = api.saveEpicDesign(epicId, '## Context and problem\n\nSecond draft')
+
+  expect(v1).toMatchObject({ epic_id: epicId, version: 1, author: 'user', change_note: 'initial', session_id: null })
+  expect(v2).toMatchObject({ epic_id: epicId, version: 2, author: 'user', change_note: '', session_id: null })
+  expect(api.listEpicDesignVersions(epicId).map((v) => v.version)).toEqual([2, 1])
+  expect(api.getEpicDesignVersion(epicId, 1)?.content).toBe('## Context and problem\n\nFirst draft')
+  expect(api.getEpicDesignVersion(epicId, 2)?.content).toBe('## Context and problem\n\nSecond draft')
+})

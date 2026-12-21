@@ -832,6 +832,10 @@ export function createApi(d: ApiDeps) {
       return d.openPath(p)
     },
     removeEpicWorktree: (epicId: number) => d.finisher.removeEpicWorktree(epicId),
+    listEpicDesignVersions: (epicId: number) => d.db.listEpicDesignVersions(epicId),
+    getEpicDesignVersion: (epicId: number, version: number) => d.db.getEpicDesignVersion(epicId, version),
+    saveEpicDesign: (epicId: number, content: string, changeNote = '') =>
+      d.db.saveEpicDesign(epicId, { content, author: 'user', changeNote }),
     async deleteEpic(id: number) {
       d.breakdowns.stop(id)
       d.attachments?.removeEpicFiles(id)
@@ -865,6 +869,16 @@ export function createApi(d: ApiDeps) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })
     },
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
+    listEpicSessions: (epicId: number) => d.db.listEpicSessions(epicId),
+    getEpicSession(sessionId: number) {
+      const session = d.db.getEpicSession(sessionId)
+      if (!session) return undefined
+      return {
+        ...session,
+        events: d.db.epicSessionEvents(sessionId),
+        artifacts: d.db.epicSessionArtifacts(sessionId),
+      }
+    },
     startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
     startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
     answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import { diffLines } from '../../shared/diff'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSessionArtifact, EpicSessionDetail, EpicSessionSummary, HarnessInfo, Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
+import { Markdown } from './Markdown'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -26,6 +28,31 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
+  const [sessions, setSessions] = useState<EpicSessionSummary[]>([])
+  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null)
+  const [selectedSession, setSelectedSession] = useState<EpicSessionDetail | null>(null)
+  const [sessionLoading, setSessionLoading] = useState(false)
+  const [sessionError, setSessionError] = useState<string | null>(null)
+  const sessionReqRef = useRef(0)
+  const sessionsRef = useRef<HTMLElement>(null)
+  const [designVersions, setDesignVersions] = useState<EpicDesignVersionMeta[]>([])
+  const [designListLoading, setDesignListLoading] = useState(false)
+  const [designListError, setDesignListError] = useState<string | null>(null)
+  const [selectedDesignVersionNum, setSelectedDesignVersionNum] = useState<number | null>(null)
+  const [selectedDesignVersion, setSelectedDesignVersion] = useState<EpicDesignVersion | null>(null)
+  const [designVersionLoading, setDesignVersionLoading] = useState(false)
+  const [designVersionError, setDesignVersionError] = useState<string | null>(null)
+  const [showDesignSource, setShowDesignSource] = useState(false)
+  const [compareMode, setCompareMode] = useState(false)
+  const [compareBaseNum, setCompareBaseNum] = useState<number | null>(null)
+  const [compareBaseVersion, setCompareBaseVersion] = useState<EpicDesignVersion | null>(null)
+  const [compareBaseLoading, setCompareBaseLoading] = useState(false)
+  const [compareBaseError, setCompareBaseError] = useState<string | null>(null)
+  const designListReqRef = useRef(0)
+  const designVersionReqRef = useRef(0)
+  const compareBaseReqRef = useRef(0)
+  const selectedDesignVersionNumRef = useRef<number | null>(null)
+  selectedDesignVersionNumRef.current = selectedDesignVersionNum
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
@@ -54,9 +81,139 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   }, [epic.description])
 
   useEffect(() => {
+    setSelectedDesignVersionNum(null)
+    setSelectedDesignVersion(null)
+    setDesignVersions([])
+    setDesignListError(null)
+    setDesignVersionError(null)
+    setCompareMode(false)
+    setCompareBaseNum(null)
+    setCompareBaseVersion(null)
+    setCompareBaseLoading(false)
+    setCompareBaseError(null)
+    ++designListReqRef.current
+    ++designVersionReqRef.current
+    ++compareBaseReqRef.current
+  }, [epic.id])
+
+  const loadDesignVersion = (versionNum: number) => {
+    const req = ++designVersionReqRef.current
+    setDesignVersionLoading(true)
+    setDesignVersionError(null)
+    act(call('getEpicDesignVersion', epic.id, versionNum)).then((doc) => {
+      if (req !== designVersionReqRef.current) return
+      setDesignVersionLoading(false)
+      if (doc === undefined) {
+        setSelectedDesignVersion(null)
+        setDesignVersionError(`Failed to load design version v${versionNum}.`)
+        return
+      }
+      if (!doc) {
+        setSelectedDesignVersion(null)
+        setDesignVersionError(`Design version v${versionNum} not found.`)
+        return
+      }
+      setSelectedDesignVersion(doc)
+    }).catch((err) => {
+      if (req !== designVersionReqRef.current) return
+      setDesignVersionLoading(false)
+      setSelectedDesignVersion(null)
+      setDesignVersionError(err instanceof Error ? err.message : 'Failed to load design version.')
+    })
+  }
+
+  const defaultBaseFor = (targetVersionNum: number, versions: EpicDesignVersionMeta[] = designVersions): number | null => {
+    const idx = versions.findIndex((v) => v.version === targetVersionNum)
+    if (idx === -1) return null
+    return versions[idx + 1]?.version ?? null
+  }
+
+  const loadCompareBase = (baseNum: number | null) => {
+    const req = ++compareBaseReqRef.current
+    setCompareBaseNum(baseNum)
+    setCompareBaseError(null)
+    if (baseNum === null) {
+      setCompareBaseLoading(false)
+      setCompareBaseVersion(null)
+      return
+    }
+    setCompareBaseLoading(true)
+    act(call('getEpicDesignVersion', epic.id, baseNum)).then((doc) => {
+      if (req !== compareBaseReqRef.current) return
+      setCompareBaseLoading(false)
+      if (doc === undefined) {
+        setCompareBaseVersion(null)
+        setCompareBaseError(`Failed to load design version v${baseNum}.`)
+        return
+      }
+      if (!doc) {
+        setCompareBaseVersion(null)
+        setCompareBaseError(`Design version v${baseNum} not found.`)
+        return
+      }
+      setCompareBaseVersion(doc)
+    }).catch((err) => {
+      if (req !== compareBaseReqRef.current) return
+      setCompareBaseLoading(false)
+      setCompareBaseVersion(null)
+      setCompareBaseError(err instanceof Error ? err.message : 'Failed to load design version.')
+    })
+  }
+
+  const toggleCompareMode = () => {
+    const next = !compareMode
+    setCompareMode(next)
+    if (next) {
+      const target = selectedDesignVersionNum ?? designVersions[0]?.version
+      if (target !== undefined) loadCompareBase(defaultBaseFor(target))
+    } else {
+      ++compareBaseReqRef.current
+      setCompareBaseLoading(false)
+      setCompareBaseError(null)
+    }
+  }
+
+  const selectDesignVersion = (versionNum: number | null) => {
+    setSelectedDesignVersionNum(versionNum)
+    const target = versionNum ?? designVersions[0]?.version
+    if (target !== undefined) {
+      loadDesignVersion(target)
+      if (compareMode) loadCompareBase(defaultBaseFor(target))
+    }
+  }
+
+  useEffect(() => {
     const load = () => {
       act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
       act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+      act(call('listEpicSessions', epic.id)).then((s) => s && setSessions(s))
+      const listReq = ++designListReqRef.current
+      setDesignListLoading(true)
+      setDesignListError(null)
+      act(call('listEpicDesignVersions', epic.id)).then((versions) => {
+        if (listReq !== designListReqRef.current) return
+        setDesignListLoading(false)
+        if (!versions) {
+          setDesignListError('Failed to load design versions.')
+          return
+        }
+        setDesignVersions(versions)
+        if (versions.length === 0) {
+          ++designVersionReqRef.current
+          setSelectedDesignVersion(null)
+          setDesignVersionError(null)
+          return
+        }
+        const pinned = selectedDesignVersionNumRef.current
+        const hasPinned = pinned !== null && versions.some((v) => v.version === pinned)
+        if (pinned !== null && !hasPinned) setSelectedDesignVersionNum(null)
+        const target = hasPinned ? pinned : versions[0].version
+        loadDesignVersion(target)
+      }).catch((err) => {
+        if (listReq !== designListReqRef.current) return
+        setDesignListLoading(false)
+        setDesignListError(err instanceof Error ? err.message : 'Failed to load design versions.')
+      })
     }
     load()
     return onPush((e) => {
@@ -64,6 +221,35 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       if (e.type === 'breakdown' && e.epicId === epic.id) setBd((b) => ({ ...b, events: [...b.events, e.event] }))
     })
   }, [epic.id, act])
+
+  const openSession = (id: number) => {
+    const req = ++sessionReqRef.current
+    setSelectedSessionId(id)
+    setSelectedSession(null)
+    setSessionError(null)
+    setSessionLoading(true)
+    act(call('getEpicSession', id)).then((detail) => {
+      if (req !== sessionReqRef.current) return
+      setSessionLoading(false)
+      if (!detail) {
+        setSessionError('Session not found.')
+        return
+      }
+      setSelectedSession(detail)
+    }).catch((err) => {
+      if (req !== sessionReqRef.current) return
+      setSessionLoading(false)
+      setSessionError(err instanceof Error ? err.message : 'Failed to load session.')
+    })
+  }
+
+  const closeSession = () => {
+    ++sessionReqRef.current
+    setSelectedSessionId(null)
+    setSelectedSession(null)
+    setSessionError(null)
+    setSessionLoading(false)
+  }
 
   const uploadEpicFiles = async (files: File[]) => {
     const added = await uploadFiles(act, files, (f) => call('addEpicAttachment', epic.id, f))
@@ -223,6 +409,242 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
           )}
         </section>
 
+        <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">Design</span>
+            {designVersions.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={compareMode}
+                  className="btn px-2 py-0.5 text-xs"
+                  onClick={toggleCompareMode}
+                >
+                  Compare
+                </button>
+                {!compareMode && (
+                  <button
+                    type="button"
+                    aria-pressed={showDesignSource}
+                    className="btn px-2 py-0.5 text-xs"
+                    onClick={() => setShowDesignSource((v) => !v)}
+                  >
+                    {showDesignSource ? 'Rendered' : 'Source'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          {designListLoading && designVersions.length === 0 ? (
+            <p className="text-xs text-neutral-500">Loading design doc…</p>
+          ) : designListError ? (
+            <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designListError}</div>
+          ) : designVersions.length === 0 ? (
+            <p className="text-xs text-neutral-500">No design doc yet</p>
+          ) : (() => {
+            const latestVersion = designVersions[0]
+            const activeVersionNum = selectedDesignVersionNum ?? latestVersion.version
+            const isOlder = activeVersionNum !== latestVersion.version
+            const activeMeta = designVersions.find((v) => v.version === activeVersionNum) ?? latestVersion
+            return (
+              <div className="flex flex-col gap-3">
+                {isOlder && (
+                  <div className="flex items-center justify-between gap-2 rounded bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+                    <span>Viewing v{activeVersionNum} (not latest)</span>
+                    <button type="button" className="btn px-2 py-0.5 text-xs" onClick={() => selectDesignVersion(null)}>
+                      Back to latest (v{latestVersion.version})
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500">
+                  <span>
+                    v{activeMeta.version} · by {activeMeta.author} · {formatSessionTime(activeMeta.created_at)}
+                    {activeMeta.change_note ? ` · ${activeMeta.change_note}` : ''}
+                  </span>
+                  {activeMeta.author === 'agent' && activeMeta.session_id !== null && (
+                    <button
+                      type="button"
+                      className="text-indigo-600 hover:underline dark:text-indigo-400"
+                      onClick={() => {
+                        openSession(activeMeta.session_id!)
+                        sessionsRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+                      }}
+                    >
+                      View session
+                    </button>
+                  )}
+                </div>
+
+                {compareMode ? (() => {
+                  const baseMeta = compareBaseNum !== null ? designVersions.find((v) => v.version === compareBaseNum) ?? null : null
+                  const baseLabel = baseMeta ? `v${baseMeta.version}` : 'Empty document'
+                  const baseContent = compareBaseNum === null ? '' : (compareBaseVersion?.content ?? '')
+                  return (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-neutral-50 px-2.5 py-2 text-xs dark:bg-neutral-900">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                            {baseLabel} → v{activeMeta.version}
+                          </span>
+                          <span className="text-neutral-500">
+                            {baseMeta
+                              ? `v${baseMeta.version} by ${baseMeta.author}${baseMeta.change_note ? ` (${baseMeta.change_note})` : ''}`
+                              : 'Empty document'}
+                            {' → '}
+                            v{activeMeta.version} by {activeMeta.author}
+                            {activeMeta.change_note ? ` (${activeMeta.change_note})` : ''}
+                          </span>
+                        </div>
+                        <label className="flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-400">
+                          <span>Base:</span>
+                          <select
+                            aria-label="Compare base version"
+                            className="rounded border border-neutral-300 bg-white px-1.5 py-0.5 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100"
+                            value={compareBaseNum === null ? '' : String(compareBaseNum)}
+                            onChange={(e) => loadCompareBase(e.target.value === '' ? null : Number(e.target.value))}
+                          >
+                            <option value="">Empty document</option>
+                            {designVersions.map((v) => (
+                              <option key={v.version} value={v.version}>
+                                v{v.version} ({v.author}{v.change_note ? ` — ${v.change_note}` : ''})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      {designVersionLoading || compareBaseLoading ? (
+                        <p className="text-xs text-neutral-500">Loading comparison…</p>
+                      ) : designVersionError ? (
+                        <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designVersionError}</div>
+                      ) : compareBaseError ? (
+                        <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{compareBaseError}</div>
+                      ) : selectedDesignVersion ? (() => {
+                        const entries = diffLines(baseContent, selectedDesignVersion.content)
+                        const hasChanges = entries.some((e) => e.kind !== 'unchanged')
+                        if (!hasChanges) {
+                          return <p className="rounded border border-neutral-200 p-3 text-xs text-neutral-500 dark:border-neutral-800">No changes</p>
+                        }
+                        return (
+                          <div className="max-h-96 overflow-auto rounded border border-neutral-200 bg-white font-mono text-xs dark:border-neutral-800 dark:bg-neutral-950">
+                            {entries.map((entry, idx) => {
+                              const rowClass =
+                                entry.kind === 'added'
+                                  ? 'bg-green-50 text-green-900 dark:bg-green-950/60 dark:text-green-200'
+                                  : entry.kind === 'removed'
+                                    ? 'bg-red-50 text-red-900 dark:bg-red-950/60 dark:text-red-200'
+                                    : 'text-neutral-700 dark:text-neutral-300'
+                              const gutter = entry.kind === 'added' ? '+' : entry.kind === 'removed' ? '-' : ' '
+                              return (
+                                <div key={idx} className={`flex whitespace-pre px-2 py-0.5 ${rowClass}`}>
+                                  <span className="w-4 shrink-0 select-none opacity-70">{gutter}</span>
+                                  <span>{entry.text}</span>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )
+                      })() : null}
+                    </div>
+                  )
+                })() : designVersionLoading ? (
+                  <p className="text-xs text-neutral-500">Loading v{activeVersionNum}…</p>
+                ) : designVersionError ? (
+                  <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designVersionError}</div>
+                ) : selectedDesignVersion ? (
+                  showDesignSource ? (
+                    <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-neutral-50 p-3 font-mono text-xs dark:bg-neutral-900">
+                      {selectedDesignVersion.content}
+                    </pre>
+                  ) : (
+                    <div className="rounded border border-neutral-200 p-3 dark:border-neutral-800">
+                      <Markdown text={selectedDesignVersion.content} />
+                    </div>
+                  )
+                ) : null}
+
+                <div className="border-t border-neutral-200 pt-2 dark:border-neutral-800">
+                  <div className="mb-1 text-xs font-semibold text-neutral-600 dark:text-neutral-400">Versions</div>
+                  <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {designVersions.map((v) => {
+                      const selected = v.version === activeVersionNum
+                      return (
+                        <li key={v.version}>
+                          <button
+                            type="button"
+                            className={`flex w-full flex-wrap items-center justify-between gap-2 py-1.5 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${selected ? 'font-semibold text-neutral-900 dark:text-neutral-100' : 'text-neutral-600 dark:text-neutral-400'}`}
+                            onClick={() => selectDesignVersion(v.version === latestVersion.version ? null : v.version)}
+                          >
+                            <span className="flex items-center gap-2">
+                              <span>v{v.version}</span>
+                              <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] font-normal dark:bg-neutral-800">
+                                {v.author === 'agent' ? 'Agent' : 'User'}
+                              </span>
+                              {v.change_note && <span className="font-normal text-neutral-500">{v.change_note}</span>}
+                            </span>
+                            <span className="font-normal text-neutral-500">{formatSessionTime(v.created_at)}</span>
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              </div>
+            )
+          })()}
+        </section>
+
+        <section ref={sessionsRef} className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-sm font-semibold">Sessions</span>
+            {selectedSessionId !== null && (
+              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={closeSession}>← Back</button>
+            )}
+          </div>
+          {selectedSessionId === null ? (
+            sessions.length === 0 ? (
+              <p className="text-xs text-neutral-500">No chat sessions yet</p>
+            ) : (
+              <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {sessions.map((s) => (
+                  <li key={s.id}>
+                    <button type="button" className="flex w-full items-center justify-between gap-3 py-2 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900" onClick={() => openSession(s.id)}>
+                      <span className="font-medium">{formatSessionMode(s.mode)}</span>
+                      <span className="text-neutral-500">{formatSessionTime(s.started_at)}</span>
+                      <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] dark:bg-neutral-800">{s.status}</span>
+                      <span className="text-neutral-500">{s.event_count} events</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : sessionLoading ? (
+            <p className="text-xs text-neutral-500">Loading session…</p>
+          ) : sessionError ? (
+            <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{sessionError}</div>
+          ) : selectedSession ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+                <span className="font-medium text-neutral-800 dark:text-neutral-200">{formatSessionMode(selectedSession.mode)}</span>
+                <span>{formatSessionTime(selectedSession.started_at)}</span>
+                <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{selectedSession.status}</span>
+              </div>
+              <div className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+                <Transcript events={selectedSession.events} live={false} />
+              </div>
+              {selectedSession.artifacts.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="text-xs font-semibold">Saved artifacts</div>
+                  {selectedSession.artifacts.map((a) => (
+                    <SessionArtifactView key={a.id} artifact={a} />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </section>
+
         {draft && (
           <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
             <div className="mb-2 flex items-center">
@@ -291,5 +713,43 @@ function DraftTaskDescription({ value, onChange }: { value: string; onChange: (v
       placeholder="Description"
       onChange={(e) => onChange(e.target.value)}
     />
+  )
+}
+
+function formatSessionMode(mode: string): string {
+  if (mode === 'brainstorm') return 'Brainstorm'
+  if (mode === 'breakdown') return 'Breakdown'
+  return mode
+}
+
+function formatSessionTime(ts: string): string {
+  const iso = ts.includes('T') ? ts : ts.replace(' ', 'T') + (ts.endsWith('Z') ? '' : 'Z')
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? ts : d.toLocaleString()
+}
+
+function formatTasksJson(content: string): string {
+  try {
+    return JSON.stringify(JSON.parse(content), null, 2)
+  } catch {
+    return content
+  }
+}
+
+function SessionArtifactView({ artifact }: { artifact: EpicSessionArtifact }) {
+  return (
+    <div className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
+      <div className="mb-1 flex items-center justify-between text-xs text-neutral-500">
+        <span className="font-mono font-medium text-neutral-700 dark:text-neutral-300">{artifact.name}</span>
+        <span>{formatSessionTime(artifact.created_at)}</span>
+      </div>
+      {artifact.name === 'epic.md' ? (
+        <Markdown text={artifact.content} />
+      ) : (
+        <pre className="overflow-x-auto rounded bg-neutral-50 p-2 text-xs dark:bg-neutral-900">
+          {artifact.name === 'tasks.json' ? formatTasksJson(artifact.content) : artifact.content}
+        </pre>
+      )}
+    </div>
   )
 }
