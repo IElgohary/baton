@@ -196,6 +196,11 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       setDesignDraft('')
       setDesignBaseline('')
       setDesignChangeNote('')
+      const listReq = designListReqRef.current
+      act(call('listEpicDesignVersions', epic.id)).then((versions) => {
+        if (listReq !== designListReqRef.current || !versions) return
+        setDesignVersions(versions)
+      })
     }).catch((err) => {
       if (req !== designEditReqRef.current) return
       setDesignSaving(false)

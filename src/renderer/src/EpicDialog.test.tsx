@@ -485,7 +485,7 @@ describe('EpicDialog design doc', () => {
         if (channel === 'getBreakdown') return { running: false, events: [], error: null, question: null }
         if (channel === 'listEpicAttachments') return []
         if (channel === 'listEpicSessions') return []
-        if (channel === 'listEpicDesignVersions') return []
+        if (channel === 'listEpicDesignVersions') return saveCalls.length > 0 ? [savedV1] : []
         if (channel === 'saveEpicDesign') {
           saveCalls.push(args)
           return savedV1
@@ -541,7 +541,7 @@ describe('EpicDialog design doc', () => {
         if (channel === 'getBreakdown') return { running: true, events: [], error: null, question: null }
         if (channel === 'listEpicAttachments') return []
         if (channel === 'listEpicSessions') return []
-        if (channel === 'listEpicDesignVersions') return [v2Meta, v1Meta]
+        if (channel === 'listEpicDesignVersions') return saveCalled ? [v3, v2Meta, v1Meta] : [v2Meta, v1Meta]
         if (channel === 'getEpicDesignVersion') return args[1] === 1 ? v1 : v2
         if (channel === 'saveEpicDesign') {
           saveCalled = true
