@@ -12,10 +12,12 @@ import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
 import { MAX_DIFF_CHARS, createPrs } from './prs'
 import { createReviewGuides } from './reviewGuide'
+import { mkdirSync } from 'node:fs'
 import { createDb } from './db'
 import { onProcessError } from './crash'
 import { createGit } from './git'
-import { harnesses } from './harnesses'
+import { harnesses, registerAdded } from './harnesses'
+import { claudeAccount } from './harnesses/claude'
 import { createLimits } from './limits'
 import { createPricingCatalog } from './pricingCatalog'
 import { createProviderBillingService } from './providerBilling'
@@ -93,6 +95,12 @@ app.whenReady().then(async () => {
 
   const pricing = createPricingCatalog(join(app.getPath('userData'), 'pricing-catalog.json'))
   const db = createDb(join(app.getPath('userData'), 'baton.db'), () => pricing.snapshot().catalog)
+  for (const row of db.listAddedHarnesses()) {
+    if (row.type !== 'claude') continue
+    const configDir = join(app.getPath('userData'), 'harnesses', row.id)
+    mkdirSync(configDir, { recursive: true })
+    registerAdded(claudeAccount({ id: row.id, name: row.name, configDir }))
+  }
   // Usage collection starts once per installation; the start timestamp is durable, so pre-start usage stays
   // context-only and later sessions are counted from the first observation after it.
   db.startUsageCollection()
@@ -118,7 +126,9 @@ app.whenReady().then(async () => {
   const verifier = createVerifier({ db, git, spawn, worktreeRoot })
   const resolveBin = (id: string) => {
     const h = harnesses.find((x) => x.id === id)
-    return h ? which(db.getSettings().binPaths[id] || h.bin) : null
+    if (!h) return null
+    const overrideKey = h.cliEnv && h.bin === 'claude' ? 'claude' : id
+    return which(db.getSettings().binPaths[overrideKey] || h.bin)
   }
   const gh = async (args: string[], cwd: string) => {
     const bin = which('gh')
@@ -158,10 +168,10 @@ app.whenReady().then(async () => {
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
   const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, verification: liveVerification, onSettled: runner.pump })
-  const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
+  const limits = createLimits({ harnesses, resolveBin, exec: (bin, args, opts) => exec(bin, args, opts) })
   const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, userData: app.getPath('userData'), exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({

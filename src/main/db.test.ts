@@ -734,7 +734,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(47)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2546,7 +2546,7 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(47)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
   upgraded.close()
 })
 
@@ -2638,7 +2638,7 @@ test('epic session migration preserves existing epics and is idempotent', () => 
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 47 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 48 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])

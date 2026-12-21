@@ -232,7 +232,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const guideTask = reviewGuide ? tasks.find((t) => t.id === reviewGuide.taskId) : null
   const workflowName = (id: number | null) => (multi && id != null ? workflows.find((w) => w.id === id)?.name ?? null : null)
   const renderColumn = (c: Column) => (
-    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
+    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} harnesses={harnesses} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
       workflows={workflows} multi={multi} defaultWorkflowId={defaultWorkflow(workflows, columns)?.id ?? null}
       entry={isEntryColumn(workflows, c)} workflowName={workflowName}
       mobile={mobile} collapsed={!mobile && collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
@@ -923,8 +923,8 @@ export function VerificationColumnIndicator({ compact = false }: { compact?: boo
 /** Script terminology alias of the column indicator. */
 export const ScriptColumnIndicator = VerificationColumnIndicator
 
-function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, verification, workflows, multi, defaultWorkflowId, entry, workflowName, mobile, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
-  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
+function ColumnView({ column, tasks, archived, restoreIndex, harnesses, act, meta, epicFilter, verification, workflows, multi, defaultWorkflowId, entry, workflowName, mobile, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
+  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; harnesses: HarnessInfo[]; act: Act; meta: Meta; epicFilter: number | null
   verification: Map<number, TaskVerification>; workflows: Workflow[]; multi: boolean; defaultWorkflowId: number | null; entry: boolean
   workflowName: (id: number | null) => string | null
   mobile: boolean; collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
@@ -975,7 +975,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         </div>
         {t && (
           <div className="mt-1 truncate text-xs text-neutral-500" title={t.prompt}>
-            <span className="text-amber-500">⚡</span> {t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
+            <span className="text-amber-500">⚡</span> {harnesses.find((h) => h.id === t.harness)?.name ?? t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
           </div>
         )}
         {script && (

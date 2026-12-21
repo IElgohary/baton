@@ -568,6 +568,7 @@ export function TaskDialog({
             {runs.length === 0 && <p className="text-sm text-neutral-500">No sessions yet. Move the card into a ⚡ column to start one.</p>}
             {runs.map((r, i) => (
               <SessionView
+                harnesses={harnesses}
                 key={r.id}
                 usage={ticketUsage?.groups.find((g) => g.groupBy === 'run' && g.key === String(r.id))?.totals}
                 run={r}
@@ -808,8 +809,8 @@ function GenerateGuideBanner({
 }
 
 /** One session. Its transcript is fetched the first time it's expanded, then streamed events are appended. */
-function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, act, usage }: {
-  usage?: AnalyticsRollup; run: Run; column?: Column; cwd: string | null; open: boolean; focused?: boolean; focusNonce?: number; act: Act
+function SessionView({ run, column, harnesses = [], cwd, open, focused = false, focusNonce = 0, act, usage }: {
+  usage?: AnalyticsRollup; run: Run; column?: Column; harnesses?: readonly HarnessInfo[]; cwd: string | null; open: boolean; focused?: boolean; focusNonce?: number; act: Act
 }) {
   const live = run.ended_at === null
   const [shown, setShown] = useState(open)
@@ -835,7 +836,7 @@ function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, 
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
         <b>{column?.name ?? 'Deleted column'}</b>
         {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
-        <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
+        <span className="truncate text-xs text-neutral-500">{harnesses.find((h) => h.id === run.harness)?.name ?? run.harness} · {run.model || 'default model'}</span>
         <span className="flex-1" />
         {live ? <Pill tone="running" label="Live" /> : run.outcome === 'inconclusive' ? <Pill tone="attention" label="Inconclusive" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
         <span className="text-xs text-neutral-500">{run.started_at} UTC</span>

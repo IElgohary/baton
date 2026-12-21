@@ -1586,6 +1586,127 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(count()).toBe(before)
 })
 
+test('addHarness, renameHarness, and removeHarness manage added Claude harnesses with name and in-use rules', async () => {
+  const { harnesses: liveHarnesses, unregisterAdded } = await import('./harnesses')
+  const { existsSync } = await import('node:fs')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const dir = mkdtempSync(join(tmpdir(), 'baton-api-harness-'))
+  const userData = join(dir, 'userData')
+  const db = createDb(join(dir, 'b.db'))
+  const removedLimits: string[] = []
+  const api = createApi({
+    db,
+    harnesses: liveHarnesses,
+    userData,
+    limits: {
+      refresh: async () => { throw new Error('unused') },
+      refreshAll: async () => ({ harnesses: [], shared: [], limits: [] }),
+      snapshot: () => ({ harnesses: [], shared: [], limits: [] }),
+      remove: (id: string) => { removedLimits.push(id) }
+    },
+    runner: { pump: () => {}, onEnter: () => {}, forget: () => {} } as never,
+    breakdowns: { stop: () => {} } as never,
+    finisher: { cleanup: async () => {} } as never,
+    prs: {} as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+    resolveBin: () => null,
+    pickDirectory: async () => null,
+    openPath: async () => {},
+    openExternal: async () => {},
+    openTerminal: async () => {}
+  })
+
+  const createdIds: string[] = []
+  try {
+    const workId = await api.addHarness('claude', '  Work  ')
+    const personalId = await api.addHarness('claude', 'Personal')
+    createdIds.push(workId, personalId)
+
+    expect(workId).toMatch(/^claude-[0-9a-f]{8}$/)
+    expect(personalId).toMatch(/^claude-[0-9a-f]{8}$/)
+    expect(workId).not.toBe(personalId)
+    expect(existsSync(join(userData, 'harnesses', workId))).toBe(true)
+
+    const list = await api.listHarnesses()
+    const builtIns = list.slice(0, 4)
+    const added = list.slice(4)
+    expect(builtIns.every((h) => h.added === false)).toBe(true)
+    expect(added.map((h) => ({ id: h.id, name: h.name, added: h.added }))).toEqual([
+      { id: workId, name: 'Work', added: true },
+      { id: personalId, name: 'Personal', added: true }
+    ])
+
+    // Name & type validation
+    await expect(api.addHarness('claude', '')).rejects.toThrow('Name cannot be empty')
+    await expect(api.addHarness('claude', '   ')).rejects.toThrow('Name cannot be empty')
+    await expect(api.addHarness('claude', 'a'.repeat(41))).rejects.toThrow('Name must be 40 characters or fewer')
+    await expect(api.addHarness('claude', 'claude code')).rejects.toThrow('A harness named "Claude Code" already exists')
+    await expect(api.addHarness('claude', 'work')).rejects.toThrow('A harness named "Work" already exists')
+    await expect(api.addHarness('codex', 'X')).rejects.toThrow('Unknown harness type')
+
+    const maxNameId = await api.addHarness('claude', 'a'.repeat(40))
+    createdIds.push(maxNameId)
+    expect((await api.listHarnesses()).find((h) => h.id === maxNameId)?.name).toBe('a'.repeat(40))
+
+    // Built-ins and unknown IDs cannot be renamed or removed
+    await expect(api.renameHarness('claude', 'Other')).rejects.toThrow('Built-in harnesses cannot be renamed')
+    await expect(api.removeHarness('claude')).rejects.toThrow('Built-in harnesses cannot be removed')
+    await expect(api.renameHarness('claude-00000000', 'Other')).rejects.toThrow(/not found/)
+    await expect(api.removeHarness('claude-00000000')).rejects.toThrow(/not found/)
+
+    // Case-only rename is allowed, and regular rename preserves id + trigger validity
+    await api.renameHarness(workId, 'work')
+    expect((await api.listHarnesses()).find((h) => h.id === workId)?.name).toBe('work')
+    await api.renameHarness(workId, 'Company')
+    expect((await api.listHarnesses()).find((h) => h.id === workId)?.name).toBe('Company')
+
+    // In-use checks: column trigger, runner group, card override, deduplicated board names
+    const alphaId = db.createBoard('Alpha', '/tmp/alpha', 'main', 'claude')
+    const betaId = db.createBoard('Beta', '/tmp/beta', 'main', 'claude')
+    const alphaCols = db.getBoard(alphaId).columns
+    const betaCols = db.getBoard(betaId).columns
+    const alphaBuild = alphaCols.find((c) => c.trigger)!
+    const betaBuild = betaCols.find((c) => c.trigger)!
+    const alphaBacklog = alphaCols.find((c) => c.shared_role === 'backlog')!
+
+    // Validating a column trigger with the renamed harness id succeeds
+    api.updateColumn(alphaBuild.id, {
+      trigger: { ...alphaBuild.trigger!, harness: workId }
+    })
+    // Runner group on Beta
+    api.updateColumn(betaBuild.id, {
+      trigger: {
+        ...betaBuild.trigger!,
+        runners: [{ harness: workId, model: '', prompt: 'Review' }]
+      }
+    })
+    // Card override also on Alpha (should still list Alpha only once)
+    const cardId = db.createTask(alphaId, alphaBacklog.id, 'Task')
+    db.updateTask(cardId, { harness: workId })
+
+    await expect(api.removeHarness(workId)).rejects.toThrow(
+      '"Company" is used by boards: Alpha, Beta. Change those columns and cards first.'
+    )
+
+    // Clear uses and remove
+    api.updateColumn(alphaBuild.id, { trigger: { ...alphaBuild.trigger!, harness: 'claude' } })
+    api.updateColumn(betaBuild.id, { trigger: { ...betaBuild.trigger!, harness: 'claude', runners: undefined } })
+    db.updateTask(cardId, { harness: null })
+
+    await api.removeHarness(workId)
+    expect(removedLimits).toContain(workId)
+    expect(existsSync(join(userData, 'harnesses', workId))).toBe(false)
+    expect((await api.listHarnesses()).some((h) => h.id === workId)).toBe(false)
+  } finally {
+    for (const id of createdIds) unregisterAdded(id)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('listEpicSessions and getEpicSession return sessions newest first with ordered events and artifacts', () => {
   const { db, api, boardId } = setup()
   const epicId = db.createEpic(boardId, 'History epic', 'desc', '#6366f1')

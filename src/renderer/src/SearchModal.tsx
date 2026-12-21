@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import type { SearchResult, SearchSubHit } from '../../shared/types'
+import type { HarnessInfo, SearchResult, SearchSubHit } from '../../shared/types'
 import { call } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
 
@@ -79,6 +79,7 @@ export function flattenSearchSelections(results: readonly SearchResult[]): { key
 interface Props {
   boardId: number | null
   boardName: string | null
+  harnesses?: readonly HarnessInfo[]
   initialQuery?: string
   initialResults?: SearchResult[]
   onOpenTask: (target: TaskOpenTarget) => void
@@ -89,6 +90,7 @@ interface Props {
 export function SearchModal({
   boardId,
   boardName,
+  harnesses = [],
   initialQuery = '',
   initialResults = [],
   onOpenTask,
@@ -347,7 +349,7 @@ export function SearchModal({
                                   <>
                                     <span>💬 Session</span>
                                     {h.columnName && <><span>·</span><span>{h.columnName}</span></>}
-                                    {h.harness && <><span>·</span><span>{h.harness}</span></>}
+                                    {h.harness && <><span>·</span><span>{harnesses.find((x) => x.id === h.harness)?.name ?? h.harness}</span></>}
                                   </>
                                 ) : h.kind === 'artifact' ? (
                                   <>

@@ -772,8 +772,24 @@ const STEPS: Step[] = [
     session_id INTEGER REFERENCES epic_sessions(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (epic_id, version)
-  )`)
+  )`),
+  // added Claude Code harnesses: each is tied to its own config directory
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS added_harnesses (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`)
+  }
 ]
+
+export interface AddedHarnessRow {
+  id: string
+  type: string
+  name: string
+  created_at: number
+}
 
 /**
  * The task lifecycle: which status may follow which. Only the runner changes statuses (and recover(), after a
@@ -3296,6 +3312,52 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
       results.sort((a, b) => b.score - a.score || b.sortId - a.sortId)
       return results.slice(0, limit).map((r) => r.item)
+    },
+
+    listAddedHarnesses(): AddedHarnessRow[] {
+      return db.prepare('SELECT id, type, name, created_at FROM added_harnesses ORDER BY created_at ASC, rowid ASC').all() as unknown as AddedHarnessRow[]
+    },
+
+    addAddedHarness(row: AddedHarnessRow): void {
+      db.prepare('INSERT INTO added_harnesses (id, type, name, created_at) VALUES (?, ?, ?, ?)').run(
+        row.id,
+        row.type,
+        row.name,
+        row.created_at
+      )
+    },
+
+    renameAddedHarness(id: string, name: string): void {
+      db.prepare('UPDATE added_harnesses SET name = ? WHERE id = ?').run(name, id)
+    },
+
+    removeAddedHarness(id: string): void {
+      db.prepare('DELETE FROM added_harnesses WHERE id = ?').run(id)
+    },
+
+    findBoardsUsingHarness(harnessId: string): string[] {
+      const names = new Set<string>()
+      const taskRows = db
+        .prepare('SELECT DISTINCT b.name FROM tasks t JOIN boards b ON b.id = t.board_id WHERE t.harness = ?')
+        .all(harnessId) as Array<{ name: string }>
+      for (const row of taskRows) names.add(row.name)
+
+      const colRows = db
+        .prepare('SELECT b.name, c.trigger_json FROM columns c JOIN boards b ON b.id = c.board_id WHERE c.trigger_json IS NOT NULL')
+        .all() as Array<{ name: string; trigger_json: string }>
+      for (const row of colRows) {
+        if (names.has(row.name)) continue
+        try {
+          const t = JSON.parse(row.trigger_json) as { harness?: unknown; runners?: Array<{ harness?: unknown }> } | null
+          if (!t) continue
+          if (t.harness === harnessId || (Array.isArray(t.runners) && t.runners.some((r) => r?.harness === harnessId))) {
+            names.add(row.name)
+          }
+        } catch {
+          // ignore malformed trigger_json
+        }
+      }
+      return Array.from(names).sort((a, b) => a.localeCompare(b))
     }
   }
 }

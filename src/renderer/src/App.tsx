@@ -256,7 +256,7 @@ export function App() {
         ) : view === 'settings' ? (
           <Settings harnesses={harnesses} reload={loadHarnesses} act={act} />
         ) : view === 'analytics' ? (
-          <AnalyticsView boards={boards} act={act} />
+          <AnalyticsView boards={boards} harnesses={harnesses} act={act} />
         ) : view === 'prs' && data ? (
           <PrsView board={data.board} tasks={data.tasks} harnesses={harnesses} onOpenTask={(id) => { setOpenTaskTarget({ taskId: id }); setView('board') }} />
         ) : data ? (
@@ -288,6 +288,7 @@ export function App() {
       </nav>
       {searchOpen && (
         <SearchModal
+          harnesses={harnesses}
           boardId={boardId}
           boardName={boards.find((b) => b.id === boardId)?.name ?? null}
           onClose={() => setSearchOpen(false)}
