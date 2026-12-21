@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { Breakdown, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSessionSummary, PushEvent } from '../../shared/types'
+import { DESIGN_DOC_TEMPLATE, type Breakdown, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionSummary, type PushEvent } from '../../shared/types'
 import type { Act } from './api'
 import { EpicDialog } from './EpicDialog'
 import { Markdown } from './Markdown'
@@ -467,5 +467,162 @@ describe('EpicDialog design doc', () => {
 
     expect(mounted.container.textContent).toContain('Failed to load design versions.')
     expect(mounted.container.textContent).not.toContain('No design doc yet')
+  })
+
+  it('prefills template on Create design doc, requires change note, and selects saved v1', async () => {
+    const savedV1: EpicDesignVersion = {
+      version: 1,
+      epic_id: 7,
+      author: 'user',
+      session_id: null,
+      change_note: 'Initial design',
+      created_at: '2026-06-01T10:00:00.000Z',
+      content: `${DESIGN_DOC_TEMPLATE}\nExtra detail`,
+    }
+    const saveCalls: unknown[][] = []
+    window.api = {
+      invoke: (async (channel: string, ...args: unknown[]) => {
+        if (channel === 'getBreakdown') return { running: false, events: [], error: null, question: null }
+        if (channel === 'listEpicAttachments') return []
+        if (channel === 'listEpicSessions') return []
+        if (channel === 'listEpicDesignVersions') return []
+        if (channel === 'saveEpicDesign') {
+          saveCalls.push(args)
+          return savedV1
+        }
+        return undefined
+      }) as typeof window.api.invoke,
+      on: vi.fn(() => () => {}),
+    }
+
+    mounted = await mountDom(<EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />)
+    await flushDom()
+
+    const createBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Create design doc')
+    expect(createBtn).toBeDefined()
+    createBtn!.click()
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('Saving creates a new version.')
+    const editor = mounted.container.querySelector('#design-doc-editor') as HTMLTextAreaElement
+    expect(editor.value).toBe(DESIGN_DOC_TEMPLATE)
+
+    const saveBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Save') as HTMLButtonElement
+    expect(saveBtn.disabled).toBe(true)
+
+    const noteInput = mounted.container.querySelector('#design-change-note') as HTMLInputElement
+    await typeInto(noteInput, '  Initial design  ')
+    await flushDom()
+    expect(saveBtn.disabled).toBe(false)
+
+    await typeInto(editor, `${DESIGN_DOC_TEMPLATE}\nExtra detail`)
+    await flushDom()
+    saveBtn.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await flushDom()
+
+    expect(saveCalls).toEqual([[7, `${DESIGN_DOC_TEMPLATE}\nExtra detail`, 'Initial design']])
+    expect(mounted.container.textContent).toContain('v1 · by user')
+    expect(mounted.container.textContent).toContain('Extra detail')
+    expect(mounted.container.querySelector('#design-doc-editor')).toBeNull()
+    mounted.unmount()
+  })
+
+  it('edits from latest version even when an older version is selected, disables Save when unchanged, and allows Cancel', async () => {
+    const v2Meta: EpicDesignVersionMeta = { version: 2, epic_id: 7, author: 'agent', session_id: 10, change_note: 'Latest', created_at: '2026-06-02T10:00:00.000Z' }
+    const v1Meta: EpicDesignVersionMeta = { version: 1, epic_id: 7, author: 'user', session_id: null, change_note: 'First', created_at: '2026-06-01T10:00:00.000Z' }
+    const v2: EpicDesignVersion = { ...v2Meta, content: '# Latest v2' }
+    const v1: EpicDesignVersion = { ...v1Meta, content: '# Older v1' }
+    const v3: EpicDesignVersion = { version: 3, epic_id: 7, author: 'user', session_id: null, change_note: 'Refined', created_at: '2026-06-03T10:00:00.000Z', content: '# Refined v3' }
+    let saveCalled = false
+
+    window.api = {
+      invoke: (async (channel: string, ...args: unknown[]) => {
+        if (channel === 'getBreakdown') return { running: true, events: [], error: null, question: null }
+        if (channel === 'listEpicAttachments') return []
+        if (channel === 'listEpicSessions') return []
+        if (channel === 'listEpicDesignVersions') return [v2Meta, v1Meta]
+        if (channel === 'getEpicDesignVersion') return args[1] === 1 ? v1 : v2
+        if (channel === 'saveEpicDesign') {
+          saveCalled = true
+          return v3
+        }
+        return undefined
+      }) as typeof window.api.invoke,
+      on: vi.fn(() => () => {}),
+    }
+
+    mounted = await mountDom(<EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />)
+    await flushDom()
+
+    const v1Btn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent?.includes('v1') && b.textContent?.includes('First'))
+    v1Btn!.click()
+    await flushDom()
+    expect(mounted.container.textContent).toContain('Viewing v1 (not latest)')
+
+    const editBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Edit')
+    editBtn!.click()
+    await flushDom()
+
+    const editor = mounted.container.querySelector('#design-doc-editor') as HTMLTextAreaElement
+    expect(editor.value).toBe('# Latest v2')
+
+    const noteInput = mounted.container.querySelector('#design-change-note') as HTMLInputElement
+    await typeInto(noteInput, 'Refined')
+    await flushDom()
+
+    const saveBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Save') as HTMLButtonElement
+    expect(saveBtn.disabled).toBe(true)
+
+    const cancelBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Cancel') as HTMLButtonElement
+    cancelBtn.click()
+    await flushDom()
+    expect(saveCalled).toBe(false)
+    expect(mounted.container.querySelector('#design-doc-editor')).toBeNull()
+    expect(mounted.container.textContent).toContain('Viewing v1 (not latest)')
+
+    Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Edit')!.click()
+    await flushDom()
+    await typeInto(mounted.container.querySelector('#design-doc-editor') as HTMLTextAreaElement, '# Refined v3')
+    await typeInto(mounted.container.querySelector('#design-change-note') as HTMLInputElement, 'Refined')
+    await flushDom()
+    Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Save')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await flushDom()
+
+    expect(saveCalled).toBe(true)
+    expect(mounted.container.textContent).toContain('v3 · by user')
+    expect(mounted.container.textContent).toContain('Refined v3')
+    mounted.unmount()
+  })
+
+  it('shows inline error when saveEpicDesign fails and retains draft', async () => {
+    window.api = {
+      invoke: (async (channel: string) => {
+        if (channel === 'getBreakdown') return { running: false, events: [], error: null, question: null }
+        if (channel === 'listEpicAttachments') return []
+        if (channel === 'listEpicSessions') return []
+        if (channel === 'listEpicDesignVersions') return []
+        if (channel === 'saveEpicDesign') throw new Error('Save failed on server')
+        return undefined
+      }) as typeof window.api.invoke,
+      on: vi.fn(() => () => {}),
+    }
+
+    mounted = await mountDom(<EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />)
+    await flushDom()
+
+    Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Create design doc')!.click()
+    await flushDom()
+
+    await typeInto(mounted.container.querySelector('#design-change-note') as HTMLInputElement, 'Attempt 1')
+    await flushDom()
+    Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent === 'Save')!.click()
+    await new Promise((r) => setTimeout(r, 0))
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('Save failed on server')
+    expect((mounted.container.querySelector('#design-doc-editor') as HTMLTextAreaElement).value).toBe(DESIGN_DOC_TEMPLATE)
+    mounted.unmount()
   })
 })
