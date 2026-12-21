@@ -90,6 +90,11 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     act(call('getEpicDesignVersion', epic.id, versionNum)).then((doc) => {
       if (req !== designVersionReqRef.current) return
       setDesignVersionLoading(false)
+      if (doc === undefined) {
+        setSelectedDesignVersion(null)
+        setDesignVersionError(`Failed to load design version v${versionNum}.`)
+        return
+      }
       if (!doc) {
         setSelectedDesignVersion(null)
         setDesignVersionError(`Design version v${versionNum} not found.`)
@@ -121,7 +126,10 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       act(call('listEpicDesignVersions', epic.id)).then((versions) => {
         if (listReq !== designListReqRef.current) return
         setDesignListLoading(false)
-        if (!versions) return
+        if (!versions) {
+          setDesignListError('Failed to load design versions.')
+          return
+        }
         setDesignVersions(versions)
         if (versions.length === 0) {
           ++designVersionReqRef.current

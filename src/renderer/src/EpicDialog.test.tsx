@@ -449,8 +449,23 @@ describe('EpicDialog design doc', () => {
     mounted = await mountDom(
       <Markdown text={'```mermaid\ninvalid %%% diagram syntax\n```'} />
     )
+    await vi.waitFor(() => {
+      expect(mounted!.container.textContent).toContain('invalid %%% diagram syntax')
+    })
+  })
+
+  it('shows an error instead of empty state when act resolves listEpicDesignVersions to undefined', async () => {
+    (window as unknown as { api: unknown }).api = {
+      invoke: vi.fn(async () => undefined),
+      on: vi.fn(() => () => {}),
+    }
+
+    mounted = await mountDom(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={dummyAct} onClose={() => {}} />
+    )
     await flushDom()
 
-    expect(mounted.container.textContent).toContain('invalid %%% diagram syntax')
+    expect(mounted.container.textContent).toContain('Failed to load design versions.')
+    expect(mounted.container.textContent).not.toContain('No design doc yet')
   })
 })
