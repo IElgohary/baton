@@ -141,8 +141,18 @@ export function createBreakdowns(d: BreakdownDeps) {
   /** The session is over (not just paused on a question): delete its checkout. */
   const cleanup = (s: EpicSession) => { d.git.removeWorktree(s.repo, s.cwd).catch(() => {}) }
 
+  // Retried when the process exits. Startup recovery closes the row if the write remains unavailable.
+  function persistStopped(s: EpicSession) {
+    try {
+      d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
+    } catch (e) {
+      console.error(`Could not record stopped epic session ${s.dbSessionId}`, e)
+    }
+  }
+
   function fail(epicId: number, s: EpicSession, e: unknown) {
-    d.db.setEpicSessionStatus(s.dbSessionId, s.stopped ? 'stopped' : 'failed')
+    if (s.stopped) persistStopped(s)
+    else d.db.setEpicSessionStatus(s.dbSessionId, 'failed')
     cleanup(s)
     s.running = false
     s.question = null
@@ -297,7 +307,8 @@ export function createBreakdowns(d: BreakdownDeps) {
           d.notify?.('epic', `${modeLabel(s.mode)} failed: ${cur.title}`, m.text)
         }
       }
-      if (m.type !== 'question') d.db.setEpicSessionStatus(s.dbSessionId, s.stopped ? 'stopped' : s.error ? 'failed' : m.type === 'done' ? 'done' : 'failed')
+      if (s.stopped) persistStopped(s)
+      else if (m.type !== 'question') d.db.setEpicSessionStatus(s.dbSessionId, s.error ? 'failed' : m.type === 'done' ? 'done' : 'failed')
       changed()
     }).catch((e) => fail(epicId, s, e))
   }
@@ -400,9 +411,9 @@ export function createBreakdowns(d: BreakdownDeps) {
       const s = state.get(epicId)
       if (!s) return
       if (s.running) {
-        d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         if (s.kill) s.kill('Stopped by user')
         else s.stopped = 'Stopped by user' // still checking out the base branch
+        persistStopped(s)
         // Publish the stop request at once, though running stays true until the process is gone (a replacement
         // must not start on the same checkout). The session's result publishes the transition to running = false.
         changed()
@@ -416,14 +427,17 @@ export function createBreakdowns(d: BreakdownDeps) {
     },
 
     killAll({ force = false } = {}) {
+      const reason = 'Interrupted (app closed)'
       for (const s of state.values()) {
         // Startup recovery closes paused sessions together with their question badges.
         if (!s.running) continue
-        d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
-        s.stopped ??= 'Interrupted (app closed)'
+        s.stopped ??= reason
         if (force) s.forceKill?.()
-        else if (s.kill) s.kill('Interrupted (app closed)')
-        else s.stopped = 'Interrupted (app closed)' // still checking out: don't start it
+        else s.kill?.(reason)
+      }
+      // Signal every live agent before attempting writes, which can block on a busy database.
+      for (const s of state.values()) {
+        if (s.running) persistStopped(s)
       }
     },
     runningCount: () => [...state.values()].filter((s) => s.running).length

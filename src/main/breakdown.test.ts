@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -10,6 +10,7 @@ import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import { codex } from './harnesses/codex'
+import { claude } from './harnesses/claude'
 import { pi } from './harnesses/pi'
 import type { HarnessAttachment } from './harnesses/types'
 
@@ -259,6 +260,34 @@ test('stopping during checkout closes the persisted session before launch', asyn
   expect(bd.get(epic).running).toBe(false)
   expect(db.getEpicSession(session.id)).toMatchObject({ status: 'stopped', ended_at: expect.any(String) })
   expect(db.epicSessionEvents(session.id)).toEqual([])
+})
+
+test.each(['stop', 'quit', 'force quit'] as const)('%s terminates the agent when the stopped status cannot be written', async (action) => {
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'description', '#000')
+  const children: ChildProcess[] = []
+  const trackedSpawn = ((...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args)
+    children.push(child)
+    return child
+  }) as typeof spawn
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn: trackedSpawn, push: () => {} })
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    bd.start(epic, 'fake', 'hang')
+    await waitFor(() => children.length > 0)
+    const status = vi.spyOn(db, 'setEpicSessionStatus').mockImplementation(() => { throw new Error('write unavailable') })
+    if (action === 'stop') bd.stop(epic)
+    else bd.killAll({ force: action === 'force quit' })
+    await waitFor(() => !bd.get(epic).running)
+    expect(children[0]?.signalCode).toBe(action === 'force quit' ? 'SIGKILL' : 'SIGTERM')
+    expect(bd.runningCount()).toBe(0)
+    expect(status).toHaveBeenCalledTimes(2)
+  } finally {
+    log.mockRestore()
+    for (const child of children) child.kill('SIGKILL')
+    db.close()
+  }
 })
 
 test('a brainstorm that ends without epic.md keeps the description', async () => {
@@ -555,13 +584,22 @@ test.each([
 test.each([
   { adapter: codex, writeFails: false },
   { adapter: codex, writeFails: true },
-  { adapter: pi, writeFails: false }
+  { adapter: pi, writeFails: false },
+  { adapter: claude, writeFails: false }
 ])('keeps identical $adapter.id saves from separate messages (write fails: $writeFails)', async ({ adapter, writeFails }) => {
-  const file = join(mkdtempSync(join(tmpdir(), 'baton-codex-artifacts-')), 'db.sqlite')
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-message-artifacts-')), 'db.sqlite')
   const db = createDb(file)
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', adapter.id), 'E', 'original', '#000')
   const artifact = '<artifact name="epic.md">same spec</artifact>'
-  const notifications = adapter.id === 'pi' ? [
+  const notifications = adapter.id === 'claude' ? [
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'first' } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: artifact } } },
+    { type: 'assistant', message: { id: 'first', content: [{ type: 'text', text: artifact }] } },
+    { type: 'stream_event', event: { type: 'message_stop' } },
+    { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: artifact }] } },
+    { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: '\n[DONE]' }] } },
+    { type: 'result', subtype: 'success', result: artifact + '\n[DONE]' }
+  ] : adapter.id === 'pi' ? [
     { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: artifact } },
     { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: artifact }] } },
     { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: artifact + '\n[DONE]' }] } },
