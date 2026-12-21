@@ -385,8 +385,8 @@ export function createBreakdowns(d: BreakdownDeps) {
       s.question = null
       s.error = null
       s.running = true
-      d.db.setEpicSessionStatus(s.dbSessionId, 'running')
       d.db.setEpicState(epicId, { attention: null })
+      d.db.setEpicSessionStatus(s.dbSessionId, 'running')
       changed()
       try {
         const turn = answerTurn(s, answer, msgAtts)
@@ -405,10 +405,10 @@ export function createBreakdowns(d: BreakdownDeps) {
         // must not start on the same checkout). The session's result publishes the transition to running = false.
         changed()
       } else if (s.question !== null) {
+        d.db.setEpicState(epicId, { attention: null })
         d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         cleanup(s)
         s.question = null
-        d.db.setEpicState(epicId, { attention: null })
         changed()
       }
     },

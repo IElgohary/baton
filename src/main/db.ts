@@ -1031,7 +1031,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       }
       commitEpicSessionArtifacts(session_id, artifacts.concat(extractArtifacts(text).artifacts))
     }
-    run("UPDATE epics SET attention = NULL WHERE attention = 'question' AND id IN (SELECT epic_id FROM epic_sessions WHERE status = 'question')")
+    run("UPDATE epics SET attention = NULL WHERE attention = 'question' AND id IN (SELECT epic_id FROM epic_sessions WHERE status IN ('running', 'question'))")
     run("UPDATE epic_sessions SET status = 'stopped', ended_at = datetime('now') WHERE status IN ('running', 'question')")
   })
   // Drops legacy columns (the old events blob, log, prompt).

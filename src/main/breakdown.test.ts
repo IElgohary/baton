@@ -496,17 +496,28 @@ test('starting another epic session retains the first transcript', async () => {
 
 test('persists every artifact save in one turn in order', async () => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-artifacts-')), 'db.sqlite')
-  const db = createDb(file)
+  let db = createDb(file)
   const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
   const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
   bd.start(epic, 'fake', 'multidraft')
   await waitFor(() => !bd.get(epic).running)
   const first = db.listEpicSessions(epic)[0].id
+  const firstEvents = [...bd.get(epic).events]
   bd.startBrainstorm(epic, 'fake', 'brainstorm')
   await waitFor(() => bd.get(epic).question !== null)
   bd.answer(epic, 'GitHub')
   await waitFor(() => !bd.get(epic).running)
   const second = db.listEpicSessions(epic)[0].id
+  const secondEvents = [...bd.get(epic).events]
+  db.close()
+
+  db = createDb(file)
+  expect(db.listEpicSessions(epic)).toMatchObject([
+    { id: second, status: 'done', started_at: expect.any(String), event_count: secondEvents.length },
+    { id: first, status: 'done', started_at: expect.any(String), event_count: firstEvents.length }
+  ])
+  expect(db.epicSessionEvents(second)).toEqual(secondEvents)
+  expect(db.epicSessionEvents(first)).toEqual(firstEvents)
   const raw = new DatabaseSync(file)
   expect(raw.prepare('SELECT session_id, name, content FROM epic_session_artifacts ORDER BY id').all()).toEqual([
     { session_id: first, name: 'tasks.json', content: 'first' },
