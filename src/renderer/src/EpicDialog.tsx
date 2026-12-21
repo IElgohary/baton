@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
 import { diffLines } from '../../shared/diff'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSessionArtifact, EpicSessionDetail, EpicSessionSummary, HarnessInfo, Workflow } from '../../shared/types'
+import { DESIGN_DOC_TEMPLATE, type Attachment, type Breakdown, type Column, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionArtifact, type EpicSessionDetail, type EpicSessionSummary, type HarnessInfo, type Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
@@ -51,6 +51,14 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const designListReqRef = useRef(0)
   const designVersionReqRef = useRef(0)
   const compareBaseReqRef = useRef(0)
+  const [designEditing, setDesignEditing] = useState(false)
+  const [designEditLoading, setDesignEditLoading] = useState(false)
+  const [designDraft, setDesignDraft] = useState('')
+  const [designBaseline, setDesignBaseline] = useState('')
+  const [designChangeNote, setDesignChangeNote] = useState('')
+  const [designSaving, setDesignSaving] = useState(false)
+  const [designEditError, setDesignEditError] = useState<string | null>(null)
+  const designEditReqRef = useRef(0)
   const selectedDesignVersionNumRef = useRef<number | null>(null)
   selectedDesignVersionNumRef.current = selectedDesignVersionNum
   const [attachments, setAttachments] = useState<Attachment[]>([])
@@ -181,6 +189,101 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
       if (compareMode) loadCompareBase(defaultBaseFor(target))
     }
   }
+
+  const openDesignEditor = () => {
+    const req = ++designEditReqRef.current
+    setDesignEditError(null)
+    if (designVersions.length === 0) {
+      setDesignDraft(DESIGN_DOC_TEMPLATE)
+      setDesignBaseline('')
+      setDesignChangeNote('')
+      setDesignEditing(true)
+      return
+    }
+    const latestVersionNum = designVersions[0].version
+    setDesignEditLoading(true)
+    call('getEpicDesignVersion', epic.id, latestVersionNum).then((v) => {
+      if (req !== designEditReqRef.current) return
+      setDesignEditLoading(false)
+      if (!v) {
+        setDesignEditError(`Failed to load v${latestVersionNum} for editing.`)
+        return
+      }
+      setDesignDraft(v.content)
+      setDesignBaseline(v.content)
+      setDesignChangeNote('')
+      setDesignEditing(true)
+    }).catch((err) => {
+      if (req !== designEditReqRef.current) return
+      setDesignEditLoading(false)
+      setDesignEditError(err instanceof Error ? err.message : 'Failed to load design version for editing.')
+    })
+  }
+
+  const cancelDesignEdit = () => {
+    ++designEditReqRef.current
+    setDesignEditing(false)
+    setDesignEditLoading(false)
+    setDesignDraft('')
+    setDesignBaseline('')
+    setDesignChangeNote('')
+    setDesignEditError(null)
+  }
+
+  const saveDesignDoc = () => {
+    if (designSaving || !designDraft.trim() || !designChangeNote.trim() || designDraft === designBaseline) return
+    const req = ++designEditReqRef.current
+    setDesignSaving(true)
+    setDesignEditError(null)
+    call('saveEpicDesign', epic.id, designDraft, designChangeNote.trim()).then((saved) => {
+      if (req !== designEditReqRef.current) return
+      setDesignSaving(false)
+      if (!saved) {
+        setDesignEditError('Failed to save design doc.')
+        return
+      }
+      ++designListReqRef.current
+      ++designVersionReqRef.current
+      setDesignListLoading(false)
+      setDesignListError(null)
+      setDesignVersionLoading(false)
+      const meta: EpicDesignVersionMeta = {
+        version: saved.version,
+        author: saved.author,
+        session_id: saved.session_id,
+        change_note: saved.change_note,
+        created_at: saved.created_at,
+      }
+      setDesignVersions((prev) => [meta, ...prev.filter((v) => v.version !== saved.version)])
+      setSelectedDesignVersionNum(saved.version)
+      setSelectedDesignVersion(saved)
+      setDesignVersionError(null)
+      setDesignEditing(false)
+      setDesignDraft('')
+      setDesignBaseline('')
+      setDesignChangeNote('')
+      const listReq = designListReqRef.current
+      act(call('listEpicDesignVersions', epic.id)).then((versions) => {
+        if (listReq !== designListReqRef.current || !versions) return
+        setDesignVersions(versions)
+      })
+    }).catch((err) => {
+      if (req !== designEditReqRef.current) return
+      setDesignSaving(false)
+      setDesignEditError(err instanceof Error ? err.message : 'Failed to save design doc.')
+    })
+  }
+
+  useEffect(() => {
+    ++designEditReqRef.current
+    setDesignEditing(false)
+    setDesignEditLoading(false)
+    setDesignDraft('')
+    setDesignBaseline('')
+    setDesignChangeNote('')
+    setDesignSaving(false)
+    setDesignEditError(null)
+  }, [epic.id])
 
   useEffect(() => {
     const load = () => {
@@ -412,30 +515,101 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-sm font-semibold">Design</span>
-            {designVersions.length > 0 && (
-              <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
+              {!designEditing && !compareMode && !designListLoading && !designListError && (
                 <button
                   type="button"
-                  aria-pressed={compareMode}
+                  disabled={designEditLoading}
                   className="btn px-2 py-0.5 text-xs"
-                  onClick={toggleCompareMode}
+                  onClick={openDesignEditor}
                 >
-                  Compare
+                  {designEditLoading ? 'Loading…' : designVersions.length === 0 ? 'Create design doc' : 'Edit'}
                 </button>
-                {!compareMode && (
+              )}
+              {!designEditing && designVersions.length > 0 && (
+                <>
                   <button
                     type="button"
-                    aria-pressed={showDesignSource}
+                    aria-pressed={compareMode}
                     className="btn px-2 py-0.5 text-xs"
-                    onClick={() => setShowDesignSource((v) => !v)}
+                    onClick={toggleCompareMode}
                   >
-                    {showDesignSource ? 'Rendered' : 'Source'}
+                    Compare
                   </button>
-                )}
-              </div>
-            )}
+                  {!compareMode && (
+                    <button
+                      type="button"
+                      aria-pressed={showDesignSource}
+                      className="btn px-2 py-0.5 text-xs"
+                      onClick={() => setShowDesignSource((v) => !v)}
+                    >
+                      {showDesignSource ? 'Rendered' : 'Source'}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
-          {designListLoading && designVersions.length === 0 ? (
+          {designEditError && (
+            <div className="mb-2 rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designEditError}</div>
+          )}
+          {designEditing ? (
+            <div className="flex flex-col gap-3">
+              <p className="text-xs text-neutral-500">Saving creates a new version.</p>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="design-doc-editor" className="text-xs font-medium text-neutral-600 dark:text-neutral-400">
+                    Markdown
+                  </label>
+                  <textarea
+                    id="design-doc-editor"
+                    rows={12}
+                    disabled={designSaving}
+                    value={designDraft}
+                    onChange={(e) => setDesignDraft(e.target.value)}
+                    className="w-full rounded border border-neutral-300 bg-white p-2 font-mono text-xs disabled:opacity-60 dark:border-neutral-700 dark:bg-neutral-900"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-neutral-600 dark:text-neutral-400">Preview</span>
+                  <div className="min-h-[12rem] rounded border border-neutral-200 p-3 dark:border-neutral-800">
+                    {designDraft.trim() ? (
+                      <Markdown text={designDraft} />
+                    ) : (
+                      <p className="text-xs text-neutral-400">Nothing to preview</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1">
+                <label htmlFor="design-change-note" className="text-xs font-medium text-neutral-600 dark:text-neutral-400">
+                  Change note
+                </label>
+                <input
+                  id="design-change-note"
+                  type="text"
+                  disabled={designSaving}
+                  value={designChangeNote}
+                  onChange={(e) => setDesignChangeNote(e.target.value)}
+                  placeholder="Briefly describe what changed"
+                  className="w-full rounded border border-neutral-300 bg-white px-2.5 py-1.5 text-xs disabled:opacity-60 dark:border-neutral-700 dark:bg-neutral-900"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button type="button" className="btn px-3 py-1 text-xs" onClick={cancelDesignEdit} disabled={designSaving}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary px-3 py-1 text-xs"
+                  onClick={saveDesignDoc}
+                  disabled={designSaving || !designDraft.trim() || !designChangeNote.trim() || designDraft === designBaseline}
+                >
+                  {designSaving ? 'Saving…' : 'Save'}
+                </button>
+              </div>
+            </div>
+          ) : designListLoading && designVersions.length === 0 ? (
             <p className="text-xs text-neutral-500">Loading design doc…</p>
           ) : designListError ? (
             <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designListError}</div>
