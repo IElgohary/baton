@@ -1,13 +1,17 @@
+import { createBrowserMcp } from './browser-mcp'
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Notification, session, shell, WebContentsView } from 'electron'
 import type { NotifyKind, PushEvent, RemoteAccess } from '../shared/types'
 import { createApi } from './api'
 import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
+import { createBrowsers } from './browser'
+import { createBrowserTools } from './browser-tools'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
 import { createPrs } from './prs'
@@ -46,7 +50,10 @@ const appUrl = process.env.ELECTRON_RENDERER_URL ?? pathToFileURL(rendererFile).
 let win: BrowserWindow | null = null
 let remote: ReturnType<typeof createRemoteServer> | null = null
 let remoteError: string | null = null
-const rawPush = (e: PushEvent) => { win?.webContents.send('push', e); remote?.push(e) }
+const rawPush = (e: PushEvent) => {
+  win?.webContents.send('push', e)
+  if (e.type !== 'browser') remote?.push(e)
+}
 
 /** The remote-access token, kept across restarts so a device's saved link keeps working. Delete the file to revoke. */
 function remoteToken(): string {
@@ -113,6 +120,32 @@ app.whenReady().then(async () => {
     n.show()
   }
   const { push } = createEpicWatcher({ db, push: rawPush, notify })
+  const partitionsPath = join(app.getPath('userData'), 'Partitions')
+  const browsers = createBrowsers({
+    db, push,
+    engine: {
+      sessionFor: (name) => session.fromPartition(name),
+      createView: (webPreferences) => {
+        const view = new WebContentsView({ webPreferences })
+        // Give agent-owned pages a viewport before the card's browser UI mounts the view.
+        view.setBounds({ x: 0, y: 0, width: 1280, height: 800 })
+        return view
+      },
+      partitionsPath,
+      async listPartitionDirs() {
+        try {
+          const entries = await readdir(partitionsPath, { withFileTypes: true })
+          return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+          throw error
+        }
+      },
+      removeDir: (path) => rm(path, { recursive: true, force: true })
+    }
+  })
+  const browserTools = createBrowserTools({ browsers })
+  await browsers.sweep().catch((error) => console.error('Browser sweep failed', error))
   const git = createGit(exec)
   const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const verifier = createVerifier({ db, git, spawn, worktreeRoot })
@@ -142,7 +175,7 @@ app.whenReady().then(async () => {
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args) => exec(bin, args) })
   const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, browsers, git, harnesses, exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({
@@ -188,7 +221,7 @@ app.whenReady().then(async () => {
   }
   for (const name of Object.keys(api)) {
     ipcMain.handle(name, (e, ...args) =>
-      isAppUrl(e.senderFrame?.url, appUrl) ? call(name, args) : { error: 'Blocked: not the app page' })
+      e.sender === win?.webContents && isAppUrl(e.senderFrame?.url, appUrl) ? call(name, args) : { error: 'Blocked: not the app page' })
   }
 
   /** Start or stop the remote server to match the setting. Resolves once it is listening or has failed. */
@@ -205,6 +238,9 @@ app.whenReady().then(async () => {
     })
   }
   await syncRemote()
+  const browserMcp = createBrowserMcp({ callTool: browserTools.callTool })
+  try { await browserMcp.start() } catch (err) { console.error('Browser MCP startup failed', err) }
+  app.on('will-quit', () => { void browserMcp.close() })
 
   runner.pump() // tasks still queued from the last run
   // Cards in Done or archived keep no worktree (catches ones from older versions or a crash mid-finish).
@@ -213,6 +249,8 @@ app.whenReady().then(async () => {
   // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
+    browserTools.dispose()
+    browsers.closeAll()
     if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount() && !verifier.activeCount())) return
     quitting = true
     e.preventDefault()
