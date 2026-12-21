@@ -215,7 +215,7 @@ test('usage: streaming usage snapshots are not observations on their own', () =>
     assistantMessageEvent: { type: 'text_delta', delta: 'streaming' }
   }))
 
-  expect(out).toEqual([{ kind: 'text', text: 'streaming' }])
+  expect(out).toEqual([{ kind: 'text', text: 'streaming', messageId: expect.any(String) }])
 
 })
 

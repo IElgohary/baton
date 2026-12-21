@@ -211,6 +211,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   dismissEpic: [id],
   listOverview: [],
   getBreakdown: [id],
+  listEpicSessions: [id],
+  getEpicSession: [id],
   startBreakdown: [id, str, str],
   startBrainstorm: [id, str, str],
   sendEpicChat: [id, str, str, str],
@@ -222,6 +224,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   reviewEpicTasksFromCard: [id],
   openEpicWorktree: [id],
   removeEpicWorktree: [id],
+  listEpicDesignVersions: [id],
+  getEpicDesignVersion: [id, id],
+  saveEpicDesign: [id, str, opt(str)],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],

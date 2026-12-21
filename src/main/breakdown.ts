@@ -24,6 +24,8 @@ export interface BreakdownDeps {
 }
 
 export const EPIC_ARTIFACT = 'epic.md'
+export const DESIGN_ARTIFACT = 'design.md'
+const DESIGN_DOC_SECTIONS = 'Context and problem; Architecture or approach; Diagrams; Trade-offs and alternatives considered; Decisions made (each with a short rationale); Open questions'
 
 /** `workflows`: the board's workflows with the column each starts in. A choice only exists when there are several. */
 export function breakdownPrompt(title: string, description: string, workflows: { id: number; name: string; entry: string }[] = []): string {
@@ -52,23 +54,55 @@ their result (what a feature means, who it is for, what happens to existing data
 assumption in the cards it affects.`
 }
 
-export function brainstormPrompt(title: string, description: string): string {
+export function brainstormPrompt(title: string, description: string, existingDesign?: string | null): string {
+  const designSection = existingDesign?.trim()
+    ? `\nCurrent technical design doc (${DESIGN_ARTIFACT}):\n${existingDesign.trim()}\n\nWhen updating the design, save the full updated document (not a patch).`
+    : ''
   return `Help the user define an epic for a kanban board through a focused conversation.
 
 Epic: ${title}
 
-${description.trim() || '(No description yet — work out the details with the user.)'}
+${description.trim() || '(No description yet — work out the details with the user.)'}${designSection}
 
 Investigate the repository as needed so your questions are grounded in the real codebase. Ask the user clarifying
 questions one round at a time using [QUESTION] to define the epic's goals, scope, and acceptance criteria. Ask only
 what you need and wait for the answer before asking the next question.
 
-When enough detail has been gathered, save the final epic specification as an artifact named ${EPIC_ARTIFACT}:
+When enough detail has been gathered, save the final epic specification as an artifact named ${EPIC_ARTIFACT}
+(keep this as a short summary of goals, scope, what is out of scope, and acceptance criteria):
 <artifact name="${EPIC_ARTIFACT}">
 …the epic's goals, scope, what is out of scope, decisions made in this conversation, and acceptance criteria…
 </artifact>
 
+When a technical design is appropriate (or when updating an existing design), also save a detailed technical explanation
+as an artifact named ${DESIGN_ARTIFACT} (optional if the user only asked for a small description tweak). Start it with a
+first line \`Change note: <one short sentence>\`, then include these Markdown sections:
+- Context and problem
+- Architecture or approach
+- Diagrams (use \`\`\`mermaid code blocks)
+- Trade-offs and alternatives considered
+- Decisions made (each with a short rationale)
+- Open questions
+
+<artifact name="${DESIGN_ARTIFACT}">
+Change note: <one short sentence>
+## Context and problem
+…
+</artifact>
+
 Then end with [DONE].`
+}
+
+const DEFAULT_DESIGN_CHANGE_NOTE = 'Updated by epic chat'
+
+/** Extract an optional leading `Change note: ...` line from a design.md artifact. */
+function parseDesignArtifact(raw: string): { content: string; changeNote: string } {
+  const lines = raw.split(/\r?\n/)
+  const match = lines[0]?.match(/^Change note:\s*(.*)$/i)
+  if (!match) return { content: raw.trim(), changeNote: DEFAULT_DESIGN_CHANGE_NOTE }
+  const changeNote = match[1].trim() || DEFAULT_DESIGN_CHANGE_NOTE
+  const content = lines.slice(1).join('\n').trim()
+  return { content, changeNote }
 }
 
 /** Drop rows without a title and remap blockedBy to the new positions (earlier tasks only, no duplicates). */
@@ -119,6 +153,7 @@ type Mode = 'breakdown' | 'brainstorm' | 'chat'
 type Qa = { question: string; answer: string; attachments: HarnessAttachment[] }
 
 interface EpicSession extends Breakdown {
+  dbSessionId: number
   mode: Mode
   kill?: (reason: string) => void
   forceKill?: () => void
@@ -137,6 +172,8 @@ interface EpicSession extends Breakdown {
   draftProblem: string
   /** Latest epic.md content saved by a brainstorm session. */
   epicArtifact: string | null
+  /** Latest design.md content saved by a brainstorm session. */
+  designArtifact: string | null
   chatHistory: { speaker: 'User' | 'Assistant'; text: string }[]
   descriptionAtStart: string
   /** Set when we kill the session: its result is then ignored, even if the agent had already finished. */
@@ -149,7 +186,8 @@ interface EpicSession extends Breakdown {
 
 /**
  * "Break down" and brainstorm sessions: one read-only agent session per epic, in a fresh checkout of the board's base
- * branch (not the user's main checkout, which may be on any branch). State in memory.
+ * branch (not the user's main checkout, which may be on any branch). Keep the live session in memory
+ * and persist each session's history in the database.
  */
 export function createBreakdowns(d: BreakdownDeps) {
   const state = new Map<number, EpicSession>()
@@ -159,7 +197,18 @@ export function createBreakdowns(d: BreakdownDeps) {
   /** The session is over (not just paused on a question): delete its checkout. */
   const cleanup = (s: EpicSession) => d.git.removeWorktree(s.repo, s.cwd).catch(() => {})
 
+  // Retried when the process exits. Startup recovery closes the row if the write remains unavailable.
+  function persistStopped(s: EpicSession) {
+    try {
+      d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
+    } catch (e) {
+      console.error(`Could not record stopped epic session ${s.dbSessionId}`, e)
+    }
+  }
+
   async function fail(epicId: number, s: EpicSession, e: unknown) {
+    if (s.stopped) persistStopped(s)
+    else d.db.setEpicSessionStatus(s.dbSessionId, 'failed')
     await cleanup(s)
     s.running = false
     s.question = null
@@ -194,7 +243,9 @@ export function createBreakdowns(d: BreakdownDeps) {
     s.chatHistory.push({ speaker: 'User', text: message })
     const prompt = [
       'You are chatting with the user about this epic. Answer their questions and explain the recorded state.',
-      `When asked to update the epic, save its complete revised description as an artifact named ${EPIC_ARTIFACT}.`,
+      `When asked to update the epic, save its complete revised description as an artifact named ${EPIC_ARTIFACT}, and also its full updated technical design (not a patch) as an artifact named ${DESIGN_ARTIFACT}.`,
+      `${DESIGN_ARTIFACT} starts with a line \`Change note: <one short sentence>\`, then Markdown sections: ${DESIGN_DOC_SECTIONS}. Diagrams are \`\`\`mermaid code blocks.`,
+      d.db.getEpicDesign(epicId)?.content && `Current ${DESIGN_ARTIFACT}:\n${d.db.getEpicDesign(epicId)!.content}`,
       'When proposing tickets, include only new work. Proposals are added to the pending draft for the user to approve.',
       renderEpicContext(d.db, epic),
       formatAttachmentsSection('Attached files for this epic', epicAttachments),
@@ -207,8 +258,16 @@ export function createBreakdowns(d: BreakdownDeps) {
     }
   }
 
+  /** Save the session's design.md as a new agent version, unless it matches the latest one. */
+  function saveDesign(epicId: number, s: EpicSession) {
+    if (!s.designArtifact) return
+    const { content, changeNote } = parseDesignArtifact(s.designArtifact)
+    if (!content || d.db.getEpicDesign(epicId)?.content === content) return
+    d.db.saveEpicDesign(epicId, { content, author: 'agent', changeNote, sessionId: s.dbSessionId })
+  }
+
   /** Start one read-only turn and route its result back into the epic's session state. */
-  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[], chatMessage?: string) {
+  function launch(epicId: number, s: EpicSession, firstTurn: string, resume?: string, firstTurnAttachments?: HarnessAttachment[], chatMessage?: string, answerRecorded = false) {
     const harness = d.harnesses.find((h) => h.id === s.harnessId)
     if (!harness) return fail(epicId, s, new Error(`Unknown harness "${s.harnessId}"`))
     const bin = d.resolveBin(harness.id)
@@ -217,10 +276,16 @@ export function createBreakdowns(d: BreakdownDeps) {
     if (!epic) return fail(epicId, s, new Error(`Epic ${epicId} not found`))
     const settings = d.db.getSettings()
     let visibleMessage = chatMessage
+    let persistedMessage = chatMessage
     let streamedText = false
     const record = (event: Breakdown['events'][number]) => {
       if (event.kind === 'user') streamedText = false
       if (event.kind === 'text' && event.text.trim()) streamedText = true
+      // answer() already saved the user's message. The first send may contain reconstructed Q&A history.
+      if (answerRecorded && event.kind === 'user') {
+        answerRecorded = false
+        return
+      }
       if (event.kind === 'user' && visibleMessage !== undefined) {
         event = { ...event, text: visibleMessage }
         visibleMessage = undefined
@@ -240,11 +305,25 @@ export function createBreakdowns(d: BreakdownDeps) {
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        persistEvent: (event) => {
+          if (event.kind === 'user') {
+            if (answerRecorded) return
+            // The transcript shows what the user typed, not the prompt built around it.
+            if (persistedMessage !== undefined) { event = { ...event, text: persistedMessage }; persistedMessage = undefined }
+          }
+          d.db.addEpicSessionEvent(s.dbSessionId, event)
+        },
         onEvent: record,
         onSessionId: (id) => { s.sessionId = id },
+        keepArtifactHistory: true,
+        onArtifactBatch: (artifacts) => d.db.commitEpicSessionArtifacts(s.dbSessionId, artifacts),
         onArtifact: (a) => {
           if (s.mode !== 'breakdown' && a.name === EPIC_ARTIFACT) {
             s.epicArtifact = a.content
+            return
+          }
+          if (s.mode !== 'breakdown' && a.name === DESIGN_ARTIFACT) {
+            s.designArtifact = a.content
             return
           }
           if (s.mode === 'brainstorm' || a.name !== DRAFT_ARTIFACT) return
@@ -296,6 +375,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         if (m.type === 'done' && !streamedText && m.text) record({ kind: 'text', text: m.text })
       }
       if (m.type === 'question') {
+        d.db.setEpicSessionStatus(s.dbSessionId, 'question')
         // Keep the session (and its id) in memory: the user's answer resumes it.
         s.question = m.text
         s.error = null
@@ -314,6 +394,7 @@ export function createBreakdowns(d: BreakdownDeps) {
               if (cur.description === s.descriptionAtStart) d.db.updateEpic(epicId, { description })
               else s.error = 'The epic description changed during this chat. Ask the agent to revise its update against the latest description.'
             }
+            saveDesign(epicId, s)
             if (s.draft) {
               const pending = cur.draft ?? []
               const added = s.draft.map((task) => ({ ...task, blockedBy: task.blockedBy.map((index) => index + pending.length) }))
@@ -344,6 +425,7 @@ export function createBreakdowns(d: BreakdownDeps) {
             }
           } else if (cur) {
             d.db.updateEpic(epicId, { description })
+            saveDesign(epicId, s)
             d.db.setEpicState(epicId, { attention: 'done' })
             d.notify?.('epic', `Brainstorm done: ${cur.title}`, description)
           }
@@ -357,6 +439,8 @@ export function createBreakdowns(d: BreakdownDeps) {
           d.notify?.('epic', `${modeLabel(s.mode)} failed: ${cur.title}`, m.text)
         }
       }
+      if (s.stopped) persistStopped(s)
+      else if (m.type !== 'question') d.db.setEpicSessionStatus(s.dbSessionId, s.error ? 'failed' : m.type === 'done' ? 'done' : 'failed')
       changed()
     }).catch((e) => fail(epicId, s, e))
   }
@@ -375,15 +459,18 @@ export function createBreakdowns(d: BreakdownDeps) {
     const workflowOptions = workflows.map((w) => ({ ...w, entry: columns.find((c) => c.id === w.entry_column_id)?.name ?? '' }))
     const epicAttachments = d.attachments?.resolveEpic(epicId) ?? []
     const attSection = formatAttachmentsSection('Attached files for this epic', epicAttachments)
-    const basePrompt = mode === 'chat' ? '' : mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description, workflowOptions)
+    const basePrompt = mode === 'chat' ? '' : mode === 'brainstorm'
+      ? brainstormPrompt(epic.title, epic.description, d.db.getEpicDesign(epicId)?.content ?? null)
+      : breakdownPrompt(epic.title, epic.description, workflowOptions)
     const promptBase = attSection ? `${basePrompt}\n\n${attSection}` : basePrompt
     const previousChat = mode === 'chat' && previous?.mode === 'chat' ? previous : undefined
 
     const s: EpicSession = {
+      dbSessionId: d.db.createEpicSession(epicId, mode, harness.id, model),
       running: true, events: previousChat ? [...previousChat.events] : [], error: null, question: null, mode,
       sessionId: previousChat?.harnessId === harnessId && previousChat.model === model ? previousChat.sessionId : null, harnessId: harness.id, model,
       promptBase, epicAttachments,
-      qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null,
+      qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, designArtifact: null, stopped: null,
       chatHistory: previousChat ? [...previousChat.chatHistory] : [], descriptionAtStart: epic.description,
       repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`)
     }
@@ -399,7 +486,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         const turn = chatTurn(epicId, s, message)
         return launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, message)
       }
-      return launch(epicId, s, s.promptBase + protocol({ questions: true }), undefined, s.epicAttachments)
+      return launch(epicId, s, s.promptBase + (harness.promptNote?.('read') ?? '') + protocol({ questions: true }), undefined, s.epicAttachments)
     }).catch((e) => fail(epicId, s, e))
   }
 
@@ -409,6 +496,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       text: `Started ${harness.name} ${modeLabel(s.mode).toLowerCase()} session · ${s.model || 'default model'} · read-only · ${base} · ${s.cwd}`
     }
     s.events.push(event)
+    d.db.addEpicSessionEvent(s.dbSessionId, event)
     d.push({ type: 'breakdown', epicId, event })
   }
 
@@ -450,14 +538,21 @@ export function createBreakdowns(d: BreakdownDeps) {
       const msgAtts = attachmentIds.length && d.attachments
         ? d.attachments.promote(attachmentIds, { kind: 'epic', id: epicId }).harnessItems
         : []
+      const event: Breakdown['events'][number] = { kind: 'user', text: answer, ...(msgAtts.length ? { attachments: msgAtts.map((a) => a.attachment ?? { id: a.id, task_id: null, epic_id: null, scope: 'message' as const, name: a.name, mime_type: a.mimeType, size: a.size, created_at: '' }) } : {}) }
+      d.db.addEpicSessionEvent(s.dbSessionId, event)
+      s.events.push(event)
+      d.push({ type: 'breakdown', epicId, event })
       s.qaHistory.push({ question: s.question, answer, attachments: msgAtts })
       s.question = null
       s.error = null
       s.running = true
       d.db.setEpicState(epicId, { attention: null })
+      d.db.setEpicSessionStatus(s.dbSessionId, 'running')
       changed()
-      const turn = s.mode === 'chat' ? chatTurn(epicId, s, answer, msgAtts) : answerTurn(s, answer, msgAtts)
-      launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, s.mode === 'chat' ? answer : undefined)
+      try {
+        const turn = s.mode === 'chat' ? chatTurn(epicId, s, answer, msgAtts) : answerTurn(s, answer, msgAtts)
+        launch(epicId, s, turn.text, s.sessionId ?? undefined, turn.attachments, s.mode === 'chat' ? answer : undefined, true)
+      } catch (e) { fail(epicId, s, e) }
     },
 
     stop(epicId: number) {
@@ -466,6 +561,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       if (s.running) {
         if (s.kill) s.kill('Stopped by user')
         else s.stopped = 'Stopped by user' // still checking out the base branch
+        persistStopped(s)
         // Publish the stop request at once, though running stays true until the process is gone (a replacement
         // must not start on the same checkout). The session's result publishes the transition to running = false.
         changed()
@@ -473,16 +569,23 @@ export function createBreakdowns(d: BreakdownDeps) {
         s.question = null
         s.pendingCleanup = cleanup(s)
         d.db.setEpicState(epicId, { attention: null })
+        d.db.setEpicSessionStatus(s.dbSessionId, 'stopped')
         changed()
       }
     },
 
     killAll({ force = false } = {}) {
+      const reason = 'Interrupted (app closed)'
       for (const s of state.values()) {
+        // Startup recovery closes paused sessions together with their question badges.
         if (!s.running) continue
+        s.stopped ??= reason
         if (force) s.forceKill?.()
-        else if (s.kill) s.kill('Interrupted (app closed)')
-        else s.stopped = 'Interrupted (app closed)' // still checking out: don't start it
+        else s.kill?.(reason)
+      }
+      // Signal every live agent before attempting writes, which can block on a busy database.
+      for (const s of state.values()) {
+        if (s.running) persistStopped(s)
       }
     },
     runningCount: () => [...state.values()].filter((s) => s.running).length

@@ -374,14 +374,17 @@ export const codex: Harness = {
             return []
           }
           case 'item/agentMessage/delta':
-            return p.delta ? [{ kind: 'text', text: p.delta }] : []
+            return p.delta ? [{ kind: 'text', text: p.delta, messageId: p.itemId }] : []
           case 'item/reasoning/summaryTextDelta':
           case 'item/reasoning/textDelta':
             return p.delta ? [{ kind: 'thinking', text: p.delta }] : []
           case 'item/started':
             return NOT_TOOLS.has(p.item?.type) ? [] : [toolOf(p.item, false)]
           case 'item/completed':
-            if (p.item?.type === 'agentMessage') last = p.item.text ?? ''
+            if (p.item?.type === 'agentMessage') {
+              last = p.item.text ?? ''
+              return p.item.id ? [{ kind: 'message_end', messageId: p.item.id, text: last }] : []
+            }
             return NOT_TOOLS.has(p.item?.type) ? [] : [toolOf(p.item, true)]
           case 'turn/completed': {
             const t = p.turn ?? {}
