@@ -40,7 +40,7 @@ export interface ApiDeps {
   limits: Limits
   pricing?: PricingCatalogService
   billing?: ProviderBillingService
-  exec: (bin: string, args: string[]) => Promise<ExecResult>
+  exec: (bin: string, args: string[], opts?: { env?: Record<string, string> }) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
   pickAttachments?: () => Promise<string[]>
@@ -947,7 +947,7 @@ export function createApi(d: ApiDeps) {
         const path = resolveBin(h.id)
         const base = { id: h.id, name: h.name, bin: h.bin, path }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
-        const p = await h.probe((args) => d.exec(path, args))
+        const p = await h.probe((args) => d.exec(path, args, h.cliEnv ? { env: { ...process.env as Record<string, string>, ...h.cliEnv } } : undefined))
         return { ...base, version: p.version, loggedIn: p.loggedIn, authDetail: p.detail, models: p.models }
       }))
       return harnessCache
@@ -956,7 +956,10 @@ export function createApi(d: ApiDeps) {
       const h = d.harnesses.find((x) => x.id === id)
       const path = resolveBin(id)
       if (!h || !path) throw new Error('Harness is not installed')
-      await d.openTerminal([path, ...h.loginArgs])
+      const envPrefix = h.cliEnv
+        ? ['/usr/bin/env', ...Object.entries(h.cliEnv).map(([k, v]) => `${k}=${v}`)]
+        : []
+      await d.openTerminal([...envPrefix, path, ...h.loginArgs])
     },
     // search
     listSearchResults: (query: string, opts?: SearchOptions) => d.db.search(query, opts)
