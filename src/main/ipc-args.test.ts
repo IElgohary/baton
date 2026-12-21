@@ -256,3 +256,14 @@ test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env 
   ]
   for (const [label, args] of bad) expect(() => checkArgs('updateBoardVerification', args), label).toThrow(/Invalid arguments/)
 })
+
+test('browser IPC checks tab IDs and URL arguments', () => {
+  expect(() => checkArgs('getBrowserState', [3])).not.toThrow()
+  expect(() => checkArgs('browserNewTab', [3])).not.toThrow()
+  expect(() => checkArgs('browserNewTab', [3, 'about:blank'])).not.toThrow()
+  expect(() => checkArgs('browserNavigate', [2, 'https://example.com'])).not.toThrow()
+  expect(() => checkArgs('browserNavigate', [2])).toThrow()
+  expect(() => checkArgs('browserNewTab', [3, 7])).toThrow()
+  expect(() => checkArgs('browserSelectTab', [0])).toThrow()
+  expect(() => checkArgs('browserNavigate', [2, 'https://example.com/' + 'a'.repeat(2100)])).toThrow()
+})

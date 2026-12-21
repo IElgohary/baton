@@ -1,3 +1,4 @@
+import { isBrowserMethod } from './browser-ipc'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
@@ -71,6 +72,8 @@ export function createRemoteServer(o: { token: string; rendererDir: string; call
     if (url.pathname.startsWith('/api/')) {
       // A JSON content type can't be sent cross-site without a CORS preflight, which this server never allows.
       if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json') return send(res, 400, 'Bad request')
+      const name = decodeURIComponent(url.pathname.slice(5))
+      if (isBrowserMethod(name)) return send(res, 403, 'Not available remotely')
       let body = ''
       for await (const chunk of req) {
         body += chunk
@@ -79,7 +82,7 @@ export function createRemoteServer(o: { token: string; rendererDir: string; call
       let args: unknown
       try { args = JSON.parse(body) } catch { return send(res, 400, 'Bad JSON') }
       if (!Array.isArray(args)) return send(res, 400, 'Bad request')
-      const r = await o.call(decodeURIComponent(url.pathname.slice(5)), args)
+      const r = await o.call(name, args)
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
       return res.end(JSON.stringify(r))
     }

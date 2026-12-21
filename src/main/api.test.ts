@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { createApi, type Api } from './api'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
@@ -1534,6 +1534,37 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
 })
 
 
+const browserActions = () => ({
+  getState: vi.fn(() => ({ tabs: [] })),
+  newTab: vi.fn(() => 1),
+  closeTab: vi.fn(),
+  selectTab: vi.fn(),
+  navigate: vi.fn(async () => {}),
+  back: vi.fn(),
+  forward: vi.fn(),
+  reload: vi.fn(),
+  view: vi.fn<NonNullable<Parameters<typeof createApi>[0]['browsers']>['view']>()
+})
+
+test('desktop browser API delegates card state and tab operations', async () => {
+  const browsers = { ...browserActions(), destroy: vi.fn(async () => {}) }
+  const { db, api, boardId, col } = setup({ browsers })
+  try {
+    const id = db.createTask(boardId, col.id, 'Browse')
+    expect(api.getBrowserState(id)).toEqual({ tabs: [] })
+    expect(browsers.getState).toHaveBeenCalledWith(id)
+    expect(api.browserNewTab(id)).toBe(1)
+    await api.browserNavigate(1, 'https://example.com')
+    expect(browsers.navigate).toHaveBeenCalledWith(1, 'https://example.com')
+    api.browserSelectTab(1)
+    expect(browsers.selectTab).toHaveBeenCalledWith(1)
+    api.browserCloseTab(1)
+    expect(browsers.closeTab).toHaveBeenCalledWith(1)
+  } finally {
+    db.close()
+  }
+})
+
 test('browser teardown follows archive and deletion, while finish and worktree removal preserve browsers', async () => {
   const destroyed: number[] = []
   const { db, api, boardId, col } = setup({
@@ -1542,6 +1573,7 @@ test('browser teardown follows archive and deletion, while finish and worktree r
     } as never,
     finisher: { finish: async () => {}, cleanup: async () => {}, removeDone: async () => {} } as never,
     browsers: {
+      ...browserActions(),
       async destroy(id) {
         expect(db.getTask(id).id).toBe(id) // SQLite cascades only after the browser is torn down.
         destroyed.push(id)

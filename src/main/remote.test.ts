@@ -34,6 +34,16 @@ test('remote server: token → cookie, then files, API calls and push events; no
     const post = (body: string, type = 'application/json') =>
       fetch(base + '/api/getBoard', { method: 'POST', headers: { ...headers, 'content-type': type }, body })
     expect(await (await post('[7]')).json()).toEqual({ value: 42 })
+    for (const name of [
+      'getBrowserState', 'browserNewTab', 'browserCloseTab', 'browserSelectTab', 'browserNavigate',
+      'browserBack', 'browserForward', 'browserReload', 'browserViewAttach', 'browserViewBounds', 'browserViewDetach'
+    ]) {
+      const response = await fetch(base + '/api/' + name, {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '[]'
+      })
+      expect(response.status, name).toBe(403)
+      expect(await response.text()).toBe('Not available remotely')
+    }
     expect(calls).toEqual([['getBoard', [7]]])
     expect((await post('[7]', 'text/plain')).status).toBe(400) // a cross-site form can't send JSON
     expect((await post('{}')).status).toBe(400)
