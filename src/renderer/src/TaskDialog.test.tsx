@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act as reactAct } from 'react'
 import { httpBridge } from './api'
-import { normalizeBrowserUrl } from './BrowserTab'
+import { framePoint, normalizeBrowserUrl } from './BrowserTab'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   ArtifactView,
@@ -425,14 +425,99 @@ describe('TaskDialog side panel', () => {
       }
     })
 
-    it('shows the tabs and address bar under the HTTP bridge (remote view)', async () => {
-      window.api = httpBridge()
-      vi.spyOn(window.api, 'invoke').mockImplementation(invoke)
-      vi.spyOn(window.api, 'on').mockImplementation(on)
-      const container = await open()
-      const panel = container.querySelector('[aria-label="Browser"][role="tabpanel"]')!
-      expect(panel.querySelector('[aria-label="Address"]')).not.toBeNull()
-      expect(panel.textContent).not.toContain('only available in the Baton desktop app')
+    it('streams frames, maps taps/touch-scrolls/typing, and isolates tabs in the remote view', async () => {
+      expect(framePoint({ left: 10, top: 20, width: 0, height: 300 }, { width: 800, height: 600 }, 50, 50)).toBeNull()
+      expect(framePoint({ left: 10, top: 20, width: 400, height: 300 }, { width: 800, height: 600 }, 210, 170))
+        .toEqual({ x: 400, y: 300 })
+
+      class FakeEventSource {
+        static latest: FakeEventSource | undefined
+        onopen: (() => void) | null = null
+        onmessage: ((e: { data: string }) => void) | null = null
+        onerror: (() => void) | null = null
+        closed = false
+        constructor(public url: string) { FakeEventSource.latest = this }
+        close() { this.closed = true }
+      }
+      const prevEventSource = globalThis.EventSource
+      globalThis.EventSource = FakeEventSource as unknown as typeof EventSource
+      try {
+        window.api = { invoke, on }
+        const container = await open()
+        const panel = container.querySelector('[aria-label="Browser"][role="tabpanel"]')!
+        expect(panel.querySelector('[aria-label="Address"]')).not.toBeNull()
+        expect(panel.textContent).not.toContain('only available in the Baton desktop app')
+        expect(panel.textContent).toContain('Connecting to the live page…')
+        expect(FakeEventSource.latest?.url).toBe(`/browser/${base.id}/stream`)
+
+        await reactAct(async () => {
+          FakeEventSource.latest!.onmessage?.({ data: JSON.stringify({ tabId: 7, width: 800, height: 600, jpeg: 'AAAA' }) })
+        })
+        const img = panel.querySelector<HTMLImageElement>('img[alt="Live page"]')!
+        expect(img).not.toBeNull()
+
+        // Tap maps (210, 170) inside rect (10, 20, 400, 300) onto (400, 300) in the 800x600 frame.
+        await reactAct(async () => {
+          img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 170, detail: 1 }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserClick', 7, 400, 300)
+
+        // Touch drag pans in 2D, clamps extreme deltas, and suppresses the drag-end click.
+        invoke.mockClear()
+        await reactAct(async () => {
+          img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          img.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 190, clientY: 120, pointerType: 'touch' }))
+          img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 190, clientY: 120, detail: 1 }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 360, 200, 40, 100)
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+
+        // Wheel deltas above 10_000 are clamped before reaching IPC validation.
+        invoke.mockClear()
+        await reactAct(async () => {
+          const wheel = Object.assign(
+            new WheelEvent('wheel', { bubbles: true, deltaX: -25_000, deltaY: 25_000 }),
+            { clientX: 210, clientY: 170 }
+          )
+          img.dispatchEvent(wheel)
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, -10_000, 10_000)
+
+        // Hidden input forwards typed text, Enter keydown, and Android-IME sentinel-deletion Backspace.
+        const input = panel.querySelector<HTMLInputElement>('[aria-label="Type into the page"]')!
+        await reactAct(async () => {
+          input.value = '\u200Bhi'
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }))
+          input.value = ''
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await vi.waitFor(() => {
+          expect(invoke).toHaveBeenCalledWith('browserType', 7, 'hi')
+          expect(invoke).toHaveBeenCalledWith('browserKey', 7, 'Enter')
+          expect(invoke).toHaveBeenCalledWith('browserKey', 7, 'Backspace')
+        })
+
+        // Switching to Tab 8 hides Tab 7's stale frame and blocks input until Tab 8's frame arrives.
+        invoke.mockClear()
+        state = { tabs: state.tabs.map((tab) => ({ ...tab, lastActive: tab.id === 8 })) }
+        await pushBrowser()
+        expect(panel.querySelector('img[alt="Live page"]')).toBeNull()
+        expect(panel.textContent).toContain('Connecting to the live page…')
+        await reactAct(async () => {
+          input.value = '\u200Bx'
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        expect(invoke).not.toHaveBeenCalledWith('browserType', expect.anything(), expect.anything())
+
+        await reactAct(async () => {
+          FakeEventSource.latest!.onmessage?.({ data: JSON.stringify({ tabId: 8, width: 800, height: 600, jpeg: 'BBBB' }) })
+        })
+        expect(panel.querySelector('img[alt="Live page"]')).not.toBeNull()
+      } finally {
+        globalThis.EventSource = prevEventSource
+      }
     })
   })
 

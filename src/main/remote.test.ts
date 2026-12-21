@@ -104,8 +104,16 @@ test('remote browser: frames stream only for a watched card, with no-store, and 
     await reader.cancel()
     await vi.waitFor(() => expect(viewers[0].stopped).toBe(true))
 
+    // Closing the remote server (e.g. turning Remote access off) ends active browser streams too.
+    const second = await fetch(base + '/browser/7/stream', { headers })
+    const secondReader = second.body!.getReader()
+    await vi.waitFor(() => expect(viewers).toHaveLength(2))
     // The MCP server is a separate loopback listener; nothing on the remote server proxies to it.
     expect((await fetch(base + '/mcp', { headers, method: 'POST' })).status).toBe(405)
+
+    r.close()
+    expect(viewers[1].stopped).toBe(true)
+    expect((await secondReader.read()).done).toBe(true)
   } finally {
     r.close()
   }

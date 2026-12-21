@@ -47,6 +47,7 @@ export function createRemoteServer(o: {
   token: string; rendererDir: string; call: (name: string, args: unknown[]) => Promise<CallResult>; browser?: RemoteBrowser
 }) {
   const clients = new Set<ServerResponse>()
+  const streams = new Map<ServerResponse, () => void>()
   const send = (res: ServerResponse, code: number, text: string) => {
     res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' })
     res.end(text)
@@ -115,24 +116,44 @@ export function createRemoteServer(o: {
   function streamBrowser(req: IncomingMessage, res: ServerResponse, taskId: number) {
     if (req.method !== 'GET') return send(res, 405, 'Method not allowed')
     if (!o.browser) return send(res, 404, 'Not found')
-    let stop: () => void
+    let ping: ReturnType<typeof setInterval> | undefined
+    let stop: (() => void) | undefined
+    let closed = false
+    let ended = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      if (ping) clearInterval(ping)
+      streams.delete(res)
+      stop?.()
+    }
     try {
       stop = o.browser.watch(taskId, (frame) => {
         // A slow link skips frames instead of queueing them.
         if (!res.writableEnded && !res.writableNeedDrain) res.write(`data: ${JSON.stringify(frame)}\n\n`)
-      }, () => res.end())
+      }, () => {
+        ended = true
+        cleanup()
+        if (!res.writableEnded) res.end()
+      })
     } catch {
       return send(res, 404, 'No browser for this card')
     }
+    if (ended) { stop(); return }
+    streams.set(res, cleanup)
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' })
     res.flushHeaders()
-    const ping = setInterval(() => res.write(': ping\n\n'), 25_000)
-    res.on('close', () => { clearInterval(ping); stop() })
+    ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n') }, 25_000)
+    res.on('close', cleanup)
   }
 
   return {
     server,
     push(e: PushEvent) { for (const c of clients) c.write(`data: ${JSON.stringify(e)}\n\n`) },
-    close() { for (const c of clients) c.end(); server.close() }
+    close() {
+      for (const c of clients) c.end()
+      for (const [s, cleanup] of [...streams]) { cleanup(); if (!s.writableEnded) s.end() }
+      server.close()
+    }
   }
 }

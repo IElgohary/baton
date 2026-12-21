@@ -20,8 +20,8 @@ type Card = {
   ended: Set<() => void>
   /** Tab being streamed and its frame size, so input is accepted only for it. */
   active?: { tabId: number; width: number; height: number }
-  /** Last frame digest per tab. Cleared when a viewer joins, so the newcomer gets a first frame. */
-  sent: Map<number, string>
+  /** Last frame sent on the stream. Cleared when a viewer joins, so the newcomer gets a first frame. */
+  sent?: { tabId: number; digest: string }
 }
 
 const KEYS: Record<BrowserKey, { code: string; keyCode: number; text?: string }> = {
@@ -45,10 +45,10 @@ const KEYS: Record<BrowserKey, { code: string; keyCode: number; text?: string }>
  * Frames are captured at the viewport size, so this is the identity today; it stays correct if they differ.
  */
 export function toPagePoint(point: { x: number; y: number }, frame: Size, viewport: Size) {
-  const clamp = (value: number, limit: number) => Math.min(Math.max(value, 0), limit)
+  const clamp = (value: number, limit: number) => Number.isFinite(value) ? Math.min(Math.max(value, 0), limit) : 0
   return {
-    x: clamp((point.x * viewport.width) / frame.width, viewport.width),
-    y: clamp((point.y * viewport.height) / frame.height, viewport.height)
+    x: frame.width > 0 ? clamp((point.x * viewport.width) / frame.width, viewport.width) : 0,
+    y: frame.height > 0 ? clamp((point.y * viewport.height) / frame.height, viewport.height) : 0
   }
 }
 
@@ -70,6 +70,7 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
     if (card.timer) clearInterval(card.timer)
     if (cards.get(taskId) === card) cards.delete(taskId)
     card.active = undefined
+    card.sent = undefined
     if (ended) for (const end of card.ended) end()
     card.listeners.clear()
     card.ended.clear()
@@ -81,7 +82,11 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
     try {
       if (!browsers.live(taskId)) return release(taskId, card, true)
       const tab = browsers.getState(taskId).tabs.find((t) => t.lastActive)
-      if (!tab) return
+      if (!tab) {
+        card.active = undefined
+        card.sent = undefined
+        return
+      }
       const wc = browsers.webContents(tab.id)
       if (wc.isDestroyed()) return
       const cdp = command(wc)
@@ -93,10 +98,10 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
         format: 'jpeg', quality: 60, clip: { x: view.pageX, y: view.pageY, width, height, scale: 1 }
       })
       if (cards.get(taskId) !== card) return // every viewer left while the capture was in flight
-      const digest = createHash('sha256').update(data).digest('base64')
-      if (card.sent.get(tab.id) === digest) return // the page didn't change
-      card.sent.set(tab.id, digest)
       card.active = { tabId: tab.id, width, height }
+      const digest = createHash('sha256').update(data).digest('base64')
+      if (card.sent?.tabId === tab.id && card.sent.digest === digest) return // the page didn't change
+      card.sent = { tabId: tab.id, digest }
       const frame: BrowserFrame = { tabId: tab.id, width, height, jpeg: data }
       for (const listener of card.listeners) listener(frame)
     } catch {
@@ -111,7 +116,7 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
     if (!browsers.live(taskId)) throw new Error(`No browser for card ${taskId}`)
     let card = cards.get(taskId)
     if (!card) {
-      const next: Card = { listeners: new Set(), busy: false, ended: new Set(), sent: new Map() }
+      const next: Card = { listeners: new Set(), busy: false, ended: new Set() }
       next.timer = setInterval(() => void capture(taskId, next), interval)
       next.timer.unref()
       cards.set(taskId, next)
@@ -122,7 +127,7 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
       throw new Error('Too many viewers')
     }
     const owned = card
-    owned.sent.clear()
+    owned.sent = undefined
     owned.listeners.add(listener)
     owned.ended.add(onEnd)
     return () => {
@@ -134,7 +139,11 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
 
   /** The streamed tab a viewer may drive: only the selected tab of a card someone is watching, at its frame size. */
   function target(tabId: number) {
-    for (const card of cards.values()) if (card.active?.tabId === tabId) return { cdp: command(browsers.webContents(tabId)), frame: card.active }
+    for (const [taskId, card] of cards) {
+      if (card.active?.tabId !== tabId) continue
+      if (browsers.getState(taskId).tabs.find((t) => t.lastActive)?.id !== tabId) continue
+      return { cdp: command(browsers.webContents(tabId)), frame: card.active }
+    }
     throw new Error('That tab is not being watched')
   }
 
