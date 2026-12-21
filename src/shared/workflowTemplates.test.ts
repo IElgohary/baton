@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { validateTriggerShape } from './columns'
-import { agentsMdTaskDescription, NO_COMMANDS, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
+import { agentsMdTaskDescription, agentsMdTaskTitle, NO_COMMANDS, setupTaskDescription, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
 
 test('the built-in templates are Default, Review PR and QA', () => {
   expect(WORKFLOW_TEMPLATES.map((t) => t.name)).toEqual(['Default', 'Review PR', 'QA'])
@@ -41,4 +41,17 @@ test('read-only review stages are told they cannot run commands, so they never f
     .filter((s) => s.agent?.permission === 'read' && s.key !== 'plan')
   expect(reviewers.map((s) => s.name)).toEqual(['Review', 'Review', 'Draft comments'])
   for (const s of reviewers) for (const r of s.agent!.runners) expect(r.prompt).toContain(NO_COMMANDS)
+})
+
+test('only QA has setup work: its card agrees the tooling with you before building and documenting it', () => {
+  expect(WORKFLOW_TEMPLATES.filter((t) => t.setup).map((t) => t.id)).toEqual(['qa'])
+  const qa = workflowTemplate('qa')!
+  const text = setupTaskDescription(qa, 'QA')
+  expect(text).toContain('Discuss it with me first')
+  expect(text).toContain('qa-setup.md')
+  expect(text).toContain(qa.agentsMd)
+  expect(agentsMdTaskTitle(qa, 'QA')).toBe('Set up the QA workflow: test runner and AGENTS.md')
+  const plain = workflowTemplate('default')!
+  expect(setupTaskDescription(plain, 'D')).toBe(agentsMdTaskDescription(plain, 'D'))
+  expect(agentsMdTaskTitle(plain, 'D')).toBe("Add the D workflow's guidance to AGENTS.md")
 })

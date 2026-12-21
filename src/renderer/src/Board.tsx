@@ -584,12 +584,12 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           <fieldset className="space-y-2 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={updateAgents} onChange={(e) => setUpdateAgents(e.target.checked)} />
-              Add this workflow&apos;s guidance to the repository&apos;s AGENTS.md
+              {template.setup ? 'Set up this workflow in the repository: agree the tooling with an agent, then add its guidance to AGENTS.md' : "Add this workflow's guidance to the repository's AGENTS.md"}
             </label>
             {updateAgents && (
               <>
                 <p className="text-xs text-neutral-500">
-                  An agent adapts the section below to this repository (real commands, paths and conventions) and commits it,
+                  {template.setup ? 'The agent first asks you which tools, dependencies and settings to use, builds what you agree, and ' : 'An agent '}adapts the section below to this repository (real commands, paths and conventions) and commits it,
                   as a card {adhoc ? <>that starts in <b>{adhoc.name}</b></> : <>in <b>Backlog</b> (the board has no Ad-hoc column)</>}.
                   Review and finish it like any card.
                 </p>
