@@ -11,6 +11,7 @@ import { createApi } from './api'
 import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
 import { createBrowsers } from './browser'
+import { createBrowserTools } from './browser-tools'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
 import { createPrs } from './prs'
@@ -124,7 +125,12 @@ app.whenReady().then(async () => {
     db, push,
     engine: {
       sessionFor: (name) => session.fromPartition(name),
-      createView: (webPreferences) => new WebContentsView({ webPreferences }),
+      createView: (webPreferences) => {
+        const view = new WebContentsView({ webPreferences })
+        // Give agent-owned pages a viewport before the card's browser UI mounts the view.
+        view.setBounds({ x: 0, y: 0, width: 1280, height: 800 })
+        return view
+      },
       partitionsPath,
       async listPartitionDirs() {
         try {
@@ -138,6 +144,7 @@ app.whenReady().then(async () => {
       removeDir: (path) => rm(path, { recursive: true, force: true })
     }
   })
+  const browserTools = createBrowserTools({ browsers })
   await browsers.sweep().catch((error) => console.error('Browser sweep failed', error))
   const git = createGit(exec)
   const worktreeRoot = join(app.getPath('userData'), 'worktrees')
@@ -231,7 +238,7 @@ app.whenReady().then(async () => {
     })
   }
   await syncRemote()
-  const browserMcp = createBrowserMcp({ callTool: async () => ({ isError: true, content: [{ type: 'text', text: 'not implemented' }] }) })
+  const browserMcp = createBrowserMcp({ callTool: browserTools.callTool })
   try { await browserMcp.start() } catch (err) { console.error('Browser MCP startup failed', err) }
   app.on('will-quit', () => { void browserMcp.close() })
 
@@ -242,6 +249,7 @@ app.whenReady().then(async () => {
   // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
+    browserTools.dispose()
     browsers.closeAll()
     if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount() && !verifier.activeCount())) return
     quitting = true

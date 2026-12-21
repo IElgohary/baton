@@ -69,6 +69,28 @@ the current launch. For an archived card with an open partition, Baton clears th
 and sweeps the directory on the next launch if the card is still archived. This lets a card restored
 in the same launch save new logins. Startup also sweeps leftover rows and partitions for deleted cards. Finishing a card, removing its worktree, and quitting the app preserve its browser data.
 
+The `baton_browser` MCP server dispatches tools to `browser-tools.ts`. Each tool operates
+on the calling session's card through Chrome DevTools Protocol (CDP) 1.3, attached to
+the tab's `webContents.debugger`. Calls mark the tab as in use and have a 30-second deadline.
+
+- **Observe** — `browser_navigate`, `browser_back`, `browser_forward`, `browser_reload`,
+  `browser_snapshot`, `browser_screenshot`, `browser_scroll`, `browser_wait_for`,
+  `browser_console_messages`, `browser_network_errors`, `browser_tabs`, `browser_resize`.
+- **Interact (full permission)** — `browser_click`, `browser_type`, `browser_press_key`,
+  `browser_select_option`, `browser_hover`, `browser_evaluate`, `browser_tab_new`,
+  `browser_tab_select`, `browser_tab_close`.
+
+Snapshots cap the accessibility tree output at 40,000 characters. Element refs are local to
+the tab and expire on the next snapshot or main-frame navigation. The dispatcher retains the
+last 200 console entries and 200 network errors per tab and resets both buffers on a new
+top-level document load. Evaluation output is capped at 20,000 characters. A new or selected
+tab becomes the session's tab. A tab already held by another session is unavailable for
+selection. Closing the session's tab rebinds it to the card's most recently active available
+tab or opens a blank tab if all remaining tabs are held.
+
+Run the [browser tools smoke script](scripts/browser-tools-smoke.ts) against a temporary Electron
+profile and a loopback page to exercise the dispatcher with real CDP input and PNG capture.
+
 ## Sessions
 
 A harness is driven as a **long-lived session**. Baton spawns the CLI once, writes user turns to its stdin and reads a JSON event stream from stdout. `session.ts` normalizes that stream into `SessionEvent`s (user turn, agent text, tool call with input and output, info, turn end, question, artifact).
@@ -427,7 +449,7 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 - `src/shared/browserTools.ts` defines the browser tool catalog; `src/main/browser-mcp.ts` serves it over MCP.
 - The `baton_browser` endpoint binds only to loopback on a random port, rejects non-loopback peers and unexpected Host headers, and is separate from the remote server.
 - Each request requires an in-memory, randomly generated per-session bearer token, compared in constant time. Tokens can be revoked and never survive restart. Session issuance and revocation are wired in a later card.
-- The server enforces the read/full split: only full tokens can list or call interact tools; all other permissions are read-only. It validates tool arguments before dispatch.
+- The server enforces the read/full split: only full tokens can list or call interact tools; all other permissions are read-only. It validates tool arguments before dispatch, and the dispatcher checks interact permissions and card ownership again.
 - The server uses a small hand-rolled JSON-RPC HTTP implementation rather than adding the MCP SDK; it supports protocol versions 2024-11-05 through 2025-11-25 and rejects batch requests.
 
 

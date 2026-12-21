@@ -57,6 +57,7 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
   const sessions = new Map<number, BrowserSession>()
   const destroying = new Map<number, { pending: Promise<void>; allowRestore: boolean }>()
   const pushes = new Map<number, { timer: Timer; pending: boolean }>()
+  const tabCreated = new Set<(tabId: number) => void>()
   let closed = false
 
   function emit(taskId: number) {
@@ -124,6 +125,7 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
     wc.once('destroyed', () => closeTab(id))
 
     // Keep the saved address if a restore fails, for example when the site is offline.
+    for (const listener of tabCreated) listener(id)
     void wc.loadURL(allowed(url) ? url : BLANK).catch(() => {})
   }
 
@@ -151,9 +153,10 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
     return card
   }
 
-  function lastActive(card: Map<number, Tab<View>>) {
+  function lastActive(card: Map<number, Tab<View>>, availableOnly = false) {
     let last: Tab<View> | undefined
     for (const tab of card.values()) {
+      if (availableOnly && tab.heldBy !== null) continue
       const stamp = tab.row.last_active_at ?? ''
       const previous = last?.row.last_active_at ?? ''
       if (!last || stamp > previous || (stamp === previous && tab.row.id > last.row.id)) last = tab
@@ -192,10 +195,23 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
   }
 
   function bind(tabId: number, taskId: number, sessionKey: string) {
-    requireTab(tabId).heldBy = sessionKey
+    const tab = requireTab(tabId)
+    if (tab.row.task_id !== taskId) throw new Error(`Tab ${tabId} is not a tab of this card`)
+    if (tab.heldBy !== null && tab.heldBy !== sessionKey) throw new Error(`Tab ${tabId} is held by another session`)
+    const previousId = bindings.get(sessionKey)?.tabId
+    if (previousId !== undefined) requireTab(previousId).heldBy = null
+    tab.heldBy = sessionKey
     bindings.set(sessionKey, { taskId, tabId })
     selectTab(tabId)
     return tabId
+  }
+
+  function bindTab(sessionKey: string, tabId?: number) {
+    const binding = bindings.get(sessionKey)
+    if (!binding) throw new Error('Unknown browser session')
+    const card = cards.get(binding.taskId)!
+    const target = tabId ?? lastActive(card, true)?.row.id ?? newTab(binding.taskId)
+    return bind(target, binding.taskId, sessionKey)
   }
 
   function assignTab(taskId: number, sessionKey: string): number {
@@ -350,7 +366,11 @@ export function createBrowsers<View extends Pick<WebContentsView, 'webContents'>
   }
 
   return {
-    assignTab, tabFor, releaseSession, view, webContents, getState, newTab, closeTab, selectTab, navigate,
+    assignTab, tabFor, bindTab, releaseSession, view, webContents, getState, newTab, closeTab, selectTab, navigate,
+    onTabCreated(listener: (tabId: number) => void) {
+      tabCreated.add(listener)
+      return () => { tabCreated.delete(listener) }
+    },
     back(tabId: number) {
       const history = webContents(tabId).navigationHistory
       if (history.canGoBack()) history.goBack()

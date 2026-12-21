@@ -3,11 +3,23 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { WebContents, WebPreferences } from 'electron'
+import { INTERACT_TOOLS, type ToolResult } from '../shared/browserTools'
+import { createBrowserTools } from './browser-tools'
 import { afterEach, expect, test, vi } from 'vitest'
 import { createBrowsers } from './browser'
 import { createDb, type Db } from './db'
 
+class Debugger extends EventEmitter {
+  attached = false
+  attach = vi.fn((_version: string) => { this.attached = true })
+  detach = vi.fn(() => { this.attached = false; this.emit('detach') })
+  isAttached = () => this.attached
+  sendCommand = vi.fn(async (_method: string, _params?: Record<string, unknown>): Promise<unknown> => ({}))
+  event(method: string, params: object) { this.emit('message', {}, method, params) }
+}
+
 class Contents extends EventEmitter {
+  debugger = new Debugger()
   url = 'about:blank'
   title = ''
   loading = false
@@ -271,4 +283,166 @@ test('coalesces pushes per card with a trailing event and tracks overlapping cal
   expect(push).toHaveBeenLastCalledWith({ type: 'browser', taskId: a })
   browsers.closeAll()
   db.close()
+})
+
+function toolHost() {
+  const db = createDb(':memory:')
+  const { a, b } = cards(db)
+  const { browsers, contents } = host(db)
+  const { callTool, dispose } = createBrowserTools({ browsers })
+  const tabId = browsers.assignTab(a, 'full')
+  const binding = { taskId: a, sessionKey: 'full', permission: 'full' } as const
+  return {
+    a, b, browsers, wc: contents[0], tabId, binding,
+    call: (name: string, args: Record<string, unknown> = {}) => callTool(binding, `browser_${name}`, args),
+    callTool,
+    close() { dispose(); browsers.closeAll(); db.close() }
+  }
+}
+
+const toolText = (result: ToolResult) => result.content.map(item => item.type === 'text' ? item.text : '').join('\n')
+const axTree = (name = 'Save') => ({ nodes: [
+  { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['button'] },
+  { nodeId: 'button', role: { value: 'button' }, name: { value: name }, backendDOMNodeId: 42 }
+] })
+
+test('browser snapshots map refs to backend nodes and never reuse stale refs after navigation', async () => {
+  const h = toolHost()
+  const { debugger: cdp } = h.wc
+  cdp.sendCommand.mockImplementation(async method => {
+    if (method === 'Accessibility.getFullAXTree') return axTree()
+    if (method === 'Runtime.evaluate') return { result: { value: true } }
+    if (method === 'DOM.getBoxModel') return { model: { content: [10, 20, 30, 20, 30, 40, 10, 40] } }
+    return {}
+  })
+  try {
+    expect(toolText(await h.call('snapshot'))).toContain('\n  button "Save" [ref=e1]')
+    expect((await h.call('click', { ref: 'e1' })).isError).toBeUndefined()
+    expect(cdp.sendCommand).toHaveBeenCalledWith('DOM.getBoxModel', { backendNodeId: 42 })
+    expect(cdp.sendCommand).toHaveBeenCalledWith('Input.dispatchMouseEvent', expect.objectContaining({
+      type: 'mousePressed', x: 20, y: 30
+    }))
+    expect(toolText(await h.call('click', { ref: 'e999' }))).toContain('Take a new browser_snapshot')
+    h.wc.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false })
+    expect((await h.call('hover', { ref: 'e1' })).isError).toBeUndefined()
+    h.wc.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+    expect((await h.call('click', { ref: 'e1' })).isError).toBe(true)
+    expect(toolText(await h.call('snapshot'))).toContain('[ref=e2]')
+    expect((await h.call('click', { ref: 'e1' })).isError).toBe(true)
+    cdp.sendCommand.mockRejectedValueOnce(new Error('No node with given id found'))
+    expect(toolText(await h.call('hover', { ref: 'e2' }))).toContain('Take a new browser_snapshot')
+    expect(cdp.attach.mock.calls).toEqual([['1.3']])
+  } finally { h.close() }
+})
+
+test('browser interact tools require full permission at dispatch', async () => {
+  const h = toolHost()
+  try {
+    h.wc.debugger.sendCommand.mockClear()
+    for (const name of INTERACT_TOOLS) {
+      const result = await h.callTool({ ...h.binding, permission: 'read' }, name, {})
+      expect(result.isError).toBe(true)
+      expect(toolText(result)).toContain('requires full browser permission')
+    }
+    expect(h.wc.debugger.sendCommand).not.toHaveBeenCalled()
+  } finally { h.close() }
+})
+
+test('browser tab operations stay on the binding card and rebind on close', async () => {
+  const h = toolHost()
+  try {
+    const foreign = h.browsers.newTab(h.b)
+    const other = h.browsers.newTab(h.a)
+    await h.call('tab_new')
+    const opened = h.browsers.tabFor('full')
+    expect(opened).not.toBe(h.tabId)
+    expect(h.browsers.getState(h.a).tabs.find(tab => tab.id === h.tabId)?.heldBy).toBeNull()
+    for (const tool of ['tab_select', 'tab_close']) {
+      expect((await h.call(tool, { tabId: foreign })).isError).toBe(true)
+    }
+    expect(() => h.browsers.bindTab('full', foreign)).toThrow('not a tab of this card')
+    expect(h.browsers.getState(h.b).tabs.map(tab => tab.id)).toEqual([foreign])
+    expect((await h.callTool({ ...h.binding, taskId: h.b }, 'browser_tabs', {})).isError).toBe(true)
+    expect((await h.call('tab_close')).isError).toBeUndefined()
+    expect(h.browsers.tabFor('full')).toBe(other)
+    const parallel = h.browsers.assignTab(h.a, 'parallel')
+    expect((await h.call('tab_select', { tabId: parallel })).isError).toBe(true)
+    expect((await h.call('tab_select', { tabId: h.tabId })).isError).toBeUndefined()
+    expect(toolText(await h.call('tabs'))).toContain(`${h.tabId} (this tab)`)
+    await h.call('tab_close', { tabId: other })
+    await h.call('tab_close')
+    expect(h.browsers.tabFor('full')).not.toBe(parallel)
+    expect(h.browsers.getState(h.a).tabs.map(tab => tab.heldBy)).toEqual(['parallel', 'full'])
+  } finally { h.close() }
+})
+
+test('browser diagnostics keep the latest 200 entries per tab and reset on document navigation', async () => {
+  const h = toolHost()
+  const cdp = h.wc.debugger
+  try {
+    for (let i = 0; i < 250; i++) {
+      cdp.event('Runtime.consoleAPICalled', { type: 'log', args: [{ value: `message-${i}` }] })
+      cdp.event('Network.requestWillBeSent', { requestId: String(i), request: { method: 'POST', url: `https://test.invalid/${i}` } })
+      cdp.event('Network.loadingFailed', { requestId: String(i), errorText: 'net::ERR_FAILED' })
+    }
+    cdp.event('Runtime.exceptionThrown', { exceptionDetails: { text: 'Uncaught exception' } })
+    cdp.event('Network.requestWillBeSent', { requestId: 'response', request: { method: 'GET', url: 'https://test.invalid/missing' } })
+    for (const status of [200, 404]) {
+      cdp.event('Network.responseReceived', {
+        requestId: 'response', response: { status, statusText: status === 200 ? 'OK' : 'Not Found', url: 'https://test.invalid/missing' }
+      })
+    }
+    const logs = toolText(await h.call('console_messages')).split('\n')
+    expect(logs).toHaveLength(200)
+    expect(logs[0]).toBe('[log] message-51')
+    expect(logs.at(-1)).toBe('[exception] Uncaught exception')
+    const errors = toolText(await h.call('network_errors')).split('\n')
+    expect(errors).toHaveLength(200)
+    expect(errors[0]).toBe('POST https://test.invalid/51 → net::ERR_FAILED')
+    expect(errors.at(-1)).toBe('GET https://test.invalid/missing → 404 Not Found')
+    h.wc.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+    expect(toolText(await h.call('console_messages'))).toBe('(none)')
+    expect(toolText(await h.call('network_errors'))).toBe('(none)')
+  } finally { h.close() }
+})
+
+test('browser tools time out and end the activity even if a CDP command hangs', async () => {
+  vi.useFakeTimers()
+  const h = toolHost()
+  try {
+    const activity = vi.spyOn(h.browsers, 'markAgentActivity')
+    h.wc.debugger.sendCommand.mockImplementation(() => new Promise(() => {}))
+    const result = h.call('snapshot')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(toolText(await result)).toContain('timed out after 30 seconds')
+    expect(activity.mock.calls).toEqual([[h.tabId, true], [h.tabId, false]])
+    const fixedWait = h.call('wait_for', { timeMs: 30_000 })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect((await fixedWait).isError).toBeUndefined()
+  } finally { h.close() }
+})
+
+test('browser tools enforce URL and viewport bounds and cap text output', async () => {
+  const h = toolHost()
+  try {
+    for (const url of ['file:///tmp/example', 'javascript:void(0)']) {
+      expect(toolText(await h.call('navigate', { url }))).toContain('Blocked browser URL')
+      expect((await h.call('tab_new', { url })).isError).toBe(true)
+    }
+    expect((await h.call('resize', { width: 199, height: 200 })).isError).toBe(true)
+    expect((await h.call('resize', { width: 4000, height: 4001 })).isError).toBe(true)
+    h.wc.debugger.sendCommand.mockImplementation(async method => {
+      if (method === 'Accessibility.getFullAXTree') return axTree('x'.repeat(41_000))
+      if (method === 'Runtime.evaluate') return { result: { value: 'x'.repeat(21_000) } }
+      if (method === 'Page.captureScreenshot') return { data: 'png-data' }
+      return {}
+    })
+    const snapshot = toolText(await h.call('snapshot'))
+    expect(snapshot.length).toBeLessThanOrEqual(40_000)
+    expect(snapshot).toContain('[truncated:')
+    const evaluated = toolText(await h.call('evaluate', { expression: 'document.title' }))
+    expect(evaluated).toHaveLength(20_000)
+    expect(evaluated).toContain('[truncated]')
+    expect((await h.call('screenshot')).content).toEqual([{ type: 'image', data: 'png-data', mimeType: 'image/png' }])
+  } finally { h.close() }
 })
