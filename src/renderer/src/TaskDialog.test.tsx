@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act as reactAct } from 'react'
+import { httpBridge } from './api'
+import { normalizeBrowserUrl } from './BrowserTab'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   ArtifactView,
@@ -27,6 +30,8 @@ import type {
   Artifact,
   Attachment,
   Board,
+  BrowserState,
+  PushEvent,
   Column,
   PrCommentDraft,
   PrDetails,
@@ -377,6 +382,129 @@ describe('TaskDialog side panel', () => {
   const render = (task: Partial<Task>, runs: Run[] = []) => renderToStaticMarkup(
     <TaskDialog task={{ ...base, ...task }} tasks={[base]} columns={[build]} board={board} epics={[]} runs={runs} act={(p) => p} onClose={() => {}} />)
   const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, fanout_group_id: null, runner_index: null, runner_label: null, ...o } as Run)
+
+  describe('Browser tab', () => {
+    const dialog = () => (
+      <TaskDialog task={{ ...base, branch: null }} tasks={[base]} columns={[build]} board={board}
+        epics={[]} act={(p) => p} onClose={() => {}} />
+    )
+    let previousApi: Window['api']
+    let mounted: Awaited<ReturnType<typeof mountDom>> | undefined
+    let state: BrowserState
+    const listeners = new Set<(event: PushEvent) => void>()
+    const invoke = vi.fn(async (name: string, ..._args: unknown[]) => name === 'getBrowserState' ? state : undefined)
+    const bridge = {
+      attach: vi.fn(async () => {}),
+      setBounds: vi.fn(async () => {}),
+      detach: vi.fn(async () => {})
+    }
+    const on = (listener: (event: PushEvent) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    }
+    const pushBrowser = () => reactAct(async () => {
+      for (const listener of listeners) listener({ type: 'browser', taskId: base.id })
+    })
+    async function open() {
+      const result = await mountDom(dialog())
+      mounted = result
+      const button = [...result.container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === 'Browser')!
+      await clickDom(button)
+      return result.container
+    }
+
+    beforeEach(() => {
+      previousApi = window.api
+      vi.clearAllMocks()
+      const selected = { id: 7, url: 'https://example.com/', title: 'Example', lastActive: true,
+        loading: false, agentActive: true, heldBy: 'session', canGoBack: true, canGoForward: false }
+      state = { tabs: [selected, { ...selected, id: 8, title: null, url: 'about:blank',
+        lastActive: false, agentActive: false, heldBy: null }] }
+      window.api = { browserView: bridge, invoke, on }
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 20, 400, 300))
+    })
+
+    afterEach(async () => {
+      await mounted?.unmount()
+      mounted = undefined
+      window.api = previousApi
+      vi.restoreAllMocks()
+    })
+
+    it('renders the tabs, navigation controls and agent activity from card state', async () => {
+      const container = await open()
+      const strip = container.querySelector('[aria-label="Browser tabs"]')!
+      expect(strip.textContent).toContain('Example')
+      expect(strip.textContent).toContain('about:blank')
+      expect(strip.querySelector('[aria-selected="true"] [aria-label="Agent active"]')).toBeTruthy()
+      expect(container.querySelector('[role="status"]')?.textContent).toContain('Agent is using the browser')
+      expect(container.querySelector<HTMLInputElement>('[aria-label="Address"]')?.value).toBe('https://example.com/')
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="Back"]')?.disabled).toBe(false)
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="Forward"]')?.disabled).toBe(true)
+      expect(bridge.attach).toHaveBeenCalledWith(7, { x: 10, y: 20, width: 400, height: 300 })
+
+      await clickDom(strip.querySelector('[aria-selected="false"]')!)
+      expect(invoke).toHaveBeenCalledWith('browserSelectTab', 8)
+      state = { tabs: state.tabs.map((tab) => ({ ...tab, lastActive: tab.id === 8, agentActive: false })) }
+      await pushBrowser()
+      expect(bridge.detach).toHaveBeenCalledWith(7)
+      expect(bridge.attach).toHaveBeenLastCalledWith(8, { x: 10, y: 20, width: 400, height: 300 })
+      expect(container.textContent).not.toContain('Agent is using the browser')
+      await clickDom([...container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === 'Overview')!)
+      expect(bridge.detach).toHaveBeenLastCalledWith(8)
+    })
+
+    it.each([
+      ['localhost:3000', 'http://localhost:3000'],
+      ['example.com', 'https://example.com'],
+      ['file:///tmp/example', 'file:///tmp/example']
+    ])('submits %s using the normalised address', async (typed, url) => {
+      const container = await open()
+      const address = container.querySelector<HTMLInputElement>('[aria-label="Address"]')!
+      await typeInto(address, typed)
+      await reactAct(async () => {
+        // The DOM fixture does not implement Enter's default form submission.
+        address.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(invoke).toHaveBeenCalledWith('browserNavigate', 7, url)
+    })
+
+    it('offers to create a tab when the card has none', async () => {
+      state = { tabs: [] }
+      const container = await open()
+      await clickDom([...container.querySelectorAll('button')].find((button) => button.textContent === 'New tab')!)
+      expect(invoke).toHaveBeenCalledWith('browserNewTab', base.id)
+      expect(bridge.attach).not.toHaveBeenCalled()
+    })
+
+    it('detaches the page while a modal is open and when the card closes', async () => {
+      await open()
+      const overlay = document.createElement('div')
+      overlay.setAttribute('aria-modal', 'true')
+      vi.spyOn(overlay, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 800, 600)] as unknown as DOMRectList)
+      try {
+        document.body.appendChild(overlay)
+        await vi.waitFor(() => expect(bridge.detach).toHaveBeenCalledWith(7))
+        overlay.remove()
+        await vi.waitFor(() => expect(bridge.attach).toHaveBeenCalledTimes(2))
+        await mounted!.unmount()
+        mounted = undefined
+        expect(bridge.detach).toHaveBeenCalledTimes(2)
+      } finally {
+        overlay.remove()
+      }
+    })
+
+    it('shows the desktop-only note under the HTTP bridge without reading browser state', async () => {
+      window.api = httpBridge()
+      vi.spyOn(window.api, 'invoke').mockImplementation(invoke)
+      vi.spyOn(window.api, 'on').mockImplementation(on)
+      const container = await open()
+      expect(container.querySelector('[aria-label="Browser"][role="tabpanel"]')?.textContent)
+        .toBe('The live browser is only available in the Baton desktop app.')
+      expect(invoke).not.toHaveBeenCalledWith('getBrowserState', base.id)
+    })
+  })
 
   it('shows the buttons that matter: finish or run again when idle, stop when running', () => {
     const idle = header({})
@@ -1255,5 +1383,21 @@ index 1111111..2222222 100644
 
     await clickDom(openBtn!)
     expect(onOpenReviewGuide).toHaveBeenCalledWith('review-guide.json')
+  })
+})
+
+
+describe('normalizeBrowserUrl', () => {
+  it.each([
+    ['  localhost:3000/path  ', 'http://localhost:3000/path'],
+    ['preview.localhost:4200', 'http://preview.localhost:4200'],
+    ['127.0.0.1:8080', 'http://127.0.0.1:8080'],
+    ['[::1]:8080', 'http://[::1]:8080'],
+    ['example.com:8080/a', 'https://example.com:8080/a'],
+    ['https://example.com', 'https://example.com'],
+    ['about:blank', 'about:blank'],
+    ['javascript:void(0)', 'javascript:void(0)']
+  ])('normalises %s', (address, expected) => {
+    expect(normalizeBrowserUrl(address)).toBe(expected)
   })
 })

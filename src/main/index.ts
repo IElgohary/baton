@@ -11,6 +11,7 @@ import { createApi } from './api'
 import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
 import { createBrowsers } from './browser'
+import { browserViewHandlers, createBrowserViewHost } from './browser-view'
 import { createBrowserTools } from './browser-tools'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
@@ -216,7 +217,7 @@ app.whenReady().then(async () => {
     }
   })
 
-  // Every api method is an IPC channel (and, with remote access on, an HTTP route).
+  // Every API method is an IPC channel. Remote access excludes desktop-only methods.
   // Errors come back as { error } so the renderer gets a clean message.
   const methods = api as unknown as Record<string, (...a: unknown[]) => unknown>
   async function call(name: string, args: unknown[]): Promise<CallResult> {
@@ -287,6 +288,10 @@ app.whenReady().then(async () => {
     icon,
     webPreferences: { preload: join(__dirname, '../preload/index.js'), contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: !headless }
   })
+  const browserView = createBrowserViewHost(win, browsers.view, { enabled: !headless })
+  for (const [channel, handler] of Object.entries(browserViewHandlers(win, appUrl, browserView))) {
+    ipcMain.handle(channel, handler)
+  }
   win.on('closed', () => { win = null })
   // Never navigate away (e.g. an HTML file dropped on the window) and never open new windows.
   win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url, appUrl)) e.preventDefault() })

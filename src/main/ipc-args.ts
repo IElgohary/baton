@@ -17,6 +17,8 @@ const index: Check = (v) => Number.isSafeInteger(v) && (v as number) >= 0
 const flag: Check = (v) => v === 0 || v === 1
 const str: Check = (v) => typeof v === 'string' && v.length <= MAX_TEXT
 const queryStr: Check = (v) => typeof v === 'string' && v.length <= MAX_QUERY
+/** Browser addresses; the host still allows only http, https and about:blank. */
+const url: Check = (v) => typeof v === 'string' && v.length <= 2048
 const base64Str: Check = (v) => typeof v === 'string' && v.length <= MAX_ATTACHMENT_BASE64
 const bool: Check = (v) => typeof v === 'boolean'
 const color: Check = (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
@@ -130,6 +132,14 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   // boards
   listBoards: [],
   getBoard: [id],
+  getBrowserState: [id],
+  browserNewTab: [id, opt(url)],
+  browserCloseTab: [id],
+  browserSelectTab: [id],
+  browserNavigate: [id, url],
+  browserBack: [id],
+  browserForward: [id],
+  browserReload: [id],
   newBoard: [],
   listBranches: [id],
   renameBoard: [id, str],

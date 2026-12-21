@@ -63,6 +63,15 @@ A new agent session takes the most recently selected tab if it is free and opens
 The host allows HTTP, HTTPS and `about:blank`, denies permissions and downloads, and opens allowed
 popups as tabs on the same card. Throttled `browser` pushes identify the card whose state changed.
 
+The card dialog attaches one live `WebContentsView` to the desktop window's content view.
+`BrowserTab.tsx` reports its page placeholder bounds after layout, resize and scroll. The view
+detaches when the browser tab or card changes, when an overlay opens, or when the window or renderer
+hides or closes. Menus that paint over the card can use `data-overlay` so the native page stays
+below them. Headless runs (`BATON_HEADLESS=1`) never attach a view. Selecting a browser tab updates
+the card's last-active tab without changing a running session's binding. The window-local attachment
+channels use dedicated `ipcMain` handlers and check the app frame. The remote server refuses all
+browser channels, and the remote card shows a desktop-only note.
+
 Archiving or deleting a card, including deleting its board, closes the views and removes the
 saved tabs and partition data. Chromium keeps storage files open for any partition used during
 the current launch. For an archived card with an open partition, Baton clears the data immediately

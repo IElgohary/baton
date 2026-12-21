@@ -1,3 +1,4 @@
+import { BrowserTab } from './BrowserTab'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
@@ -61,7 +62,7 @@ interface Props {
   onClose: () => void
 }
 
-type Tab = 'overview' | 'activity' | 'artifacts' | 'changes'
+type Tab = 'overview' | 'activity' | 'artifacts' | 'changes' | 'browser'
 
 /** Whether a press on `target` should close the panel: not inside it, not on a card, not in a dialog on top. */
 export function closesPanel(target: Element | null, panel: Pick<Node, 'contains'> | null): boolean {
@@ -408,7 +409,8 @@ export function TaskDialog({
     { id: 'overview', label: 'Overview' },
     { id: 'activity', label: 'Activity', count: runs.length },
     { id: 'artifacts', label: 'Artifacts', count: artifacts.length },
-    ...(hasChangesTab ? [{ id: 'changes' as const, label: 'Changes' }] : [])
+    ...(hasChangesTab ? [{ id: 'changes' as const, label: 'Changes' }] : []),
+    { id: 'browser', label: 'Browser' }
   ]
 
   return (
@@ -453,7 +455,7 @@ export function TaskDialog({
         </nav>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div hidden={tab === 'browser'} className="min-h-0 flex-1 overflow-y-auto p-4">
         <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
           <div {...overviewDrop.dropProps}
             className={`flex flex-col gap-2 rounded-md transition-colors ${overviewDrop.dragging ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30' : ''}`}>
@@ -597,6 +599,12 @@ export function TaskDialog({
           </div>
         )}
       </div>
+
+      {tab === 'browser' && (
+        <div role="tabpanel" aria-label="Browser" className="flex min-h-0 flex-1 flex-col">
+          <BrowserTab taskId={task.id} archived={Boolean(task.archived_at)} act={act} />
+        </div>
+      )}
 
       <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
         {task.status === 'blocked'
