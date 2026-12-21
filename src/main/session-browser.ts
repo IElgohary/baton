@@ -10,7 +10,7 @@ export interface SessionBrowser {
   enabled: () => boolean
 }
 
-const browserNote = "\n\nBaton's browser is available through the `baton_browser` MCP tools (`browser_*`). The user sees the same page in the card's Browser tab. To check UI work, start the dev server from your worktree, open `http://localhost:<port>`, take a snapshot or screenshot and confirm it renders and behaves before reporting [DONE]."
+const browserNote = "\n\nBaton's browser is available through the `baton_browser` MCP tools (`browser_*`). The user sees the same page in the card's Browser tab."
 
 /** One browser binding per card session process, including each resume or retry. */
 export function startCardSession(browser: SessionBrowser | undefined, taskId: number, spec: SessionSpec) {
@@ -37,7 +37,7 @@ export function startCardSession(browser: SessionBrowser | undefined, taskId: nu
     token = browser.mcp.issueToken({ taskId, sessionKey, permission })
     const note = permission === 'read'
       ? 'You can only observe: navigate, snapshot, screenshot, scroll, wait, read console/network errors.'
-      : "If a page needs a login, ask the user with [QUESTION] to sign in in the card's Browser tab."
+      : "To check UI work, start the dev server from your worktree, open `http://localhost:<port>`, take a snapshot or screenshot and confirm it renders and behaves before reporting [DONE]. If a page needs a login, ask the user with [QUESTION] to sign in in the card's Browser tab."
     const session = startSession({
       ...spec,
       browser: { url: browser.url, token },
