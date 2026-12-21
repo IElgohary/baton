@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto'
-import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync } from 'node:fs'
-import { realpath, stat } from 'node:fs/promises'
+import { realpath, rm, stat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { normalizeGuidePath } from '../shared/reviewGuide'
 import type { AnalyticsQuery } from '../shared/analytics'
@@ -17,7 +17,8 @@ import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
-import { getHarnessesVersion } from './harnesses'
+import { getHarnessesVersion, registerAdded, renameAdded, unregisterAdded } from './harnesses'
+import { claudeAccount } from './harnesses/claude'
 import type { ExecResult, Harness } from './harnesses/types'
 import type { Limits } from './limits'
 import type { PricingCatalogService } from './pricingCatalog'
@@ -37,6 +38,8 @@ export interface ApiDeps {
   reviewGuides?: ReviewGuides
   git: Git
   harnesses: Harness[]
+  /** Electron userData directory, used for per-harness config directories. */
+  userData?: string
   /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
   limits: Limits
   pricing?: PricingCatalogService
@@ -280,6 +283,16 @@ function assertScriptReferences(boardId: number, db: Db, next: BoardScriptConfig
  * Everything the renderer can call. Each key becomes an IPC channel (see index.ts).
  * Methods starting with "list" or "get" are reads; every other call tells the renderer to refetch.
  */
+function validateHarnessName(raw: string, existing: Harness[], excludeId?: string): string {
+  const name = raw.trim()
+  if (!name) throw new Error('Name cannot be empty')
+  if (name.length > 40) throw new Error('Name must be 40 characters or fewer')
+  const lower = name.toLowerCase()
+  const collision = existing.find((h) => h.id !== excludeId && h.name.toLowerCase() === lower)
+  if (collision) throw new Error(`A harness named "${collision.name}" already exists`)
+  return name
+}
+
 export function createApi(d: ApiDeps) {
   /** A planning (`epic-<id>`) or review-guide (`guide-<card>`) checkout whose session is still going. */
   const sessionDirInUse = (dir: string) => {
@@ -946,15 +959,68 @@ export function createApi(d: ApiDeps) {
     async listHarnesses(refresh = false): Promise<HarnessInfo[]> {
       const version = getHarnessesVersion()
       if (harnessCache && !refresh && cachedHarnessesVersion === version) return harnessCache
+      const addedIds = new Set(d.db.listAddedHarnesses().map((r) => r.id))
       harnessCache = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = resolveBin(h.id)
-        const base = { id: h.id, name: h.name, bin: h.bin, path }
+        const base = { id: h.id, name: h.name, bin: h.bin, path, added: addedIds.has(h.id) }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
         const p = await h.probe((args) => d.exec(path, args, h.cliEnv ? { env: { ...process.env as Record<string, string>, ...h.cliEnv } } : undefined))
         return { ...base, version: p.version, loggedIn: p.loggedIn, authDetail: p.detail, models: p.models }
       }))
       cachedHarnessesVersion = version
       return harnessCache
+    },
+    async addHarness(type: string, name: string): Promise<string> {
+      if (type !== 'claude') throw new Error('Unknown harness type')
+      const trimmed = validateHarnessName(name, d.harnesses)
+      if (!d.userData) throw new Error('userData path is not configured')
+      const existingIds = new Set([
+        ...d.harnesses.map((h) => h.id),
+        ...d.db.listAddedHarnesses().map((r) => r.id)
+      ])
+      let id = `claude-${randomBytes(4).toString('hex')}`
+      while (existingIds.has(id)) {
+        id = `claude-${randomBytes(4).toString('hex')}`
+      }
+      const configDir = join(d.userData, 'harnesses', id)
+      d.db.addAddedHarness({ id, type: 'claude', name: trimmed, created_at: Date.now() })
+      try {
+        registerAdded(claudeAccount({ id, name: trimmed, configDir }))
+      } catch (err) {
+        d.db.removeAddedHarness(id)
+        throw err
+      }
+      harnessCache = null
+      return id
+    },
+    async renameHarness(id: string, name: string): Promise<void> {
+      const row = d.db.listAddedHarnesses().find((r) => r.id === id)
+      if (!row) {
+        if (d.harnesses.some((h) => h.id === id)) throw new Error('Built-in harnesses cannot be renamed')
+        throw new Error(`Harness "${id}" not found`)
+      }
+      const trimmed = validateHarnessName(name, d.harnesses, id)
+      d.db.renameAddedHarness(id, trimmed)
+      renameAdded(id, trimmed)
+      harnessCache = null
+    },
+    async removeHarness(id: string): Promise<void> {
+      const row = d.db.listAddedHarnesses().find((r) => r.id === id)
+      if (!row) {
+        if (d.harnesses.some((h) => h.id === id)) throw new Error('Built-in harnesses cannot be removed')
+        throw new Error(`Harness "${id}" not found`)
+      }
+      const boards = d.db.findBoardsUsingHarness(id)
+      if (boards.length > 0) {
+        throw new Error(`"${row.name}" is used by boards: ${boards.join(', ')}. Change those columns and cards first.`)
+      }
+      d.db.removeAddedHarness(id)
+      unregisterAdded(id)
+      d.limits.remove(id)
+      if (d.userData) {
+        await rm(join(d.userData, 'harnesses', id), { recursive: true, force: true })
+      }
+      harnessCache = null
     },
     async loginHarness(id: string) {
       const h = d.harnesses.find((x) => x.id === id)

@@ -152,7 +152,7 @@ app.whenReady().then(async () => {
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args, opts) => exec(bin, args, opts) })
   const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, userData: app.getPath('userData'), exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({

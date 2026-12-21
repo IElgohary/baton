@@ -3015,6 +3015,31 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
     removeAddedHarness(id: string): void {
       db.prepare('DELETE FROM added_harnesses WHERE id = ?').run(id)
+    },
+
+    findBoardsUsingHarness(harnessId: string): string[] {
+      const names = new Set<string>()
+      const taskRows = db
+        .prepare('SELECT DISTINCT b.name FROM tasks t JOIN boards b ON b.id = t.board_id WHERE t.harness = ?')
+        .all(harnessId) as Array<{ name: string }>
+      for (const row of taskRows) names.add(row.name)
+
+      const colRows = db
+        .prepare('SELECT b.name, c.trigger_json FROM columns c JOIN boards b ON b.id = c.board_id WHERE c.trigger_json IS NOT NULL')
+        .all() as Array<{ name: string; trigger_json: string }>
+      for (const row of colRows) {
+        if (names.has(row.name)) continue
+        try {
+          const t = JSON.parse(row.trigger_json) as { harness?: unknown; runners?: Array<{ harness?: unknown }> } | null
+          if (!t) continue
+          if (t.harness === harnessId || (Array.isArray(t.runners) && t.runners.some((r) => r?.harness === harnessId))) {
+            names.add(row.name)
+          }
+        } catch {
+          // ignore malformed trigger_json
+        }
+      }
+      return Array.from(names).sort((a, b) => a.localeCompare(b))
     }
   }
 }

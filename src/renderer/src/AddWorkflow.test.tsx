@@ -41,8 +41,8 @@ test('keeps the form and entered names after creation fails', async () => {
 })
 
 const harnesses: HarnessInfo[] = [
-  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [] },
-  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'] }
+  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [], added: false },
+  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'], added: false }
 ]
 const withQa: BoardData = {
   ...data,

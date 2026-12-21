@@ -4,7 +4,7 @@ import type { HarnessInfo } from '../../shared/types'
 import { HarnessCard, harnessState, NOTIFY_LABELS } from './Settings'
 
 const h = (o: Partial<HarnessInfo> = {}): HarnessInfo => ({
-  id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '2.1', loggedIn: true, authDetail: 'Signed in', models: [], ...o
+  id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '2.1', loggedIn: true, authDetail: 'Signed in', models: [], added: false, ...o
 })
 const card = (o: Partial<HarnessInfo> = {}, override = '') => renderToStaticMarkup(
   <HarnessCard h={h(o)} override={override} act={(p) => p} onOverride={() => {}} />)

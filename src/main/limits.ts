@@ -97,7 +97,15 @@ export function createLimits(d: LimitsDeps) {
   }
 
   function snapshotFor(harness: Harness): HarnessLimitsSnapshot {
-    const state = stateFor(harness.id)
+    const state = states.get(harness.id) ?? {
+      readings: [],
+      unavailable: [],
+      checkedAt: null,
+      hasSuccess: false,
+      failure: null,
+      requested: 0,
+      applied: 0
+    }
     const status = statusOf(state)
     const error = errorOf(state)
     return {
@@ -182,6 +190,7 @@ export function createLimits(d: LimitsDeps) {
     // Only the newest completed request may replace the snapshot. A slower, older request finishing after
     // a newer one is ignored, so it cannot roll the data back.
     const apply = (mutate: (state: HarnessState) => void) => {
+      if (states.get(harness.id) !== state) return
       if (sequence <= state.applied) return
       mutate(state)
       state.applied = sequence
@@ -259,7 +268,11 @@ export function createLimits(d: LimitsDeps) {
     return snapshot()
   }
 
-  return { refresh, refreshAll, snapshot }
+  function remove(harnessId: string): void {
+    states.delete(harnessId)
+  }
+
+  return { refresh, refreshAll, snapshot, remove }
 }
 
 export type Limits = ReturnType<typeof createLimits>
