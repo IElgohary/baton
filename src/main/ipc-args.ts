@@ -217,6 +217,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   addAdhocColumn: [id],
   openEpicWorktree: [id],
   removeEpicWorktree: [id],
+  listEpicDesignVersions: [id],
+  getEpicDesignVersion: [id, id],
+  saveEpicDesign: [id, str, opt(str)],
   // settings & harnesses
   getSettings: [],
   saveSettings: [obj],

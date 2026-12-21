@@ -691,7 +691,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(35)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2358,7 +2358,7 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(34)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(35)
   upgraded.close()
 })
 
@@ -2450,7 +2450,7 @@ test('epic session migration preserves existing epics and is idempotent', () => 
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 34 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 35 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
@@ -2477,4 +2477,76 @@ test.each(['epic', 'board'])('late epic session writes after %s deletion are dro
   const raw = new DatabaseSync(file)
   expect(raw.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
   raw.close()
+})
+
+test('migrating from PRAGMA user_version = 34 keeps existing epics with null latest design', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'baton-db-')), 'baton.db')
+  const first = createDb(path)
+  const boardId = first.createBoard('repo', '/tmp/repo', 'main', 'fake')
+  const epicId = first.createEpic(boardId, 'Existing epic', 'Short summary', '#6366f1')
+  first.close()
+
+  const raw = new DatabaseSync(path)
+  raw.exec('DROP TABLE epic_design_versions; PRAGMA user_version = 34')
+  raw.close()
+
+  const upgraded = createDb(path)
+  try {
+    expect(upgraded.getEpic(epicId)).toMatchObject({ id: epicId, title: 'Existing epic', description: 'Short summary' })
+    expect(upgraded.getEpicDesign(epicId)).toBeNull()
+    expect(upgraded.listEpicDesignVersions(epicId)).toEqual([])
+  } finally {
+    upgraded.close()
+  }
+})
+
+test('epic design versions are append-only, numbered independently per epic, and reject empty content', () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
+  const epicA = db.createEpic(boardId, 'Epic A', '', '#6366f1')
+  const epicB = db.createEpic(boardId, 'Epic B', '', '#6366f1')
+
+  expect(db.getEpicDesign(epicA)).toBeNull()
+  expect(db.getEpicDesignVersion(epicA, 1)).toBeNull()
+  expect(() => db.saveEpicDesign(epicA, { content: '', author: 'user' })).toThrow(/empty/i)
+  expect(() => db.saveEpicDesign(epicA, { content: '   \n\t  ', author: 'agent' })).toThrow(/empty/i)
+
+  const sessionId = db.createEpicSession(epicA, 'brainstorm', 'claude', 'sonnet')
+  const a1 = db.saveEpicDesign(epicA, { content: '# A v1', author: 'user', changeNote: 'initial draft' })
+  const a2 = db.saveEpicDesign(epicA, { content: '# A v2', author: 'agent', changeNote: 'added diagrams', sessionId })
+  const a3 = db.saveEpicDesign(epicA, { content: '# A v3', author: 'user' })
+  const b1 = db.saveEpicDesign(epicB, { content: '# B v1', author: 'user', changeNote: 'epic B' })
+
+  expect(a1.version).toBe(1)
+  expect(a1.author).toBe('user')
+  expect(a1.change_note).toBe('initial draft')
+  expect(a1.session_id).toBeNull()
+
+  expect(a2.version).toBe(2)
+  expect(a2.author).toBe('agent')
+  expect(a2.change_note).toBe('added diagrams')
+  expect(a2.session_id).toBe(sessionId)
+
+  expect(a3.version).toBe(3)
+  expect(a3.change_note).toBe('')
+  expect(b1.version).toBe(1)
+
+  // Past versions stay unchanged
+  expect(db.getEpicDesignVersion(epicA, 1)?.content).toBe('# A v1')
+  expect(db.getEpicDesignVersion(epicA, 2)?.content).toBe('# A v2')
+  expect(db.getEpicDesign(epicA)?.version).toBe(3)
+  expect(db.getEpicDesign(epicA)?.content).toBe('# A v3')
+
+  // Metadata listing is newest first and omits content
+  const listA = db.listEpicDesignVersions(epicA)
+  expect(listA.map((v) => v.version)).toEqual([3, 2, 1])
+  expect(listA[1]).toMatchObject({ version: 2, author: 'agent', change_note: 'added diagrams', session_id: sessionId })
+  expect('content' in listA[0]).toBe(false)
+
+  // Deleting an epic cascades to its design versions, leaving other epics intact
+  db.deleteEpic(epicA)
+  expect(db.getEpicDesign(epicA)).toBeNull()
+  expect(db.listEpicDesignVersions(epicA)).toEqual([])
+  expect(db.getEpicDesign(epicB)?.content).toBe('# B v1')
+  db.close()
 })
