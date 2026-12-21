@@ -77,7 +77,7 @@ test.each(['full', 'read', 'bogus'] as const)('sessionArgs adds only Baton brows
   const opts = { model: '', permission: permission as 'read' | 'full' }
   vi.stubEnv('BATON_BROWSER_TOKEN', token)
   try {
-    const args = claude.sessionArgs({ ...opts, browser: { url } })
+    const args = claude.sessionArgs({ ...opts, browser: { url, scratchDir: '/tmp/x' } })
     const configIndex = args.indexOf('--mcp-config')
     expect(configIndex).toBeGreaterThanOrEqual(0)
     expect(JSON.parse(args[configIndex + 1])).toEqual({

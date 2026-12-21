@@ -64,7 +64,7 @@ test('sessionArgs: rpc mode, read-only tool allowlist (fail closed), resume, mod
 })
 
 test('sessionArgs: browser extension is per-session and read-only only allows observe tools', () => {
-  const browser = { url: 'http://127.0.0.1:12345/mcp', token: 'sentinel-browser-token' }
+  const browser = { url: 'http://127.0.0.1:12345/mcp', token: 'sentinel-browser-token', scratchDir: '/tmp/x' }
   const extension = ['--extension', join(__dirname, 'pi-browser-extension.mjs')]
   const full = pi.sessionArgs({ model: '', permission: 'full', browser })
   const read = pi.sessionArgs({ model: '', permission: 'read', browser })

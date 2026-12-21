@@ -113,7 +113,7 @@ test('pi: Baton browser tools in full-auto and read-only RPC sessions', async (c
       const inspectLog = join(root, `inspect-${permission}.log`)
       const session = startSession({
         harness: pi, bin, cwd: repo, model: process.env.PI_E2E_MODEL ?? '', permission,
-        browser: { url, token: tokens[permission] },
+        browser: { url, token: tokens[permission], scratchDir: tmpdir() },
         spawn: (command, args, opts) => spawn(command, [...args, '--no-session', '--offline', '--extension', inspector],
           { ...opts, env: { ...opts.env, PI_INSPECT_LOG: inspectLog } }),
         firstTurn: `Use browser_navigate to open ${page}, then browser_snapshot. ` +

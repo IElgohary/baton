@@ -62,7 +62,7 @@ test.each([undefined, THREAD])('browser thread settings with resume id %s', (res
   expect(codex.browser).toEqual({ full: true, read: false })
 
   for (const permission of ['full', 'read', 'unknown'] as const) {
-    for (const browser of [undefined, { url, token }]) {
+    for (const browser of [undefined, { url, scratchDir: '/tmp/x' }]) {
       const opts: SessionOpts = { model: '', permission: permission as SessionOpts['permission'], resume, browser }
       const { startup } = codex.parser(opts)
       const full = permission === 'full'
