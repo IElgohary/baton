@@ -1015,7 +1015,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     id, name, content, id)
   const commitEpicSessionArtifacts = (id: number, artifacts: SessionArtifact[]) => {
     for (const { name, content } of artifacts) {
-      if (name === 'epic.md' || name === 'tasks.json') addEpicSessionArtifact(id, name, content)
+      if (name === 'epic.md' || name === 'tasks.json' || name === 'design.md') addEpicSessionArtifact(id, name, content)
     }
     run(`UPDATE epic_session_artifact_checkpoints
       SET event_id = (SELECT COALESCE(MAX(id), 0) FROM epic_session_events WHERE session_id = ?)

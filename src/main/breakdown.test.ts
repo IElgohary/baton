@@ -677,3 +677,92 @@ test('a failed transcript write prevents successful completion and artifact publ
   expect(db.getEpic(epic)).toMatchObject({ description: 'original', attention: 'failed' })
   db.close()
 })
+
+test('brainstorm saves design.md as version 1 attributed to agent and linked to session', async () => {
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', '', '#000')
+  const commit = vi.spyOn(db, 'commitEpicSessionArtifacts')
+  let capturedPrompt = ''
+  let responseText = [
+    '<artifact name="epic.md">\nShort epic summary\n</artifact>',
+    '<artifact name="design.md">\nChange note: Initial architecture\n## Context and problem\n\nDetails here\n</artifact>',
+    '[DONE]'
+  ].join('\n')
+  const customSpawn = ((_bin: string, _args: readonly string[]) => {
+    const { PassThrough } = require('node:stream') as typeof import('node:stream')
+    const { EventEmitter } = require('node:events') as typeof import('node:events')
+    const proc = new EventEmitter() as ReturnType<typeof spawn>
+    const stdout = new PassThrough()
+    const stderr = new PassThrough()
+    const stdin = new PassThrough()
+    capturedPrompt = ''
+    stdin.on('data', (c) => { capturedPrompt += c.toString() })
+    Object.assign(proc, { stdout, stderr, stdin, kill: () => true, pid: 1 })
+    const line = JSON.stringify({ t: 'text', v: responseText })
+    const done = JSON.stringify({ t: 'done', v: responseText })
+    setImmediate(() => {
+      stdout.write(`${line}\n${done}\n`)
+      stdout.end()
+      setImmediate(() => proc.emit('close', 0, null))
+    })
+    return proc
+  }) as unknown as typeof spawn
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn: customSpawn, push: () => {} })
+  bd.startBrainstorm(epic, 'fake', 'm1')
+  await waitFor(() => !bd.get(epic).running)
+
+  expect(bd.get(epic).error).toBeNull()
+  expect(db.getEpic(epic)?.description).toBe('Short epic summary')
+  const [session] = db.listEpicSessions(epic)
+  const v1 = db.getEpicDesign(epic)
+  expect(v1).toMatchObject({
+    version: 1,
+    author: 'agent',
+    change_note: 'Initial architecture',
+    session_id: session.id,
+    content: '## Context and problem\n\nDetails here'
+  })
+  expect(commit).toHaveBeenCalledWith(session.id, expect.arrayContaining([
+    expect.objectContaining({ name: 'design.md' })
+  ]))
+  expect(capturedPrompt).toMatch(/design\.md/)
+  expect(capturedPrompt).toMatch(/```mermaid/)
+
+  // Second session: prompt includes existing design, creates version 2, keeps version 1
+  responseText = [
+    '<artifact name="epic.md">\nUpdated summary\n</artifact>',
+    '<artifact name="design.md">\n## Context and problem\n\nRevised details\n</artifact>',
+    '[DONE]'
+  ].join('\n')
+  bd.startBrainstorm(epic, 'fake', 'm1')
+  await waitFor(() => !bd.get(epic).running)
+
+  expect(JSON.parse(capturedPrompt).text).toContain('## Context and problem\n\nDetails here')
+  expect(db.getEpicDesignVersion(epic, 1)?.content).toBe('## Context and problem\n\nDetails here')
+  const v2 = db.getEpicDesign(epic)
+  expect(v2).toMatchObject({
+    version: 2,
+    author: 'agent',
+    change_note: 'Updated by epic chat',
+    content: '## Context and problem\n\nRevised details'
+  })
+
+  // Third session: identical design.md content (even with different change note) creates no new version
+  responseText = [
+    '<artifact name="epic.md">\nUpdated summary 2\n</artifact>',
+    '<artifact name="design.md">\nChange note: Cosmetic note\n## Context and problem\n\nRevised details\n</artifact>',
+    '[DONE]'
+  ].join('\n')
+  bd.startBrainstorm(epic, 'fake', 'm1')
+  await waitFor(() => !bd.get(epic).running)
+  expect(db.getEpicDesign(epic)?.version).toBe(2)
+
+  // Fourth session: epic.md only still succeeds and creates no new design version
+  responseText = '<artifact name="epic.md">\nEpic only\n</artifact>\n[DONE]'
+  bd.startBrainstorm(epic, 'fake', 'm1')
+  await waitFor(() => !bd.get(epic).running)
+  expect(bd.get(epic).error).toBeNull()
+  expect(db.getEpic(epic)?.description).toBe('Epic only')
+  expect(db.getEpicDesign(epic)?.version).toBe(2)
+  db.close()
+})

@@ -24,6 +24,7 @@ export interface BreakdownDeps {
 
 export const DRAFT_ARTIFACT = 'tasks.json'
 export const EPIC_ARTIFACT = 'epic.md'
+export const DESIGN_ARTIFACT = 'design.md'
 
 export function breakdownPrompt(title: string, description: string): string {
   return `Break this epic down into tasks for a kanban board.
@@ -39,23 +40,55 @@ Each task must be small enough for one agent to plan, build and review on its ow
 description. List tasks in the order they should be done; blockedBy may only point to earlier tasks.`
 }
 
-export function brainstormPrompt(title: string, description: string): string {
+export function brainstormPrompt(title: string, description: string, existingDesign?: string | null): string {
+  const designSection = existingDesign?.trim()
+    ? `\nCurrent technical design doc (${DESIGN_ARTIFACT}):\n${existingDesign.trim()}\n\nWhen updating the design, save the full updated document (not a patch).`
+    : ''
   return `Help the user define an epic for a kanban board through a focused conversation.
 
 Epic: ${title}
 
-${description.trim() || '(No description yet — work out the details with the user.)'}
+${description.trim() || '(No description yet — work out the details with the user.)'}${designSection}
 
 Investigate the repository as needed so your questions are grounded in the real codebase. Ask the user clarifying
 questions one round at a time using [QUESTION] to define the epic's goals, scope, and acceptance criteria. Ask only
 what you need and wait for the answer before asking the next question.
 
-When enough detail has been gathered, save the final epic specification as an artifact named ${EPIC_ARTIFACT}:
+When enough detail has been gathered, save the final epic specification as an artifact named ${EPIC_ARTIFACT}
+(keep this as a short summary of goals, scope, what is out of scope, and acceptance criteria):
 <artifact name="${EPIC_ARTIFACT}">
-…the epic's goals, scope, what is out of scope, and acceptance criteria…
+…short summary of goals, scope, out-of-scope, and acceptance criteria…
+</artifact>
+
+When a technical design is appropriate (or when updating an existing design), also save a detailed technical explanation
+as an artifact named ${DESIGN_ARTIFACT} (optional if the user only asked for a small description tweak). Start it with a
+first line \`Change note: <one short sentence>\`, then include these Markdown sections:
+- Context and problem
+- Architecture or approach
+- Diagrams (use \`\`\`mermaid code blocks)
+- Trade-offs and alternatives considered
+- Decisions made (each with a short rationale)
+- Open questions
+
+<artifact name="${DESIGN_ARTIFACT}">
+Change note: <one short sentence>
+## Context and problem
+…
 </artifact>
 
 Then end with [DONE].`
+}
+
+const DEFAULT_DESIGN_CHANGE_NOTE = 'Updated by epic chat'
+
+/** Extract an optional leading `Change note: ...` line from a design.md artifact. */
+function parseDesignArtifact(raw: string): { content: string; changeNote: string } {
+  const lines = raw.split(/\r?\n/)
+  const match = lines[0]?.match(/^Change note:\s*(.*)$/i)
+  if (!match) return { content: raw.trim(), changeNote: DEFAULT_DESIGN_CHANGE_NOTE }
+  const changeNote = match[1].trim() || DEFAULT_DESIGN_CHANGE_NOTE
+  const content = lines.slice(1).join('\n').trim()
+  return { content, changeNote }
 }
 
 /** Drop rows without a title and remap blockedBy to the new positions (earlier tasks only, no duplicates). */
@@ -121,6 +154,8 @@ interface EpicSession extends Breakdown {
   draftProblem: string
   /** Latest epic.md content saved by a brainstorm session. */
   epicArtifact: string | null
+  /** Latest design.md content saved by a brainstorm session. */
+  designArtifact: string | null
   /** Set when we kill the session: its result is then ignored, even if the agent had already finished. */
   stopped: string | null
   repo: string
@@ -219,6 +254,7 @@ export function createBreakdowns(d: BreakdownDeps) {
         onArtifact: (a) => {
           if (s.mode === 'brainstorm') {
             if (a.name === EPIC_ARTIFACT) s.epicArtifact = a.content
+            else if (a.name === DESIGN_ARTIFACT) s.designArtifact = a.content
             return
           }
           if (a.name !== DRAFT_ARTIFACT) return
@@ -294,6 +330,15 @@ export function createBreakdowns(d: BreakdownDeps) {
             }
           } else if (cur) {
             d.db.updateEpic(epicId, { description })
+            if (s.designArtifact) {
+              const { content, changeNote } = parseDesignArtifact(s.designArtifact)
+              if (content) {
+                const latest = d.db.getEpicDesign(epicId)
+                if (!latest || latest.content !== content) {
+                  d.db.saveEpicDesign(epicId, { content, author: 'agent', changeNote, sessionId: s.dbSessionId })
+                }
+              }
+            }
             d.db.setEpicState(epicId, { attention: 'done' })
             d.notify?.('epic', `Brainstorm done: ${cur.title}`, description)
           }
@@ -325,7 +370,9 @@ export function createBreakdowns(d: BreakdownDeps) {
     const { board } = d.db.getBoard(epic.board_id)
     const epicAttachments = d.attachments?.resolveEpic(epicId) ?? []
     const attSection = formatAttachmentsSection('Attached files for this epic', epicAttachments)
-    const basePrompt = mode === 'brainstorm' ? brainstormPrompt(epic.title, epic.description) : breakdownPrompt(epic.title, epic.description)
+    const basePrompt = mode === 'brainstorm'
+      ? brainstormPrompt(epic.title, epic.description, d.db.getEpicDesign(epicId)?.content ?? null)
+      : breakdownPrompt(epic.title, epic.description)
     const promptBase = attSection ? `${basePrompt}\n\n${attSection}` : basePrompt
 
     const s: EpicSession = {
@@ -333,7 +380,7 @@ export function createBreakdowns(d: BreakdownDeps) {
       running: true, events: [], error: null, question: null, mode,
       sessionId: null, harnessId: harness.id, model,
       promptBase, epicAttachments,
-      qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, stopped: null,
+      qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, designArtifact: null, stopped: null,
       repo: board.repo_path, cwd: join(d.worktreeRoot, String(board.id), `epic-${epicId}`)
     }
     state.set(epicId, s)
