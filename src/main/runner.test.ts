@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -169,7 +169,7 @@ test.each([
   const [, args, options] = spawnChild.mock.calls[0]
   expect(options.env).toMatchObject({ BATON_BROWSER_TOKEN: token, BATON_BROWSER_URL: browser.url })
   expect(args.join(' ')).not.toContain(token)
-  expect(sessionArgs.mock.calls[0][0].browser).toEqual({ url: browser.url })
+  expect(sessionArgs.mock.calls[0][0].browser).toEqual({ url: browser.url, scratchDir: expect.any(String) })
   expect(userTurns(db, taskId)[0]).toContain('ask the user with [QUESTION] to sign in')
 
   if (action === 'stop' || action === 'delete') {
@@ -222,10 +222,11 @@ test.each(['disabled setting', 'missing capability', 'unsupported permission', '
   }
 )
 
-test('a synchronous spawn failure releases the browser binding', async () => {
+test('a synchronous spawn failure releases the browser binding and its scratch directory', async () => {
   const { browser, tokens } = fakeBrowser()
+  const sessionArgs = vi.fn(browserHarness.sessionArgs)
   const { db, boardId, build, runner, trigger } = setup({
-    browser, harnesses: [browserHarness], spawn: () => { throw new Error('Could not spawn') }
+    browser, harnesses: [{ ...browserHarness, sessionArgs }], spawn: () => { throw new Error('Could not spawn') }
   })
   db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
   const taskId = db.createTask(boardId, build.id, 'x')
@@ -234,6 +235,7 @@ test('a synchronous spawn failure releases the browser binding', async () => {
   const [binding] = browser.mcp.issueToken.mock.calls[0]
   expect(tokens.size).toBe(0)
   expect(browser.host.releaseSession).toHaveBeenCalledExactlyOnceWith(binding.sessionKey)
+  expect(existsSync(sessionArgs.mock.calls[0][0].browser!.scratchDir)).toBe(false)
 })
 
 test('disabling the browser leaves the running token valid and applies to the next process', async () => {

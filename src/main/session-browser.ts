@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Browsers } from './browser'
 import type { createBrowserMcp } from './browser-mcp'
 import { startSession, type SessionSpec } from './session'
@@ -19,6 +22,7 @@ export function startCardSession(browser: SessionBrowser | undefined, taskId: nu
 
   const sessionKey = randomUUID()
   let token: string | undefined
+  let scratchDir: string | undefined
   const release = () => {
     try {
       if (token !== undefined) browser.mcp.revokeToken(token)
@@ -30,11 +34,18 @@ export function startCardSession(browser: SessionBrowser | undefined, taskId: nu
     } catch {
       console.error('Could not release a browser session tab')
     }
+    // Harnesses that need the token in a file write it here; it goes with the session.
+    try {
+      if (scratchDir !== undefined) rmSync(scratchDir, { recursive: true, force: true })
+    } catch {
+      console.error('Could not remove a browser session scratch directory')
+    }
   }
 
   try {
     browser.host.assignTab(taskId, sessionKey)
     token = browser.mcp.issueToken({ taskId, sessionKey, permission })
+    scratchDir = mkdtempSync(join(tmpdir(), 'baton-browser-'))
     const note = permission === 'read'
       ? 'You can only observe: navigate, snapshot, screenshot, scroll, wait, read console/network errors.'
       : "If a page needs a login, ask the user with [QUESTION] to sign in in the card's Browser tab."
@@ -44,7 +55,7 @@ export function startCardSession(browser: SessionBrowser | undefined, taskId: nu
     const harnessBrowserNote = browserAwareNote === plainNote ? '' : browserAwareNote
     const session = startSession({
       ...spec,
-      browser: { url: browser.url, token },
+      browser: { url: browser.url, token, scratchDir },
       firstTurn: spec.firstTurn + browserNote + '\n' + note + harnessBrowserNote
     })
     return { ...session, result: session.result.finally(release) }

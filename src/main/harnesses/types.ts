@@ -88,10 +88,11 @@ export interface SessionOpts {
   resume?: string
   addDirs?: string[]
   /**
-   * MCP endpoint for this process. Never pass the token in process arguments (visible in ps).
-   * Use BATON_BROWSER_TOKEN in the environment, stdin, or a 0600 temp file deleted when the session ends.
+   * MCP endpoint for this process. The token is only in the child environment (BATON_BROWSER_TOKEN) and must
+   * never go into process arguments (visible in ps). `scratchDir` is a private 0700 directory, removed when the
+   * session ends, for a harness that must write the token to a 0600 file.
    */
-  browser?: { url: string }
+  browser?: { url: string; scratchDir: string }
 }
 
 /** One per session process. */
@@ -128,8 +129,12 @@ export interface Harness {
    * source omit this. `rpc` is for protocols that need a short-lived request/response process.
    */
   limits?(run: RunBin, rpc: RunRpc): Promise<LimitReport>
-  /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
-  sessionArgs(o: SessionOpts): string[]
+  /**
+   * Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session.
+   * `env` is the child's environment: a harness that needs the browser token reads BATON_BROWSER_TOKEN from it.
+   * Such a harness may write files only under `o.browser.scratchDir`, which the session removes when it ends.
+   */
+  sessionArgs(o: SessionOpts, env?: Readonly<Record<string, string | undefined>>): string[]
   /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */
   encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
   /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
