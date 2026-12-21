@@ -187,13 +187,14 @@ const QA: WorkflowTemplate = {
 
 If something is missing, do not pick and install things on your own. Discuss it with me first, one decision at a time, each as a question with your recommendation and the alternatives:
 - the test library and browser (reuse what the repository already uses where possible)
+- the review page: use the test library's own built-in HTML reporter (for Playwright, the `html` reporter, with per-test video, screenshot and error detail) written to the run's report folder, not a hand-written page; propose a custom one only if I ask for it
 - how the app boots for a test: which services it needs, how the database is seeded, and how each run gets its own database, port and storage (for example a temporary sqlite file instead of the shared database)
 - the locales and viewports that matter for this product
 - where runs, videos, screenshots and the review page are written (a folder that survives this card's worktree being removed, ignored by git)
 - every new dependency, with its name and why, and anything that must be installed on the machine (browsers, Docker, services)
 - what cannot be tested here (third-party sites that need a login, real email delivery) and so is listed as "Not covered"
 
-When I have agreed, save the decisions as an artifact named qa-setup.md. Then build exactly that: install only the agreed dependencies, write one runner command that prints the absolute path of a single review page for the whole run, a shared fixture and one sample black-box test, and the AGENTS.md section describing all of it. Prove it: run the sample test end to end, check that the review page shows its video and screenshot, that the temporary data is cleaned up, and that two runs started at the same time do not collide. Run the repository's existing tests too. Commit, and summarize what you added and anything left for a human.`
+When I have agreed, save the decisions as an artifact named qa-setup.md. Then build exactly that: install only the agreed dependencies, write one runner command that prints the absolute path of a single review page for the whole run (the library's built-in HTML report), a shared fixture and one sample black-box test, and the AGENTS.md section describing all of it. Prove it: run the sample test end to end, check that the review page shows its video and screenshot, that the temporary data is cleaned up, and that two runs started at the same time do not collide. Run the repository's existing tests too. Commit, and summarize what you added and anything left for a human.`
 }
 
 /** Built-in workflow templates, in the order the Add workflow dialog offers them. */

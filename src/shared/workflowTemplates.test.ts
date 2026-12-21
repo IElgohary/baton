@@ -49,6 +49,7 @@ test('only QA has setup work: its card agrees the tooling with you before buildi
   const text = setupTaskDescription(qa, 'QA')
   expect(text).toContain('Discuss it with me first')
   expect(text).toContain('qa-setup.md')
+  expect(text).toContain('built-in HTML reporter')
   expect(text).toContain(qa.agentsMd)
   expect(agentsMdTaskTitle(qa, 'QA')).toBe('Set up the QA workflow: test runner and AGENTS.md')
   const plain = workflowTemplate('default')!
