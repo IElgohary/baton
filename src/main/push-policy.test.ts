@@ -3,6 +3,7 @@ import { emitsChanged } from './push-policy'
 
 test('reads never ask the renderer to refetch', () => {
   expect(emitsChanged('getLimits')).toBe(false)
+  expect(emitsChanged('getBrowserState')).toBe(false)
   expect(emitsChanged('getBoardAnalytics')).toBe(false)
   expect(emitsChanged('listBoards')).toBe(false)
   expect(emitsChanged('listHarnesses')).toBe(false)

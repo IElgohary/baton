@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS task_deps (
   blocked_by_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   PRIMARY KEY (task_id, blocked_by_id));
 `
+export interface BrowserTabRow {
+  id: number
+  task_id: number
+  position: number
+  url: string
+  title: string | null
+  last_active_at: string | null
+}
+
 /**
  * Schema upgrades, applied in order. `PRAGMA user_version` records how many have run; each runs once, in a
  * transaction. Append new steps — never edit or reorder old ones. Steps use addColumn (add-if-missing) because
@@ -617,7 +626,19 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
-  }
+  },
+  // 33: card browser tabs, restored on first use of the card's browser
+  ({ exec }) => exec(`
+    CREATE TABLE IF NOT EXISTS browser_tabs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      url TEXT NOT NULL,
+      title TEXT,
+      last_active_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS browser_tabs_task ON browser_tabs(task_id, position);
+  `)
 ]
 
 /**
@@ -2221,15 +2242,35 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
 
     /** Archive a done column's cards (not ones with a session queued, running or waiting). Returns how many. */
     archiveDone(columnId: number): number {
+      return this.archiveDoneIds(columnId).length
+    },
+
+    archiveDoneIds(columnId: number): number[] {
       return tx(() => {
         const col = get<{ is_done: number }>('SELECT is_done FROM columns WHERE id = ?', columnId)
         if (!col?.is_done) throw new Error('Only a done column can be archived')
-        const n = Number(run(`UPDATE tasks SET archived_at = datetime('now'), attention = NULL
-          WHERE column_id = ? AND archived_at IS NULL AND status NOT IN ('queued', 'running', 'waiting', 'blocked')`, columnId).changes)
+        const ids = all<{ id: number }>(`UPDATE tasks SET archived_at = datetime('now'), attention = NULL
+          WHERE column_id = ? AND archived_at IS NULL AND status NOT IN ('queued', 'running', 'waiting', 'blocked')
+          RETURNING id`, columnId).map((row) => row.id)
         renumber('tasks', taskIds(columnId))
-        return n
+        return ids
       })
     },
+
+    // card browsers
+    isLiveBrowserTask: (id: number) => !!get('SELECT id FROM tasks WHERE id = ? AND archived_at IS NULL', id),
+    listBrowserTabs: (taskId: number) =>
+      all<BrowserTabRow>('SELECT * FROM browser_tabs WHERE task_id = ? ORDER BY position, id', taskId),
+    browserTaskIds: () => all<{ task_id: number }>('SELECT DISTINCT task_id FROM browser_tabs').map((row) => row.task_id),
+    insertBrowserTab: (taskId: number, position: number) =>
+      Number(run('INSERT INTO browser_tabs (task_id, position, url) VALUES (?, ?, ?)',
+        taskId, position, 'about:blank').lastInsertRowid),
+    updateBrowserTab: (tab: BrowserTabRow) => {
+      run('UPDATE browser_tabs SET url = ?, title = ?, last_active_at = ? WHERE id = ?',
+        tab.url, tab.title, tab.last_active_at, tab.id)
+    },
+    deleteBrowserTab: (id: number) => { run('DELETE FROM browser_tabs WHERE id = ?', id) },
+    deleteBrowserTabs: (taskId: number) => { run('DELETE FROM browser_tabs WHERE task_id = ?', taskId) },
 
     // fan-out groups
     createFanoutGroup(r: Pick<FanoutGroup, 'task_id' | 'column_id' | 'expected_count'>): number {

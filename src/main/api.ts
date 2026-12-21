@@ -12,6 +12,7 @@ import { isPreflightCheck, resolveScriptSelection } from '../shared/verification
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
+import type { Browsers } from './browser'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
@@ -34,6 +35,7 @@ export interface ApiDeps {
   finisher: Finisher
   prs: Prs
   reviewGuides?: ReviewGuides
+  browsers?: Pick<Browsers, 'destroy'>
   git: Git
   harnesses: Harness[]
   /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
@@ -489,6 +491,7 @@ export function createApi(d: ApiDeps) {
         await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // notify-mode combined epic worktrees
         tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
         epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
+        await Promise.all(tasks.map((t) => d.browsers?.destroy(t.id)))
         d.db.deleteBoard(id)
       } finally {
         d.runner.resume()
@@ -639,6 +642,7 @@ export function createApi(d: ApiDeps) {
       await d.runner.waitForIdle(id) // wait for the process to actually exit (bounded), not just activeWaitMs
       await d.finisher.cleanup(id).catch(() => {}) // best-effort; a missing/broken worktree mustn't block deleting
       d.attachments?.removeTaskFiles(id)
+      await d.browsers?.destroy(id)
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
     },
@@ -665,10 +669,11 @@ export function createApi(d: ApiDeps) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
     /** Archive a done column's cards; any worktree they still have is removed in the background. */
-    archiveDone(columnId: number) {
-      const n = d.db.archiveDone(columnId)
+    async archiveDone(columnId: number) {
+      const ids = d.db.archiveDoneIds(columnId)
       d.finisher.removeDone().catch((e) => console.error('worktree cleanup failed', e))
-      return n
+      await Promise.all(ids.map((id) => d.browsers?.destroy(id, { allowRestore: true })))
+      return ids.length
     },
     answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
