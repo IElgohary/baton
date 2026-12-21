@@ -24,13 +24,13 @@ export function runRpc(
   bin: string,
   args: string[],
   lines: string[],
-  opts: { timeoutMs?: number } = {}
+  opts: { timeoutMs?: number; env?: Record<string, string> } = {}
 ): Promise<ExecResult> {
   const timeoutMs = opts.timeoutMs ?? 20_000
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], ...(opts.env ? { env: opts.env } : {}) })
     } catch (error) {
       resolve({ code: 1, stdout: '', stderr: String((error as Error).message ?? error) })
       return
