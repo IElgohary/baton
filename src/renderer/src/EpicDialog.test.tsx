@@ -461,11 +461,100 @@ describe('EpicDialog design doc', () => {
     }
 
     mounted = await mountDom(
-      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={dummyAct} onClose={() => {}} />
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />
     )
     await flushDom()
 
     expect(mounted.container.textContent).toContain('Failed to load design versions.')
     expect(mounted.container.textContent).not.toContain('No design doc yet')
+  })
+
+  it('compares selected version with previous by default, supports choosing another base, and shows No changes', async () => {
+    const versions = [
+      { id: 3, epic_id: 1, version: 3, author: 'agent' as const, session_id: 10, change_note: 'Add gateway', created_at: '2026-04-02T12:00:00Z' },
+      { id: 2, epic_id: 1, version: 2, author: 'user' as const, session_id: null, change_note: 'Initial draft', created_at: '2026-04-01T12:00:00Z' },
+      { id: 1, epic_id: 1, version: 1, author: 'user' as const, session_id: null, change_note: 'Seed', created_at: '2026-03-31T12:00:00Z' },
+    ]
+    const contents: Record<number, string> = {
+      1: '# Design\nOld line',
+      2: '# Design\nBase line',
+      3: '# Design\nUpdated line',
+    }
+    const invoke = vi.fn(async (channel: string, _epicId: number, version?: number) => {
+      if (channel === 'listEpicDesignVersions') return versions
+      if (channel === 'getEpicDesignVersion' && version !== undefined) {
+        const meta = versions.find((v) => v.version === version)
+        return meta ? { ...meta, content: contents[version] } : null
+      }
+      return undefined
+    })
+    ;(window as unknown as { api: unknown }).api = { invoke, on: vi.fn(() => () => {}) }
+
+    mounted = await mountDom(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />
+    )
+    await flushDom()
+
+    const compareBtn = await vi.waitFor(() => {
+      const btn = Array.from(mounted!.container.querySelectorAll('button')).find((b) => b.textContent === 'Compare')
+      expect(btn).toBeTruthy()
+      return btn!
+    })
+    compareBtn.click()
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('v2 → v3')
+    expect(mounted.container.textContent).toContain('v2 by user (Initial draft)')
+    expect(mounted.container.textContent).toContain('v3 by agent (Add gateway)')
+    expect(mounted.container.textContent).toContain('-Base line')
+    expect(mounted.container.textContent).toContain('+Updated line')
+
+    // Choose v3 as base -> No changes
+    const baseSelect = mounted.container.querySelector('select[aria-label="Compare base version"]') as HTMLSelectElement
+    expect(baseSelect).toBeTruthy()
+    baseSelect.value = '3'
+    baseSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    await flushDom()
+    expect(mounted.container.textContent).toContain('No changes')
+
+    // Switch target to v1 -> Empty document -> v1 with all lines added
+    const v1Btn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent?.includes('v1') && b.textContent?.includes('Seed'))
+    expect(v1Btn).toBeTruthy()
+    v1Btn!.click()
+    await flushDom()
+    expect(mounted.container.textContent).toContain('Empty document → v1')
+    expect(mounted.container.textContent).toContain('+# Design')
+    expect(mounted.container.textContent).toContain('+Old line')
+  })
+
+  it('shows an error when loading the comparison base version fails', async () => {
+    const versions = [
+      { id: 2, epic_id: 1, version: 2, author: 'user' as const, session_id: null, change_note: 'Second', created_at: '2026-04-01T12:00:00Z' },
+      { id: 1, epic_id: 1, version: 1, author: 'user' as const, session_id: null, change_note: 'First', created_at: '2026-03-31T12:00:00Z' },
+    ]
+    const invoke = vi.fn(async (channel: string, _epicId: number, version?: number) => {
+      if (channel === 'listEpicDesignVersions') return versions
+      if (channel === 'getEpicDesignVersion') {
+        if (version === 2) return { ...versions[0], content: '# v2' }
+        if (version === 1) throw new Error('Base fetch failed')
+      }
+      return undefined
+    })
+    ;(window as unknown as { api: unknown }).api = { invoke, on: vi.fn(() => () => {}) }
+
+    mounted = await mountDom(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={passAct} onClose={() => {}} />
+    )
+    await flushDom()
+
+    const compareBtn = await vi.waitFor(() => {
+      const btn = Array.from(mounted!.container.querySelectorAll('button')).find((b) => b.textContent === 'Compare')
+      expect(btn).toBeTruthy()
+      return btn!
+    })
+    compareBtn.click()
+    await flushDom()
+
+    expect(mounted.container.textContent).toContain('Base fetch failed')
   })
 })

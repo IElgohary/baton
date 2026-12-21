@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
+import { diffLines } from '../../shared/diff'
 import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSessionArtifact, EpicSessionDetail, EpicSessionSummary, HarnessInfo, Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
@@ -42,8 +43,14 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [designVersionLoading, setDesignVersionLoading] = useState(false)
   const [designVersionError, setDesignVersionError] = useState<string | null>(null)
   const [showDesignSource, setShowDesignSource] = useState(false)
+  const [compareMode, setCompareMode] = useState(false)
+  const [compareBaseNum, setCompareBaseNum] = useState<number | null>(null)
+  const [compareBaseVersion, setCompareBaseVersion] = useState<EpicDesignVersion | null>(null)
+  const [compareBaseLoading, setCompareBaseLoading] = useState(false)
+  const [compareBaseError, setCompareBaseError] = useState<string | null>(null)
   const designListReqRef = useRef(0)
   const designVersionReqRef = useRef(0)
+  const compareBaseReqRef = useRef(0)
   const selectedDesignVersionNumRef = useRef<number | null>(null)
   selectedDesignVersionNumRef.current = selectedDesignVersionNum
   const [attachments, setAttachments] = useState<Attachment[]>([])
@@ -79,8 +86,14 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     setDesignVersions([])
     setDesignListError(null)
     setDesignVersionError(null)
+    setCompareMode(false)
+    setCompareBaseNum(null)
+    setCompareBaseVersion(null)
+    setCompareBaseLoading(false)
+    setCompareBaseError(null)
     ++designListReqRef.current
     ++designVersionReqRef.current
+    ++compareBaseReqRef.current
   }, [epic.id])
 
   const loadDesignVersion = (versionNum: number) => {
@@ -109,10 +122,64 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     })
   }
 
+  const defaultBaseFor = (targetVersionNum: number, versions: EpicDesignVersionMeta[] = designVersions): number | null => {
+    const idx = versions.findIndex((v) => v.version === targetVersionNum)
+    if (idx === -1) return null
+    return versions[idx + 1]?.version ?? null
+  }
+
+  const loadCompareBase = (baseNum: number | null) => {
+    const req = ++compareBaseReqRef.current
+    setCompareBaseNum(baseNum)
+    setCompareBaseError(null)
+    if (baseNum === null) {
+      setCompareBaseLoading(false)
+      setCompareBaseVersion(null)
+      return
+    }
+    setCompareBaseLoading(true)
+    act(call('getEpicDesignVersion', epic.id, baseNum)).then((doc) => {
+      if (req !== compareBaseReqRef.current) return
+      setCompareBaseLoading(false)
+      if (doc === undefined) {
+        setCompareBaseVersion(null)
+        setCompareBaseError(`Failed to load design version v${baseNum}.`)
+        return
+      }
+      if (!doc) {
+        setCompareBaseVersion(null)
+        setCompareBaseError(`Design version v${baseNum} not found.`)
+        return
+      }
+      setCompareBaseVersion(doc)
+    }).catch((err) => {
+      if (req !== compareBaseReqRef.current) return
+      setCompareBaseLoading(false)
+      setCompareBaseVersion(null)
+      setCompareBaseError(err instanceof Error ? err.message : 'Failed to load design version.')
+    })
+  }
+
+  const toggleCompareMode = () => {
+    const next = !compareMode
+    setCompareMode(next)
+    if (next) {
+      const target = selectedDesignVersionNum ?? designVersions[0]?.version
+      if (target !== undefined) loadCompareBase(defaultBaseFor(target))
+    } else {
+      ++compareBaseReqRef.current
+      setCompareBaseLoading(false)
+      setCompareBaseError(null)
+    }
+  }
+
   const selectDesignVersion = (versionNum: number | null) => {
     setSelectedDesignVersionNum(versionNum)
     const target = versionNum ?? designVersions[0]?.version
-    if (target !== undefined) loadDesignVersion(target)
+    if (target !== undefined) {
+      loadDesignVersion(target)
+      if (compareMode) loadCompareBase(defaultBaseFor(target))
+    }
   }
 
   useEffect(() => {
@@ -346,14 +413,26 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-sm font-semibold">Design</span>
             {designVersions.length > 0 && (
-              <button
-                type="button"
-                aria-pressed={showDesignSource}
-                className="btn px-2 py-0.5 text-xs"
-                onClick={() => setShowDesignSource((v) => !v)}
-              >
-                {showDesignSource ? 'Rendered' : 'Source'}
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={compareMode}
+                  className="btn px-2 py-0.5 text-xs"
+                  onClick={toggleCompareMode}
+                >
+                  Compare
+                </button>
+                {!compareMode && (
+                  <button
+                    type="button"
+                    aria-pressed={showDesignSource}
+                    className="btn px-2 py-0.5 text-xs"
+                    onClick={() => setShowDesignSource((v) => !v)}
+                  >
+                    {showDesignSource ? 'Rendered' : 'Source'}
+                  </button>
+                )}
+              </div>
             )}
           </div>
           {designListLoading && designVersions.length === 0 ? (
@@ -397,7 +476,79 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                   )}
                 </div>
 
-                {designVersionLoading ? (
+                {compareMode ? (() => {
+                  const baseMeta = compareBaseNum !== null ? designVersions.find((v) => v.version === compareBaseNum) ?? null : null
+                  const baseLabel = baseMeta ? `v${baseMeta.version}` : 'Empty document'
+                  const baseContent = compareBaseNum === null ? '' : (compareBaseVersion?.content ?? '')
+                  return (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-neutral-50 px-2.5 py-2 text-xs dark:bg-neutral-900">
+                        <div className="flex flex-col gap-0.5">
+                          <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                            {baseLabel} → v{activeMeta.version}
+                          </span>
+                          <span className="text-neutral-500">
+                            {baseMeta
+                              ? `v${baseMeta.version} by ${baseMeta.author}${baseMeta.change_note ? ` (${baseMeta.change_note})` : ''}`
+                              : 'Empty document'}
+                            {' → '}
+                            v{activeMeta.version} by {activeMeta.author}
+                            {activeMeta.change_note ? ` (${activeMeta.change_note})` : ''}
+                          </span>
+                        </div>
+                        <label className="flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-400">
+                          <span>Base:</span>
+                          <select
+                            aria-label="Compare base version"
+                            className="rounded border border-neutral-300 bg-white px-1.5 py-0.5 text-xs text-neutral-900 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100"
+                            value={compareBaseNum === null ? '' : String(compareBaseNum)}
+                            onChange={(e) => loadCompareBase(e.target.value === '' ? null : Number(e.target.value))}
+                          >
+                            <option value="">Empty document</option>
+                            {designVersions.map((v) => (
+                              <option key={v.version} value={v.version}>
+                                v{v.version} ({v.author}{v.change_note ? ` — ${v.change_note}` : ''})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      {designVersionLoading || compareBaseLoading ? (
+                        <p className="text-xs text-neutral-500">Loading comparison…</p>
+                      ) : designVersionError ? (
+                        <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designVersionError}</div>
+                      ) : compareBaseError ? (
+                        <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{compareBaseError}</div>
+                      ) : selectedDesignVersion ? (() => {
+                        const entries = diffLines(baseContent, selectedDesignVersion.content)
+                        const hasChanges = entries.some((e) => e.kind !== 'unchanged')
+                        if (!hasChanges) {
+                          return <p className="rounded border border-neutral-200 p-3 text-xs text-neutral-500 dark:border-neutral-800">No changes</p>
+                        }
+                        return (
+                          <div className="max-h-96 overflow-auto rounded border border-neutral-200 bg-white font-mono text-xs dark:border-neutral-800 dark:bg-neutral-950">
+                            {entries.map((entry, idx) => {
+                              const rowClass =
+                                entry.kind === 'added'
+                                  ? 'bg-green-50 text-green-900 dark:bg-green-950/60 dark:text-green-200'
+                                  : entry.kind === 'removed'
+                                    ? 'bg-red-50 text-red-900 dark:bg-red-950/60 dark:text-red-200'
+                                    : 'text-neutral-700 dark:text-neutral-300'
+                              const gutter = entry.kind === 'added' ? '+' : entry.kind === 'removed' ? '-' : ' '
+                              return (
+                                <div key={idx} className={`flex whitespace-pre px-2 py-0.5 ${rowClass}`}>
+                                  <span className="w-4 shrink-0 select-none opacity-70">{gutter}</span>
+                                  <span>{entry.text}</span>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )
+                      })() : null}
+                    </div>
+                  )
+                })() : designVersionLoading ? (
                   <p className="text-xs text-neutral-500">Loading v{activeVersionNum}…</p>
                 ) : designVersionError ? (
                   <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{designVersionError}</div>
