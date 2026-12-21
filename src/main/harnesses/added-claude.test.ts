@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createApi } from '../api'
 import { createDb } from '../db'
 import { createLimits } from '../limits'
+import { runRpc } from '../proc'
 import { harnesses, registerAdded, renameAdded, unregisterAdded } from './index'
 import { claude, claudeAccount, generateClaudeHarnessId } from './claude'
 import { codex } from './codex'
@@ -124,5 +127,85 @@ describe('added Claude Code harnesses', () => {
     const workCalls = execCalls.filter((c) => c.env?.CLAUDE_CONFIG_DIR === '/tmp/work')
     expect(claudeCalls.length).toBeGreaterThan(0)
     expect(workCalls.length).toBeGreaterThan(0)
+  })
+
+  it('registerAdded creates configDir and api listHarnesses/loginHarness plumb cliEnv and invalidate cache', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'baton-added-claude-'))
+    const configDir = join(tmp, 'harnesses', 'claude-1a2b3c4d')
+    const execCalls: Array<{ bin: string; args: string[]; env?: Record<string, string> }> = []
+    const terminalCalls: string[][] = []
+
+    const db = createDb(':memory:')
+    const api = createApi({
+      db,
+      harnesses,
+      resolveBin: (id) => (id === 'claude' || id.startsWith('claude-') ? '/usr/local/bin/claude' : null),
+      exec: async (bin, args, opts) => {
+        execCalls.push({ bin, args, env: opts?.env })
+        if (args[0] === '--version') return { code: 0, stdout: '2.1.0\n', stderr: '' }
+        return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', orgName: 'Acme Inc' }), stderr: '' }
+      },
+      openTerminal: async (argv) => { terminalCalls.push(argv) },
+      runner: {} as never,
+      verifier: {} as never,
+      limits: {} as never,
+      pricing: {} as never,
+      billing: {} as never,
+      breakdowns: {} as never,
+      finisher: {} as never,
+      prs: {} as never,
+      reviewGuides: {} as never,
+      git: {} as never,
+      attachments: {} as never,
+      verification: async () => ({}) as never,
+      pickAttachments: async () => [],
+      pickDirectory: async () => null,
+      openPath: async () => {},
+      openExternal: async () => {}
+    })
+
+    try {
+      const initial = await api.listHarnesses()
+      expect(initial.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi'])
+      expect(execCalls.every((c) => c.env === undefined)).toBe(true)
+
+      await api.loginHarness('claude')
+      expect(terminalCalls[0]).toEqual(['/usr/local/bin/claude', 'auth', 'login'])
+
+      const acc = claudeAccount({ id: 'claude-1a2b3c4d', name: 'Work', configDir })
+      registerAdded(acc)
+      expect(existsSync(configDir)).toBe(true)
+
+      execCalls.length = 0
+      const afterRegister = await api.listHarnesses()
+      expect(afterRegister.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi', 'claude-1a2b3c4d'])
+      expect(afterRegister[4].authDetail).toBe('Signed in to Acme Inc')
+      expect(execCalls.some((c) => c.env?.CLAUDE_CONFIG_DIR === configDir)).toBe(true)
+
+      await api.loginHarness('claude-1a2b3c4d')
+      expect(terminalCalls[1]).toEqual(['/usr/bin/env', `CLAUDE_CONFIG_DIR=${configDir}`, '/usr/local/bin/claude', 'auth', 'login'])
+
+      renameAdded('claude-1a2b3c4d', 'Company')
+      const afterRename = await api.listHarnesses()
+      expect(afterRename[4].name).toBe('Company')
+
+      unregisterAdded('claude-1a2b3c4d')
+      const afterUnregister = await api.listHarnesses()
+      expect(afterUnregister.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi'])
+    } finally {
+      unregisterAdded('claude-1a2b3c4d')
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('runRpc forwards opts.env to the spawned process', async () => {
+    const res = await runRpc(
+      process.execPath,
+      ['-e', 'process.stdout.write(process.env.BATON_TEST_VAR || "")'],
+      [],
+      { env: { ...process.env as Record<string, string>, BATON_TEST_VAR: 'hello-rpc' } }
+    )
+    expect(res.code).toBe(0)
+    expect(res.stdout).toBe('hello-rpc')
   })
 })
