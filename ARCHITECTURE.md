@@ -42,6 +42,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `workflows` | one lane per board: name and entry column |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
 | `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
+| `browser_tabs` | per-card tab order, committed URL, title, and last active time |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
@@ -52,6 +53,21 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `artifacts` | documents agents saved, one per task and name |
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
+
+## Browser
+
+`browser.ts` creates detached, sandboxed `WebContentsView` tabs in each card's own
+`persist:baton-card-<taskId>` partition. Electron persists cookies and site storage there.
+SQLite holds the tab list and committed addresses, which load on first use of that card's browser.
+A new agent session takes the most recently selected tab if it is free and opens a fresh tab otherwise.
+The host allows HTTP, HTTPS and `about:blank`, denies permissions and downloads, and opens allowed
+popups as tabs on the same card. Throttled `browser` pushes identify the card whose state changed.
+
+Archiving or deleting a card, including deleting its board, closes the views and removes the
+saved tabs and partition data. Chromium keeps storage files open for any partition used during
+the current launch. For an archived card with an open partition, Baton clears the data immediately
+and sweeps the directory on the next launch if the card is still archived. This lets a card restored
+in the same launch save new logins. Startup also sweeps leftover rows and partitions for deleted cards. Finishing a card, removing its worktree, and quitting the app preserve its browser data.
 
 ## Sessions
 
