@@ -37,7 +37,7 @@ export function createArtifactTurn() {
       else unlabelled += event.text
     },
     artifacts(response = '') {
-      // Codex emits each completed message separately. Its turn response repeats the last completion.
+      // Harnesses with message IDs emit completions separately and repeat the last one in the turn response.
       if (messages.size) return [...messages.values()].flatMap((text) => extractArtifacts(text).artifacts)
       return mergeArtifacts(extractArtifacts(unlabelled).artifacts, extractArtifacts(response).artifacts)
     }

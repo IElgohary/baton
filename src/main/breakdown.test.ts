@@ -10,6 +10,7 @@ import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import { codex } from './harnesses/codex'
+import { pi } from './harnesses/pi'
 import type { HarnessAttachment } from './harnesses/types'
 
 /** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
@@ -551,19 +552,28 @@ test.each([
   db.close()
 })
 
-test.each([false, true])('keeps identical Codex saves from separate messages (write fails: %s)', async (writeFails) => {
+test.each([
+  { adapter: codex, writeFails: false },
+  { adapter: codex, writeFails: true },
+  { adapter: pi, writeFails: false }
+])('keeps identical $adapter.id saves from separate messages (write fails: $writeFails)', async ({ adapter, writeFails }) => {
   const file = join(mkdtempSync(join(tmpdir(), 'baton-codex-artifacts-')), 'db.sqlite')
   const db = createDb(file)
-  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'codex'), 'E', 'original', '#000')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', adapter.id), 'E', 'original', '#000')
   const artifact = '<artifact name="epic.md">same spec</artifact>'
-  const notifications = [
+  const notifications = adapter.id === 'pi' ? [
+    { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: artifact } },
+    { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: artifact }] } },
+    { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: artifact + '\n[DONE]' }] } },
+    { type: 'agent_settled' }
+  ] : [
     { method: 'item/agentMessage/delta', params: { itemId: 'first', delta: artifact } },
     { method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', text: artifact } } },
     { method: 'item/completed', params: { item: { id: 'last', type: 'agentMessage', text: artifact + '\n[DONE]' } } },
     { method: 'turn/completed', params: { turn: { status: 'completed' } } }
   ]
   const output = notifications.map((event) => JSON.stringify(event) + '\n').join('')
-  const harness = { ...codex, sessionArgs: () => [
+  const harness = { ...adapter, sessionArgs: () => [
     '-e', `process.stdin.once('data', () => process.stdout.write(${JSON.stringify(output)}))`
   ] }
   const commit = vi.spyOn(db, 'commitEpicSessionArtifacts')
@@ -571,7 +581,7 @@ test.each([false, true])('keeps identical Codex saves from separate messages (wr
   const bd = createBreakdowns({
     ...checkouts(), db, harnesses: [harness], resolveBin: () => process.execPath, spawn, push: () => {}
   })
-  bd.startBrainstorm(epic, 'codex', 'model')
+  bd.startBrainstorm(epic, adapter.id, 'model')
   await waitFor(() => !bd.get(epic).running)
 
   const [session] = db.listEpicSessions(epic)
@@ -599,4 +609,32 @@ test.each([false, true])('keeps identical Codex saves from separate messages (wr
     reopened.close()
     expect(readArtifacts()).toEqual([{ content: 'same spec' }, { content: 'same spec' }])
   }
+})
+
+test('a failed transcript write prevents successful completion and artifact publication', async () => {
+  const db = createDb(':memory:')
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'original', '#000')
+  const add = db.addEpicSessionEvent
+  let failedOnce = false
+  vi.spyOn(db, 'addEpicSessionEvent').mockImplementation((id, event) => {
+    if (!failedOnce && event.kind === 'text') {
+      failedOnce = true
+      throw new Error('write unavailable')
+    }
+    add(id, event)
+  })
+  const commit = vi.spyOn(db, 'commitEpicSessionArtifacts')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.startBrainstorm(epic, 'fake', 'repeatedepic')
+  await waitFor(() => !bd.get(epic).running)
+
+  const [session] = db.listEpicSessions(epic)
+  const error = 'Could not persist epic session transcript: write unavailable'
+  expect(failedOnce).toBe(true)
+  expect(session).toMatchObject({ status: 'failed', ended_at: expect.any(String) })
+  expect(bd.get(epic).error).toBe(error)
+  expect(db.epicSessionEvents(session.id)).toContainEqual({ kind: 'info', text: error })
+  expect(commit).not.toHaveBeenCalled()
+  expect(db.getEpic(epic)).toMatchObject({ description: 'original', attention: 'failed' })
+  db.close()
 })

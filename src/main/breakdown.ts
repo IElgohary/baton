@@ -184,7 +184,6 @@ export function createBreakdowns(d: BreakdownDeps) {
         answerRecorded = false
         return
       }
-      d.db.addEpicSessionEvent(s.dbSessionId, event)
       s.events.push(event)
       d.push({ type: 'breakdown', epicId, event })
     }
@@ -200,6 +199,9 @@ export function createBreakdowns(d: BreakdownDeps) {
         maxTurns: settings.maxTurns,
         idleTimeoutMin: settings.idleTimeoutMin,
         spawn: d.spawn,
+        persistEvent: (event) => {
+          if (!(answerRecorded && event.kind === 'user')) d.db.addEpicSessionEvent(s.dbSessionId, event)
+        },
         onEvent: record,
         onSessionId: (id) => { s.sessionId = id },
         keepArtifactHistory: true,

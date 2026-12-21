@@ -105,6 +105,8 @@ export interface SessionSpec {
   /** Kill the session after this many minutes without output. */
   idleTimeoutMin: number
   spawn: Spawn
+  /** Required transcript write. Failure ends the session before it can report success. */
+  persistEvent?: (e: SessionEvent) => void
   onEvent: (e: SessionEvent) => void
   onSessionId: (id: string) => void
   onArtifact: (a: { name: string; content: string }) => void
@@ -177,7 +179,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       ctx.onObservation(observation)
     } catch (e) {
       // Usage accounting must never take down the agent session; the transcript keeps a trace.
-      safe('onEvent', () => s.onEvent({ kind: 'info', text: `Could not record usage: ${e instanceof Error ? e.message : String(e)}` }), undefined)
+      emit({ kind: 'info', text: `Could not record usage: ${e instanceof Error ? e.message : String(e)}` })
     }
   }
 
@@ -206,6 +208,25 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     killGroup(child.pid, 'SIGTERM')
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGKILL') }, 5000).unref()
   }
+  let eventFailure: Marker | null = null
+  const emit = (event: SessionEvent): boolean => {
+    if (eventFailure) return false
+    try {
+      s.persistEvent?.(event)
+    } catch (e) {
+      const text = `Could not persist epic session transcript: ${e instanceof Error ? e.message : String(e)}`
+      eventFailure = { type: 'failed', text }
+      kill(text)
+      safe('persistEvent', () => {
+        const diagnostic: SessionEvent = { kind: 'info', text }
+        s.persistEvent?.(diagnostic)
+        s.onEvent(diagnostic)
+      }, undefined)
+      return false
+    }
+    safe('onEvent', () => s.onEvent(event), undefined)
+    return true
+  }
 
   const idleMin = Math.max(1, s.idleTimeoutMin)
   const idleMs = Math.min(idleMin * 60_000, 2 ** 31 - 1) // setTimeout's max delay
@@ -223,19 +244,18 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   let turns = 0
   let turnText = '' // everything the agent wrote this turn (artifacts may be in any message)
   let artifactTurn = createArtifactTurn()
-  const saveArtifact = (x: { name: string; content: string }) => {
-    safe('onArtifact', () => s.onArtifact(x), undefined)
-    safe('onEvent', () => s.onEvent({ kind: 'artifact', name: x.name }), undefined)
-  }
   const saveArtifactBatch = (artifacts: SessionArtifact[]): Marker | null => {
     try {
       s.onArtifactBatch?.(artifacts)
     } catch (e) {
       const text = `Could not persist epic session artifacts: ${e instanceof Error ? e.message : String(e)}`
-      safe('onEvent', () => s.onEvent({ kind: 'info', text }), undefined)
+      emit({ kind: 'info', text })
       return { type: 'failed', text }
     }
-    for (const artifact of artifacts) saveArtifact(artifact)
+    for (const artifact of artifacts) {
+      safe('onArtifact', () => s.onArtifact(artifact), undefined)
+      if (!emit({ kind: 'artifact', name: artifact.name })) return eventFailure
+    }
     return null
   }
   let outcome: Marker | null = null
@@ -243,14 +263,14 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     turns++
     turnText = ''
     artifactTurn = createArtifactTurn()
-    safe('onEvent', () => s.onEvent({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) }), undefined)
+    if (!emit({ kind: 'user', text, ...(attachments?.length ? { attachments: attachments.map(toPublic) } : {}) })) return
     for (const l of parser.turn ? parser.turn(text, attachments) : [s.harness.encodeTurn!(text, attachments)]) child.stdin!.write(l + '\n')
     touch()
   }
   const end = (o: Marker) => {
     if (outcome) return
     outcome = o
-    if (o.type === 'question') safe('onEvent', () => s.onEvent({ kind: 'question', text: o.text }), undefined)
+    if (o.type === 'question') emit({ kind: 'question', text: o.text })
     child.stdin!.end()
     setTimeout(() => { if (!exited) killGroup(child.pid, 'SIGTERM') }, 30_000).unref()
   }
@@ -284,7 +304,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
 
   let buf = ''
   const onLine = (l: string) => {
-    if (!l.trim()) return
+    if (eventFailure || !l.trim()) return
     for (const e of parser.line(l)) {
       if (e.kind === 'session') {
         harnessSessionId = e.id
@@ -297,9 +317,9 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
       if (e.kind === 'text') turnText += e.text
       if (s.keepArtifactHistory && !outcome) artifactTurn.record(e)
       if (e.kind === 'message_end' && !s.keepArtifactHistory) continue
-      // A throwing onEvent must not skip the turn_end handling below, or the session would hang.
-      safe('onEvent', () => s.onEvent(e), undefined)
+      if (!emit(e)) return
       if (e.kind === 'turn_end') onTurnEnd(e)
+      if (eventFailure) return
     }
   }
   child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
@@ -313,7 +333,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
     touch()
     if (stderr.length < 64_000) stderr += chunk
-    safe('onEvent', () => s.onEvent({ kind: 'info', text: chunk.trimEnd() }), undefined)
+    emit({ kind: 'info', text: chunk.trimEnd() })
   })
 
   for (const line of parser.startup ?? []) child.stdin!.write(line + '\n')
@@ -326,9 +346,10 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
   }).then((code): Marker => {
     clearTimeout(idle)
     onLine(buf)
+    if (eventFailure) return eventFailure
     if (!outcome && s.keepArtifactHistory) {
       const failure = saveArtifactBatch(artifactTurn.artifacts())
-      if (failure) return failure
+      if (failure) return eventFailure ?? failure
     }
     return outcome ?? {
       type: 'failed',
