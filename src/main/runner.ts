@@ -13,13 +13,15 @@ import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attac
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { protocol, startSession, type Marker, type Spawn } from './session'
+import { protocol, type Marker, type Spawn } from './session'
+import { startCardSession, type SessionBrowser } from './session-browser'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
 import type { Verifier } from './verify'
 
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
+  browser?: SessionBrowser
   /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
   git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'>
@@ -706,7 +708,7 @@ export function createRunner(d: RunnerDeps) {
       if (resumingCorrection) record({ kind: 'info', text: `Resumed builder session from run #${builder!.id}` })
       else if (correctionStart) record({ kind: 'info', text: `Started a fresh builder: ${correctionReason}` })
       record({ kind: 'info', text: `${reuse || resumingCorrection ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
-      const session = startSession({
+      const session = startCardSession(d.browser, taskId, {
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
         resume: reuse?.session_id ?? (resumingCorrection ? builder!.session_id ?? undefined : undefined),
         addDirs,
@@ -775,7 +777,7 @@ export function createRunner(d: RunnerDeps) {
       active.set(taskId, a)
       record({ kind: 'info', text: `${resumeSummary}. Started a fresh builder instead.` })
       record({ kind: 'info', text: `Started ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
-      const fallbackSession = startSession({
+      const fallbackSession = startCardSession(d.browser, taskId, {
         harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
         firstTurn: fallbackTurn,
         addDirs,
@@ -1045,7 +1047,7 @@ export function createRunner(d: RunnerDeps) {
         kind: 'info',
         text: `${resuming ? 'Resumed' : 'Started'} ${harness.name} session · ${child.config.model || 'default model'} · read-only · ${ctx.worktree}`
       })
-      const session = startSession({
+      const session = startCardSession(d.browser, taskId, {
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
         resume: reuse?.session_id ?? undefined,
         firstTurn,

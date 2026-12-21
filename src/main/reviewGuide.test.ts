@@ -8,6 +8,8 @@ import { createDb } from './db'
 import type { PrContext } from './prs'
 import { createReviewGuides, REVIEW_ARTIFACT, reviewGuidePrompt } from './reviewGuide'
 import { fake } from '../../test/fake-harness'
+import { browserHarness, fakeBrowser } from '../../test/fake-browser'
+import type { SessionBrowser } from './session-browser'
 
 const sampleContext: PrContext = {
   number: 42,
@@ -42,7 +44,7 @@ describe('reviewGuidePrompt', () => {
 })
 
 /** A PR card that already has a session (as after "Start session"), plus fakes for gh and git. */
-function setup(reused = true) {
+function setup(reused = true, browser?: SessionBrowser, beforeCheckout?: () => Promise<void>) {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
@@ -57,14 +59,19 @@ function setup(reused = true) {
     db,
     git: {
       fetchPrRef: vi.fn(async (_repo: string, n: number) => { calls.push(`fetch pull/${n}`); return `refs/baton/pr/${n}` }),
-      checkoutRef: vi.fn(async (_repo: string, ref: string, dir: string) => { calls.push(`checkout ${ref} ${dir}`); mkdirSync(dir, { recursive: true }) }),
+      checkoutRef: vi.fn(async (_repo: string, ref: string, dir: string) => {
+        calls.push(`checkout ${ref} ${dir}`)
+        await beforeCheckout?.()
+        mkdirSync(dir, { recursive: true })
+      }),
       removeWorktree: vi.fn(async (_repo: string, dir: string) => { calls.push(`remove ${dir}`) })
     },
     prs: {
       getPrContext: vi.fn(async () => ({ task: db.getTask(id), reused, ...(reused ? {} : { context: sampleContext }) })),
       prContext: vi.fn(async () => { calls.push('context'); return sampleContext })
     },
-    harnesses: [fake],
+    browser,
+    harnesses: [browser ? browserHarness : fake],
     resolveBin: () => process.execPath,
     spawn,
     push: (e) => events.push(e),
@@ -74,6 +81,29 @@ function setup(reused = true) {
 }
 
 describe('createReviewGuides', () => {
+  test('each guide gets a read browser token bound to the PR card', async () => {
+    const { browser, tokens } = fakeBrowser()
+    const { db, id, guides } = setup(true, browser)
+    for (let i = 0; i < 2; i++) {
+      await guides.start(1, 42, { harness: 'fake', model: 'guide' })
+      const [binding] = browser.mcp.issueToken.mock.calls[i]
+      const token = browser.mcp.issueToken.mock.results[i].value
+      expect(binding).toEqual({ taskId: id, sessionKey: expect.any(String), permission: 'read' })
+      expect(tokens.get(token)).toEqual(binding)
+      expect(browser.host.assignTab).toHaveBeenCalledWith(id, binding.sessionKey)
+      await until(() => !guides.isRunning(id))
+      expect(tokens.size).toBe(0)
+      expect(browser.host.releaseSession).toHaveBeenCalledWith(binding.sessionKey)
+      const [run] = db.listRuns(id)
+      expect(run.ok).toBe(1)
+      expect(db.runEvents(run.id)).toContainEqual(expect.objectContaining({
+        kind: 'user', text: expect.stringContaining('You can only observe')
+      }))
+    }
+    const [[first], [second]] = browser.mcp.issueToken.mock.calls
+    expect(first.sessionKey).not.toBe(second.sessionKey)
+  })
+
   test('on a card that already has a session: fresh PR context, its own checkout of the PR head, a recorded run', async () => {
     const { db, id, root, calls, events, guides } = setup()
     const res = await guides.start(1, 42, { harness: 'fake', model: 'guide' })
@@ -107,12 +137,29 @@ describe('createReviewGuides', () => {
   })
 
   test('deleting the card stops its guide', async () => {
-    const { db, id, root, calls, guides } = setup()
+    const { browser, tokens } = fakeBrowser()
+    const { db, id, root, calls, guides } = setup(true, browser)
     await guides.start(1, 42, { harness: 'fake', model: 'hang' }) // never answers on its own
     guides.forget(id) // as api.deleteTask does, before the row goes
     db.deleteTask(id)
     await until(() => guides.runningCount() === 0)
     expect(calls).toContain(`remove ${join(root, '1', `guide-${id}`)}`) // its checkout is cleaned up
+    expect(tokens.size).toBe(0)
+    expect(browser.host.releaseSession).toHaveBeenCalledTimes(1)
+  })
+
+  test('deleting the card during checkout prevents issuing a guide token', async () => {
+    let finishCheckout = () => {}
+    const checkout = new Promise<void>((resolve) => { finishCheckout = resolve })
+    const { browser } = fakeBrowser()
+    const { id, calls, guides } = setup(true, browser, () => checkout)
+    const starting = guides.start(1, 42, { harness: 'fake', model: 'hang' })
+    await until(() => calls.some((call) => call.startsWith('checkout ')))
+    guides.forget(id)
+    finishCheckout()
+    await expect(starting).rejects.toThrow('Card deleted')
+    expect(browser.mcp.issueToken).not.toHaveBeenCalled()
+    expect(guides.isRunning(id)).toBe(false)
   })
 
   test('a new card uses the context it was created with; one guide per card at a time', async () => {

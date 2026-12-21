@@ -1,7 +1,9 @@
+// @vitest-environment happy-dom
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, it } from 'vitest'
-import type { HarnessInfo } from '../../shared/types'
-import { HarnessCard, harnessState, NOTIFY_LABELS } from './Settings'
+import { expect, it, vi } from 'vitest'
+import type { HarnessInfo, Settings as SettingsData } from '../../shared/types'
+import { HarnessCard, harnessState, NOTIFY_LABELS, Settings } from './Settings'
+import { clickDom, mountDom } from './testDom'
 
 const h = (o: Partial<HarnessInfo> = {}): HarnessInfo => ({
   id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '2.1', loggedIn: true, authDetail: 'Signed in', models: [], ...o
@@ -26,4 +28,32 @@ it('folds the binary override away unless it is set or the CLI is missing', () =
 
 it('offers a desktop notification toggle for environment-blocked cards', () => {
   expect(NOTIFY_LABELS.blocked).toBe('A card is paused by an environment problem')
+})
+
+it('shows the browser checkbox and saves each change', async () => {
+  const settings: SettingsData = {
+    maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {},
+    remoteAccess: false, browserEnabled: true,
+    notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true }
+  }
+  const invoke = vi.fn(async (method: string) => {
+    if (method === 'getSettings') return settings
+    if (method === 'getRemoteAccess') return { urls: [], error: null }
+  })
+  window.api = { invoke, on: () => () => {} }
+  const { container, unmount } = await mountDom(<Settings harnesses={[]} reload={async () => {}} act={(p) => p} />)
+  try {
+    const label = [...container.querySelectorAll('label')].find((label) => label.textContent?.includes("Let agents use Baton's browser"))
+    const checkbox = label?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+    expect(checkbox?.checked).toBe(true)
+    expect(container.querySelector('#browser-enabled-help')?.textContent).toBe('Applies to new sessions.')
+    await clickDom(checkbox!)
+    expect(checkbox?.checked).toBe(false)
+    expect(invoke).toHaveBeenLastCalledWith('saveSettings', { ...settings, browserEnabled: false })
+    await clickDom(checkbox!)
+    expect(checkbox?.checked).toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith('saveSettings', settings)
+  } finally {
+    await unmount()
+  }
 })
