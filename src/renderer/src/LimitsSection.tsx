@@ -503,7 +503,6 @@ function HarnessLimitCard({ card, harnesses }: { card: HarnessLimitsCard; harnes
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <p className="font-semibold">{harnessName(harness.harnessId, harnesses)}</p>
-          <p className="text-xs text-neutral-500">{harness.harnessId}</p>
         </div>
         <StatusBadge status={harness.status} />
       </div>

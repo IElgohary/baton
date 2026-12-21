@@ -249,6 +249,7 @@ export function App() {
       </main>
       {searchOpen && (
         <SearchModal
+          harnesses={harnesses}
           boardId={boardId}
           boardName={boards.find((b) => b.id === boardId)?.name ?? null}
           onClose={() => setSearchOpen(false)}
