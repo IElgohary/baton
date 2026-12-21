@@ -1,13 +1,18 @@
+import { createBrowserMcp } from './browser-mcp'
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Notification, session, shell, WebContentsView } from 'electron'
 import type { NotifyKind, PushEvent, RemoteAccess } from '../shared/types'
 import { createApi } from './api'
 import { createAttachments } from './attachments'
 import { createBreakdowns } from './breakdown'
+import { createBrowsers } from './browser'
+import { browserViewHandlers, createBrowserViewHost } from './browser-view'
+import { createBrowserTools } from './browser-tools'
 import { createEpicWatcher } from './epic-watch'
 import { createFinisher } from './finish'
 import { MAX_DIFF_CHARS, createPrs } from './prs'
@@ -26,6 +31,7 @@ import { emitsChanged } from './push-policy'
 import { checkArgs } from './ipc-args'
 import { terminalLauncher } from './terminal'
 import { createRunner } from './runner'
+import type { SessionBrowser } from './session-browser'
 import { isAppUrl } from './security'
 import { createVerifier, evaluateTaskVerification } from './verify'
 import { createRemoteServer, REMOTE_PORT, tailscaleAddresses, type CallResult } from './remote'
@@ -48,7 +54,10 @@ const appUrl = process.env.ELECTRON_RENDERER_URL ?? pathToFileURL(rendererFile).
 let win: BrowserWindow | null = null
 let remote: ReturnType<typeof createRemoteServer> | null = null
 let remoteError: string | null = null
-const rawPush = (e: PushEvent) => { win?.webContents.send('push', e); remote?.push(e) }
+const rawPush = (e: PushEvent) => {
+  win?.webContents.send('push', e)
+  if (e.type !== 'browser') remote?.push(e)
+}
 
 /** The remote-access token, kept across restarts so a device's saved link keeps working. Delete the file to revoke. */
 function remoteToken(): string {
@@ -121,6 +130,42 @@ app.whenReady().then(async () => {
     n.show()
   }
   const { push } = createEpicWatcher({ db, push: rawPush, notify, isFinishing: (id) => finisher.isFinishing(id) })
+  const partitionsPath = join(app.getPath('userData'), 'Partitions')
+  const browsers = createBrowsers({
+    db, push,
+    engine: {
+      sessionFor: (name) => session.fromPartition(name),
+      createView: (webPreferences) => {
+        const view = new WebContentsView({ webPreferences })
+        // Give agent-owned pages a viewport before the card's browser UI mounts the view.
+        view.setBounds({ x: 0, y: 0, width: 1280, height: 800 })
+        return view
+      },
+      partitionsPath,
+      async listPartitionDirs() {
+        try {
+          const entries = await readdir(partitionsPath, { withFileTypes: true })
+          return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+          throw error
+        }
+      },
+      removeDir: (path) => rm(path, { recursive: true, force: true })
+    }
+  })
+  const browserTools = createBrowserTools({ browsers })
+  await browsers.sweep().catch((error) => console.error('Browser sweep failed', error))
+  const browserMcp = createBrowserMcp({ callTool: browserTools.callTool })
+  let browserUrl: string | undefined
+  try { browserUrl = (await browserMcp.start()).url } catch (err) { console.error('Browser MCP startup failed', err) }
+  app.on('will-quit', () => { void browserMcp.close() })
+  const sessionBrowser: SessionBrowser = {
+    host: browsers,
+    mcp: browserMcp,
+    url: browserUrl,
+    enabled: () => db.getSettings().browserEnabled
+  }
   const git = createGit(exec)
   const worktreeRoot = join(app.getPath('userData'), 'worktrees')
   const verifier = createVerifier({ db, git, spawn, worktreeRoot })
@@ -143,7 +188,7 @@ app.whenReady().then(async () => {
   // The runner and the finisher need each other: a card reaching a finish column is finished, and finishing waits
   // for the card's session to stop. The callback runs only after both exist.
   const runner = createRunner({
-    db, harnesses, git, spawn, resolveBin, push, verifier, attachments,
+    db, harnesses, git, spawn, resolveBin, push, verifier, attachments, browser: sessionBrowser,
     collectPrReviewEvidence: (repoPath, number) => prs.collectReviewEvidence(repoPath, number),
     approve: async (taskTitle, prompt, signal) => {
       if (!win || win.isDestroyed() || signal.aborted) return false
@@ -164,14 +209,14 @@ app.whenReady().then(async () => {
     worktreeRoot
   })
   const breakdowns = createBreakdowns({ db, harnesses, resolveBin, spawn, push, notify, git, attachments, worktreeRoot })
-  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot })
+  const reviewGuides = createReviewGuides({ db, git, prs, harnesses, resolveBin, spawn, push, worktreeRoot, browser: sessionBrowser })
   // One live evaluator for both the API and the finish gate, so they can never disagree about the current revision.
   const liveVerification = (taskId: number) => evaluateTaskVerification({ db, git }, taskId)
   const finisher = createFinisher({ db, git, worktreeRoot, push, notify, isActive: runner.isActive, verification: liveVerification, onSettled: runner.pump })
   const limits = createLimits({ harnesses, resolveBin, exec: (bin, args, opts) => exec(bin, args, opts) })
   const billing = createProviderBillingService(db)
   const api = createApi({
-    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, git, harnesses, userData: app.getPath('userData'), exec, resolveBin, openTerminal, attachments,
+    db, runner, verifier, limits, pricing, billing, breakdowns, finisher, prs, reviewGuides, browsers, git, harnesses, userData: app.getPath('userData'), exec, resolveBin, openTerminal, attachments,
     verification: liveVerification,
     pickAttachments: async () => {
       const r = await dialog.showOpenDialog({
@@ -201,7 +246,7 @@ app.whenReady().then(async () => {
     }
   })
 
-  // Every api method is an IPC channel (and, with remote access on, an HTTP route).
+  // Every API method is an IPC channel. Remote access excludes desktop-only methods.
   // Errors come back as { error } so the renderer gets a clean message.
   const methods = api as unknown as Record<string, (...a: unknown[]) => unknown>
   async function call(name: string, args: unknown[]): Promise<CallResult> {
@@ -217,7 +262,7 @@ app.whenReady().then(async () => {
   }
   for (const name of Object.keys(api)) {
     ipcMain.handle(name, (e, ...args) =>
-      isAppUrl(e.senderFrame?.url, appUrl) ? call(name, args) : { error: 'Blocked: not the app page' })
+      e.sender === win?.webContents && isAppUrl(e.senderFrame?.url, appUrl) ? call(name, args) : { error: 'Blocked: not the app page' })
   }
 
   /** Start or stop the remote server to match the setting. Resolves once it is listening or has failed. */
@@ -242,6 +287,8 @@ app.whenReady().then(async () => {
   // run in their own process groups and would otherwise outlive the app — a full-auto agent keeps editing files).
   let quitting = false
   app.on('before-quit', (e) => {
+    browserTools.dispose()
+    browsers.closeAll()
     if (quitting || (!runner.activeCount() && !breakdowns.runningCount() && !reviewGuides.runningCount() && !verifier.activeCount())) return
     quitting = true
     e.preventDefault()
@@ -274,6 +321,10 @@ app.whenReady().then(async () => {
     icon,
     webPreferences: { preload: join(__dirname, '../preload/index.js'), contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: !headless }
   })
+  const browserView = createBrowserViewHost(win, browsers.view, { enabled: !headless })
+  for (const [channel, handler] of Object.entries(browserViewHandlers(win, appUrl, browserView))) {
+    ipcMain.handle(channel, handler)
+  }
   win.on('closed', () => { win = null })
   // Never navigate away (e.g. an HTML file dropped on the window) and never open new windows.
   win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url, appUrl)) e.preventDefault() })

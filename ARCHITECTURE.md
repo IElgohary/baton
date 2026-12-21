@@ -42,6 +42,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `workflows` | one lane per board: name and entry column |
 | `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
 | `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
+| `browser_tabs` | per-card tab order, committed URL, title, and last active time |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
 | `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
@@ -52,6 +53,52 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `artifacts` | documents agents saved, one per task and name |
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
+
+## Browser
+
+`browser.ts` creates detached, sandboxed `WebContentsView` tabs in each card's own
+`persist:baton-card-<taskId>` partition. Electron persists cookies and site storage there.
+SQLite holds the tab list and committed addresses, which load on first use of that card's browser.
+A new agent session takes the most recently selected tab if it is free and opens a fresh tab otherwise.
+The host allows HTTP, HTTPS and `about:blank`, denies permissions and downloads, and opens allowed
+popups as tabs on the same card. Throttled `browser` pushes identify the card whose state changed.
+
+The card dialog attaches one live `WebContentsView` to the desktop window's content view.
+`BrowserTab.tsx` reports its page placeholder bounds after layout, resize and scroll. The view
+detaches when the browser tab or card changes, when an overlay opens, or when the window or renderer
+hides or closes. Menus that paint over the card can use `data-overlay` so the native page stays
+below them. Headless runs (`BATON_HEADLESS=1`) never attach a view. Selecting a browser tab updates
+the card's last-active tab without changing a running session's binding. The window-local attachment
+channels use dedicated `ipcMain` handlers and check the app frame. The remote server refuses all
+browser channels, and the remote card shows a desktop-only note.
+
+Archiving or deleting a card, including deleting its board, closes the views and removes the
+saved tabs and partition data. Chromium keeps storage files open for any partition used during
+the current launch. For an archived card with an open partition, Baton clears the data immediately
+and sweeps the directory on the next launch if the card is still archived. This lets a card restored
+in the same launch save new logins. Startup also sweeps leftover rows and partitions for deleted cards. Finishing a card, removing its worktree, and quitting the app preserve its browser data.
+
+The `baton_browser` MCP server dispatches tools to `browser-tools.ts`. Each tool operates
+on the calling session's card through Chrome DevTools Protocol (CDP) 1.3, attached to
+the tab's `webContents.debugger`. Calls mark the tab as in use and have a 30-second deadline.
+
+- **Observe** — `browser_navigate`, `browser_back`, `browser_forward`, `browser_reload`,
+  `browser_snapshot`, `browser_screenshot`, `browser_scroll`, `browser_wait_for`,
+  `browser_console_messages`, `browser_network_errors`, `browser_tabs`, `browser_resize`.
+- **Interact (full permission)** — `browser_click`, `browser_type`, `browser_press_key`,
+  `browser_select_option`, `browser_hover`, `browser_evaluate`, `browser_tab_new`,
+  `browser_tab_select`, `browser_tab_close`.
+
+Snapshots cap the accessibility tree output at 40,000 characters. Element refs are local to
+the tab and expire on the next snapshot or main-frame navigation. The dispatcher retains the
+last 200 console entries and 200 network errors per tab and resets both buffers on a new
+top-level document load. Evaluation output is capped at 20,000 characters. A new or selected
+tab becomes the session's tab. A tab already held by another session is unavailable for
+selection. Closing the session's tab rebinds it to the card's most recently active available
+tab or opens a blank tab if all remaining tabs are held.
+
+Run the [browser tools smoke script](scripts/browser-tools-smoke.ts) against a temporary Electron
+profile and a loopback page to exercise the dispatcher with real CDP input and PNG capture.
 
 ## Sessions
 
@@ -65,6 +112,8 @@ The first turn is the column's rendered prompt, plus the harness's permission no
 - `[QUESTION] <text>` pauses it. The process exits and the session stays open. The user's answer resumes the same harness session (`--resume <id>` for Claude Code, `--session <id>` for pi, `thread/resume` with that id for Codex, `--conversation <id>` for Antigravity).
 - `<artifact name="…">…</artifact>` blocks are saved to the task.
 - If a turn ends without a marker (an early reply, background work, a blocked tool), Baton sends a "continue" turn, up to the max-turns setting.
+
+A card session gets browser access when **Let agents use Baton's browser** is enabled, the local MCP server is available, and its harness supports the session's permission. Fan-out children and review guides use read access. Epic brainstorm and breakdown sessions have no card. For every eligible process, Baton assigns a tab to a unique session key and issues a token bound to that card, session key and permission. The child receives `BATON_BROWSER_URL` and `BATON_BROWSER_TOKEN` in its environment. The token must stay out of process arguments. Baton revokes it and releases the tab binding when the process result settles, including on a question pause, stop or card deletion. A resumed process gets a fresh token and reuses the card's last tab when available. Turning the setting off applies to new processes.
 
 Each session runs in its own process group. Stop, card moves and idle timeouts send SIGTERM. Quitting the app sends SIGTERM, then SIGKILL to anything still running.
 
@@ -225,10 +274,28 @@ The read-only permission must be **enforced by the harness**, not just requested
 
 | Harness | Session | Turn ends on | Read-only |
 |---|---|---|---|
-| Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user` (full-auto: `--permission-mode bypassPermissions`) |
-| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, `mcp_servers: {}` and apps, plugins, computer and browser use off (full-auto: `sandbox: 'danger-full-access'`, `approvalPolicy: 'on-request'`, with Codex's dangerous-command approvals accepted) |
-| pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
-| Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+| Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user`. With browser access, `--mcp-config` supplies only `baton_browser` and `--allowedTools mcp__baton_browser` approves its observe tools. Full-auto keeps `--permission-mode bypassPermissions` and the user’s other MCP servers when adding Baton. Claude Code expands `${BATON_BROWSER_TOKEN}` from the child environment into the HTTP Authorization header. |
+| Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, apps, plugins, computer use and native browser use off, and `mcp_servers: {}`, which does not remove the user's own servers (see below). No Baton browser: full-auto only. |
+| pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve`. With Baton browser (read-only): `--tools read,grep,find,ls,<observe browser_* names> --no-mcp --no-approve --no-extensions --extension <baton extension>`. Full-auto with browser adds `--extension <baton extension>`. |
+| Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)`; **no browser** (`browser.read: false`). Verified on agy 1.6.1: a `mcp(*)` deny overrides the allows tested, `mcp(baton_browser/browser_navigate)` and `mcp(baton_browser/*)`, so `baton_browser` can't be allowed while other MCP servers stay denied. Dropping the blanket deny leaves other servers to headless auto-denial, which ends the turn with no output and depends on the user's global settings. Full-auto (`browser.full: true`): `--dangerously-skip-permissions --no-server --add-dir <scratch>`. agy reads MCP servers only from `.agents/mcp_config.json` in a workspace root, not from `--settings` (it rejects `mcpServers`), and it sends configured headers literally (`${VAR}` and `bearer_token_env_var` are not read). So `<scratch>/.agents/mcp_config.json` (0600) holds `baton_browser` with `Authorization: Bearer <token>`. The per-session scratch directory is removed when the session ends (`session-browser.ts`) |
+
+Codex full-auto uses `sandbox: 'danger-full-access'` and `approvalPolicy: 'on-request'`, and Baton accepts
+its command and file approvals. When the session has a browser binding (see [Sessions](#sessions)), the
+thread config adds `mcp_servers.baton_browser` next to the user's own servers. `url` is the session's loopback
+endpoint. `bearer_token_env_var` names `BATON_BROWSER_TOKEN`, so the token itself never enters the config or
+argv. `default_tools_approval_mode: 'approve'` stops Codex from asking before each Baton tool call, because a
+headless session cannot answer that prompt. Codex 0.179.0 accepts all three keys.
+
+Read-only Codex sessions get no browser. Codex 0.179.0 merges a thread's `mcp_servers` into the servers from
+the user's `config.toml`; `mcp_servers: {}` removes none of them (checked with `mcpServerStatus/list`). A
+read-only session could therefore reach `baton_browser` only alongside the user's own MCP servers, which
+the card does not allow, so `browser: { full: true, read: false }` is set and the read-only config is unchanged.
+The user's own MCP servers still load into read-only Codex threads. That predates the browser and needs its
+own decision; this change does not widen it.
+
+Pi gets Baton's browser through `src/main/harnesses/pi-browser-extension.mjs`, loaded per session with `--extension`. The extension reads `BATON_BROWSER_URL` and `BATON_BROWSER_TOKEN` from its environment, lists Baton's tools with MCP `tools/list`, registers each `browser_*` tool and forwards calls to Baton's endpoint with the bearer token. The token is never in argv. The file is packaged unpacked (`asarUnpack`) because pi runs as an external process and needs a real path.
+
+Pi's native MCP was rejected. It reads one global `~/.pi/agent/mcp.json` (plus a trusted project's `.pi/mcp.json`) and has no per-session server selection, so Baton's server could only be added by starting the user's other servers too. Read-only browser sessions keep `--no-mcp` and drop repository and user extensions with `--no-extensions`. Pi's `--tools` filters extension tools by name, so the read-only allowlist can name the observe tools. Full-auto sessions add only `--extension`. These facts were checked against pi 1.8.0.
 
 ## Usage observations
 
@@ -429,6 +496,13 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 | Antigravity | `agy usage --output-format json` (stream-json fallback) | account, one bucket per model group and window; a group percentage is never split per model or summed across groups | live account-quota refresh; a disabled bucket is unavailable, and API-key sign-in has no account quota |
 
 ## Security model
+
+- `src/shared/browserTools.ts` defines the browser tool catalog; `src/main/browser-mcp.ts` serves it over MCP.
+- The `baton_browser` endpoint binds only to loopback on a random port, rejects non-loopback peers and unexpected Host headers, and is separate from the remote server.
+- Each request requires an in-memory, randomly generated per-session bearer token, compared in constant time. Tokens can be revoked and never survive restart. Session issuance and revocation are wired in a later card.
+- The server enforces the read/full split: only full tokens can list or call interact tools; all other permissions are read-only. It validates tool arguments before dispatch, and the dispatcher checks interact permissions and card ownership again.
+- The server uses a small hand-rolled JSON-RPC HTTP implementation rather than adding the MCP SDK; it supports protocol versions 2024-11-05 through 2025-11-25 and rejects batch requests.
+
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.

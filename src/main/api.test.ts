@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { createApi, type Api } from './api'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
@@ -191,9 +191,22 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
-  expect(db.getSettings()).toEqual({ ...ok, billingModes: {} })
+  expect(db.getSettings()).toEqual({ ...ok, billingModes: {}, browserEnabled: true })
   api.saveSettings({ ...ok, maxFailureBounces: 0 })
   expect(db.getSettings().maxFailureBounces).toBe(0)
+})
+
+test('saveSettings accepts the browser toggle and preserves it for legacy callers', () => {
+  const { api } = setup()
+  const { browserEnabled, ...legacy } = api.getSettings()
+  expect(browserEnabled).toBe(true) // setup saves a legacy row without the field
+  api.saveSettings({ ...legacy, browserEnabled: false })
+  expect(api.getSettings().browserEnabled).toBe(false)
+  api.saveSettings(legacy)
+  expect(api.getSettings().browserEnabled).toBe(false)
+  expect(() => api.saveSettings({ ...legacy, browserEnabled: 'false' } as never)).toThrow(/Invalid settings/)
+  api.saveSettings({ ...legacy, browserEnabled: true })
+  expect(api.getSettings().browserEnabled).toBe(true)
 })
 
 test('opening a card marks only a finished one seen; a question, a failure or a block keeps asking', () => {
@@ -1758,4 +1771,83 @@ test('saveEpicDesign forces user author, stores change note, and lists/fetches v
   expect(api.listEpicDesignVersions(epicId).map((v) => v.version)).toEqual([2, 1])
   expect(api.getEpicDesignVersion(epicId, 1)?.content).toBe('## Context and problem\n\nFirst draft')
   expect(api.getEpicDesignVersion(epicId, 2)?.content).toBe('## Context and problem\n\nSecond draft')
+})
+
+const browserActions = () => ({
+  getState: vi.fn(() => ({ tabs: [] })),
+  newTab: vi.fn(() => 1),
+  closeTab: vi.fn(),
+  selectTab: vi.fn(),
+  navigate: vi.fn(async () => {}),
+  back: vi.fn(),
+  forward: vi.fn(),
+  reload: vi.fn(),
+  view: vi.fn<NonNullable<Parameters<typeof createApi>[0]['browsers']>['view']>()
+})
+
+test('desktop browser API delegates card state and tab operations', async () => {
+  const browsers = { ...browserActions(), destroy: vi.fn(async () => {}) }
+  const { db, api, boardId, col } = setup({ browsers })
+  try {
+    const id = db.createTask(boardId, col.id, 'Browse')
+    expect(api.getBrowserState(id)).toEqual({ tabs: [] })
+    expect(browsers.getState).toHaveBeenCalledWith(id)
+    expect(api.browserNewTab(id)).toBe(1)
+    await api.browserNavigate(1, 'https://example.com')
+    expect(browsers.navigate).toHaveBeenCalledWith(1, 'https://example.com')
+    api.browserSelectTab(1)
+    expect(browsers.selectTab).toHaveBeenCalledWith(1)
+    api.browserCloseTab(1)
+    expect(browsers.closeTab).toHaveBeenCalledWith(1)
+  } finally {
+    db.close()
+  }
+})
+
+test('browser teardown follows archive and deletion, while finish and worktree removal preserve browsers', async () => {
+  const destroyed: number[] = []
+  const { db, api, boardId, col } = setup({
+    runner: {
+      forget: () => {}, waitForIdle: async () => {}, pause: () => {}, resume: () => {}, pump: () => {}
+    } as never,
+    finisher: { finish: async () => {}, cleanup: async () => {}, removeDone: async () => {} } as never,
+    browsers: {
+      ...browserActions(),
+      async destroy(id) {
+        expect(db.getTask(id).id).toBe(id) // SQLite cascades only after the browser is torn down.
+        destroyed.push(id)
+        db.deleteBrowserTabs(id)
+      }
+    }
+  })
+  try {
+    const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+    const archive = db.createTask(boardId, done.id, 'archive')
+    const waiting = db.createTask(boardId, done.id, 'waiting')
+    db.setStatus(waiting, 'queued')
+    const remove = db.createTask(boardId, col.id, 'delete')
+    const keep = db.createTask(boardId, col.id, 'keep')
+    for (const id of [archive, waiting, remove, keep]) db.insertBrowserTab(id, 0)
+
+    await api.finishTask(keep)
+    await api.removeWorktree(keep)
+    await api.purgeWorktrees(boardId)
+    expect(destroyed).toEqual([])
+    expect(db.listBrowserTabs(keep)).toHaveLength(1)
+
+    expect(await api.archiveDone(done.id)).toBe(1)
+    expect(destroyed.splice(0)).toEqual([archive])
+    expect(db.listBrowserTabs(archive)).toEqual([])
+    expect(db.listBrowserTabs(waiting)).toHaveLength(1)
+
+    await api.deleteTask(remove)
+    expect(destroyed.splice(0)).toEqual([remove])
+    expect(db.listBrowserTabs(remove)).toEqual([])
+
+    await api.deleteBoard(boardId)
+    expect(new Set(destroyed)).toEqual(new Set([archive, waiting, keep]))
+    expect(db.browserTaskIds()).toEqual([])
+  } finally {
+    db.close()
+  }
 })

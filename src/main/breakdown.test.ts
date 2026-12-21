@@ -9,6 +9,8 @@ import { createAttachments } from './attachments'
 import { brainstormPrompt, compactDraft, createBreakdowns, breakdownPrompt, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import { browserHarness } from '../../test/fake-browser'
+import type { Spawn } from './session'
 import { codex } from './harnesses/codex'
 import { claude } from './harnesses/claude'
 import { pi } from './harnesses/pi'
@@ -112,8 +114,10 @@ test('a breakdown session stores the tasks.json artifact as the epic draft and n
   const epic = db.createEpic(boardId, 'E', 'Build auth', '#000')
   const events: PushEvent[] = []
   const notices: Array<{ kind: NotifyKind; title: string; body: string }> = []
+  const spawnChild = vi.fn<Spawn>(spawn)
+  const harness = { ...browserHarness, env: { BATON_BROWSER_TOKEN: 'stale', BATON_BROWSER_URL: 'stale' } }
   const bd = createBreakdowns({ ...checkouts(),
-    db, harnesses: [fake], resolveBin: () => process.execPath, spawn,
+    db, harnesses: [harness], resolveBin: () => process.execPath, spawn: spawnChild,
     push: (e) => events.push(e),
     notify: (kind, title, body) => notices.push({ kind, title, body })
   })
@@ -127,6 +131,8 @@ test('a breakdown session stores the tasks.json artifact as the epic draft and n
     { title: 'Schema', description: 'db', blockedBy: [] }, { title: 'API', description: '', blockedBy: [0] }])
   expect(db.getEpic(epic)?.attention).toBe('done')
   expect(notices).toEqual([{ kind: 'epic', title: 'Breakdown ready: E', body: '2 proposed tasks' }])
+  expect(spawnChild.mock.calls[0][2].env).not.toHaveProperty('BATON_BROWSER_TOKEN')
+  expect(spawnChild.mock.calls[0][2].env).not.toHaveProperty('BATON_BROWSER_URL')
   expect(events.some((e) => e.type === 'breakdown' && e.event.kind === 'artifact')).toBe(true)
 })
 

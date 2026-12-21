@@ -63,8 +63,40 @@ test('sessionArgs: stream-json both ways, read-only tool set without MCP (fail c
   const full = claude.sessionArgs({ model: 'opus', permission: 'full', resume: 'abc' })
   expect(full).toEqual(expect.arrayContaining(['--model', 'opus', '--resume', 'abc', '--permission-mode', 'bypassPermissions']))
   expect(full).not.toContain('--tools')
+  for (const args of [ro, full]) {
+    expect(args).not.toContain('--mcp-config')
+    expect(args).not.toContain('--allowedTools')
+  }
   expect(claude.env).toEqual({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }) // a background subagent would end the turn early
   expect(JSON.parse(claude.encodeTurn!('hi'))).toEqual({ type: 'user', message: { role: 'user', content: 'hi' } })
+})
+
+test.each(['full', 'read', 'bogus'] as const)('sessionArgs adds only Baton browser config for %s', (permission) => {
+  const url = 'http://127.0.0.1:4321/mcp'
+  const token = 'sample-browser-secret'
+  const opts = { model: '', permission: permission as 'read' | 'full' }
+  vi.stubEnv('BATON_BROWSER_TOKEN', token)
+  try {
+    const args = claude.sessionArgs({ ...opts, browser: { url, scratchDir: '/tmp/x' } })
+    const configIndex = args.indexOf('--mcp-config')
+    expect(configIndex).toBeGreaterThanOrEqual(0)
+    expect(JSON.parse(args[configIndex + 1])).toEqual({
+      mcpServers: { baton_browser: { type: 'http', url, headers: { Authorization: 'Bearer ${BATON_BROWSER_TOKEN}' } } }
+    })
+    expect(args.join(' ')).not.toContain(token)
+    expect(args.filter((_, index) => index !== configIndex && index !== configIndex + 1)).toEqual([
+      ...claude.sessionArgs(opts),
+      ...(permission === 'full' ? [] : ['--allowedTools', 'mcp__baton_browser'])
+    ])
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('read-only prompt guidance leaves room for optional browser tools', () => {
+  expect(claude.browser).toEqual({ full: true, read: true })
+  expect(claude.promptNote?.('read')).toContain('File writes are unavailable')
+  expect(claude.promptNote?.('read')).not.toContain('only the Read')
 })
 
 test('probe reads `claude auth status`', async () => {

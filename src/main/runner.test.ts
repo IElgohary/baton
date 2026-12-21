@@ -11,6 +11,7 @@ import { createAttachments } from './attachments'
 import { createApi } from './api'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
+import { browserHarness, fakeBrowser } from '../../test/fake-browser'
 import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, slug, type RunnerDeps } from './runner'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
@@ -149,6 +150,7 @@ function setup(o: {
   verifier?: RunnerDeps['verifier']
   git?: Partial<RunnerDeps['git']>
   spawn?: RunnerDeps['spawn']
+  browser?: RunnerDeps['browser']
   diffs?: string[]
   merge?: RunnerDeps['git']['merge']
   headSha?: (dir: string) => Promise<string>
@@ -178,7 +180,7 @@ function setup(o: {
   const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const branches = new Set<string>() // local branches the fake repo already has
   const deps: RunnerDeps = {
-    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
+    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier, browser: o.browser,
     collectPrReviewEvidence: o.collectPrReviewEvidence,
     git: {
       branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
@@ -725,6 +727,122 @@ test('a resumed Review gets one fresh evidence snapshot appended to its answer t
   expect(turns[1]).toContain('## Runtime review evidence')
   expect(turns[1]?.match(/## Runtime review evidence/g)).toHaveLength(1)
   expect(collections).toBe(2)
+})
+
+test.each([
+  { model: 'ok', action: 'done' },
+  { model: 'fail', action: 'failed' },
+  { model: 'ask', action: 'question' },
+  { model: 'hang', action: 'stop' },
+  { model: 'hang', action: 'delete' }
+])('a full-auto ticket releases its browser on $action', async ({ model, action }) => {
+  const { browser, tokens } = fakeBrowser()
+  const sessionArgs = vi.fn(browserHarness.sessionArgs)
+  const spawnChild = vi.fn<RunnerDeps['spawn']>(spawn)
+  const { db, boardId, build, runner, trigger } = setup({
+    browser, harnesses: [{ ...browserHarness, sessionArgs }], spawn: spawnChild
+  })
+  db.updateColumn(build.id, { trigger: trigger(model, 'go', null, null, 'full') })
+  const taskId = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => Boolean(db.listRuns(taskId)[0]?.session_id))
+
+  const [binding] = browser.mcp.issueToken.mock.calls[0]
+  const token = browser.mcp.issueToken.mock.results[0].value
+  expect(binding).toEqual({ taskId, sessionKey: expect.any(String), permission: 'full' })
+  expect(browser.host.assignTab).toHaveBeenCalledExactlyOnceWith(taskId, binding.sessionKey)
+  expect(browser.host.assignTab.mock.invocationCallOrder[0]).toBeLessThan(browser.mcp.issueToken.mock.invocationCallOrder[0])
+  const [, args, options] = spawnChild.mock.calls[0]
+  expect(options.env).toMatchObject({ BATON_BROWSER_TOKEN: token, BATON_BROWSER_URL: browser.url })
+  expect(args.join(' ')).not.toContain(token)
+  expect(sessionArgs.mock.calls[0][0].browser).toEqual({ url: browser.url, scratchDir: expect.any(String) })
+  expect(userTurns(db, taskId)[0]).toContain('ask the user with [QUESTION] to sign in')
+
+  if (action === 'stop' || action === 'delete') {
+    expect(tokens.get(token)).toEqual(binding)
+    if (action === 'stop') runner.stop(taskId)
+    else {
+      runner.forget(taskId)
+      db.deleteTask(taskId)
+    }
+  }
+  await until(() => !tokens.has(token))
+  expect(browser.mcp.revokeToken).toHaveBeenCalledExactlyOnceWith(token)
+  expect(browser.host.releaseSession).toHaveBeenCalledExactlyOnceWith(binding.sessionKey)
+
+  if (action === 'question') {
+    await until(() => db.getTask(taskId).status === 'waiting')
+    runner.answer(taskId, 'blue')
+    await until(() => db.getTask(taskId).status === 'succeeded')
+    const [resumed] = browser.mcp.issueToken.mock.calls[1]
+    const resumedToken = browser.mcp.issueToken.mock.results[1].value
+    expect(resumed).toMatchObject({ taskId, permission: 'full' })
+    expect(resumed.sessionKey).not.toBe(binding.sessionKey)
+    expect(resumedToken).not.toBe(token)
+    expect(userTurns(db, taskId)[1]).toContain("Baton's browser is available")
+    expect(tokens.size).toBe(0)
+  }
+})
+
+test.each(['disabled setting', 'missing capability', 'unsupported permission', 'missing endpoint'])(
+  'a ticket gets no browser with %s', async (reason) => {
+    const { browser } = fakeBrowser()
+    const harness = reason === 'missing capability' ? fake
+      : reason === 'unsupported permission' ? { ...browserHarness, browser: { full: false, read: true } }
+        : browserHarness
+    const spawnChild = vi.fn<RunnerDeps['spawn']>(spawn)
+    const { db, boardId, build, runner, trigger } = setup({
+      browser: { ...browser, enabled: () => db.getSettings().browserEnabled, url: reason === 'missing endpoint' ? undefined : browser.url },
+      harnesses: [harness], spawn: spawnChild
+    })
+    if (reason === 'disabled setting') db.saveSettings({ browserEnabled: false })
+    db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
+    const taskId = db.createTask(boardId, build.id, 'x')
+    runner.onEnter(taskId)
+    await until(() => db.getTask(taskId).status === 'succeeded')
+    expect(browser.host.assignTab).not.toHaveBeenCalled()
+    expect(browser.mcp.issueToken).not.toHaveBeenCalled()
+    expect(spawnChild.mock.calls[0][2].env).not.toHaveProperty('BATON_BROWSER_TOKEN')
+    expect(spawnChild.mock.calls[0][2].env).not.toHaveProperty('BATON_BROWSER_URL')
+    expect(userTurns(db, taskId)[0]).not.toContain('baton_browser')
+  }
+)
+
+test('a synchronous spawn failure releases the browser binding and its scratch directory', async () => {
+  const { browser, tokens } = fakeBrowser()
+  const sessionArgs = vi.fn(browserHarness.sessionArgs)
+  const { db, boardId, build, runner, trigger } = setup({
+    browser, harnesses: [{ ...browserHarness, sessionArgs }], spawn: () => { throw new Error('Could not spawn') }
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
+  const taskId = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'failed')
+  const [binding] = browser.mcp.issueToken.mock.calls[0]
+  expect(tokens.size).toBe(0)
+  expect(browser.host.releaseSession).toHaveBeenCalledExactlyOnceWith(binding.sessionKey)
+  expect(existsSync(sessionArgs.mock.calls[0][0].browser!.scratchDir)).toBe(false)
+})
+
+test('disabling the browser leaves the running token valid and applies to the next process', async () => {
+  const { browser, tokens } = fakeBrowser()
+  const { db, boardId, build, runner, trigger } = setup({
+    browser: { ...browser, enabled: () => db.getSettings().browserEnabled }, harnesses: [browserHarness]
+  })
+  db.updateColumn(build.id, { trigger: trigger('hang', 'go', null, null, 'full') })
+  const taskId = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => Boolean(db.listRuns(taskId)[0]?.session_id))
+  db.saveSettings({ browserEnabled: false })
+  expect(tokens.size).toBe(1)
+  runner.stop(taskId)
+  await until(() => db.getTask(taskId).status === 'failed')
+  expect(tokens.size).toBe(0)
+
+  db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
+  runner.retry(taskId)
+  await until(() => db.getTask(taskId).status === 'succeeded')
+  expect(browser.mcp.issueToken).toHaveBeenCalledTimes(1)
 })
 
 test('[DONE] routes the card; next column gets a new session with prev.summary', async () => {
@@ -1854,6 +1972,30 @@ test('ticket usage: a PR follow-up stays attributed to pr_review and resumes the
 const fanoutTrigger = (runners: { model: string; prompt: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
   harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
   onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
+})
+
+test('fan-out children each get their own read browser binding', async () => {
+  const { browser, tokens } = fakeBrowser()
+  const { db, boardId, plan, runner } = setup({ browser, harnesses: [browserHarness] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ok', prompt: 'logic' }, { model: 'ok', prompt: 'design' }]) })
+  const taskId = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'succeeded')
+
+  const bindings = browser.mcp.issueToken.mock.calls.map(([binding]) => binding)
+  expect(bindings).toEqual([
+    { taskId, permission: 'read', sessionKey: expect.any(String) },
+    { taskId, permission: 'read', sessionKey: expect.any(String) }
+  ])
+  expect(bindings[0].sessionKey).not.toBe(bindings[1].sessionKey)
+  for (const { sessionKey } of bindings) {
+    expect(browser.host.assignTab).toHaveBeenCalledWith(taskId, sessionKey)
+    expect(browser.host.releaseSession).toHaveBeenCalledWith(sessionKey)
+  }
+  expect(tokens.size).toBe(0)
+  for (const run of db.listRuns(taskId)) {
+    expect(firstUserTurn(db, run.id)).toContain('You can only observe')
+  }
 })
 
 test('fan-out all done: two reviewers start together and route once on success', async () => {
@@ -3251,8 +3393,9 @@ test('a manual Review -> Build move starts fresh even when the task has an earli
 })
 
 test('a missing harness session starts one fresh builder from the handoff, without a bounce', async () => {
+  const { browser, tokens } = fakeBrowser()
   const { db, boardId, build, review, runner, trigger } = setup({
-    maxFailureBounces: 2, log: 'LOG-NOSESSION', stat: 'STAT-NOSESSION'
+    browser, harnesses: [browserHarness], maxFailureBounces: 2, log: 'LOG-NOSESSION', stat: 'STAT-NOSESSION'
   })
   db.updateColumn(build.id, { trigger: trigger('nosessionfallbackhang', 'BUILD-PROMPT', review.id, null, 'full') })
   db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
@@ -3287,6 +3430,13 @@ test('a missing harness session starts one fresh builder from the handoff, witho
   expect(turn).toContain('Handoff from the previous builder')
   expect(turn).toContain('LOG-NOSESSION')
   expect(turn).toContain('STAT-NOSESSION')
+  expect(turn).toContain('baton_browser')
+  expect(browser.mcp.issueToken.mock.calls.map(([binding]) => binding.permission)).toEqual(['full', 'read', 'full', 'full'])
+  const resumeToken = browser.mcp.issueToken.mock.results[2].value
+  const fallbackToken = browser.mcp.issueToken.mock.results[3].value
+  expect(tokens.has(resumeToken)).toBe(false)
+  expect([...tokens.keys()]).toEqual([fallbackToken])
+  expect(browser.mcp.revokeToken.mock.invocationCallOrder[2]).toBeLessThan(browser.mcp.issueToken.mock.invocationCallOrder[3])
   expect(turn).not.toContain('Latest review findings')
   expect(runs.filter((r) =>
     db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toHaveLength(1)

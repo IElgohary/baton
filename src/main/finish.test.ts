@@ -646,7 +646,7 @@ test('archiving a done column removes the archived cards\' worktrees, committing
   const a = await task('a', { uncommitted: true }), b = await task('b')
   toDone(db, boardId, a)
   const { worktree_path: wt, branch } = db.getTask(a)
-  api.archiveDone(db.getTask(a).column_id)
+  await api.archiveDone(db.getTask(a).column_id)
   await vi.waitFor(() => expect(db.getTask(a).worktree_path).toBeNull())
   expect(existsSync(wt!)).toBe(false)
   expect(sh(repo, 'show', `${branch}:a.txt`)).toBe('a') // leftover work saved to the branch

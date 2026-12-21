@@ -423,7 +423,9 @@ test('upgrade moves session events from the old text blob into run_events', () =
 
 test('settings saved before notification switches existed get them all on', () => {
   const db = createDb(':memory:')
+  expect(db.getSettings().browserEnabled).toBe(true)
   db.saveSettings({ maxConcurrency: 2, idleTimeoutMin: 5, maxTurns: 4, binPaths: {} })
+  expect(db.getSettings().browserEnabled).toBe(true)
   expect(db.getSettings().notifications).toEqual({ question: true, done: true, failed: true, finished: true, epic: true, blocked: true })
   db.saveSettings({ notifications: { done: false } as never })
   expect(db.getSettings().notifications).toEqual({ question: true, done: false, failed: true, finished: true, epic: true, blocked: true })
@@ -734,7 +736,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2546,7 +2548,7 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
   upgraded.close()
 })
 
@@ -2638,7 +2640,7 @@ test('epic session migration preserves existing epics and is idempotent', () => 
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 48 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 49 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
@@ -2737,4 +2739,25 @@ test('epic design versions are append-only, numbered independently per epic, and
   expect(db.listEpicDesignVersions(epicA)).toEqual([])
   expect(db.getEpicDesign(epicB)?.content).toBe('# B v1')
   db.close()
+})
+
+test('version 32 upgrades with browser tabs and cascades them when a task is deleted', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-browser-migration-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('existing board', '/repo', 'main', 'fake')
+  const task = db.createTask(board, db.getBoard(board).columns[0].id, 'existing task')
+  db.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('DROP TABLE browser_tabs; PRAGMA user_version = 32')
+  raw.close()
+  db = createDb(file)
+  try {
+    expect(db.getTask(task).title).toBe('existing task')
+    const id = db.insertBrowserTab(task, 0)
+    expect(db.listBrowserTabs(task)).toMatchObject([{ id, url: 'about:blank' }])
+    db.deleteTask(task)
+    expect(db.listBrowserTabs(task)).toEqual([])
+  } finally {
+    db.close()
+  }
 })

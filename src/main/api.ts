@@ -12,6 +12,7 @@ import { isPreflightCheck, resolveScriptSelection } from '../shared/verification
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, parseDraft, type Breakdowns } from './breakdown'
+import type { Browsers } from './browser'
 import { EPIC_TASKS_ARTIFACT } from '../shared/types'
 import type { Finisher } from './finish'
 import type { Prs } from './prs'
@@ -37,6 +38,7 @@ export interface ApiDeps {
   finisher: Finisher
   prs: Prs
   reviewGuides?: ReviewGuides
+  browsers?: Pick<Browsers, 'destroy' | 'getState' | 'newTab' | 'closeTab' | 'selectTab' | 'navigate' | 'back' | 'forward' | 'reload' | 'view'>
   git: Git
   harnesses: Harness[]
   /** Electron userData directory, used for per-harness config directories. */
@@ -357,7 +359,27 @@ export function createApi(d: ApiDeps) {
     return name
   }
 
+  const requireBrowsers = () => {
+    if (!d.browsers) throw new Error('The card browser is unavailable')
+    return d.browsers
+  }
+
   const api = {
+    getBrowserState(taskId: number) {
+      d.db.getTask(taskId)
+      return requireBrowsers().getState(taskId)
+    },
+    browserNewTab: (taskId: number, url?: string) => requireBrowsers().newTab(taskId, url),
+    browserCloseTab(tabId: number) {
+      const browsers = requireBrowsers()
+      browsers.view(tabId) // Require a live tab, as the other tab actions do.
+      browsers.closeTab(tabId)
+    },
+    browserSelectTab: (tabId: number) => requireBrowsers().selectTab(tabId),
+    browserNavigate: (tabId: number, url: string) => requireBrowsers().navigate(tabId, url),
+    browserBack: (tabId: number) => requireBrowsers().back(tabId),
+    browserForward: (tabId: number) => requireBrowsers().forward(tabId),
+    browserReload: (tabId: number) => requireBrowsers().reload(tabId),
     // analytics (read-only: the get prefix keeps these from pushing a renderer-wide changed event)
     getGlobalAnalytics: (query: AnalyticsQuery = {}) => d.db.getAnalytics('global', null, query),
     getBoardAnalytics: (boardId: number, query: AnalyticsQuery = {}) => d.db.getAnalytics('board', boardId, query),
@@ -498,6 +520,7 @@ export function createApi(d: ApiDeps) {
         await Promise.all(epics.map((e) => d.finisher.removeEpicWorktree(e.id).catch(() => {}))) // combined epic worktrees
         tasks.forEach((t) => d.attachments?.removeTaskFiles(t.id))
         epics.forEach((e) => d.attachments?.removeEpicFiles(e.id))
+        await Promise.all(tasks.map((t) => d.browsers?.destroy(t.id)))
         d.db.deleteBoard(id)
       } finally {
         d.runner.resume()
@@ -657,6 +680,7 @@ export function createApi(d: ApiDeps) {
       await d.runner.waitForIdle(id) // wait for the process to actually exit (bounded), not just activeWaitMs
       await d.finisher.cleanup(id).catch(() => {}) // best-effort; a missing/broken worktree mustn't block deleting
       d.attachments?.removeTaskFiles(id)
+      await d.browsers?.destroy(id)
       d.db.deleteTask(id)
       d.runner.pump() // its dependents may be unblocked now
     },
@@ -683,10 +707,11 @@ export function createApi(d: ApiDeps) {
       if (d.db.getTask(id).attention) d.db.setTaskState(id, { attention: null })
     },
     /** Archive a done column's cards; any worktree they still have is removed in the background. */
-    archiveDone(columnId: number) {
-      const n = d.db.archiveDone(columnId)
+    async archiveDone(columnId: number) {
+      const ids = d.db.archiveDoneIds(columnId)
       d.finisher.removeDone().catch((e) => console.error('worktree cleanup failed', e))
-      return n
+      await Promise.all(ids.map((id) => d.browsers?.destroy(id, { allowRestore: true })))
+      return ids.length
     },
     answerQuestion(id: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
@@ -958,20 +983,22 @@ export function createApi(d: ApiDeps) {
     // settings & harnesses
     getSettings: () => d.db.getSettings(),
     getRemoteAccess: (): RemoteAccess => d.remoteAccess?.() ?? { urls: [], error: 'Not available' },
-    saveSettings(s: Settings) {
+    saveSettings(s: Omit<Settings, 'browserEnabled'> & Partial<Pick<Settings, 'browserEnabled'>>) {
       const int = (v: unknown, min: number, max: number) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max
       if (!s || !int(s.maxConcurrency, 1, 16) || !int(s.idleTimeoutMin, 1, 1440) || !int(s.maxTurns, 1, 100)
         || !int(s.maxFailureBounces, 0, 50)
         || typeof s.binPaths !== 'object' || s.binPaths === null || Object.values(s.binPaths).some((v) => typeof v !== 'string')
         || (s.billingModes !== undefined && (typeof s.billingModes !== 'object' || s.billingModes === null || Array.isArray(s.billingModes) || Object.entries(s.billingModes).some(([k, v]) => !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(k) || !['unknown', 'metered', 'subscription'].includes(v))))
         || typeof s.notifications !== 'object' || s.notifications === null || NOTIFY_KINDS.some((k) => typeof s.notifications[k] !== 'boolean')
+        || (s.browserEnabled !== undefined && typeof s.browserEnabled !== 'boolean')
         || typeof s.remoteAccess !== 'boolean') {
         throw new Error('Invalid settings')
       }
       const notifications = Object.fromEntries(NOTIFY_KINDS.map((k) => [k, s.notifications[k]])) as Settings['notifications']
       d.db.saveSettings({
         maxConcurrency: s.maxConcurrency, idleTimeoutMin: s.idleTimeoutMin, maxTurns: s.maxTurns,
-        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, billingModes: s.billingModes ?? {}, notifications, remoteAccess: s.remoteAccess
+        maxFailureBounces: s.maxFailureBounces, binPaths: s.binPaths, billingModes: s.billingModes ?? {}, notifications, remoteAccess: s.remoteAccess,
+        browserEnabled: s.browserEnabled ?? d.db.getSettings().browserEnabled
       })
       harnessCache = null
     },

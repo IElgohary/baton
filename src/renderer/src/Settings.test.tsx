@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HarnessInfo, Settings as SettingsT } from '../../shared/types'
+import { clickDom, mountDom } from './testDom'
 import * as api from './api'
 import { HarnessCard, harnessState, NOTIFY_LABELS, Settings } from './Settings'
 
@@ -57,6 +58,7 @@ const baseSettings: SettingsT = {
   idleTimeoutMin: 15,
   maxFailureBounces: 3,
   notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true },
+  browserEnabled: true,
   remoteAccess: false,
   billingModes: {}
 }
@@ -166,4 +168,32 @@ describe('Settings harness management', () => {
     await reactAct(async () => { removeBtn.click() })
     expect(onChanged).toHaveBeenCalledTimes(2)
   })
+})
+
+it('shows the browser checkbox and saves each change', async () => {
+  const settings: SettingsT = {
+    maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {},
+    remoteAccess: false, browserEnabled: true,
+    notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true }
+  }
+  const invoke = vi.fn(async (method: string) => {
+    if (method === 'getSettings') return settings
+    if (method === 'getRemoteAccess') return { urls: [], error: null }
+  })
+  window.api = { invoke, on: () => () => {} }
+  const { container, unmount } = await mountDom(<Settings harnesses={[]} reload={async () => {}} act={(p) => p} />)
+  try {
+    const label = [...container.querySelectorAll('label')].find((label) => label.textContent?.includes("Let agents use Baton's browser"))
+    const checkbox = label?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+    expect(checkbox?.checked).toBe(true)
+    expect(container.querySelector('#browser-enabled-help')?.textContent).toBe('Applies to new sessions.')
+    await clickDom(checkbox!)
+    expect(checkbox?.checked).toBe(false)
+    expect(invoke).toHaveBeenLastCalledWith('saveSettings', { ...settings, browserEnabled: false })
+    await clickDom(checkbox!)
+    expect(checkbox?.checked).toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith('saveSettings', settings)
+  } finally {
+    await unmount()
+  }
 })

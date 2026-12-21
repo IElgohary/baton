@@ -23,7 +23,8 @@ const INLINE_PDF_MIMES = new Set(['application/pdf'])
 
 /**
  * Read-only: only Claude Code's built-in read tools exist in the session (Bash, Edit, Write, Agent… are
- * not loaded, so calls to them fail), no MCP servers, and the repo's own .claude/settings*.json is ignored:
+ * not loaded, so calls to them fail). Strict MCP config limits the session to the supplied Baton
+ * server, if any. The repo's own .claude/settings*.json is ignored:
  * print mode skips the workspace-trust prompt, so its hooks would otherwise run shell commands.
  */
 const READ_ONLY_ARGS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--setting-sources', 'user']
@@ -157,6 +158,7 @@ export const claude: Harness = {
   id: 'claude',
   name: 'Claude Code',
   bin: 'claude',
+  browser: { full: true, read: true },
   loginArgs: ['auth', 'login'],
   // Background subagents and shell commands end the turn (`result`) while they still run, then start a turn of
   // their own when they finish. Baton reads a turn end as "your move", so keep everything in the foreground.
@@ -231,7 +233,17 @@ export const claude: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, addDirs }) {
+  sessionArgs({ model, permission, resume, addDirs, browser }) {
+    const full = permission === 'full'
+    const mcpArgs = browser ? ['--mcp-config', JSON.stringify({
+      mcpServers: {
+        baton_browser: {
+          type: 'http',
+          url: browser.url,
+          headers: { Authorization: 'Bearer ${BATON_BROWSER_TOKEN}' }
+        }
+      }
+    })] : []
     return [
       '-p',
       '--input-format', 'stream-json',
@@ -244,7 +256,9 @@ export const claude: Harness = {
       ...(resume ? ['--resume', resume] : []),
       ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set.
-      ...(permission === 'full' ? ['--permission-mode', 'bypassPermissions'] : READ_ONLY_ARGS)
+      ...(full ? ['--permission-mode', 'bypassPermissions'] : READ_ONLY_ARGS),
+      ...mcpArgs,
+      ...(browser && !full ? ['--allowedTools', 'mcp__baton_browser'] : [])
     ]
   },
 
