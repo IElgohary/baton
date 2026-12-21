@@ -245,8 +245,12 @@ The read-only permission must be **enforced by the harness**, not just requested
 |---|---|---|---|
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json`; resume with `--resume <id>`; `--permission-prompts none` so nothing waits on a prompt; `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` so background subagents can't end a turn early | `result` | `--tools Read,Grep,Glob --strict-mcp-config --setting-sources user` (full-auto: `--permission-mode bypassPermissions`) |
 | Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, `mcp_servers: {}` and apps, plugins, computer and browser use off (full-auto: `sandbox: 'danger-full-access'`, `approvalPolicy: 'on-request'`, with Codex's dangerous-command approvals accepted) |
-| pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve` |
+| pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve`. With Baton browser (read-only): `--tools read,grep,find,ls,<observe browser_* names> --no-mcp --no-approve --no-extensions --extension <baton extension>`. Full-auto with browser adds `--extension <baton extension>`. |
 | Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)` |
+
+Pi gets Baton's browser through `src/main/harnesses/pi-browser-extension.mjs`, loaded per session with `--extension`. The extension reads `BATON_BROWSER_URL` and `BATON_BROWSER_TOKEN` from its environment, lists Baton's tools with MCP `tools/list`, registers each `browser_*` tool and forwards calls to Baton's endpoint with the bearer token. The token is never in argv. The file is packaged unpacked (`asarUnpack`) because pi runs as an external process and needs a real path.
+
+Pi's native MCP was rejected. It reads one global `~/.pi/agent/mcp.json` (plus a trusted project's `.pi/mcp.json`) and has no per-session server selection, so Baton's server could only be added by starting the user's other servers too. Read-only browser sessions keep `--no-mcp` and drop repository and user extensions with `--no-extensions`. Pi's `--tools` filters extension tools by name, so the read-only allowlist can name the observe tools. Full-auto sessions add only `--extension`. These facts were checked against pi 1.8.0.
 
 ## Usage observations
 

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { isDuplicateObservation, observationDedupeKey } from '../../shared/analytics'
+import { OBSERVE_TOOLS } from '../../shared/browserTools'
 import { pi } from './pi'
 import type { ParsedEvent } from './types'
 
@@ -60,6 +61,26 @@ test('sessionArgs: rpc mode, read-only tool allowlist (fail closed), resume, mod
   expect(pi.sessionArgs({ model: 'litellm/x', permission: 'full', resume: 'abc' })).toEqual(['--mode', 'rpc', '--model', 'litellm/x', '--session', 'abc'])
   expect(JSON.parse(pi.encodeTurn!('hi'))).toEqual({ type: 'prompt', message: 'hi' })
   expect(JSON.parse(pi.parser({ model: '', permission: 'read' }).startup![0])).toMatchObject({ type: 'get_state' })
+})
+
+test('sessionArgs: browser extension is per-session and read-only only allows observe tools', () => {
+  const browser = { url: 'http://127.0.0.1:12345/mcp', token: 'sentinel-browser-token' }
+  const extension = ['--extension', join(__dirname, 'pi-browser-extension.mjs')]
+  const full = pi.sessionArgs({ model: '', permission: 'full', browser })
+  const read = pi.sessionArgs({ model: '', permission: 'read', browser })
+  expect(full).toEqual(['--mode', 'rpc', ...extension])
+  expect(read).toEqual([
+    '--mode', 'rpc', '--tools', ['read', 'grep', 'find', 'ls', ...OBSERVE_TOOLS].join(','),
+    '--no-mcp', '--no-approve', '--no-extensions', ...extension
+  ])
+  expect(pi.sessionArgs({ model: '', permission: 'bogus' as never, browser })).toEqual(read)
+  expect([...read, ...full].join(' ')).not.toContain(browser.token)
+  expect([...read, ...full].join(' ')).not.toContain(browser.url)
+  expect(pi.browser).toEqual({ full: true, read: true })
+  expect(pi.promptNote!('full')).toBe('')
+  expect(pi.promptNote!('read')).toContain('read, grep, find and ls')
+  expect(pi.promptNote!('full', browser)).toContain('observe and interact')
+  expect(pi.promptNote!('read', browser)).toContain('observe tools')
 })
 
 test('probe parses the `pi --list-models` table into provider/model ids', async () => {

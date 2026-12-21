@@ -1,5 +1,9 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { createInterface } from 'node:readline'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -8,6 +12,10 @@ import { createGit } from '../src/main/git'
 import { harnesses } from '../src/main/harnesses'
 import { exec, which } from '../src/main/proc'
 import { createRunner } from '../src/main/runner'
+import { pi } from '../src/main/harnesses/pi'
+import { startSession } from '../src/main/session'
+import { OBSERVE_TOOLS } from '../src/shared/browserTools'
+import type { SessionEvent } from '../src/shared/types'
 
 // Uses your pi setup and its default model (or PI_E2E_MODEL). Costs a little model usage.
 test('pi: read-only Plan cannot write; full-auto Build writes; prev.summary flows between sessions', async () => {
@@ -40,3 +48,112 @@ test('pi: read-only Plan cannot write; full-auto Build writes; prev.summary flow
   const planSummary = runs.find((r) => r.column_id === plan.id)!.summary!.trim()
   expect(readFileSync(join(t.worktree_path!, 'hello.txt'), 'utf8')).toContain(planSummary.split('\n')[0])
 }, 300_000)
+
+test('pi: Baton browser tools in full-auto and read-only RPC sessions', async (ctx) => {
+  const bin = which('pi')
+  if (!bin || !(await pi.probe(args => exec(bin, args))).loggedIn) return ctx.skip()
+  const root = mkdtempSync(join(tmpdir(), 'baton-e2e-pi-browser-'))
+  const repo = join(root, 'repo')
+  const profile = join(root, 'profile')
+  const fixture = join(root, 'browser.cjs')
+  const require = createRequire(import.meta.url)
+  let clicks = 0
+  const site = createServer((req, res) => {
+    if (req.url === '/clicked') {
+      clicks++
+      res.writeHead(204).end()
+      return
+    }
+    res.setHeader('Content-Type', 'text/html')
+    res.end(`<title>Pi browser test</title><button onclick="this.textContent='Clicked';fetch('/clicked')">Click me</button>`)
+  })
+  let electron: ReturnType<typeof spawn> | undefined
+  try {
+    mkdirSync(repo)
+    mkdirSync(profile)
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo })
+    execFileSync('node_modules/.bin/rolldown', ['e2e/fixtures/pi-browser.ts', '-p', 'node', '-f', 'cjs', '-e', 'electron', '-o', fixture])
+    electron = spawn(require('electron'), [fixture, profile], {
+      env: { ...process.env, BATON_HEADLESS: '1' },
+      stdio: ['pipe', 'pipe', 'inherit']
+    })
+    const lines = createInterface({ input: electron.stdout! })
+    const ready = await once(lines, 'line', { signal: AbortSignal.timeout(15_000) })
+    lines.close()
+    const { url, tokens } = JSON.parse(ready[0]) as { url: string; tokens: { read: string; full: string } }
+
+    site.listen(0, '127.0.0.1')
+    await once(site, 'listening')
+    const address = site.address()
+    if (!address || typeof address === 'string') throw new Error('Test site did not bind to loopback')
+    const page = `http://127.0.0.1:${address.port}/`
+    const inspector = join(root, 'inspect-tools.mjs')
+    // Inspect the model-facing tool list and image blocks without putting image data in the transcript.
+    // pi's RPC mode sends extension stdout and console output to stderr, which Baton does not parse, so the
+    // inspector writes its findings to a file named by PI_INSPECT_LOG.
+    writeFileSync(inspector, `
+      import { appendFileSync } from 'node:fs'
+      const log = line => appendFileSync(process.env.PI_INSPECT_LOG, line + '\\n')
+      export default pi => {
+        pi.on('before_agent_start', () => {
+          log('PI_ACTIVE_TOOLS=' + JSON.stringify(pi.getActiveTools().sort()))
+        })
+        pi.on('tool_result', event => {
+          if (event.toolName === 'browser_screenshot' && !event.isError &&
+              event.content.some(item => item.type === 'image' && item.mimeType === 'image/png' &&
+                Buffer.from(item.data, 'base64').subarray(0, 8).toString('hex') === '89504e470d0a1a0a')) {
+            log('PI_SCREENSHOT_PNG')
+          }
+        })
+      }
+    `)
+
+    for (const permission of ['full', 'read'] as const) {
+      const events: SessionEvent[] = []
+      const inspectLog = join(root, `inspect-${permission}.log`)
+      const session = startSession({
+        harness: pi, bin, cwd: repo, model: process.env.PI_E2E_MODEL ?? '', permission,
+        browser: { url, token: tokens[permission] },
+        spawn: (command, args, opts) => spawn(command, [...args, '--no-session', '--offline', '--extension', inspector],
+          { ...opts, env: { ...opts.env, PI_INSPECT_LOG: inspectLog } }),
+        firstTurn: `Use browser_navigate to open ${page}, then browser_snapshot. ` +
+          (permission === 'full' ? 'Use browser_click on the "Click me" button using its snapshot ref. ' : '') +
+          'Then call browser_screenshot once. Reply [DONE] when finished.',
+        maxTurns: 1, idleTimeoutMin: 1, onEvent: e => events.push(e), onSessionId: () => {}, onArtifact: () => {}
+      })
+      const result = await session.result
+      expect(result.type, result.text).toBe('done')
+      const tools = events.filter(e => e.kind === 'tool').filter(e => e.done)
+      const expected = ['browser_navigate', 'browser_snapshot', ...(permission === 'full' ? ['browser_click'] : []), 'browser_screenshot']
+      for (const name of expected) {
+        expect(tools.some(e => e.name === name && !e.output?.startsWith('Error: ')), name).toBe(true)
+      }
+      await expect.poll(() => clicks).toBe(1)
+      const inspected = existsSync(inspectLog) ? readFileSync(inspectLog, 'utf8') : ''
+      expect(inspected).toContain('PI_SCREENSHOT_PNG')
+      if (permission === 'read') {
+        const active = inspected.match(/^PI_ACTIVE_TOOLS=(.*)$/m)
+        expect(active?.[1]).toBe(JSON.stringify(['read', 'grep', 'find', 'ls', ...OBSERVE_TOOLS].sort()))
+        // The model has no click tool. Check the independent server guard with the same token.
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokens.read}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_click', arguments: { ref: 'e1' } } })
+        })
+        expect(await response.json()).toMatchObject({
+          result: { isError: true, content: [{ text: 'browser_click is not available in a read-only session' }] }
+        })
+      }
+    }
+  } finally {
+    if (electron && electron.exitCode === null && electron.signalCode === null) {
+      const closed = once(electron, 'close')
+      electron.stdin?.end()
+      const kill = setTimeout(() => electron?.kill(), 3000)
+      try { await closed } finally { clearTimeout(kill) }
+    }
+    site.closeAllConnections()
+    await new Promise<void>(resolve => site.close(() => resolve()))
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 160_000)
