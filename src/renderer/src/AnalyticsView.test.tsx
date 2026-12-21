@@ -470,8 +470,8 @@ it('searches current model prices by model, alias, or provider without listing t
 
 it('labels harness filter options and usage groups from the harness list, keeps unknown and raw fallbacks, and updates on rename', () => {
   const harnesses = [
-    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-    { id: 'claude-1a2b3c4d', name: 'Work', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [] }
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'claude-1a2b3c4d', name: 'Work', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: true }
   ]
   const base = result('global')
   const sampleHarnessGroup = base.groups.find((g) => g.groupBy === 'harness')!

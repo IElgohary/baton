@@ -93,10 +93,10 @@ function snapshot(limits: SharedLimitRecord[], harnesses: HarnessLimitsSnapshot[
 
 function render(props: Parameters<typeof LimitsSection>[0]): string {
   const defaultHarnesses = [
-    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-    { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: '/bin/agy', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-    { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1.0.0', loggedIn: true, authDetail: '', models: [] }
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: '/bin/agy', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false }
   ]
   return renderToStaticMarkup(createElement(LimitsSection, { harnesses: defaultHarnesses, ...props }))
 }
@@ -299,8 +299,8 @@ describe('LimitsSection', () => {
 
   it('titles harness panels from the supplied harness list and updates on rename', () => {
     const harnesses = [
-      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-      { id: 'claude-1a2b3c4d', name: 'Work', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [] }
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'claude-1a2b3c4d', name: 'Work', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: true }
     ]
     const multiSnapshot: LimitsSnapshot = {
       ...snapshot,
@@ -327,10 +327,10 @@ describe('LimitsSection', () => {
 
   it('uses built-in harness names from the list and falls back to raw id when missing', () => {
     const harnesses = [
-      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-      { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-      { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: '/bin/agy', version: '1.0.0', loggedIn: true, authDetail: '', models: [] },
-      { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1.0.0', loggedIn: true, authDetail: '', models: [] }
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: '/bin/agy', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false }
     ]
     const multiSnapshot: LimitsSnapshot = {
       ...snapshot,
