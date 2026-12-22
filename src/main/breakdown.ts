@@ -27,6 +27,10 @@ export const EPIC_ARTIFACT = 'epic.md'
 export const DESIGN_ARTIFACT = 'design.md'
 const DESIGN_DOC_SECTIONS = 'Context and problem; Architecture or approach; Diagrams; Trade-offs and alternatives considered; Decisions made (each with a short rationale); Open questions'
 
+/** Other artifacts are kept on the epic, but a card sees only a list of them. */
+export const EPIC_DOCS_NOTE = `Any other artifact you save (for example ux-audit.md) is kept with the epic, and a card can open it on demand. A card still
+starts from its own description: copy into it what the card needs from such a document, and name the document for the rest.`
+
 /** `workflows`: the board's workflows with the column each starts in. A choice only exists when there are several. */
 export function breakdownPrompt(title: string, description: string, workflows: { id: number; name: string; entry: string }[] = []): string {
   const choose = workflows.length > 1
@@ -47,6 +51,8 @@ none is a clear fit.
 Each task must be small enough for one agent to plan, build and review on its own branch. List tasks in the order they should be done; blockedBy may only point to earlier tasks.
 
 ${SELF_CONTAINED_CARDS}
+
+${EPIC_DOCS_NOTE}
 
 Once approved, the cards run without the user. If the epic leaves a product decision open that would change the cards or
 their result (what a feature means, who it is for, what happens to existing data), ask every such question in one
@@ -246,6 +252,8 @@ export function createBreakdowns(d: BreakdownDeps) {
       `When asked to update the epic, save its complete revised description as an artifact named ${EPIC_ARTIFACT}, and also its full updated technical design (not a patch) as an artifact named ${DESIGN_ARTIFACT}.`,
       `${DESIGN_ARTIFACT} starts with a line \`Change note: <one short sentence>\`, then Markdown sections: ${DESIGN_DOC_SECTIONS}. Diagrams are \`\`\`mermaid code blocks.`,
       d.db.getEpicDesign(epicId)?.content && `Current ${DESIGN_ARTIFACT}:\n${d.db.getEpicDesign(epicId)!.content}`,
+      EPIC_DOCS_NOTE,
+      d.db.listEpicArtifacts(epicId).length ? `Documents already saved with this epic: ${d.db.listEpicArtifacts(epicId).map((a) => a.name).join(', ')}.` : '',
       'When proposing tickets, include only new work. Proposals are added to the pending draft for the user to approve.',
       renderEpicContext(d.db, epic),
       formatAttachmentsSection('Attached files for this epic', epicAttachments),
@@ -324,6 +332,11 @@ export function createBreakdowns(d: BreakdownDeps) {
           }
           if (s.mode !== 'breakdown' && a.name === DESIGN_ARTIFACT) {
             s.designArtifact = a.content
+            return
+          }
+          if (a.name !== DRAFT_ARTIFACT && a.name !== EPIC_ARTIFACT && a.name !== DESIGN_ARTIFACT) {
+            // Any other document (an audit, research notes…) is kept on the epic, where its cards can read it.
+            if (d.db.getEpic(epicId)) { d.db.saveEpicArtifact(epicId, a.name, a.content); changed() }
             return
           }
           if (s.mode === 'brainstorm' || a.name !== DRAFT_ARTIFACT) return

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -6,6 +6,7 @@ import {
   createAttachments,
   detectMagicMime,
   formatAttachmentsSection,
+  formatEpicDocsSection,
   formatUserTurn,
   inferMimeType,
   safeFilename
@@ -127,4 +128,19 @@ test('formatAttachmentsSection & formatUserTurn format message text and attachme
   expect(formatUserTurn('Check this', [])).toBe('Check this')
   expect(formatUserTurn('', atts)).toMatch(/^Attached files:\n- bug\.png \(image\/png, 2 KB\): \/att\/bug\.png/)
   expect(formatUserTurn('Fix layout', atts)).toMatch(/^Fix layout\n\nAttached files:\n- bug\.png/)
+})
+
+test('writeEpicDocs writes one file per document inside the epic folder, replaces old ones and lists only paths', () => {
+  const { epicId, rootDir, attachments } = setup()
+  const docs = attachments.writeEpicDocs(epicId, [{ name: 'design.md', content: '# D' }, { name: '../evil.md', content: 'x' }])
+  expect(docs.map((d) => d.name)).toEqual(['design.md', '../evil.md'])
+  expect(docs.every((d) => d.path.startsWith(join(rootDir, 'epics', String(epicId), 'artifacts')))).toBe(true)
+  expect(readFileSync(docs[0].path, 'utf8')).toBe('# D')
+  const section = formatEpicDocsSection(docs)
+  expect(section).toContain(`- design.md: ${docs[0].path}`)
+  expect(section).not.toContain('# D')
+  attachments.writeEpicDocs(epicId, [{ name: 'other.md', content: 'y' }])
+  expect(existsSync(docs[0].path)).toBe(false)
+  expect(attachments.writeEpicDocs(epicId, [])).toEqual([])
+  expect(formatEpicDocsSection([])).toBe('')
 })

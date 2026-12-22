@@ -41,7 +41,7 @@ import {
 } from '../shared/analytics'
 import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/pricing'
 import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
-import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, PrCommentDraft, PrCommentDraftStatus, Run, SaveEpicDesignInput, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
+import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, EpicArtifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicDesignVersion, EpicDesignVersionMeta, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, PrCommentDraft, PrCommentDraftStatus, Run, SaveEpicDesignInput, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
 import { deriveEpicStatus, isTaskDone } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
@@ -802,6 +802,13 @@ const STEPS: Step[] = [
       last_active_at TEXT
     );
     CREATE INDEX IF NOT EXISTS browser_tabs_task ON browser_tabs(task_id, position);
+  `),
+  // 50: documents an epic's chat sessions saved besides epic.md, tasks.json and design.md (an audit, research notes…)
+  ({ exec }) => exec(`
+    CREATE TABLE IF NOT EXISTS epic_artifacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (epic_id, name));
   `)
 ]
 
@@ -2705,6 +2712,14 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
       run("UPDATE runs SET ended_at = datetime('now'), ok = 0, summary = ?, question = NULL WHERE task_id = ? AND ended_at IS NULL",
         summary, taskId)
     },
+
+    // epic artifacts: documents epic sessions (or the user) saved; tickets read them on demand
+    saveEpicArtifact(epicId: number, name: string, content: string) {
+      run(`INSERT INTO epic_artifacts (epic_id, name, content) VALUES (?, ?, ?)
+           ON CONFLICT(epic_id, name) DO UPDATE SET content = excluded.content, updated_at = datetime('now')`, epicId, name, content)
+    },
+    listEpicArtifacts: (epicId: number) => all<EpicArtifact>('SELECT * FROM epic_artifacts WHERE epic_id = ? ORDER BY name', epicId),
+    deleteEpicArtifact: (id: number) => void run('DELETE FROM epic_artifacts WHERE id = ?', id),
 
     // artifacts
     saveArtifact(a: Pick<Artifact, 'task_id' | 'run_id' | 'column_id' | 'name' | 'content'>) {

@@ -942,6 +942,15 @@ export function createApi(d: ApiDeps) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.breakdowns.answer(epicId, text.trim(), attachmentIds)
     },
+    listEpicArtifacts: (epicId: number) => d.db.listEpicArtifacts(epicId),
+    saveEpicArtifact(epicId: number, name: string, content: string) {
+      const n = name.trim()
+      if (!n) throw new Error('Give the document a name')
+      if (['tasks.json', 'epic.md', 'design.md'].includes(n)) throw new Error(`${n} is kept by the epic itself: edit it in its own section`)
+      if (!d.db.getEpic(epicId)) throw new Error(`Epic ${epicId} not found`)
+      d.db.saveEpicArtifact(epicId, n, content)
+    },
+    deleteEpicArtifact: (id: number) => d.db.deleteEpicArtifact(id),
     stopBreakdown: (epicId: number) => d.breakdowns.stop(epicId),
     discardDraft(epicId: number) {
       d.db.setEpicDraft(epicId, null)

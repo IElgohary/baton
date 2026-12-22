@@ -159,6 +159,7 @@ function setup(o: {
   harnesses?: Harness[]
   collectPrReviewEvidence?: RunnerDeps['collectPrReviewEvidence']
   dbFile?: string
+  attachments?: (db: ReturnType<typeof createDb>) => RunnerDeps['attachments']
 } = {}) {
   const db = createDb(o.dbFile ?? ':memory:')
   db.startUsageCollection()
@@ -180,7 +181,7 @@ function setup(o: {
   const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const branches = new Set<string>() // local branches the fake repo already has
   const deps: RunnerDeps = {
-    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier, browser: o.browser,
+    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier, browser: o.browser, attachments: o.attachments?.(db),
     collectPrReviewEvidence: o.collectPrReviewEvidence,
     git: {
       branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
@@ -3821,4 +3822,31 @@ test('an answer to the resumed builder queued at shutdown replays in the same se
   expect(runs[0].session_id).toBe(builder.session_id)
   expect(db.runEvents(correction.id)).toContainEqual({ kind: 'user', text: 'yes' })
   expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+})
+
+test('a card of an epic is told where the epic documents are, without their content, and can read that folder', async () => {
+  const encoded: string[] = []
+  const spy = { ...fake, id: 'spy', encodeTurn: (text: string, atts?: HarnessAttachment[]) => { encoded.push(text); return fake.encodeTurn!(text, atts) } }
+  const root = mkdtempSync(join(tmpdir(), 'baton-runner-docs-'))
+  let attachments!: ReturnType<typeof createAttachments>
+  const { db, boardId, backlog, plan, runner } = setup({ harnesses: [spy], attachments: (db) => (attachments = createAttachments({ db, rootDir: join(root, 'attachments') })) })
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ok', permission: 'read', prompt: 'Do {{task.title}}', onSuccess: null, onFailure: null } })
+  const epicId = db.createEpic(boardId, 'UX audit', 'Audit it', '#000000')
+  db.saveEpicArtifact(epicId, 'ux-audit.md', '# SECRET AUDIT BODY')
+  const inEpic = db.createTask(boardId, backlog.id, 'In epic')
+  db.updateTask(inEpic, { epic_id: epicId })
+  const alone = db.createTask(boardId, backlog.id, 'Alone')
+
+  db.moveTask(inEpic, plan.id, 0)
+  runner.onEnter(inEpic)
+  await until(() => db.getTask(inEpic).status === 'succeeded')
+  const path = join(attachments.dirForEpic(epicId), 'artifacts', 'ux-audit.md')
+  expect(encoded[0]).toContain(`- ux-audit.md: ${path}`)
+  expect(encoded[0]).not.toContain('SECRET AUDIT BODY')
+  expect(readFileSync(path, 'utf8')).toBe('# SECRET AUDIT BODY')
+
+  db.moveTask(alone, plan.id, 0)
+  runner.onEnter(alone)
+  await until(() => db.getTask(alone).status === 'succeeded')
+  expect(encoded[1]).not.toContain('Epic documents')
 })

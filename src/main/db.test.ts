@@ -736,7 +736,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(50)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2548,7 +2548,7 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(50)
   upgraded.close()
 })
 
@@ -2640,7 +2640,7 @@ test('epic session migration preserves existing epics and is idempotent', () => 
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 49 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 50 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
@@ -2760,4 +2760,19 @@ test('version 32 upgrades with browser tabs and cascades them when a task is del
   } finally {
     db.close()
   }
+})
+
+test('epic artifacts are saved per epic and name, and go away with the epic', () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const epic = db.createEpic(boardId, 'E', '', '#000')
+  const other = db.createEpic(boardId, 'F', '', '#000')
+  db.saveEpicArtifact(epic, 'ux-audit.md', 'v1')
+  db.saveEpicArtifact(epic, 'ux-audit.md', 'v2')
+  db.saveEpicArtifact(other, 'ux-audit.md', 'other')
+  expect(db.listEpicArtifacts(epic).map((a) => [a.name, a.content])).toEqual([['ux-audit.md', 'v2']])
+  db.deleteEpicArtifact(db.listEpicArtifacts(other)[0].id)
+  expect(db.listEpicArtifacts(other)).toEqual([])
+  db.deleteEpic(epic)
+  expect(db.listEpicArtifacts(epic)).toEqual([])
 })

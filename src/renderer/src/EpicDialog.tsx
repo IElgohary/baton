@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
 import { diffLines } from '../../shared/diff'
-import { DESIGN_DOC_TEMPLATE, type Attachment, type Breakdown, type Column, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionArtifact, type EpicSessionDetail, type EpicSessionSummary, type HarnessInfo, type Task, type Workflow } from '../../shared/types'
+import { DESIGN_DOC_TEMPLATE, type Attachment, type Breakdown, type Column, type DraftTask, type Epic, type EpicArtifact, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionArtifact, type EpicSessionDetail, type EpicSessionSummary, type HarnessInfo, type Task, type Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Markdown } from './Markdown'
+import { EpicArtifacts } from './EpicArtifacts'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
+
+type Tab = 'overview' | 'chat' | 'design' | 'tasks' | 'artifacts'
 
 interface Props {
   epic: Epic
@@ -63,6 +66,8 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   const selectedDesignVersionNumRef = useRef<number | null>(null)
   selectedDesignVersionNumRef.current = selectedDesignVersionNum
   const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [artifacts, setArtifacts] = useState<EpicArtifact[]>([])
+  const [tab, setTab] = useState<Tab>('overview')
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [creatingContextTask, setCreatingContextTask] = useState(false)
   const [contextTaskError, setContextTaskError] = useState<string | null>(null)
@@ -293,6 +298,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
     const load = () => {
       act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
       act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+      act(call('listEpicArtifacts', epic.id)).then((a) => a && setArtifacts(a))
       act(call('listEpicSessions', epic.id)).then((s) => s && setSessions(s))
       const listReq = ++designListReqRef.current
       setDesignListLoading(true)
@@ -384,6 +390,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   useEffect(() => {
     if (!pendingReveal.current || bd.running || !draft) return
     pendingReveal.current = false
+    setTab('tasks')
     proposedRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }, [bd.running, draft])
 
@@ -407,7 +414,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   }
   async function breakDown() {
     if (dirty) await save() // the agent reads the saved description
-    await act(call('startBreakdown', epic.id, harness, model))
+    if (await act(call('startBreakdown', epic.id, harness, model).then(() => true))) setTab('chat')
   }
   async function sendChat() {
     const message = chatMessage.trim()
@@ -415,7 +422,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
     setSendingChat(true)
     try {
       if (dirty && !(await save())) return
-      if (await act(call('sendEpicChat', epic.id, harness, model, message).then(() => true))) setChatMessage('')
+      if (await act(call('sendEpicChat', epic.id, harness, model, message).then(() => true))) { setChatMessage(''); setTab('chat') }
     } finally {
       setSendingChat(false)
     }
@@ -443,6 +450,15 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   })))
   useEffect(() => { if (!harness && harnesses[0]) setHarness(harnesses[0].id) }, [harness, harnesses]) // harnesses load async
   const h = harnesses.find((x) => x.id === harness)
+  const reloadArtifacts = () => { void act(call('listEpicArtifacts', epic.id)).then((a) => a && setArtifacts(a)) }
+  useEffect(() => { if (bd.question) setTab('chat') }, [bd.question])
+  const tabs: { id: Tab; label: string; count?: number }[] = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'chat', label: 'Chat', count: sessions.length },
+    { id: 'design', label: 'Design', count: designVersions.length },
+    ...(draft ? [{ id: 'tasks' as const, label: 'Proposed tasks', count: draft.length }] : []),
+    { id: 'artifacts', label: 'Artifacts', count: artifacts.length }
+  ]
 
   return (
     <Modal wide onClose={onClose} title={<span className="flex items-center gap-2"><span className="h-3 w-3 rounded-full" style={{ background: color }} />Epic: {epic.title}</span>}
@@ -465,7 +481,15 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
           <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
         </div>
       </div>}>
-      <div className="flex flex-col gap-4">
+      <nav className="-mx-4 -mt-4 mb-4 flex gap-4 overflow-x-auto border-b border-neutral-200 px-4 text-sm dark:border-neutral-800" role="tablist">
+        {tabs.map((t) => (
+          <button key={t.id} role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}
+            className={`shrink-0 border-b-2 py-2 ${tab === t.id ? 'border-indigo-500 font-medium text-neutral-900 dark:text-neutral-100' : 'border-transparent text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'}`}>
+            {t.label}{t.count ? <span className="ml-1 text-xs text-neutral-400">{t.count}</span> : null}
+          </button>
+        ))}
+      </nav>
+      <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
         {unfinished.length > 0 && (
           <div role="status" className="flex flex-wrap items-center gap-2 rounded bg-red-50 p-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
             <span>{unfinished.length === 1 ? "1 card couldn't finish:" : `${unfinished.length} cards couldn't finish:`}</span>
@@ -518,7 +542,8 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
             <p className="mt-1 text-xs text-neutral-500">All finished task branches merged into one folder. Made by an older version, which left out branches that conflicted: use the combined card instead.</p>
           </section>
         )}
-
+      </div>
+      <div role="tabpanel" hidden={tab !== 'chat'} className="flex flex-col gap-4">
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <h2 className="mb-2 text-sm font-semibold">Epic chat</h2>
           <div className="flex flex-wrap items-end gap-3">
@@ -562,6 +587,57 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
           )}
         </section>
 
+        <section ref={sessionsRef} className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-sm font-semibold">Sessions</span>
+            {selectedSessionId !== null && (
+              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={closeSession}>← Back</button>
+            )}
+          </div>
+          {selectedSessionId === null ? (
+            sessions.length === 0 ? (
+              <p className="text-xs text-neutral-500">No chat sessions yet</p>
+            ) : (
+              <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {sessions.map((s) => (
+                  <li key={s.id}>
+                    <button type="button" className="flex w-full items-center justify-between gap-3 py-2 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900" onClick={() => openSession(s.id)}>
+                      <span className="font-medium">{formatSessionMode(s.mode)}</span>
+                      <span className="text-neutral-500">{formatSessionTime(s.started_at)}</span>
+                      <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] dark:bg-neutral-800">{s.status}</span>
+                      <span className="text-neutral-500">{s.event_count} events</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : sessionLoading ? (
+            <p className="text-xs text-neutral-500">Loading session…</p>
+          ) : sessionError ? (
+            <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{sessionError}</div>
+          ) : selectedSession ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+                <span className="font-medium text-neutral-800 dark:text-neutral-200">{formatSessionMode(selectedSession.mode)}</span>
+                <span>{formatSessionTime(selectedSession.started_at)}</span>
+                <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{selectedSession.status}</span>
+              </div>
+              <div className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+                <Transcript events={selectedSession.events} live={false} />
+              </div>
+              {selectedSession.artifacts.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="text-xs font-semibold">Saved artifacts</div>
+                  {selectedSession.artifacts.map((a) => (
+                    <SessionArtifactView key={a.id} artifact={a} />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </section>
+      </div>
+      <div role="tabpanel" hidden={tab !== 'design'} className="flex flex-col gap-4">
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-sm font-semibold">Design</span>
@@ -692,6 +768,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
                       className="text-indigo-600 hover:underline dark:text-indigo-400"
                       onClick={() => {
                         openSession(activeMeta.session_id!)
+                        setTab('chat')
                         sessionsRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
                       }}
                     >
@@ -818,57 +895,8 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
             )
           })()}
         </section>
-
-        <section ref={sessionsRef} className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-sm font-semibold">Sessions</span>
-            {selectedSessionId !== null && (
-              <button type="button" className="btn px-2 py-0.5 text-xs" onClick={closeSession}>← Back</button>
-            )}
-          </div>
-          {selectedSessionId === null ? (
-            sessions.length === 0 ? (
-              <p className="text-xs text-neutral-500">No chat sessions yet</p>
-            ) : (
-              <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                {sessions.map((s) => (
-                  <li key={s.id}>
-                    <button type="button" className="flex w-full items-center justify-between gap-3 py-2 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900" onClick={() => openSession(s.id)}>
-                      <span className="font-medium">{formatSessionMode(s.mode)}</span>
-                      <span className="text-neutral-500">{formatSessionTime(s.started_at)}</span>
-                      <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] dark:bg-neutral-800">{s.status}</span>
-                      <span className="text-neutral-500">{s.event_count} events</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )
-          ) : sessionLoading ? (
-            <p className="text-xs text-neutral-500">Loading session…</p>
-          ) : sessionError ? (
-            <div className="rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">{sessionError}</div>
-          ) : selectedSession ? (
-            <div className="flex flex-col gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
-                <span className="font-medium text-neutral-800 dark:text-neutral-200">{formatSessionMode(selectedSession.mode)}</span>
-                <span>{formatSessionTime(selectedSession.started_at)}</span>
-                <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[11px] text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">{selectedSession.status}</span>
-              </div>
-              <div className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
-                <Transcript events={selectedSession.events} live={false} />
-              </div>
-              {selectedSession.artifacts.length > 0 && (
-                <div className="flex flex-col gap-2">
-                  <div className="text-xs font-semibold">Saved artifacts</div>
-                  {selectedSession.artifacts.map((a) => (
-                    <SessionArtifactView key={a.id} artifact={a} />
-                  ))}
-                </div>
-              )}
-            </div>
-          ) : null}
-        </section>
-
+      </div>
+      <div role="tabpanel" hidden={tab !== 'tasks'} className="flex flex-col gap-4">
         {draft && (
           <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
             <div className="mb-2 flex flex-wrap items-center gap-y-2">
@@ -944,6 +972,9 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
             </ol>
           </section>
         )}
+      </div>
+      <div role="tabpanel" hidden={tab !== 'artifacts'}>
+        <EpicArtifacts epicId={epic.id} artifacts={artifacts} act={act} reload={reloadArtifacts} />
       </div>
     </Modal>
   )

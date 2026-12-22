@@ -832,3 +832,15 @@ test('brainstorm saves design.md as version 1 attributed to agent and linked to 
   expect(db.getEpicDesign(epic)?.version).toBe(2)
   db.close()
 })
+
+test('a breakdown keeps documents other than the draft on the epic, so its cards can read them', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'Audit the UX', '#000')
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'epicdocs')
+  await waitFor(() => !bd.get(epic).running)
+  expect(bd.get(epic).error).toBeNull()
+  expect(db.listEpicArtifacts(epic).map((a) => [a.name, a.content.trim()])).toEqual([['ux-audit.md', '# Audit\nThe menu is too deep.']])
+  expect(db.getEpic(epic)?.draft?.[0].description).toBe('Flatten the menu. See ux-audit.md.')
+})

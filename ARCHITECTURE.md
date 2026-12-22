@@ -51,6 +51,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `run_search` | folded human/agent conversation text per session, updated at turn boundaries |
 | `search_fts` | FTS5 `trigram` index over tasks, folded session conversations, artifacts, and epics |
 | `artifacts` | documents agents saved, one per task and name |
+| `epic_artifacts` | documents an epic's chat sessions saved besides `epic.md`, `tasks.json` and `design.md`, one per epic and name |
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
 
@@ -179,6 +180,10 @@ A board can hold several workflows. A workflow is only a **name + entry column**
 - Auto-start is workflow-aware: a blocked card in Backlog advances to its own workflow's entry column, not whichever trigger happens to be first by board position.
 
 The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
+
+## Epic documents
+
+The epic dialog has tabs: Overview, Chat (the session list), Design, Proposed tasks (only with a draft) and Artifacts. Artifacts holds every other document an epic session saved, such as an audit, and lets the user add, edit and delete documents. Cards don't get these in their prompt. Before a card of the epic starts, `attachments.writeEpicDocs` writes the documents and the latest `design.md` to `<attachments>/epics/<id>/artifacts/`, inside the folder the agent can already read, and the prompt gets only a list of names and paths (`{{epic.artifacts}}`, appended when the prompt doesn't use it). The agent opens one when it needs it. Breakdown and epic chat are told to copy what each card needs into its description (`SELF_CONTAINED_CARDS`) and name the document for the rest.
 
 ## Epic chat and combined cards
 

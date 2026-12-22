@@ -455,6 +455,15 @@ export interface Artifact {
   updated_at: string
 }
 
+/** A document an epic's planning session (or the user) saved. Tickets of the epic read it on demand. */
+export interface EpicArtifact {
+  id: number
+  epic_id: number
+  name: string
+  content: string
+  updated_at: string
+}
+
 /** Where an attached file belongs: persistent on a task/epic, sent in a user turn, or staged before sending. */
 export type AttachmentScope = 'task' | 'epic' | 'message' | 'staged'
 

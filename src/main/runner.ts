@@ -11,7 +11,7 @@ import { bounded, collectReviewEvidence } from '../shared/reviewEvidence'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
-import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
+import { dedupeAttachments, formatAttachmentsSection, formatEpicDocsSection, formatUserTurn, type Attachments } from './attachments'
 import { LEGACY_STOCK_REVIEW_PROMPT, PREVIOUS_STOCK_REVIEW_PROMPT, type Db } from './db'
 import { renderEpicBackground, renderEpicContext, REVIEW_SCOPE_CHECK, SCOPE_CHECK } from './epicContext'
 import type { Git } from './git'
@@ -328,6 +328,12 @@ export function createRunner(d: RunnerDeps) {
   const changed = () => d.push({ type: 'changed' })
 
   /** Combined cards get the whole epic; every other epic card gets its background, minus what its prompts already show. */
+  /** What a ticket can read from its epic: the documents its sessions saved, and the latest design. */
+  function epicDocuments(epicId: number): { name: string; content: string }[] {
+    const design = d.db.getEpicDesign(epicId)
+    return [...(design ? [{ name: 'design.md', content: design.content }] : []), ...d.db.listEpicArtifacts(epicId)]
+  }
+
   function epicContextFor(task: Task, prompts: string[]): string {
     const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
     if (!epic) return ''
@@ -871,6 +877,8 @@ export function createRunner(d: RunnerDeps) {
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
       const filesDir = cardFilesDir(taskId, [trigger.prompt])
+      // The epic's documents go to disk, inside a folder the agent can read; the prompt lists them, never pastes them.
+      const epicDocsSection = task.epic_id && d.attachments ? formatEpicDocsSection(d.attachments.writeEpicDocs(task.epic_id, epicDocuments(task.epic_id))) : ''
       const attachmentDirs = d.attachments?.readDirs(taskId, task.epic_id) ?? []
       const renderPrompt = async () => {
         const template = reviewPrompt(col, trigger.prompt)
@@ -885,6 +893,7 @@ export function createRunner(d: RunnerDeps) {
           'epic.title': epic?.title ?? '',
           'epic.description': epic?.description ?? '',
           'epic.attachments': epicAttSection,
+          'epic.artifacts': epicDocsSection,
           'prev.summary': d.db.lastSummary(taskId),
           'review.evidence': reviewEvidence ? `## Runtime review evidence\n\n${reviewEvidence}` : '',
           // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
@@ -909,6 +918,7 @@ export function createRunner(d: RunnerDeps) {
         })
         if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
+        if (epicDocsSection && !trigger.prompt.includes('{{epic.artifacts}}')) prompt += `\n\n${epicDocsSection}`
         const combinedPatch = task.epic_base_sha && !combining && !reviewSnapshot && !usesDiff ? `## Combined epic changes\n\n${diff}` : ''
         return [prompt, epicContext, scopeCheck(col, task), combinedPatch].filter(Boolean).join('\n\n')
       }

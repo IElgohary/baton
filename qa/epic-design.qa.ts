@@ -30,13 +30,19 @@ function version(epic: Locator, number: number, note: string) {
   return epic.getByRole('listitem').getByRole('button', { name: new RegExp(`^v${number} User ${note}`) })
 }
 
+async function openTab(epic: Locator, name: 'Chat' | 'Design') {
+  await epic.getByRole('tab', { name: new RegExp(`^${name}`) }).click()
+}
+
 async function expectEmptySections(epic: Locator) {
-  for (const label of ['Design', 'Sessions', 'No design doc yet', 'No chat sessions yet']) {
-    await expect(epic.getByText(label, { exact: true })).toBeVisible()
-  }
+  await openTab(epic, 'Design')
+  for (const label of ['Design', 'No design doc yet']) await expect(epic.getByRole('tabpanel').getByText(label, { exact: true })).toBeVisible()
+  await openTab(epic, 'Chat')
+  for (const label of ['Sessions', 'No chat sessions yet']) await expect(epic.getByRole('tabpanel').getByText(label, { exact: true })).toBeVisible()
 }
 
 async function saveFirstVersion(epic: Locator, content: string) {
+  await openTab(epic, 'Design')
   await epic.getByRole('button', { name: 'Create design doc', exact: true }).click()
   await markdownEditor(epic).fill(content)
   await epic.getByRole('textbox', { name: 'Change note' }).fill(firstNote)
@@ -78,6 +84,7 @@ test('a new epic has empty Design and Sessions sections', async ({ page }) => {
 
 test('the template saves as v1 by User and renders Mermaid with a source toggle', async ({ page }) => {
   const epic = await createEpic(page)
+  await openTab(epic, 'Design')
   await epic.getByRole('button', { name: 'Create design doc', exact: true }).click()
   const editor = markdownEditor(epic)
   const template = await editor.inputValue()
