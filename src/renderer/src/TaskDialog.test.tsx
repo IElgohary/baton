@@ -463,14 +463,66 @@ describe('TaskDialog side panel', () => {
         })
         expect(invoke).toHaveBeenCalledWith('browserClick', 7, 400, 300)
 
-        // Touch drag pans in 2D, clamps extreme deltas, and suppresses the drag-end click.
+        // Touch drag anchors to pointerdown (400, 300), pans in 2D, and suppresses the drag-end click.
         invoke.mockClear()
         await reactAct(async () => {
           img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
           img.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 190, clientY: 120, pointerType: 'touch' }))
           img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 190, clientY: 120, detail: 1 }))
         })
-        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 360, 200, 40, 100)
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, 40, 100)
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+
+        // High-rate touch moves while a scroll RPC is in flight coalesce into one follow-up browserScroll call.
+        invoke.mockClear()
+        let releaseFirstScroll!: () => void
+        invoke.mockImplementationOnce(() => new Promise<void>((resolve) => { releaseFirstScroll = resolve }))
+        const stage = panel.querySelector<HTMLElement>('[data-testid="remote-stage"]')!
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 150, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 130, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 110, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 90, pointerType: 'touch' }))
+        })
+        expect(invoke.mock.calls.filter((c) => c[0] === 'browserScroll')).toEqual([
+          ['browserScroll', 7, 400, 300, 0, 40]
+        ])
+        await reactAct(async () => { releaseFirstScroll() })
+        await vi.waitFor(() => {
+          expect(invoke.mock.calls.filter((c) => c[0] === 'browserScroll')).toEqual([
+            ['browserScroll', 7, 400, 300, 0, 40],
+            ['browserScroll', 7, 400, 300, 0, 120]
+          ])
+        })
+
+        // Dragging in the empty panel space below the image scrolls the page center; tapping empty space does not click.
+        invoke.mockClear()
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 420, pointerType: 'touch' }))
+          stage.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 420, detail: 1 }))
+        })
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 420, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 390, pointerType: 'touch' }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, 0, 60)
+
+        // Flicking starts momentum after pointerup; touching down stops momentum without clicking a link.
+        invoke.mockClear()
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 200, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 120, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 210, clientY: 120, pointerType: 'touch' }))
+        })
+        await vi.waitFor(() => {
+          expect(invoke.mock.calls.filter((c) => c[0] === 'browserScroll').length).toBeGreaterThan(1)
+        })
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          stage.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 170, detail: 1 }))
+        })
         expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
 
         // Wheel deltas above 10_000 are clamped before reaching IPC validation.

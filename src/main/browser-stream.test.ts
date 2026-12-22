@@ -1,8 +1,9 @@
 import { expect, test, vi } from 'vitest'
 import { createBrowserStream, MAX_VIEWERS, toPagePoint } from './browser-stream'
 
-function setup() {
+function setup(interval = 5) {
   const sent: string[] = []
+  let jpeg = 'AAAA'
   const wc = {
     isDestroyed: () => false,
     debugger: {
@@ -11,7 +12,7 @@ function setup() {
       sendCommand: async (method: string) => {
         sent.push(method)
         if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 1280, clientHeight: 800, pageX: 0, pageY: 0 } }
-        if (method === 'Page.captureScreenshot') return { data: 'AAAA' }
+        if (method === 'Page.captureScreenshot') return { data: jpeg }
         return {}
       }
     }
@@ -25,8 +26,9 @@ function setup() {
   } as never
   return {
     sent,
-    stream: createBrowserStream({ browsers, interval: 5 }),
+    stream: createBrowserStream({ browsers, interval }),
     selectTab: (id: number) => { activeTab = id },
+    setJpeg: (next: string) => { jpeg = next },
     close: () => { live = false }
   }
 }
@@ -70,6 +72,20 @@ test('switching back to a previously viewed static tab re-sends its frame and sw
     await expect(stream.click(4, 10, 10)).rejects.toThrow('not being watched')
     await vi.waitFor(() => expect(seen).toEqual([3, 4, 3]))
     await stream.click(3, 10, 10)
+  } finally {
+    stop()
+  }
+})
+
+test('scroll nudges an immediate frame capture without waiting for the polling interval', async () => {
+  const { stream, setJpeg } = setup(60_000)
+  const jpegs: string[] = []
+  const stop = stream.watch(1, (f) => jpegs.push(f.jpeg))
+  try {
+    await vi.waitFor(() => expect(jpegs).toEqual(['AAAA']))
+    setJpeg('BBBB')
+    await stream.scroll(3, 640, 400, 0, 240)
+    await vi.waitFor(() => expect(jpegs).toEqual(['AAAA', 'BBBB']), { timeout: 200 })
   } finally {
     stop()
   }
