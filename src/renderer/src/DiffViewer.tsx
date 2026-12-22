@@ -716,13 +716,13 @@ function UnifiedHunkSection({
               <td className={`w-6 select-none text-center font-mono text-xs ${markerColor}`}>
                 {onStartCompose && target ? (
                   <>
-                    <span className="group-hover:hidden">{marker}</span>
+                    <span className="hidden md:inline group-hover:hidden">{marker}</span>
                     <button
                       type="button"
                       onClick={() => onStartCompose(target)}
                       title={`Add PR comment on line ${target.line}`}
                       aria-label={`Add PR comment on ${filePath} line ${target.line}`}
-                      className="hidden h-4 w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
+                      className="inline-flex h-6 w-6 md:hidden md:h-4 md:w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
                     >
                       +
                     </button>
@@ -923,12 +923,12 @@ function SplitHunkSection({
               <td className={`w-5 select-none text-center font-mono text-xs ${leftBg} ${row.left?.kind === 'del' ? 'text-rose-700 dark:text-rose-400' : 'text-neutral-400'}`}>
                 {onStartCompose && leftTarget ? (
                   <>
-                    <span className="group-hover:hidden">{leftMarker}</span>
+                    <span className="hidden md:inline group-hover:hidden">{leftMarker}</span>
                     <button
                       type="button"
                       onClick={() => onStartCompose(leftTarget)}
                       title={`Add PR comment on line ${leftTarget.line}`}
-                      className="hidden h-4 w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
+                      className="inline-flex h-6 w-6 md:hidden md:h-4 md:w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
                     >
                       +
                     </button>
@@ -954,12 +954,12 @@ function SplitHunkSection({
               <td className={`w-5 select-none text-center font-mono text-xs ${rightBg} ${row.right?.kind === 'add' ? 'text-emerald-700 dark:text-emerald-400' : 'text-neutral-400'}`}>
                 {onStartCompose && rightTarget ? (
                   <>
-                    <span className="group-hover:hidden">{rightMarker}</span>
+                    <span className="hidden md:inline group-hover:hidden">{rightMarker}</span>
                     <button
                       type="button"
                       onClick={() => onStartCompose(rightTarget)}
                       title={`Add PR comment on line ${rightTarget.line}`}
-                      className="hidden h-4 w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
+                      className="inline-flex h-6 w-6 md:hidden md:h-4 md:w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
                     >
                       +
                     </button>

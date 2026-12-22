@@ -1,5 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act as reactAct } from 'react'
+import { httpBridge } from './api'
+import { framePoint, normalizeBrowserUrl } from './BrowserTab'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   ArtifactView,
@@ -10,7 +13,6 @@ import {
   composerCall,
   composerModes,
   FinishPanel,
-  finishButtonLabel,
   parseDiffLayout,
   PrDetailsSections,
   readDiffLayout,
@@ -27,6 +29,8 @@ import type {
   Artifact,
   Attachment,
   Board,
+  BrowserState,
+  PushEvent,
   Column,
   PrCommentDraft,
   PrDetails,
@@ -40,33 +44,12 @@ import type {
 } from '../../shared/types'
 import { clickDom, flushDom, mountDom, typeInto } from './testDom'
 
-describe('finishButtonLabel', () => {
-  it('returns appropriate labels for merge mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'merge', base_branch: 'main' }, { pr_url: null })).toBe('⇡ Merge into main')
-    expect(finishButtonLabel({ finish_mode: 'merge', base_branch: 'develop' }, { pr_url: 'https://github.com/foo/bar/pull/1' })).toBe('⇡ Merge into develop')
-  })
-
-  it('returns appropriate labels for pr mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: null })).toBe('⇡ Open PR')
-    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: 'https://github.com/foo/bar/pull/1' })).toBe('⇡ Update PR')
-  })
-
-  it('returns appropriate labels for publish mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'publish', base_branch: 'main' }, { pr_url: null })).toBe('⇡ Publish branch')
-  })
-
-  it('returns appropriate labels for notify mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'notify', base_branch: 'main' }, { pr_url: null })).toBe('✓ Finish')
-  })
-})
-
 describe('FinishPanel', () => {
   const dummyBoard: Board = {
     id: 1,
     name: 'Test Board',
     repo_path: '/path/to/repo',
     base_branch: 'main',
-    finish_mode: 'merge',
     verification_required: 0,
     verification_checks: [],
   }
@@ -88,10 +71,8 @@ describe('FinishPanel', () => {
     blocked: false,
     resolved: false,
     auto_start: 0,
-    merged_at: null,
     merge_base: null,
     pr_url: null,
-    published_at: null,
     finished_at: null,
     finish_error: null,
     archived_at: null,
@@ -107,65 +88,19 @@ describe('FinishPanel', () => {
     expect(html).toBe('')
   })
 
-  it('renders mode-specific primary button labels', () => {
-    const mergeHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'merge' }} busy={false} act={dummyAct} />
-    )
-    expect(mergeHtml).toContain('⇡ Merge into main')
+  const panel = (patch: Partial<Task>) =>
+    renderToStaticMarkup(<FinishPanel task={{ ...baseTask, ...patch }} board={dummyBoard} busy={false} act={dummyAct} />)
 
-    const prOpenHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, pr_url: null }} board={{ ...dummyBoard, finish_mode: 'pr' }} busy={false} act={dummyAct} />
-    )
-    expect(prOpenHtml).toContain('⇡ Open PR')
-
-    const prUpdateHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, pr_url: 'https://github.com/foo/bar/pull/1' }} board={{ ...dummyBoard, finish_mode: 'pr' }} busy={false} act={dummyAct} />
-    )
-    expect(prUpdateHtml).toContain('⇡ Update PR')
-
-    const publishHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'publish' }} busy={false} act={dummyAct} />
-    )
-    expect(publishHtml).toContain('⇡ Publish branch')
-
-    const notifyHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
-    )
-    expect(notifyHtml).toContain('✓ Finish')
+  it('offers one Finish, again only once the card was worked on since', () => {
+    expect(panel({})).toContain('✓ Finish<')
+    expect(panel({})).not.toContain('Remove worktree') // Finish removes it itself
+    expect(panel({ finished_at: 't', worktree_path: null })).not.toContain('✓ Finish<')
+    expect(panel({ finished_at: 't' })).toContain('✓ Finish<')
   })
 
-  it('renders completion status indicators for all modes', () => {
-    const mergedHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, merged_at: '2026-01-01T00:00:00Z' }} board={dummyBoard} busy={false} act={dummyAct} />
-    )
-    expect(mergedHtml).toContain('✓ merged into main')
-
-    const prHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, pr_url: 'https://github.com/foo/bar/pull/42' }} board={{ ...dummyBoard, finish_mode: 'pr' }} busy={false} act={dummyAct} />
-    )
-    expect(prHtml).toContain('https://github.com/foo/bar/pull/42')
-
-    const publishedHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, branch: 'feature-abc', published_at: '2026-01-01T00:00:00Z' }} board={{ ...dummyBoard, finish_mode: 'publish' }} busy={false} act={dummyAct} />
-    )
-    expect(publishedHtml).toContain('✓ pushed to origin/feature-abc')
-
-    const finishedHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, finished_at: '2026-01-01T00:00:00Z' }} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
-    )
-    expect(finishedHtml).toContain('✓ finished')
-  })
-
-  it('offers no separate worktree actions: Finish removes the worktree itself', () => {
-    for (const mode of ['notify', 'merge', 'pr', 'publish'] as const) {
-      const html = renderToStaticMarkup(<FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: mode }} busy={false} act={dummyAct} />)
-      expect(html).not.toContain('Finish &amp; remove worktree')
-      expect(html).not.toContain('Remove worktree')
-    }
-  })
-
-  it('a PR-review card finishes with a plain Finish (pushing is a Changes-tab action)', () => {
-    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: 'u', pr_number: 3 })).toBe('✓ Finish')
+  it('shows that the card is finished and links its pull request', () => {
+    expect(panel({ finished_at: 't' })).toContain('✓ finished')
+    expect(panel({ pr_url: 'https://github.com/foo/bar/pull/42' })).toContain('https://github.com/foo/bar/pull/42')
   })
 })
 
@@ -175,7 +110,6 @@ describe('TaskDialog Copy path button', () => {
     name: 'Test Board',
     repo_path: '/path/to/repo',
     base_branch: 'main',
-    finish_mode: 'merge',
     verification_required: 0,
     verification_checks: [],
   }
@@ -208,10 +142,8 @@ describe('TaskDialog Copy path button', () => {
     blocked: false,
     resolved: false,
     auto_start: 0,
-    merged_at: null,
     merge_base: null,
     pr_url: null,
-    published_at: null,
     finished_at: null,
     finish_error: null,
     archived_at: null,
@@ -347,7 +279,7 @@ describe('ArtifactView local file links', () => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
     const opened: string[] = []
     const artifact: Artifact = { id: 3, task_id: 10, run_id: 1, column_id: 2, name: 'findings.md', updated_at: '2026-12-14 10:00:00',
-      content: 'Videos: [review page](/repo/storage/verification/runs/b/1/index.html)' }
+      content: 'Videos: [review page](/repo/storage/verification/runs/b/1/index.html) [saved](</Users/me/Application Support/run/index.html>)' }
     const host = document.createElement('div')
     document.body.append(host)
     const root = createRoot(host)
@@ -356,19 +288,22 @@ describe('ArtifactView local file links', () => {
     expect(link.getAttribute('href')).toBe('file:///repo/storage/verification/runs/b/1/index.html')
     await act(async () => { link.click() })
     expect(opened).toEqual(['/repo/storage/verification/runs/b/1/index.html'])
+    const spaced = [...host.querySelectorAll('a')].find((a) => a.textContent === 'saved')!
+    await act(async () => { spaced.click() })
+    expect(opened[1]).toBe('/Users/me/Application Support/run/index.html')
     await act(async () => { root.unmount() })
     host.remove()
   })
 })
 
 describe('TaskDialog side panel', () => {
-  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
   const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
     trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null }
   const base: Task = {
     id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
-    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+    merge_base: null, pr_url: null, finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   /** The header (title, status, primary action), before the tabs. */
   const header = (task: Partial<Task>, runs: Run[] = []) => render(task, runs).split('role="tablist"')[0]
@@ -378,19 +313,226 @@ describe('TaskDialog side panel', () => {
     <TaskDialog task={{ ...base, ...task }} tasks={[base]} columns={[build]} board={board} epics={[]} runs={runs} act={(p) => p} onClose={() => {}} />)
   const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, fanout_group_id: null, runner_index: null, runner_label: null, ...o } as Run)
 
+  describe('Browser tab', () => {
+    const dialog = () => (
+      <TaskDialog task={{ ...base, branch: null }} tasks={[base]} columns={[build]} board={board}
+        epics={[]} act={(p) => p} onClose={() => {}} />
+    )
+    let previousApi: Window['api']
+    let mounted: Awaited<ReturnType<typeof mountDom>> | undefined
+    let state: BrowserState
+    const listeners = new Set<(event: PushEvent) => void>()
+    const invoke = vi.fn(async (name: string, ..._args: unknown[]) => name === 'getBrowserState' ? state : undefined)
+    const bridge = {
+      attach: vi.fn(async () => {}),
+      setBounds: vi.fn(async () => {}),
+      detach: vi.fn(async () => {})
+    }
+    const on = (listener: (event: PushEvent) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    }
+    const pushBrowser = () => reactAct(async () => {
+      for (const listener of listeners) listener({ type: 'browser', taskId: base.id })
+    })
+    async function open() {
+      const result = await mountDom(dialog())
+      mounted = result
+      const button = [...result.container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === 'Browser')!
+      await clickDom(button)
+      return result.container
+    }
+
+    beforeEach(() => {
+      previousApi = window.api
+      vi.clearAllMocks()
+      const selected = { id: 7, url: 'https://example.com/', title: 'Example', lastActive: true,
+        loading: false, agentActive: true, heldBy: 'session', canGoBack: true, canGoForward: false }
+      state = { tabs: [selected, { ...selected, id: 8, title: null, url: 'about:blank',
+        lastActive: false, agentActive: false, heldBy: null }] }
+      window.api = { browserView: bridge, invoke, on }
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 20, 400, 300))
+    })
+
+    afterEach(async () => {
+      await mounted?.unmount()
+      mounted = undefined
+      window.api = previousApi
+      vi.restoreAllMocks()
+    })
+
+    it('renders the tabs, navigation controls and agent activity from card state', async () => {
+      const container = await open()
+      const strip = container.querySelector('[aria-label="Browser tabs"]')!
+      expect(strip.textContent).toContain('Example')
+      expect(strip.textContent).toContain('about:blank')
+      expect(strip.querySelector('[aria-selected="true"] [aria-label="Agent active"]')).toBeTruthy()
+      expect(container.querySelector('[role="status"]')?.textContent).toContain('Agent is using the browser')
+      expect(container.querySelector<HTMLInputElement>('[aria-label="Address"]')?.value).toBe('https://example.com/')
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="Back"]')?.disabled).toBe(false)
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="Forward"]')?.disabled).toBe(true)
+      expect(bridge.attach).toHaveBeenCalledWith(7, { x: 10, y: 20, width: 400, height: 300 })
+
+      await clickDom(strip.querySelector('[aria-selected="false"]')!)
+      expect(invoke).toHaveBeenCalledWith('browserSelectTab', 8)
+      state = { tabs: state.tabs.map((tab) => ({ ...tab, lastActive: tab.id === 8, agentActive: false })) }
+      await pushBrowser()
+      expect(bridge.detach).toHaveBeenCalledWith(7)
+      expect(bridge.attach).toHaveBeenLastCalledWith(8, { x: 10, y: 20, width: 400, height: 300 })
+      expect(container.textContent).not.toContain('Agent is using the browser')
+      await clickDom([...container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === 'Overview')!)
+      expect(bridge.detach).toHaveBeenLastCalledWith(8)
+    })
+
+    it.each([
+      ['localhost:3000', 'http://localhost:3000'],
+      ['example.com', 'https://example.com'],
+      ['file:///tmp/example', 'file:///tmp/example']
+    ])('submits %s using the normalised address', async (typed, url) => {
+      const container = await open()
+      const address = container.querySelector<HTMLInputElement>('[aria-label="Address"]')!
+      await typeInto(address, typed)
+      await reactAct(async () => {
+        // The DOM fixture does not implement Enter's default form submission.
+        address.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(invoke).toHaveBeenCalledWith('browserNavigate', 7, url)
+    })
+
+    it('offers to create a tab when the card has none', async () => {
+      state = { tabs: [] }
+      const container = await open()
+      await clickDom([...container.querySelectorAll('button')].find((button) => button.textContent === 'New tab')!)
+      expect(invoke).toHaveBeenCalledWith('browserNewTab', base.id)
+      expect(bridge.attach).not.toHaveBeenCalled()
+    })
+
+    it('detaches the page while a modal is open and when the card closes', async () => {
+      await open()
+      const overlay = document.createElement('div')
+      overlay.setAttribute('aria-modal', 'true')
+      vi.spyOn(overlay, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 800, 600)] as unknown as DOMRectList)
+      try {
+        document.body.appendChild(overlay)
+        await vi.waitFor(() => expect(bridge.detach).toHaveBeenCalledWith(7))
+        overlay.remove()
+        await vi.waitFor(() => expect(bridge.attach).toHaveBeenCalledTimes(2))
+        await mounted!.unmount()
+        mounted = undefined
+        expect(bridge.detach).toHaveBeenCalledTimes(2)
+      } finally {
+        overlay.remove()
+      }
+    })
+
+    it('streams frames, maps taps/touch-scrolls/typing, and isolates tabs in the remote view', async () => {
+      expect(framePoint({ left: 10, top: 20, width: 0, height: 300 }, { width: 800, height: 600 }, 50, 50)).toBeNull()
+      expect(framePoint({ left: 10, top: 20, width: 400, height: 300 }, { width: 800, height: 600 }, 210, 170))
+        .toEqual({ x: 400, y: 300 })
+
+      class FakeEventSource {
+        static latest: FakeEventSource | undefined
+        onopen: (() => void) | null = null
+        onmessage: ((e: { data: string }) => void) | null = null
+        onerror: (() => void) | null = null
+        closed = false
+        constructor(public url: string) { FakeEventSource.latest = this }
+        close() { this.closed = true }
+      }
+      const prevEventSource = globalThis.EventSource
+      globalThis.EventSource = FakeEventSource as unknown as typeof EventSource
+      try {
+        window.api = { invoke, on }
+        const container = await open()
+        const panel = container.querySelector('[aria-label="Browser"][role="tabpanel"]')!
+        expect(panel.querySelector('[aria-label="Address"]')).not.toBeNull()
+        expect(panel.textContent).not.toContain('only available in the Baton desktop app')
+        expect(panel.textContent).toContain('Connecting to the live page…')
+        expect(FakeEventSource.latest?.url).toBe(`/browser/${base.id}/stream`)
+
+        await reactAct(async () => {
+          FakeEventSource.latest!.onmessage?.({ data: JSON.stringify({ tabId: 7, width: 800, height: 600, jpeg: 'AAAA' }) })
+        })
+        const img = panel.querySelector<HTMLImageElement>('img[alt="Live page"]')!
+        expect(img).not.toBeNull()
+
+        // Tap maps (210, 170) inside rect (10, 20, 400, 300) onto (400, 300) in the 800x600 frame.
+        await reactAct(async () => {
+          img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 170, detail: 1 }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserClick', 7, 400, 300)
+
+        // Touch drag pans in 2D, clamps extreme deltas, and suppresses the drag-end click.
+        invoke.mockClear()
+        await reactAct(async () => {
+          img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          img.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 190, clientY: 120, pointerType: 'touch' }))
+          img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 190, clientY: 120, detail: 1 }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 360, 200, 40, 100)
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+
+        // Wheel deltas above 10_000 are clamped before reaching IPC validation.
+        invoke.mockClear()
+        await reactAct(async () => {
+          const wheel = Object.assign(
+            new WheelEvent('wheel', { bubbles: true, deltaX: -25_000, deltaY: 25_000 }),
+            { clientX: 210, clientY: 170 }
+          )
+          img.dispatchEvent(wheel)
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, -10_000, 10_000)
+
+        // Hidden input forwards typed text, Enter keydown, and Android-IME sentinel-deletion Backspace.
+        const input = panel.querySelector<HTMLInputElement>('[aria-label="Type into the page"]')!
+        await reactAct(async () => {
+          input.value = '\u200Bhi'
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }))
+          input.value = ''
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await vi.waitFor(() => {
+          expect(invoke).toHaveBeenCalledWith('browserType', 7, 'hi')
+          expect(invoke).toHaveBeenCalledWith('browserKey', 7, 'Enter')
+          expect(invoke).toHaveBeenCalledWith('browserKey', 7, 'Backspace')
+        })
+
+        // Switching to Tab 8 hides Tab 7's stale frame and blocks input until Tab 8's frame arrives.
+        invoke.mockClear()
+        state = { tabs: state.tabs.map((tab) => ({ ...tab, lastActive: tab.id === 8 })) }
+        await pushBrowser()
+        expect(panel.querySelector('img[alt="Live page"]')).toBeNull()
+        expect(panel.textContent).toContain('Connecting to the live page…')
+        await reactAct(async () => {
+          input.value = '\u200Bx'
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        expect(invoke).not.toHaveBeenCalledWith('browserType', expect.anything(), expect.anything())
+
+        await reactAct(async () => {
+          FakeEventSource.latest!.onmessage?.({ data: JSON.stringify({ tabId: 8, width: 800, height: 600, jpeg: 'BBBB' }) })
+        })
+        expect(panel.querySelector('img[alt="Live page"]')).not.toBeNull()
+      } finally {
+        globalThis.EventSource = prevEventSource
+      }
+    })
+  })
+
   it('shows the buttons that matter: finish or run again when idle, stop when running', () => {
     const idle = header({})
-    expect(idle).toContain('⇡ Open PR')
+    expect(idle).toContain('✓ Finish<')
     expect(idle).toContain('↻ Run Build again')
     expect(idle).not.toContain('■ Stop')
     const running = header({ status: 'running' })
     expect(running).toContain('■ Stop')
     expect(running).toContain('Working in Build…')
-    expect(running).not.toContain('⇡ Open PR')
+    expect(running).not.toContain('✓ Finish<')
     const waiting = [run({ question: 'Which color?' })]
     expect(header({ status: 'waiting' }, waiting)).toContain('Waiting for your answer below')
     expect(header({ status: 'waiting' }, waiting)).not.toContain('Which color?') // the question sits by the composer
-    expect(header({ pr_url: 'https://x/pull/1', finished_at: 't' })).toContain('⇡ Update PR') // a PR can take new commits
   })
 
   it('makes Resume primary for a blocked card and suppresses generic run again/finish actions', () => {
@@ -408,16 +550,12 @@ describe('TaskDialog side panel', () => {
     expect(html).toContain('>Resume<')
     expect(html).toContain('Resume reruns preflight')
     expect(html).not.toContain('↻ Run Build again')
-    expect(html).not.toContain('⇡ Open PR')
+    expect(html).not.toContain('✓ Finish<')
   })
 
-  it('does not offer finishing a card again once it is merged, published or finished', () => {
-    for (const mode of ['merge', 'publish', 'notify'] as const) {
-      for (const done of [{ merged_at: 't' }, { published_at: 't' }, { finished_at: 't' }]) {
-        const html = renderToStaticMarkup(<TaskDialog task={{ ...base, ...done, worktree_path: null }} tasks={[base]} columns={[build]} board={{ ...board, finish_mode: mode }} epics={[]} act={(p) => p} onClose={() => {}} />)
-        expect(html).not.toContain(finishButtonLabel({ ...board, finish_mode: mode }, base))
-      }
-    }
+  it('does not offer finishing a finished card again', () => {
+    const html = renderToStaticMarkup(<TaskDialog task={{ ...base, finished_at: 't', worktree_path: null }} tasks={[base]} columns={[build]} board={board} epics={[]} act={(p) => p} onClose={() => {}} />)
+    expect(html).not.toContain('✓ Finish<')
   })
 
   it('shows its board-local number in the header and edits the branch only before one exists', () => {
@@ -465,7 +603,6 @@ describe('TaskDialog side panel', () => {
     expect(running).toContain('Steer session')
     expect(running).toContain('>Steer<')
     expect(footer({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Ask a follow-up, request draft comments')
-    expect(header({ pr_number: 7, pr_url: 'https://x/pull/7' } as Partial<Task>)).not.toContain('⇡ Update PR') // a review card's headline isn't pushing
     expect(header({ pr_number: 7 } as Partial<Task>)).toContain('Generate review guide') // also after "Start session"
     expect(header({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Generate review guide')
     expect(header({})).not.toContain('review guide') // only PR cards
@@ -496,7 +633,7 @@ describe('TaskDialog Changes tab', () => {
   const task: Task = {
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Changes task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
-    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+    merge_base: null, pr_url: null, finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -863,7 +1000,7 @@ describe('TaskDialog verification', () => {
     id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, timeoutSeconds: 60
   }
   const board: Board = {
-    id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge',
+    id: 1, name: 'B', repo_path: '/r', base_branch: 'main', 
     verification_required: 1, verification_checks: [check]
   }
   const build: Column = {
@@ -873,8 +1010,8 @@ describe('TaskDialog verification', () => {
   const task: Task = {
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Verified task', description: '',
     branch: 'baton/10-verified', worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [],
-    blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null,
-    published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+    blocked: false, resolved: false, auto_start: 0, merge_base: null, pr_url: null,
+    finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   const run = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
     id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test', '--run'], cwd: '/wt/10/src',
@@ -920,7 +1057,7 @@ describe('TaskDialog verification', () => {
 
   it('allows a manual finish with current passing checks or a current override, but not with a stale override', () => {
     const passing = renderToStaticMarkup(<FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot()} />)
-    expect(passing).toContain('⇡ Merge into main')
+    expect(passing).toContain('✓ Finish<')
     expect(passing).not.toMatch(/<button class="btn-primary" disabled=""/)
     expect(passing).not.toContain('Required verification has not passed')
 
@@ -954,7 +1091,7 @@ describe('TaskDialog inline PR comment composer and go-to-file navigation', () =
   const task: Task = {
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Inline PR task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
-    merged_at: null, merge_base: null, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', published_at: null,
+    merge_base: null, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', 
     finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
@@ -1255,5 +1392,21 @@ index 1111111..2222222 100644
 
     await clickDom(openBtn!)
     expect(onOpenReviewGuide).toHaveBeenCalledWith('review-guide.json')
+  })
+})
+
+
+describe('normalizeBrowserUrl', () => {
+  it.each([
+    ['  localhost:3000/path  ', 'http://localhost:3000/path'],
+    ['preview.localhost:4200', 'http://preview.localhost:4200'],
+    ['127.0.0.1:8080', 'http://127.0.0.1:8080'],
+    ['[::1]:8080', 'http://[::1]:8080'],
+    ['example.com:8080/a', 'https://example.com:8080/a'],
+    ['https://example.com', 'https://example.com'],
+    ['about:blank', 'about:blank'],
+    ['javascript:void(0)', 'javascript:void(0)']
+  ])('normalises %s', (address, expected) => {
+    expect(normalizeBrowserUrl(address)).toBe(expected)
   })
 })

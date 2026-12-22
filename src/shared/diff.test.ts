@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   anchorComments,
+  diffLines,
   inlineDiffSpans,
   parseUnifiedDiff,
   resolveStepFileView,
@@ -209,5 +210,81 @@ describe('resolveStepFileView & anchorComments', () => {
     expect(delAnchored.byLine.size).toBe(1)
     expect([...delAnchored.byLine.keys()][0].oldLine).toBe(2)
     expect(delAnchored.unanchored).toEqual([])
+  })
+})
+
+describe('diffLines', () => {
+  it('returns all unchanged lines for identical strings and empty for two empty strings', () => {
+    expect(diffLines('', '')).toEqual([])
+    expect(diffLines('alpha\nbeta', 'alpha\nbeta')).toEqual([
+      { kind: 'unchanged', text: 'alpha' },
+      { kind: 'unchanged', text: 'beta' },
+    ])
+  })
+
+  it('handles empty to non-empty and non-empty to empty', () => {
+    expect(diffLines('', 'line 1\nline 2')).toEqual([
+      { kind: 'added', text: 'line 1' },
+      { kind: 'added', text: 'line 2' },
+    ])
+    expect(diffLines('line 1\nline 2', '')).toEqual([
+      { kind: 'removed', text: 'line 1' },
+      { kind: 'removed', text: 'line 2' },
+    ])
+  })
+
+  it('detects added, removed, and changed lines in order', () => {
+    const a = 'one\ntwo\nthree\nfour'
+    const b = 'one\nTWO\nthree\nfive\nfour'
+    expect(diffLines(a, b)).toEqual([
+      { kind: 'unchanged', text: 'one' },
+      { kind: 'removed', text: 'two' },
+      { kind: 'added', text: 'TWO' },
+      { kind: 'unchanged', text: 'three' },
+      { kind: 'added', text: 'five' },
+      { kind: 'unchanged', text: 'four' },
+    ])
+  })
+
+  it('diffs Mermaid blocks as raw text lines', () => {
+    const a = [
+      '# Architecture',
+      '',
+      '```mermaid',
+      'flowchart LR',
+      '  A[Client] --> B[Server]',
+      '```',
+    ].join('\n')
+    const b = [
+      '# Architecture',
+      '',
+      '```mermaid',
+      'flowchart LR',
+      '  A[Client] --> C[Gateway]',
+      '  C --> B[Server]',
+      '```',
+    ].join('\n')
+    expect(diffLines(a, b)).toEqual([
+      { kind: 'unchanged', text: '# Architecture' },
+      { kind: 'unchanged', text: '' },
+      { kind: 'unchanged', text: '```mermaid' },
+      { kind: 'unchanged', text: 'flowchart LR' },
+      { kind: 'removed', text: '  A[Client] --> B[Server]' },
+      { kind: 'added', text: '  A[Client] --> C[Gateway]' },
+      { kind: 'added', text: '  C --> B[Server]' },
+      { kind: 'unchanged', text: '```' },
+    ])
+  })
+
+  it('handles repeated lines and trailing newlines deterministically', () => {
+    expect(diffLines('x\ny\nx', 'x\nx')).toEqual([
+      { kind: 'unchanged', text: 'x' },
+      { kind: 'removed', text: 'y' },
+      { kind: 'unchanged', text: 'x' },
+    ])
+    expect(diffLines('a', 'a\n')).toEqual([
+      { kind: 'unchanged', text: 'a' },
+      { kind: 'added', text: '' },
+    ])
   })
 })

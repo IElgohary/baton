@@ -5,7 +5,7 @@ import { BoardHeader, freeWorkflowName } from './Board'
 import { clickDom, mountDom, typeInto } from './testDom'
 
 const data: BoardData = {
-  board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', finish_mode: 'notify', verification_required: 0, verification_checks: [] },
+  board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', verification_required: 0, verification_checks: [] },
   columns: [], tasks: [], epics: [], workflows: []
 }
 let mounted: Awaited<ReturnType<typeof mountDom>> | undefined
@@ -41,8 +41,8 @@ test('keeps the form and entered names after creation fails', async () => {
 })
 
 const harnesses: HarnessInfo[] = [
-  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [] },
-  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'] }
+  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [], added: false },
+  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'], added: false }
 ]
 const withQa: BoardData = {
   ...data,
@@ -80,10 +80,21 @@ test('unticking AGENTS.md creates only the workflow; without Ad-hoc the card wou
   window.api = { invoke, on: () => () => {} }
   const dialog = await openTemplate(data, 'pr-review')
   expect(dialog.textContent).toContain('in Backlog')
-  expect(dialog.textContent).toContain('Needs 4 parallel sessions')
+  expect(dialog.textContent).not.toContain('Raise to')
   await clickDom(dialog.querySelector('input[type="checkbox"]')!)
   await clickDom(dialog.querySelector('button[type="submit"]')!)
   expect(invoke).toHaveBeenCalledWith('createWorkflowFromTemplate', 1, 'pr-review', 'Review PR', null)
+})
+
+test('a template that needs more sessions than the limit allows offers to raise it', async () => {
+  const invoke = vi.fn(async (channel: string) => channel === 'getSettings' ? { maxConcurrency: 3, maxTurns: 8 } : { workflow: { id: 2 } })
+  window.api = { invoke: invoke as never, on: () => () => {} }
+  const dialog = await openTemplate(data, 'pr-review')
+  const submit = dialog.querySelector('button[type="submit"]')!
+  expect(submit.textContent).toBe('Raise to 4 and add')
+  await clickDom(submit)
+  expect(invoke.mock.calls.map((c) => c[0])).toEqual(['getSettings', 'saveSettings', 'createWorkflowFromTemplate'])
+  expect(invoke).toHaveBeenCalledWith('saveSettings', { maxConcurrency: 4, maxTurns: 8 })
 })
 
 test('freeWorkflowName numbers a taken name', () => {

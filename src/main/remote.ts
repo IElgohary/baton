@@ -1,9 +1,11 @@
+import { isWindowChannel } from './browser-ipc'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import { extname, resolve, sep } from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
 import type { PushEvent } from '../shared/types'
+import type { BrowserFrame } from '../shared/browser-view'
 
 export const REMOTE_PORT = 4747
 const MAX_BODY = 30_000_000 // above ipc-args MAX_ATTACHMENT_BASE64
@@ -32,12 +34,20 @@ const TYPES: Record<string, string> = {
 
 export type CallResult = { value?: unknown } | { error: string }
 
+/** Live view of a card's browser (see browser-stream.ts). `watch` throws for a card with no browser. */
+export interface RemoteBrowser {
+  watch(taskId: number, listener: (frame: BrowserFrame) => void, onEnd?: () => void): () => void
+}
+
 /**
  * The app over HTTP for the user's own devices: the built renderer, `POST /api/<method>` (same path as IPC) and
  * `GET /events` (server-sent push events). The link from Settings carries the token once; it is swapped for a cookie.
  */
-export function createRemoteServer(o: { token: string; rendererDir: string; call: (name: string, args: unknown[]) => Promise<CallResult> }) {
+export function createRemoteServer(o: {
+  token: string; rendererDir: string; call: (name: string, args: unknown[]) => Promise<CallResult>; browser?: RemoteBrowser
+}) {
   const clients = new Set<ServerResponse>()
+  const streams = new Map<ServerResponse, () => void>()
   const send = (res: ServerResponse, code: number, text: string) => {
     res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' })
     res.end(text)
@@ -68,9 +78,14 @@ export function createRemoteServer(o: { token: string; rendererDir: string; call
       return
     }
 
+    const stream = /^\/browser\/([1-9]\d{0,14})\/stream$/.exec(url.pathname)
+    if (stream) return streamBrowser(req, res, Number(stream[1]))
+
     if (url.pathname.startsWith('/api/')) {
       // A JSON content type can't be sent cross-site without a CORS preflight, which this server never allows.
       if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json') return send(res, 400, 'Bad request')
+      const name = decodeURIComponent(url.pathname.slice(5))
+      if (isWindowChannel(name)) return send(res, 403, 'Not available remotely')
       let body = ''
       for await (const chunk of req) {
         body += chunk
@@ -79,7 +94,7 @@ export function createRemoteServer(o: { token: string; rendererDir: string; call
       let args: unknown
       try { args = JSON.parse(body) } catch { return send(res, 400, 'Bad JSON') }
       if (!Array.isArray(args)) return send(res, 400, 'Bad request')
-      const r = await o.call(decodeURIComponent(url.pathname.slice(5)), args)
+      const r = await o.call(name, args)
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
       return res.end(JSON.stringify(r))
     }
@@ -97,9 +112,48 @@ export function createRemoteServer(o: { token: string; rendererDir: string; call
     }
   }
 
+  /** Server-sent JPEG frames of one card's selected tab. The viewer's stop runs when the connection closes. */
+  function streamBrowser(req: IncomingMessage, res: ServerResponse, taskId: number) {
+    if (req.method !== 'GET') return send(res, 405, 'Method not allowed')
+    if (!o.browser) return send(res, 404, 'Not found')
+    let ping: ReturnType<typeof setInterval> | undefined
+    let stop: (() => void) | undefined
+    let closed = false
+    let ended = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      if (ping) clearInterval(ping)
+      streams.delete(res)
+      stop?.()
+    }
+    try {
+      stop = o.browser.watch(taskId, (frame) => {
+        // A slow link skips frames instead of queueing them.
+        if (!res.writableEnded && !res.writableNeedDrain) res.write(`data: ${JSON.stringify(frame)}\n\n`)
+      }, () => {
+        ended = true
+        cleanup()
+        if (!res.writableEnded) res.end()
+      })
+    } catch {
+      return send(res, 404, 'No browser for this card')
+    }
+    if (ended) { stop(); return }
+    streams.set(res, cleanup)
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' })
+    res.flushHeaders()
+    ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n') }, 25_000)
+    res.on('close', cleanup)
+  }
+
   return {
     server,
     push(e: PushEvent) { for (const c of clients) c.write(`data: ${JSON.stringify(e)}\n\n`) },
-    close() { for (const c of clients) c.end(); server.close() }
+    close() {
+      for (const c of clients) c.end()
+      for (const [s, cleanup] of [...streams]) { cleanup(); if (!s.writableEnded) s.end() }
+      server.close()
+    }
   }
 }

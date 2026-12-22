@@ -22,7 +22,7 @@ export function EpicArtifacts({ epicId, artifacts, act, reload }: { epicId: numb
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
         <p className="flex-1 text-xs text-neutral-500">
-          Documents for the whole epic. Tasks see a list of them and open one only when they need it, so put what each task must know in its description.
+          Other documents of this epic (the design has its own tab). Tasks see a list of them, including the design, and open one only when they need it, so put what each task must know in its description.
         </p>
         <button className="btn" onClick={() => setEditing({ id: null, name: 'design.md', content: '' })}>+ Add document</button>
       </div>

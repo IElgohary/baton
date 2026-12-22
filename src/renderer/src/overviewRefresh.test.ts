@@ -1,8 +1,9 @@
 import { expect, test, vi } from 'vitest'
 import { createOverviewLoader, refetchesOn } from './overviewRefresh'
 
-test('a changed push refetches the Overview; session and breakdown pushes do not', () => {
+test('a changed push refetches the Overview; card and session pushes do not', () => {
   expect(refetchesOn({ type: 'changed' })).toBe(true)
+  expect(refetchesOn({ type: 'browser', taskId: 2 })).toBe(false)
   expect(refetchesOn({ type: 'session', runId: 1, taskId: 2, event: { kind: 'text', text: 'hi' } })).toBe(false)
   expect(refetchesOn({ type: 'breakdown', epicId: 3, event: { kind: 'text', text: 'hi' } })).toBe(false)
 })

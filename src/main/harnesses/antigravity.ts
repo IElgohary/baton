@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   derivedUsageEventId,
   durationMsFromSeconds,
@@ -20,6 +22,23 @@ import type { Harness, ParsedEvent } from './types'
 const READ_ONLY_SETTINGS = JSON.stringify({
   permissions: { allow: [], deny: ['command(*)', 'write_file(*)', 'mcp(*)'] }
 })
+
+/**
+ * Full-auto browser access. agy 1.6.1 reads MCP servers from `.agents/mcp_config.json` in a workspace root
+ * (`--add-dir`), not from `--settings`, which rejects `mcpServers`. It sends configured headers literally
+ * (`${VAR}` is not expanded), so the token is written into that file. The file lives in the session's own
+ * 0700 scratch directory, which the session removes when it ends. `--no-server` keeps this process's MCP
+ * connection, and the token it holds, out of any shared agy server.
+ */
+function browserArgs(url: string, scratchDir: string, token: string | undefined): string[] {
+  if (!token) throw new Error('Antigravity browser access needs BATON_BROWSER_TOKEN in the session environment')
+  const config = join(scratchDir, '.agents')
+  mkdirSync(config, { mode: 0o700 })
+  writeFileSync(join(config, 'mcp_config.json'), JSON.stringify({
+    mcpServers: { baton_browser: { url, headers: { Authorization: `Bearer ${token}` } } }
+  }), { mode: 0o600, flag: 'wx' })
+  return ['--add-dir', scratchDir, '--no-server']
+}
 
 const MAX_TOOL_OUTPUT = 20_000
 
@@ -81,6 +100,9 @@ export const antigravity: Harness = {
   id: 'antigravity',
   name: 'Antigravity',
   bin: 'agy',
+  // Read-only gets no browser: in agy 1.6.1 a `mcp(*)` deny overrides the allows tested, so `baton_browser`
+  // can't be allowed while other MCP servers stay denied. See ARCHITECTURE.md (Harnesses, Antigravity).
+  browser: { full: true, read: false },
   loginArgs: [], // first interactive launch signs in
 
   async probe(run) {
@@ -138,7 +160,7 @@ export const antigravity: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, addDirs }) {
+  sessionArgs({ model, permission, resume, addDirs, browser }, env) {
     return [
       '--print=', // stream mode: the prompt comes from stdin
       '--input-format', 'stream-json',
@@ -146,8 +168,9 @@ export const antigravity: Harness = {
       ...(model ? ['--model', model] : []),
       ...(resume ? ['--conversation', resume] : []),
       ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
-      // Fail closed: anything but an explicit 'full' gets the read-only rules.
-      ...(permission === 'full' ? ['--dangerously-skip-permissions'] : ['--settings', READ_ONLY_SETTINGS])
+      // Fail closed: anything but an explicit 'full' gets the read-only rules, and never a browser.
+      ...(permission === 'full' ? ['--dangerously-skip-permissions'] : ['--settings', READ_ONLY_SETTINGS]),
+      ...(permission === 'full' && browser ? browserArgs(browser.url, browser.scratchDir, env?.BATON_BROWSER_TOKEN) : [])
     ]
   },
 
@@ -155,7 +178,7 @@ export const antigravity: Harness = {
 
   promptNote: (permission) => permission !== 'full'
     // Under these deny rules only read_file works: list_dir / find_by_name / grep_search are blocked too.
-    ? '\n\n(Read-only session: shell commands, directory listing/search tools, file edits and MCP tools are blocked. Inspect the code with read_file — start from manifests and entry points and follow imports.)'
+    ? '(Effective permission: read-only. File writes and shell commands are blocked; list_dir, find_by_name and grep_search are also blocked. Use read_file to inspect files, and navigate from known files. No network restriction is configured here. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser() {

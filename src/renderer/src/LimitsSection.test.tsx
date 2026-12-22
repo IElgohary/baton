@@ -92,7 +92,13 @@ function snapshot(limits: SharedLimitRecord[], harnesses: HarnessLimitsSnapshot[
 }
 
 function render(props: Parameters<typeof LimitsSection>[0]): string {
-  return renderToStaticMarkup(createElement(LimitsSection, props))
+  const defaultHarnesses = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: '/bin/agy', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false }
+  ]
+  return renderToStaticMarkup(createElement(LimitsSection, { harnesses: defaultHarnesses, ...props }))
 }
 
 describe('limit formatting', () => {
@@ -289,5 +295,57 @@ describe('LimitsSection', () => {
     expect(html).toContain('Refresh limits')
     expect(html).toContain('Limits have not been checked yet.')
     expect(html).not.toContain('Context capacity')
+  })
+
+  it('titles harness panels from the supplied harness list and updates on rename', () => {
+    const harnesses = [
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'claude-1a2b3c4d', name: 'Work', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: true }
+    ]
+    const multiSnapshot: LimitsSnapshot = {
+      ...snapshot,
+      limits: [],
+      harnesses: [
+        { harnessId: 'claude', status: 'available', checkedAt: '2026-04-16T09:00:00.000Z', error: null, records: [], unavailable: [] },
+        { harnessId: 'claude-1a2b3c4d', status: 'available', checkedAt: '2026-04-16T09:00:00.000Z', error: null, records: [], unavailable: [] }
+      ]
+    }
+
+    const initial = render({ snapshot: multiSnapshot, harnesses })
+    expect(initial).toContain('data-harness="claude"')
+    expect(initial).toContain('data-harness="claude-1a2b3c4d"')
+    expect(initial).toContain('>Claude Code<')
+    expect(initial).toContain('>Work<')
+
+    const renamed = render({
+      snapshot: multiSnapshot,
+      harnesses: harnesses.map((h) => (h.id === 'claude-1a2b3c4d' ? { ...h, name: 'Company' } : h))
+    })
+    expect(renamed).toContain('>Company<')
+    expect(renamed).not.toContain('>Work<')
+  })
+
+  it('uses built-in harness names from the list and falls back to raw id when missing', () => {
+    const harnesses = [
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: '/bin/agy', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+      { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false }
+    ]
+    const multiSnapshot: LimitsSnapshot = {
+      ...snapshot,
+      limits: [],
+      harnesses: [
+        ...harnesses.map((h) => ({ harnessId: h.id, status: 'available' as const, checkedAt: '2026-04-16T09:00:00.000Z', error: null, records: [], unavailable: [] })),
+        { harnessId: 'claude-deadbeef', status: 'available', checkedAt: '2026-04-16T09:00:00.000Z', error: null, records: [], unavailable: [] }
+      ]
+    }
+
+    const html = render({ snapshot: multiSnapshot, harnesses })
+    expect(html).toContain('>Claude Code<')
+    expect(html).toContain('>Codex<')
+    expect(html).toContain('>Antigravity<')
+    expect(html).toContain('>pi<')
+    expect(html).toContain('>claude-deadbeef<')
   })
 })

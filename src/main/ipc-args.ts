@@ -1,5 +1,6 @@
 import type { Api } from './api'
 import { validateAnalyticsQuery } from '../shared/analytics'
+import { BROWSER_KEYS } from '../shared/browser-view'
 
 /**
  * Argument checks for every API method, run before the method on each IPC call. Renderer input is untrusted:
@@ -17,8 +18,14 @@ const index: Check = (v) => Number.isSafeInteger(v) && (v as number) >= 0
 const flag: Check = (v) => v === 0 || v === 1
 const str: Check = (v) => typeof v === 'string' && v.length <= MAX_TEXT
 const queryStr: Check = (v) => typeof v === 'string' && v.length <= MAX_QUERY
+/** Browser addresses; the host still allows only http, https and about:blank. */
+const url: Check = (v) => typeof v === 'string' && v.length <= 2048
 const base64Str: Check = (v) => typeof v === 'string' && v.length <= MAX_ATTACHMENT_BASE64
 const bool: Check = (v) => typeof v === 'boolean'
+/** Pointer position in the remote view's frame, in pixels. */
+const coordinate: Check = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 16_384
+const scrollDelta: Check = (v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 10_000
+const typedText: Check = (v) => typeof v === 'string' && v.length <= 1000
 const color: Check = (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v)
 const obj: Check = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
 const opt = (c: Check): Check => (v) => v === undefined || c(v)
@@ -33,7 +40,10 @@ const shape = (fields: Record<string, Check>): Check => (v) =>
   obj(v) && Object.keys(v as object).every((k) => Object.hasOwn(fields, k)) &&
   Object.entries(fields).every(([k, c]) => c((v as Record<string, unknown>)[k]))
 
-const draftTask = shape({ title: str, description: str, blockedBy: arrayOf(index) })
+const draftTask = shape({
+  title: str, description: str, blockedBy: arrayOf(index), blockedByCards: opt(arrayOf(id)),
+  workflow: opt((v) => (typeof v === 'number' ? id(v) : str(v)))
+})
 /** The shared validator rejects unknown keys, malformed dates, reversed ranges and empty filters. */
 const analyticsQuery: Check = (v) => {
   try {
@@ -130,11 +140,22 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   // boards
   listBoards: [],
   getBoard: [id],
+  getBrowserState: [id],
+  browserNewTab: [id, opt(url)],
+  browserCloseTab: [id],
+  browserSelectTab: [id],
+  browserNavigate: [id, url],
+  browserBack: [id],
+  browserForward: [id],
+  browserReload: [id],
+  browserClick: [id, coordinate, coordinate],
+  browserType: [id, typedText],
+  browserKey: [id, oneOf(...BROWSER_KEYS)],
+  browserScroll: [id, coordinate, coordinate, scrollDelta, scrollDelta],
   newBoard: [],
   listBranches: [id],
   renameBoard: [id, str],
   updateBaseBranch: [id, str],
-  setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
   updateBoardVerification: [id, verificationConfig],
   updateBoardScripts: [id, scriptConfig],
   updateBoardScriptConfig: [id, scriptConfig],
@@ -150,6 +171,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   duplicateColumn: [id],
   updateColumn: [id, patch({
     name: str, is_done: flag, finish_on_enter: flag, trigger: triggerArg,
+    review_role: nullable(oneOf('review', 'pr-review')),
+    build_role: nullable(oneOf('build')),
     script: columnScript,
     verify: nullable(shape({ onSuccess: nullable(id), onFailure: nullable(id) }))
   })],
@@ -207,26 +230,34 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   dismissEpic: [id],
   listOverview: [],
   getBreakdown: [id],
+  listEpicSessions: [id],
+  getEpicSession: [id],
   startBreakdown: [id, str, str],
   startBrainstorm: [id, str, str],
+  sendEpicChat: [id, str, str, str],
   answerBreakdown: [id, str, attachmentIds],
-  sendEpicMessage: [id, str, attachmentIds],
-  stopBreakdown: [id],
   listEpicArtifacts: [id],
   saveEpicArtifact: [id, str, str],
   deleteEpicArtifact: [id],
+  stopBreakdown: [id],
   discardDraft: [id],
   approveDraft: [id, arrayOf(draftTask), opt(bool), opt(nullable(id))],
-  addVerifyTask: [id],
-  addAdhocColumn: [id],
+  createEpicContextTask: [id],
+  reviewEpicTasksFromCard: [id],
   openEpicWorktree: [id],
   removeEpicWorktree: [id],
+  listEpicDesignVersions: [id],
+  getEpicDesignVersion: [id, id],
+  saveEpicDesign: [id, str, opt(str)],
   // settings & harnesses
   getSettings: [],
-  saveSettings: [obj],
+  saveSettings: [(v) => obj(v) && opt(bool)((v as Record<string, unknown>).browserEnabled)],
   getRemoteAccess: [],
   listHarnesses: [opt(bool)],
   loginHarness: [str],
+  addHarness: [str, str],
+  renameHarness: [str, str],
+  removeHarness: [str],
   // prs
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],

@@ -26,7 +26,8 @@ export function localPath(href?: string): string | null {
   if (href.startsWith('file://')) {
     try { return decodeURIComponent(new URL(href).pathname) } catch { return null }
   }
-  return /^\/(?!\/)/.test(href) || /^[A-Za-z]:[\\/]/.test(href) ? href : null
+  if (!/^\/(?!\/)/.test(href) && !/^[A-Za-z]:[\\/]/.test(href)) return null
+  try { return decodeURIComponent(href) } catch { return href } // Markdown percent-encodes spaces in a link
 }
 
 const linkClass = 'text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300'
