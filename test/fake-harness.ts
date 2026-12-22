@@ -65,6 +65,9 @@ process.stdin.on('data', (c) => {
       out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([
         { title: 'Schema', description: 'db', blockedBy: [] }, { title: 'API', blockedBy: [0, 5] }, { title: '' }]) + '\\n</artifact>\\n[DONE]' })
     }
+    if (scenario === 'epicdocs') out({ t: 'end', v: resume
+      ? 'Noted.\\n[DONE]'
+      : '<artifact name="design.md">\\n# Design\\nUse tabs.\\n</artifact>\\n<artifact name="tasks.json">\\n[{"title":"A","description":"Use tabs. See design.md."}]\\n</artifact>\\n[DONE]' })
     if (scenario === 'baddraft') out({ t: 'end', v: msg.includes('not valid JSON')
       ? '<artifact name="tasks.json">\\n[{"title": "Fixed", "description": "show a \\\\"hint\\\\""}]\\n</artifact>\\n[DONE]'
       : '<artifact name="tasks.json">\\n[{"title": "Broken", "description": "show a "hint""}]\\n</artifact>\\n[DONE]' })

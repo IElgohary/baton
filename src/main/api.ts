@@ -871,7 +871,19 @@ export function createApi(d: ApiDeps) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.breakdowns.answer(epicId, text.trim(), attachmentIds)
     },
+    sendEpicMessage(epicId: number, text: string, attachmentIds: number[] = []) {
+      d.breakdowns.send(epicId, text, attachmentIds)
+    },
     stopBreakdown: (epicId: number) => d.breakdowns.stop(epicId),
+    listEpicArtifacts: (epicId: number) => d.db.listEpicArtifacts(epicId),
+    saveEpicArtifact(epicId: number, name: string, content: string) {
+      const n = name.trim()
+      if (!n) throw new Error('Give the document a name')
+      if (n === 'tasks.json') throw new Error('tasks.json is reserved for proposed tasks')
+      if (!d.db.getEpic(epicId)) throw new Error(`Epic ${epicId} not found`)
+      d.db.saveEpicArtifact(epicId, n, content)
+    },
+    deleteEpicArtifact: (id: number) => d.db.deleteEpicArtifact(id),
     discardDraft(epicId: number) {
       d.db.setEpicDraft(epicId, null)
       d.db.setEpicState(epicId, { attention: null })

@@ -50,6 +50,8 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 | `run_search` | folded human/agent conversation text per session, updated at turn boundaries |
 | `search_fts` | FTS5 `trigram` index over tasks, folded session conversations, artifacts, and epics |
 | `artifacts` | documents agents saved, one per task and name |
+| `epic_artifacts` | documents an epic's brainstorm/breakdown sessions (or the user) saved, one per epic and name |
+| `epic_sessions` | the epic's chat: mode, harness, model, harness session id and transcript, so it can be resumed after a restart |
 | `attachments` | user-attached photos and documents on tasks, epics, and user turns (files live in `userData/attachments`) |
 | `settings` | parallel runs, idle timeout, max turns, binary path overrides, notification toggles |
 
@@ -124,6 +126,12 @@ A board can hold several workflows. A workflow is only a **name + entry column**
 - Auto-start is workflow-aware: a blocked card in Backlog advances to its own workflow's entry column, not whichever trigger happens to be first by board position.
 
 The workflows migration creates one `Default` workflow per existing board, marks its Backlog and Done as shared, assigns every other column and every task to `Default`, and preserves all column positions, triggers, routes, task positions and statuses. Existing boards therefore behave exactly as before until a second workflow is added.
+
+## Epic chat and documents
+
+The epic dialog has the same tabs as a card: Overview, Activity (the chat), Proposed tasks (only with a draft) and Artifacts. Brainstorm and breakdown are the first turns of one chat per epic. When a turn ends, `breakdown.ts` saves the transcript and harness session id to `epic_sessions`; `send()` (`api.sendEpicMessage`) continues it with a new message, in a fresh checkout and resuming the harness session (or replaying the saved conversation when the harness has none). A follow-up that saves no new `epic.md` or `tasks.json` changes nothing else, so a discarded draft doesn't come back.
+
+Every artifact an epic session saves goes to `epic_artifacts`, except `tasks.json` (the draft) and, in a brainstorm, `epic.md` (the description). Tickets don't get the content in their prompt: before a ticket's session starts, `attachments.writeEpicDocs` writes the documents to `<attachments>/epics/<id>/artifacts/`, a folder the ticket's agent can already read (`--add-dir`), and the prompt gets only a list of names and paths (`{{epic.artifacts}}`, appended when the prompt doesn't use it). The breakdown prompt asks the agent to copy what each ticket needs from the documents into that ticket's description.
 
 ## Verify cards
 

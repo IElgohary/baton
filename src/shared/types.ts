@@ -402,6 +402,10 @@ export interface Breakdown {
   /** Set while the session is paused on a [QUESTION], waiting for `answer()`. */
   question: string | null
   mode?: 'brainstorm' | 'breakdown'
+  /** A chat exists (live or saved) that a follow-up message can continue. */
+  hasSession?: boolean
+  harness?: string
+  model?: string
 }
 
 /** A document an agent saved for the user and later steps (plan, report…). Same name = replaced. */
@@ -410,6 +414,15 @@ export interface Artifact {
   task_id: number
   run_id: number
   column_id: number
+  name: string
+  content: string
+  updated_at: string
+}
+
+/** A document an epic's planning session (or the user) saved. Tickets of the epic read it on demand. */
+export interface EpicArtifact {
+  id: number
+  epic_id: number
   name: string
   content: string
   updated_at: string

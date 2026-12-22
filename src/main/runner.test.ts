@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -1634,6 +1634,54 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   await until(() => encoded.length === 6 && db.getTask(taskId).status === 'succeeded')
   expect(encoded[5].attachments).toEqual([])
   expect(encoded[5].text).not.toContain('late-spec.md')
+})
+
+test('a task of an epic is told where the epic documents are, without their content, and can read that folder', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
+  const boardId = db.createBoard('b', '/repo', 'main', 'spy')
+  const [backlog, plan] = db.getBoard(boardId).columns
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ok', permission: 'read', prompt: 'Do {{task.title}}', onSuccess: null, onFailure: null } })
+  const encoded: string[] = []
+  const seenAddDirs: (string[] | undefined)[] = []
+  const spy = {
+    ...fake, id: 'spy',
+    sessionArgs: (o: Parameters<typeof fake.sessionArgs>[0]) => { seenAddDirs.push(o.addDirs); return fake.sessionArgs(o) },
+    encodeTurn: (text: string, atts?: HarnessAttachment[]) => { encoded.push(text); return fake.encodeTurn!(text, atts) }
+  }
+  const root = mkdtempSync(join(tmpdir(), 'baton-runner-docs-'))
+  const attachments = createAttachments({ db, rootDir: join(root, 'attachments') })
+  const runner = createRunner({
+    db, harnesses: [spy], attachments, spawn,
+    git: {
+      ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
+      branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
+      merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
+      headSha: async () => '0000000000000000000000000000000000000000', isAncestor: async () => true,
+      logOneline: async () => '', diffStat: async () => ''
+    },
+    resolveBin: () => process.execPath, worktreeRoot: join(root, 'wt'), push: () => {}
+  })
+  const epicId = db.createEpic(boardId, 'UX audit', 'Audit it', '#000000')
+  db.saveEpicArtifact(epicId, 'ux-audit.md', '# SECRET AUDIT BODY')
+  const withEpic = db.createTask(boardId, backlog.id, 'In epic')
+  db.updateTask(withEpic, { epic_id: epicId })
+  const alone = db.createTask(boardId, backlog.id, 'Alone')
+
+  db.moveTask(withEpic, plan.id, 0)
+  runner.onEnter(withEpic)
+  await until(() => db.getTask(withEpic).status === 'succeeded')
+  const path = join(attachments.dirForEpic(epicId), 'artifacts', 'ux-audit.md')
+  expect(encoded[0]).toContain('Epic documents')
+  expect(encoded[0]).toContain(`- ux-audit.md: ${path}`)
+  expect(encoded[0]).not.toContain('SECRET AUDIT BODY')
+  expect(readFileSync(path, 'utf8')).toBe('# SECRET AUDIT BODY')
+  expect(seenAddDirs[0]).toContain(attachments.dirForEpic(epicId))
+
+  db.moveTask(alone, plan.id, 0)
+  runner.onEnter(alone)
+  await until(() => db.getTask(alone).status === 'succeeded')
+  expect(encoded[1]).not.toContain('Epic documents')
 })
 
 test('a PR session (startAdhoc) waits for a free slot instead of exceeding maxConcurrency', async () => {

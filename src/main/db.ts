@@ -40,7 +40,7 @@ import {
 } from '../shared/analytics'
 import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/pricing'
 import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
-import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
+import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, EpicArtifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
 import { defaultWorkflow } from '../shared/workflows'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { applyPrCommentDraftPatch } from './prs'
@@ -617,6 +617,19 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
+  },
+  // 33: documents an epic's planning sessions saved (design.md, an audit…), and the epic's resumable chat
+  ({ exec }) => {
+    exec(`
+      CREATE TABLE IF NOT EXISTS epic_artifacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE (epic_id, name));
+      CREATE TABLE IF NOT EXISTS epic_sessions (
+        epic_id INTEGER PRIMARY KEY REFERENCES epics(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', session_id TEXT,
+        events TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+    `)
   }
 ]
 
@@ -2333,6 +2346,28 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     closeOpenRuns(taskId: number, summary: string) {
       run("UPDATE runs SET ended_at = datetime('now'), ok = 0, summary = ?, question = NULL WHERE task_id = ? AND ended_at IS NULL",
         summary, taskId)
+    },
+
+    // epic artifacts: documents an epic's planning sessions (or the user) saved; tickets read them on demand
+    saveEpicArtifact(epicId: number, name: string, content: string) {
+      run(`INSERT INTO epic_artifacts (epic_id, name, content) VALUES (?, ?, ?)
+           ON CONFLICT(epic_id, name) DO UPDATE SET content = excluded.content, updated_at = datetime('now')`, epicId, name, content)
+    },
+    listEpicArtifacts: (epicId: number) => all<EpicArtifact>('SELECT * FROM epic_artifacts WHERE epic_id = ? ORDER BY name', epicId),
+    deleteEpicArtifact: (id: number) => void run('DELETE FROM epic_artifacts WHERE id = ?', id),
+    /** The epic's chat, kept so it can be resumed after a restart. */
+    saveEpicSession(s: { epic_id: number; mode: string; harness: string; model: string; session_id: string | null; events: SessionEvent[] }) {
+      run(`INSERT INTO epic_sessions (epic_id, mode, harness, model, session_id, events) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(epic_id) DO UPDATE SET mode = excluded.mode, harness = excluded.harness, model = excluded.model,
+             session_id = excluded.session_id, events = excluded.events, updated_at = datetime('now')`,
+        s.epic_id, s.mode, s.harness, s.model, s.session_id, JSON.stringify(s.events))
+    },
+    getEpicSession(epicId: number): { mode: 'brainstorm' | 'breakdown'; harness: string; model: string; session_id: string | null; events: SessionEvent[] } | undefined {
+      const r = get<Row>('SELECT * FROM epic_sessions WHERE epic_id = ?', epicId)
+      if (!r) return undefined
+      let events: SessionEvent[] = []
+      try { events = JSON.parse(String(r.events)) as SessionEvent[] } catch { /* unreadable: start the transcript over */ }
+      return { mode: r.mode as 'brainstorm' | 'breakdown', harness: String(r.harness), model: String(r.model), session_id: (r.session_id as string | null) ?? null, events }
     },
 
     // artifacts

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { NotifyKind, PushEvent } from '../shared/types'
 import { createAttachments } from './attachments'
-import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
+import { brainstormPrompt, breakdownPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
@@ -390,4 +390,38 @@ test('brainstorm & answer pass epic and message attachments to the harness', asy
   const userEvents = bd.get(epicId).events.filter((e) => e.kind === 'user')
   expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['flow.png'])
   expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['providers.txt'])
+})
+
+test('a session keeps every artifact except tasks.json on the epic, and the chat can be resumed after a restart', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'x', '#000')
+  const make = () => createBreakdowns({ ...checkouts(), db, harnesses: [fake], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const first = make()
+  expect(() => first.send(epic, 'hello')).toThrow(/no chat yet/)
+  first.start(epic, 'fake', 'epicdocs')
+  await waitFor(() => !first.get(epic).running)
+  expect(first.get(epic).error).toBeNull()
+  expect(db.listEpicArtifacts(epic).map((a) => [a.name, a.content.trim()])).toEqual([['design.md', '# Design\nUse tabs.']])
+  expect(db.getEpic(epic)?.draft?.[0].description).toBe('Use tabs. See design.md.')
+  db.setEpicDraft(epic, null) // the user approved or discarded it
+
+  // "Restart": a new instance only has what was saved.
+  const second = make()
+  expect(second.get(epic)).toMatchObject({ running: false, hasSession: true, mode: 'breakdown', harness: 'fake' })
+  expect(second.get(epic).events.length).toBeGreaterThan(0)
+  second.send(epic, 'any news?')
+  expect(second.get(epic).running).toBe(true)
+  await waitFor(() => !second.get(epic).running)
+  expect(second.get(epic).error).toBeNull()
+  const texts = second.get(epic).events.flatMap((e) => (e.kind === 'text' ? [e.text] : []))
+  expect(texts.some((t) => t.startsWith('resumed:sess-'))).toBe(true) // the harness session was resumed
+  expect(db.getEpic(epic)?.draft).toBeNull() // a chat reply doesn't bring a discarded draft back
+  expect(db.getEpic(epic)?.attention).toBe('done')
+})
+
+test('breakdown and brainstorm prompts list the epic documents and ask for what each task needs inside its description', () => {
+  expect(breakdownPrompt('E', 'd', ['design.md'])).toMatch(/already has these documents: design\.md/)
+  expect(breakdownPrompt('E', 'd')).toMatch(/write into each\s+task description everything/)
+  expect(brainstormPrompt('E', 'd', ['a.md'])).toContain('a.md')
 })

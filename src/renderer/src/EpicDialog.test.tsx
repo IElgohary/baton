@@ -187,3 +187,22 @@ describe('EpicDialog proposed tasks scrolling', () => {
     expect(scrollSpy).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('EpicDialog tabs', () => {
+  it('has Overview, Activity and Artifacts tabs like a card, and no message box before there is a chat', () => {
+    const html = renderToStaticMarkup(
+      <EpicDialog epic={baseEpic} columns={[]} harnesses={[]} act={dummyAct} onClose={() => {}} />
+    )
+    for (const name of ['Overview', 'Activity', 'Artifacts']) expect(html).toMatch(new RegExp(`role="tab"[^>]*>${name}`))
+    expect(html).not.toContain('Proposed tasks</button>') // only with a draft
+    expect(html).not.toContain('aria-label="Message"')
+    expect(html).toContain('No documents yet')
+  })
+
+  it('offers a Proposed tasks tab when there is a draft', () => {
+    const html = renderToStaticMarkup(
+      <EpicDialog epic={{ ...baseEpic, description: 'd', draft: [{ title: 'A', description: '', blockedBy: [] }] }} columns={[]} harnesses={[]} act={dummyAct} onClose={() => {}} />
+    )
+    expect(html).toMatch(/role="tab"[^>]*>Proposed tasks/)
+  })
+})

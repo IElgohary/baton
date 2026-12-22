@@ -691,7 +691,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(33)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2358,6 +2358,24 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(32)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(33)
   upgraded.close()
+})
+
+test('epic artifacts are saved per epic and name, and go away with the epic; the epic chat is stored', () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const epic = db.createEpic(boardId, 'E', '', '#000')
+  const other = db.createEpic(boardId, 'F', '', '#000')
+  db.saveEpicArtifact(epic, 'design.md', 'v1')
+  db.saveEpicArtifact(epic, 'design.md', 'v2')
+  db.saveEpicArtifact(other, 'design.md', 'other')
+  expect(db.listEpicArtifacts(epic).map((a) => [a.name, a.content])).toEqual([['design.md', 'v2']])
+  db.saveEpicSession({ epic_id: epic, mode: 'brainstorm', harness: 'fake', model: '', session_id: 's1', events: [{ kind: 'info', text: 'hi' }] })
+  expect(db.getEpicSession(epic)).toEqual({ mode: 'brainstorm', harness: 'fake', model: '', session_id: 's1', events: [{ kind: 'info', text: 'hi' }] })
+  db.deleteEpicArtifact(db.listEpicArtifacts(other)[0].id)
+  expect(db.listEpicArtifacts(other)).toEqual([])
+  db.deleteEpic(epic)
+  expect(db.listEpicArtifacts(epic)).toEqual([])
+  expect(db.getEpicSession(epic)).toBeUndefined()
 })

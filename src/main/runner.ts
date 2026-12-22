@@ -9,7 +9,7 @@ import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, Run, Sess
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
-import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
+import { dedupeAttachments, formatAttachmentsSection, formatEpicDocsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
@@ -607,6 +607,10 @@ export function createRunner(d: RunnerDeps) {
       const newContextAtts = sentInReuse ? contextAtts.filter((a) => !sentInReuse.has(a.id)) : contextAtts
       const taskAttSection = formatAttachmentsSection('Attached files for this task', taskAtts)
       const epicAttSection = formatAttachmentsSection('Attached files for this epic', epicAtts)
+      // The epic's documents go to disk and into the agent's readable folders; the prompt lists them, never pastes them.
+      const epicDocsSection = task.epic_id && d.attachments
+        ? formatEpicDocsSection(d.attachments.writeEpicDocs(task.epic_id, d.db.listEpicArtifacts(task.epic_id)))
+        : ''
       const addDirs = d.attachments?.readDirs(taskId, task.epic_id)
       const renderPrompt = async () => {
         let prompt = render(trigger.prompt, {
@@ -616,6 +620,7 @@ export function createRunner(d: RunnerDeps) {
           'epic.title': epic?.title ?? '',
           'epic.description': epic?.description ?? '',
           'epic.attachments': epicAttSection,
+          'epic.artifacts': epicDocsSection,
           'prev.summary': d.db.lastSummary(taskId),
           // Latest non-passing scripts for this card only; empty once they pass or when there is no evidence.
           'script.output': formatScriptOutput({
@@ -638,6 +643,7 @@ export function createRunner(d: RunnerDeps) {
         })
         if (taskAttSection && !trigger.prompt.includes('{{task.attachments}}')) prompt += `\n\n${taskAttSection}`
         if (epicAttSection && !trigger.prompt.includes('{{epic.attachments}}')) prompt += `\n\n${epicAttSection}`
+        if (epicDocsSection && !trigger.prompt.includes('{{epic.artifacts}}')) prompt += `\n\n${epicDocsSection}`
         return prompt
       }
       const rules = (notes.length ? `\n\n${notes.join('\n')}` : '') + (harness.promptNote?.(trigger.permission) ?? '') + protocol({ questions: true })

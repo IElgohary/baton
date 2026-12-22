@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { isVerifyColumn } from '../../shared/columns'
-import type { Attachment, Breakdown, Column, DraftTask, Epic, HarnessInfo, Workflow } from '../../shared/types'
+import type { Attachment, Breakdown, Column, DraftTask, Epic, EpicArtifact, HarnessInfo, Workflow } from '../../shared/types'
 import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
-import { AnswerBox } from './AnswerBox'
+import { EpicArtifacts } from './EpicArtifacts'
+import { EpicComposer } from './EpicChat'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
@@ -19,6 +20,8 @@ interface Props {
   onClose: () => void
 }
 
+type Tab = 'overview' | 'activity' | 'tasks' | 'artifacts'
+
 export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onClose }: Props) {
   const [title, setTitle] = useState(epic.title)
   const [description, setDescription] = useState(epic.description)
@@ -27,6 +30,8 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [model, setModel] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [attachments, setAttachments] = useState<Attachment[]>([])
+  const [artifacts, setArtifacts] = useState<EpicArtifact[]>([])
+  const [tab, setTab] = useState<Tab>('overview')
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
   const [verify, setVerify] = useState(true)
   const [workflowId, setWorkflowId] = useState<number | null>(() => workflows.length > 1 ? defaultWorkflow(workflows, columns)?.id ?? null : null)
@@ -57,6 +62,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
     const load = () => {
       act(call('getBreakdown', epic.id)).then((b) => b && setBd(b))
       act(call('listEpicAttachments', epic.id)).then((a) => a && setAttachments(a))
+      act(call('listEpicArtifacts', epic.id)).then((a) => a && setArtifacts(a))
     }
     load()
     return onPush((e) => {
@@ -91,6 +97,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   useEffect(() => {
     if (!pendingReveal.current || bd.running || !draft) return
     pendingReveal.current = false
+    setTab('tasks')
     proposedRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }, [bd.running, draft])
 
@@ -100,11 +107,11 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   }
   async function breakDown() {
     if (dirty) await save() // the agent reads the saved description
-    await act(call('startBreakdown', epic.id, harness, model))
+    if ((await act(call('startBreakdown', epic.id, harness, model).then(() => true))) !== undefined) setTab('activity')
   }
   async function brainstorm() {
     if (dirty) await save() // the agent starts from the saved title and description
-    await act(call('startBrainstorm', epic.id, harness, model))
+    if ((await act(call('startBrainstorm', epic.id, harness, model).then(() => true))) !== undefined) setTab('activity')
   }
   /** Verify cards wait in an Ad-hoc ⚡ column: offer to add one when the board has none. False = not added. */
   async function ensureVerifyColumn(): Promise<boolean> {
@@ -130,6 +137,15 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   })))
   useEffect(() => { if (!harness && harnesses[0]) setHarness(harnesses[0].id) }, [harness, harnesses]) // harnesses load async
   const h = harnesses.find((x) => x.id === harness)
+  const agentName = harnesses.find((x) => x.id === bd.harness)?.name ?? h?.name ?? 'The agent'
+  const reloadArtifacts = () => { void act(call('listEpicArtifacts', epic.id)).then((a) => a && setArtifacts(a)) }
+  useEffect(() => { if (bd.question) setTab('activity') }, [bd.question])
+  const tabs: { id: Tab; label: string; count?: number }[] = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'activity', label: 'Activity', count: bd.events.filter((e) => e.kind === 'user').length },
+    ...(draft ? [{ id: 'tasks' as const, label: 'Proposed tasks', count: draft.length }] : []),
+    { id: 'artifacts', label: 'Artifacts', count: artifacts.length }
+  ]
 
   return (
     <Modal wide onClose={onClose} title={<span className="flex items-center gap-2"><span className="h-3 w-3 rounded-full" style={{ background: color }} />Epic: {epic.title}</span>}
@@ -140,7 +156,15 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
           onClick={addVerify}>✓ Add verify card</button>
         <button className="btn-primary" disabled={!dirty} onClick={saveAndClose}>Save</button>
       </>}>
-      <div className="flex flex-col gap-4">
+      <nav className="-mx-4 -mt-4 mb-4 flex gap-4 border-b border-neutral-200 px-4 text-sm dark:border-neutral-800" role="tablist">
+        {tabs.map((t) => (
+          <button key={t.id} role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}
+            className={`border-b-2 py-2 ${tab === t.id ? 'border-indigo-500 font-medium text-neutral-900 dark:text-neutral-100' : 'border-transparent text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'}`}>
+            {t.label}{t.count ? <span className="ml-1 text-xs text-neutral-400">{t.count}</span> : null}
+          </button>
+        ))}
+      </nav>
+      <div role="tabpanel" hidden={tab !== 'overview'} className="flex flex-col gap-4">
         <div className="flex gap-3">
           <label className="flex-1">
             <span className="label">Title</span>
@@ -185,8 +209,8 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
           </section>
         )}
 
-        <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-          <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
+      </div>
+      <div role="tabpanel" hidden={tab !== 'activity'} className="flex flex-col gap-3">
           <div className="flex items-end gap-3">
             <label className="flex-1">
               <span className="label">Harness</span>
@@ -206,23 +230,19 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
                 <button className="btn" disabled={!!bd.question} title="Interview me, then write the epic description" onClick={brainstorm}>💬 Brainstorm</button>
               </>}
           </div>
-          <p className="mt-1 text-xs text-neutral-500">Runs a read-only agent session in the repository. Break down proposes tasks for you to review; brainstorm asks you questions and saves the epic description.</p>
-          {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
-          {bd.question && (
-            <div className="mt-2">
-              <AnswerBox question={bd.question} target={{ kind: 'epic', id: epic.id }} act={act}
-                onSend={(text, attachmentIds) => act(call('answerBreakdown', epic.id, text, attachmentIds).then(() => true))}
-                onDiscard={() => act(call('stopBreakdown', epic.id))} />
+          <p className="mt-1 text-xs text-neutral-500">Runs a read-only agent session in the repository. Break down proposes tasks for you to review; brainstorm asks you questions and saves the epic description. Anything else the agent saves, such as design.md, goes to Artifacts. Then keep chatting below.</p>
+          {bd.error && <div className="rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
+          {(bd.running || bd.events.length > 0) && (
+            <div className="overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
+              <div className="border-b border-neutral-200 px-3 py-1.5 text-xs dark:border-neutral-800">
+                {agentName}{bd.mode ? ` · ${bd.mode}` : ''} {bd.running ? '● live' : ''}
+              </div>
+              <Transcript events={bd.events} live={bd.running} />
             </div>
           )}
-          {(bd.running || bd.events.length > 0) && (
-            <details open={bd.running || !!bd.question} className="mt-2 overflow-hidden rounded-md border border-neutral-200 dark:border-neutral-800">
-              <summary className="cursor-pointer px-3 py-1.5 text-xs">Session {bd.running ? '● live' : ''}</summary>
-              <Transcript events={bd.events} live={bd.running} />
-            </details>
-          )}
-        </section>
-
+        <EpicComposer epicId={epic.id} bd={bd} agent={agentName} act={act} onSent={() => setTab('activity')} />
+      </div>
+      <div role="tabpanel" hidden={tab !== 'tasks'} className="flex flex-col gap-4">
         {draft && (
           <section ref={proposedRef} data-proposed-tasks className="rounded-md border border-indigo-300 p-3 dark:border-indigo-800">
             <div className="mb-2 flex items-center">
@@ -268,6 +288,9 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
             </ol>
           </section>
         )}
+      </div>
+      <div role="tabpanel" hidden={tab !== 'artifacts'}>
+        <EpicArtifacts epicId={epic.id} artifacts={artifacts} act={act} reload={reloadArtifacts} />
       </div>
     </Modal>
   )
