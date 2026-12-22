@@ -6,8 +6,9 @@ import type { Browsers } from './browser'
 /** Most remote viewers per card. */
 export const MAX_VIEWERS = 4
 
-/** Frames per second while a remote viewer watches a card. */
-export const FRAME_INTERVAL_MS = 200
+/** Milliseconds between frame checks while a remote viewer watches a card (unchanged pages send nothing). */
+export const FRAME_INTERVAL_MS = 100
+const NUDGE_DELAY_MS = 16
 const MAX_DELTA = 10_000
 
 type Host = Pick<Browsers, 'getState' | 'webContents' | 'live'>
@@ -15,7 +16,9 @@ type Size = { width: number; height: number }
 type Card = {
   listeners: Set<(frame: BrowserFrame) => void>
   timer?: ReturnType<typeof setInterval>
+  nudge?: ReturnType<typeof setTimeout>
   busy: boolean
+  dirty: boolean
   /** Called when the stream ends because the card's browser closed. */
   ended: Set<() => void>
   /** Tab being streamed and its frame size, so input is accepted only for it. */
@@ -68,12 +71,30 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
 
   function release(taskId: number, card: Card, ended = false) {
     if (card.timer) clearInterval(card.timer)
+    if (card.nudge) clearTimeout(card.nudge)
+    card.nudge = undefined
+    card.dirty = false
     if (cards.get(taskId) === card) cards.delete(taskId)
     card.active = undefined
     card.sent = undefined
     if (ended) for (const end of card.ended) end()
     card.listeners.clear()
     card.ended.clear()
+  }
+
+  /** Schedules a prompt capture one vsync after input so scrolls, clicks and typing appear without waiting a full tick. */
+  function nudge(taskId: number, card: Card) {
+    if (cards.get(taskId) !== card) return
+    if (card.busy) {
+      card.dirty = true
+      return
+    }
+    if (card.nudge) return
+    card.nudge = setTimeout(() => {
+      card.nudge = undefined
+      void capture(taskId, card)
+    }, NUDGE_DELAY_MS)
+    card.nudge.unref()
   }
 
   async function capture(taskId: number, card: Card) {
@@ -108,6 +129,10 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
       // A page can be mid-navigation or closing. The next tick captures again.
     } finally {
       card.busy = false
+      if (card.dirty && cards.get(taskId) === card) {
+        card.dirty = false
+        nudge(taskId, card)
+      }
     }
   }
 
@@ -116,7 +141,7 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
     if (!browsers.live(taskId)) throw new Error(`No browser for card ${taskId}`)
     let card = cards.get(taskId)
     if (!card) {
-      const next: Card = { listeners: new Set(), busy: false, ended: new Set() }
+      const next: Card = { listeners: new Set(), busy: false, dirty: false, ended: new Set() }
       next.timer = setInterval(() => void capture(taskId, next), interval)
       next.timer.unref()
       cards.set(taskId, next)
@@ -130,6 +155,7 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
     owned.sent = undefined
     owned.listeners.add(listener)
     owned.ended.add(onEnd)
+    nudge(taskId, owned)
     return () => {
       owned.ended.delete(onEnd)
       if (!owned.listeners.delete(listener)) return
@@ -142,38 +168,44 @@ export function createBrowserStream({ browsers, interval = FRAME_INTERVAL_MS }: 
     for (const [taskId, card] of cards) {
       if (card.active?.tabId !== tabId) continue
       if (browsers.getState(taskId).tabs.find((t) => t.lastActive)?.id !== tabId) continue
-      return { cdp: command(browsers.webContents(tabId)), frame: card.active }
+      return { cdp: command(browsers.webContents(tabId)), frame: card.active, refresh: () => nudge(taskId, card) }
     }
     throw new Error('That tab is not being watched')
   }
 
   async function click(tabId: number, x: number, y: number) {
-    const { cdp, frame } = target(tabId)
+    const { cdp, frame, refresh } = target(tabId)
     const point = toPagePoint({ x, y }, frame, frame)
     await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y })
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 })
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 })
+    refresh()
   }
 
   async function type(tabId: number, text: string) {
-    if (text) await target(tabId).cdp('Input.insertText', { text })
+    if (!text) return
+    const { cdp, refresh } = target(tabId)
+    await cdp('Input.insertText', { text })
+    refresh()
   }
 
   async function key(tabId: number, name: string) {
     if (!Object.hasOwn(KEYS, name)) throw new Error('Unsupported key')
     const { code, keyCode, text } = KEYS[name as BrowserKey]
-    const { cdp } = target(tabId)
+    const { cdp, refresh } = target(tabId)
     await cdp('Input.dispatchKeyEvent', {
       type: text ? 'keyDown' : 'rawKeyDown', key: name, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, text
     })
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode })
+    refresh()
   }
 
   async function scroll(tabId: number, x: number, y: number, deltaX: number, deltaY: number) {
-    const { cdp, frame } = target(tabId)
+    const { cdp, frame, refresh } = target(tabId)
     const point = toPagePoint({ x, y }, frame, frame)
     const clamp = (value: number) => Math.min(Math.max(value, -MAX_DELTA), MAX_DELTA)
     await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: point.x, y: point.y, deltaX: clamp(deltaX), deltaY: clamp(deltaY) })
+    refresh()
   }
 
   return { watch, click, type, key, scroll }

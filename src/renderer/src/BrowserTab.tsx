@@ -104,9 +104,21 @@ function AddressBar({ tab, act }: { tab: BrowserTabState; act: Act }) {
 }
 
 const MAX_SCROLL_DELTA = 10_000
+const TOUCH_DEADZONE_PX = 6
+const FLICK_MIN_SPEED = 0.2
+const FLICK_MAX_SPEED = 8
+const FLICK_MAX_IDLE_MS = 80
+const MOMENTUM_STOP_SPEED = 0.05
 const SENTINEL = '\u200B'
 const clampDelta = (value: number) =>
   Number.isFinite(value) ? Math.min(Math.max(value, -MAX_SCROLL_DELTA), MAX_SCROLL_DELTA) : 0
+
+function insideRect(rect: { left: number; top: number; width: number; height: number }, clientX: number, clientY: number) {
+  return rect.width > 0 && rect.height > 0 &&
+    Number.isFinite(clientX) && Number.isFinite(clientY) &&
+    clientX >= rect.left && clientX <= rect.left + rect.width &&
+    clientY >= rect.top && clientY <= rect.top + rect.height
+}
 
 /**
  * Where a pointer landed in the frame's own pixels. The frame is drawn at full width, so the image's rectangle
@@ -127,15 +139,33 @@ export function framePoint(
   }
 }
 
+type PendingScroll = { tabId: number; x: number; y: number; dx: number; dy: number }
+type GestureState = {
+  x: number; y: number; moved: boolean
+  anchor: { x: number; y: number }
+  vx: number; vy: number; lastTime: number
+}
+
 /** The page as JPEG frames from the server, with taps, typing and scrolling sent back. Used when there's no desktop window. */
 function RemotePage({ taskId, tabId, act }: { taskId: number; tabId: number; act: Act }) {
   const [frame, setFrame] = useState<BrowserFrame>()
   const [offline, setOffline] = useState(false)
+  const image = useRef<HTMLImageElement>(null)
   const typing = useRef<HTMLInputElement>(null)
   const queue = useRef<Promise<unknown>>(Promise.resolve())
-  // Taps and scrolls share one gesture record: a finger that moved is a scroll, not a click.
-  const gesture = useRef<{ x: number; y: number; moved: boolean } | null>(null)
+  const scrollPending = useRef<PendingScroll | null>(null)
+  const scrollTask = useRef<Promise<unknown> | null>(null)
+  const momentumFrame = useRef(0)
+  // Taps and scrolls share one gesture record: a finger that moved (or stopped a momentum glide) is not a click.
+  const gesture = useRef<GestureState | null>(null)
   const current = frame?.tabId === tabId ? frame : undefined
+
+  const stopMomentum = () => {
+    if (!momentumFrame.current) return false
+    cancelAnimationFrame(momentumFrame.current)
+    momentumFrame.current = 0
+    return true
+  }
 
   useEffect(() => {
     if (typeof EventSource === 'undefined') { setOffline(true); return }
@@ -146,66 +176,164 @@ function RemotePage({ taskId, tabId, act }: { taskId: number; tabId: number; act
     return () => source.close()
   }, [taskId])
 
-  // Inputs run one after another, so typed text and keys arrive in the order they were made.
-  const send = (request: () => Promise<unknown>) => {
-    queue.current = queue.current.then(() => act(request()), () => act(request()))
-  }
-  const pointIn = (element: HTMLElement, clientX: number, clientY: number) =>
-    current ? framePoint(element.getBoundingClientRect(), current, clientX, clientY) : null
+  useEffect(() => () => {
+    stopMomentum()
+    scrollPending.current = null
+    gesture.current = null
+  }, [taskId, tabId])
 
-  function onPointerDown(event: PointerEvent<HTMLImageElement>) {
-    gesture.current = { x: event.clientX, y: event.clientY, moved: false }
+  // Coalesce high-rate touch/wheel deltas so at most one browserScroll RPC is in flight over the network at a time.
+  function flushScroll(): Promise<unknown> {
+    if (scrollTask.current) return scrollTask.current
+    const pending = scrollPending.current
+    if (!pending) return Promise.resolve()
+    const dx = clampDelta(pending.dx)
+    const dy = clampDelta(pending.dy)
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+      scrollPending.current = null
+      return Promise.resolve()
+    }
+    pending.dx -= dx
+    pending.dy -= dy
+    if (Math.abs(pending.dx) < 0.5 && Math.abs(pending.dy) < 0.5) scrollPending.current = null
+    const { tabId: targetTab, x, y } = pending
+    const task = act(call('browserScroll', targetTab, x, y, dx, dy)).finally(() => {
+      scrollTask.current = null
+      if (scrollPending.current) void flushScroll()
+    })
+    scrollTask.current = task
+    return task
   }
-  function onPointerMove(event: PointerEvent<HTMLImageElement>) {
+
+  function queueScroll(targetTab: number, x: number, y: number, dx: number, dy: number) {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return
+    const existing = scrollPending.current
+    if (existing && existing.tabId === targetTab) {
+      existing.x = x
+      existing.y = y
+      existing.dx += dx
+      existing.dy += dy
+    } else {
+      scrollPending.current = { tabId: targetTab, x, y, dx, dy }
+    }
+    void flushScroll()
+  }
+
+  // Clicks, typing and keys run in order after any in-flight scroll settles.
+  const send = (request: () => Promise<unknown>) => {
+    const run = async () => {
+      while (scrollTask.current || scrollPending.current) await flushScroll()
+      return act(request())
+    }
+    queue.current = queue.current.then(run, run)
+  }
+
+  const centerPoint = (target: BrowserFrame) => ({ x: Math.round(target.width / 2), y: Math.round(target.height / 2) })
+
+  function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    const wasGliding = stopMomentum()
+    if (!current || !image.current) return
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* synthetic event */ }
+    const rect = image.current.getBoundingClientRect()
+    const anchor = (insideRect(rect, event.clientX, event.clientY) && framePoint(rect, current, event.clientX, event.clientY))
+      || centerPoint(current)
+    gesture.current = {
+      x: event.clientX, y: event.clientY, moved: wasGliding, anchor,
+      vx: 0, vy: 0, lastTime: performance.now()
+    }
+  }
+  function onPointerMove(event: PointerEvent<HTMLDivElement>) {
     const start = gesture.current
-    if (!start || !current || event.pointerType !== 'touch') return
-    const element = event.currentTarget
-    const rect = element.getBoundingClientRect()
+    if (!start || !current || !image.current || event.pointerType === 'mouse') return
+    const rect = image.current.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
-    if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) return
+    if (!start.moved && Math.hypot(event.clientX - start.x, event.clientY - start.y) < TOUCH_DEADZONE_PX) return
+    const now = performance.now()
+    const dt = Math.min(Math.max(now - start.lastTime, 4), 100)
+    // Dragging a finger up/left scrolls the page down/right, anchored to the element touched on pointerdown.
+    const rawDx = ((start.x - event.clientX) * current.width) / rect.width
+    const rawDy = ((start.y - event.clientY) * current.height) / rect.height
+    const instantVx = rawDx / dt
+    const instantVy = rawDy / dt
+    start.vx = start.moved ? start.vx * 0.4 + instantVx * 0.6 : instantVx
+    start.vy = start.moved ? start.vy * 0.4 + instantVy * 0.6 : instantVy
     start.moved = true
-    // Dragging a finger up/left scrolls the page down/right, as it does on the phone.
-    const dx = clampDelta(((start.x - event.clientX) * current.width) / rect.width)
-    const dy = clampDelta(((start.y - event.clientY) * current.height) / rect.height)
-    const point = framePoint(rect, current, event.clientX, event.clientY)
     start.x = event.clientX
     start.y = event.clientY
-    if (point) send(() => call('browserScroll', current.tabId, point.x, point.y, dx, dy))
+    start.lastTime = now
+    queueScroll(current.tabId, start.anchor.x, start.anchor.y, clampDelta(rawDx), clampDelta(rawDy))
   }
-  function onPointerCancel() {
+  function onPointerUp(event: PointerEvent<HTMLDivElement>) {
+    try { event.currentTarget.releasePointerCapture?.(event.pointerId) } catch { /* synthetic event */ }
+    const end = gesture.current
+    if (!end || !current || event.pointerType === 'mouse' || !end.moved) return
+    const speed = Math.hypot(end.vx, end.vy)
+    if (performance.now() - end.lastTime > FLICK_MAX_IDLE_MS || speed < FLICK_MIN_SPEED) return
+    const scale = speed > FLICK_MAX_SPEED ? FLICK_MAX_SPEED / speed : 1
+    let vx = end.vx * scale
+    let vy = end.vy * scale
+    let prev = performance.now()
+    const targetTab = current.tabId
+    const { x, y } = end.anchor
+    const step = () => {
+      const now = performance.now()
+      const dt = Math.min(Math.max(now - prev, 1), 64)
+      prev = now
+      const decay = Math.pow(0.952, dt / 16)
+      vx *= decay
+      vy *= decay
+      if (Math.hypot(vx, vy) < MOMENTUM_STOP_SPEED) {
+        momentumFrame.current = 0
+        return
+      }
+      queueScroll(targetTab, x, y, vx * dt, vy * dt)
+      momentumFrame.current = requestAnimationFrame(step)
+    }
+    momentumFrame.current = requestAnimationFrame(step)
+  }
+  function onPointerCancel(event: PointerEvent<HTMLDivElement>) {
+    try { event.currentTarget.releasePointerCapture?.(event.pointerId) } catch { /* synthetic event */ }
+    stopMomentum()
     gesture.current = null
   }
-  function onClick(event: MouseEvent<HTMLImageElement>) {
+  function onClick(event: MouseEvent<HTMLDivElement>) {
     const moved = event.detail !== 0 && gesture.current?.moved
     gesture.current = null
-    if (!current || moved) return
+    if (!current || !image.current || moved) return
+    const rect = image.current.getBoundingClientRect()
+    if (!insideRect(rect, event.clientX, event.clientY)) return
+    const point = framePoint(rect, current, event.clientX, event.clientY)
+    if (!point) return
     // Focus while the tap is still a user gesture, so the phone opens its keyboard without scrolling the container.
     typing.current?.focus({ preventScroll: true })
-    const point = pointIn(event.currentTarget, event.clientX, event.clientY)
-    if (point) send(() => call('browserClick', current.tabId, point.x, point.y))
+    send(() => call('browserClick', current.tabId, point.x, point.y))
   }
-  function onWheel(event: WheelEvent<HTMLImageElement>) {
-    if (!current) return
-    const point = pointIn(event.currentTarget, event.clientX, event.clientY)
-    if (point) {
-      send(() => call('browserScroll', current.tabId, point.x, point.y, clampDelta(event.deltaX), clampDelta(event.deltaY)))
-    }
+  function onWheel(event: WheelEvent<HTMLDivElement>) {
+    if (!current || !image.current) return
+    stopMomentum()
+    const rect = image.current.getBoundingClientRect()
+    const point = (insideRect(rect, event.clientX, event.clientY) && framePoint(rect, current, event.clientX, event.clientY))
+      || centerPoint(current)
+    queueScroll(current.tabId, point.x, point.y, clampDelta(event.deltaX), clampDelta(event.deltaY))
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-neutral-50 dark:bg-neutral-950">
+    <div data-testid="remote-stage"
+      className="relative flex min-h-0 flex-1 flex-col items-center justify-start overflow-hidden bg-neutral-50 touch-none overscroll-none select-none dark:bg-neutral-950"
+      style={{ WebkitTouchCallout: 'none' }}
+      onContextMenu={(event) => event.preventDefault()}
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel} onClick={onClick} onWheel={onWheel}>
       {offline && (
-        <p role="status" className="bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+        <p role="status" className="w-full bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
           The live page is unavailable. Reload Baton to reconnect.
         </p>
       )}
       {current ? (
-        <img alt="Live page" src={`data:image/jpeg;base64,${current.jpeg}`} draggable={false}
-          className="block h-auto w-full touch-none select-none"
-          onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerCancel={onPointerCancel}
-          onClick={onClick} onWheel={onWheel} />
+        <img ref={image} alt="Live page" src={`data:image/jpeg;base64,${current.jpeg}`} draggable={false}
+          className="pointer-events-none block h-auto max-h-full w-auto max-w-full select-none" />
       ) : (
-        !offline && <p className="p-4 text-sm text-neutral-500">Connecting to the live page…</p>
+        !offline && <p className="w-full p-4 text-sm text-neutral-500">Connecting to the live page…</p>
       )}
       <input ref={typing} aria-label="Type into the page" className="sr-only" defaultValue={SENTINEL}
         autoCapitalize="off" autoComplete="off" autoCorrect="off" spellCheck={false}
