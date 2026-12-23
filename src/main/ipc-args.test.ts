@@ -197,6 +197,20 @@ const trustedCheck = (patch: Record<string, unknown> = {}) => ({
 const trustedConfig = (checks: unknown[], required: unknown = 1) =>
   ({ verification_required: required, verification_checks: checks })
 
+test('effort is accepted in triggers, runners and updateTask, and rejected when it could read as a flag', () => {
+  const withEffort = { ...fanout, effort: 'high', runners: [{ harness: 'fake', model: 'a', prompt: 'one', effort: 'low' }, { harness: 'fake', model: 'b', prompt: 'two' }] }
+  expect(() => checkArgs('updateColumn', [1, { trigger: withEffort }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { trigger: { ...fanout, effort: '' } }])).not.toThrow()
+  for (const effort of [null, '', 'high', 'xhigh']) expect(() => checkArgs('updateTask', [1, { effort }])).not.toThrow()
+  const bad: [string, unknown[]][] = []
+  for (const effort of ['--foo', 'a b', 42, '-x', 'high\n']) {
+    bad.push(['updateColumn', [1, { trigger: { ...fanout, effort } }]])
+    bad.push(['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', effort }] } }]])
+    bad.push(['updateTask', [1, { effort }]])
+  }
+  for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args)}`).toThrow(/Invalid arguments/)
+})
+
 test('updateBoardVerification accepts a complete trusted config', () => {
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([

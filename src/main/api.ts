@@ -8,6 +8,7 @@ import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
+import { isEffort } from '../shared/effort'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
@@ -618,8 +619,9 @@ export function createApi(d: ApiDeps) {
       d.runner.onEnter(id)
       return id
     },
-    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
+    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
       if (patch.harness != null && !d.harnesses.some((h) => h.id === patch.harness)) throw new Error(`Unknown harness "${patch.harness}"`)
+      if (patch.effort != null && !isEffort(patch.effort)) throw new Error(`Invalid effort "${patch.effort}"`)
       if (patch.branch !== undefined) {
         const task = d.db.getTask(id)
         if (task.branch !== null) throw new Error('This card already has a branch; existing branches are never renamed.')
