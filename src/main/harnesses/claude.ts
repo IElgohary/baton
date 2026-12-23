@@ -157,6 +157,8 @@ export const claude: Harness = {
   name: 'Claude Code',
   bin: 'claude',
   loginArgs: ['auth', 'login'],
+  // `claude --help` (2.1.355): `--effort <level>` (low, medium, high, xhigh, max). No per-model levels are reported.
+  efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   // Background subagents and shell commands end the turn (`result`) while they still run, then start a turn of
   // their own when they finish. Baton reads a turn end as "your move", so keep everything in the foreground.
   env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
@@ -230,7 +232,7 @@ export const claude: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, addDirs }) {
+  sessionArgs({ model, permission, resume, addDirs, effort }) {
     return [
       '-p',
       '--input-format', 'stream-json',
@@ -240,6 +242,7 @@ export const claude: Harness = {
       // Nobody can answer a permission prompt in a headless session: deny instead of waiting forever.
       '--permission-prompts', 'none',
       ...(model ? ['--model', model] : []),
+      ...(effort ? ['--effort', effort] : []),
       ...(resume ? ['--resume', resume] : []),
       ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set.

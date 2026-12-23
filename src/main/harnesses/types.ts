@@ -67,6 +67,13 @@ export interface Probe {
   /** Human-readable auth status or error. */
   detail: string
   models: string[]
+  /** Effort levels the installed CLI reports, lowest to highest. Absent: the adapter's static `efforts` apply. */
+  efforts?: string[]
+  /**
+   * Effort levels per model, keyed by the ids in `models`. An empty array means the model has no effort setting.
+   * Absent for a model: the CLI does not say, so the harness-wide `efforts` apply.
+   */
+  modelEfforts?: Record<string, string[]>
 }
 
 /**
@@ -82,7 +89,14 @@ export type ParsedEvent =
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
 
-export interface SessionOpts { model: string; permission: Permission; resume?: string; addDirs?: string[] }
+export interface SessionOpts {
+  model: string
+  permission: Permission
+  resume?: string
+  addDirs?: string[]
+  /** The chosen effort level, passed to the CLI as-is. Empty or absent: the harness default, nothing is sent. */
+  effort?: string
+}
 
 /** One per session process. */
 export interface SessionParser {
@@ -109,7 +123,12 @@ export interface Harness {
   env?: Record<string, string>
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
-  probe(run: RunBin): Promise<Probe>
+  /**
+   * Reports version, sign-in and models. `rpc` runs a short-lived request/response process for catalogs that
+   * are only available over RPC (e.g. per-model effort levels); it is optional, and a probe must still answer
+   * without it.
+   */
+  probe(run: RunBin, rpc?: RunRpc): Promise<Probe>
   /**
    * Optional limit/quota capability. Returns normalized readings (and explicitly unavailable kinds) only;
    * the refresh service owns availability, `checkedAt` and stale state. Harnesses without a reliable limit
@@ -122,5 +141,20 @@ export interface Harness {
   encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
   /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
   promptNote?(permission: Permission): string
+  /**
+   * Effort levels the harness accepts, lowest to highest, as passed in `SessionOpts.effort`. Absent: the
+   * harness has no effort setting. Per-model narrowing comes from `probe`.
+   */
+  efforts?: string[]
+  /** Short, user-facing reason when the harness has no effort setting (shown in place of the dropdown). */
+  effortNote?: string
   parser(o: SessionOpts): SessionParser
+}
+
+/**
+ * The effort to send and record for a session: the chosen level when the harness has effort levels, else ''.
+ * Session code uses this so a run never claims an effort that was not sent.
+ */
+export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: string | undefined): string {
+  return harness.efforts?.length ? effort ?? '' : ''
 }
