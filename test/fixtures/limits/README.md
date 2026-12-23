@@ -17,7 +17,7 @@ Captured on 2026-12-10, with Claude's allowance rows refreshed from the 2026-12-
 | `claude-usage-old.json` | synthetic response from a CLI that sent `/usage` to the model | synthetic |
 | `claude-usage-malformed.json` | synthetic response with no allowance rows | synthetic |
 | `codex-rate-limits.json` | `codex app-server` → `initialize`, `account/rateLimits/read` (0.175.0) | real |
-| `codex-debug-models.json` | `codex debug models`, trimmed to three catalog entries | real, trimmed |
+| `codex-debug-models.json` | `codex debug models`, trimmed to three catalog entries; `default_reasoning_level` and `supported_reasoning_levels` copied into the two listed models from codex-cli 0.179.0 | real, trimmed |
 | `codex-rate-limits-apikey.json` | synthetic API-key error for `account/rateLimits/read` | synthetic |
 | `codex-rate-limits-old.json` | synthetic "method not found" from an older app-server | synthetic |
 | `codex-rate-limits-disabled.json` | synthetic response with a USD `individualLimit` spend cap | synthetic |

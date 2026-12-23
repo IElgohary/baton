@@ -129,6 +129,7 @@ process.stdin.on('end', () => process.exit(0))
 
 export const fake: Harness = {
   id: 'fake', name: 'Fake', bin: 'node', loginArgs: [],
+  efforts: ['low', 'high'],
   probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
   sessionArgs: ({ model, resume }) => ['-e', FAKE, model, resume ?? ''],
   encodeTurn: (text) => JSON.stringify({ text }),

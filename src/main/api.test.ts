@@ -11,6 +11,7 @@ import { createPrs } from './prs'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { ARGS } from './ipc-args'
 import { fake } from '../../test/fake-harness'
+import type { Harness } from './harnesses/types'
 
 /** The limits service is not what these validation tests exercise. */
 const limitsStub = {
@@ -1552,3 +1553,66 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(count()).toBe(before)
 })
 
+
+/* ---------------------------------------------------------------------------------------------------------
+ * listHarnesses: effort levels for installed and uninstalled harnesses
+ * ------------------------------------------------------------------------------------------------------ */
+
+/** A harness with static effort levels and a probe that reports a version, sign-in and one model. */
+function effortHarness(o: Partial<Harness> = {}): Harness {
+  return {
+    id: 'eff', name: 'Eff', bin: 'eff', loginArgs: [],
+    efforts: ['low', 'medium'],
+    probe: async () => ({ version: '1.0', loggedIn: true, detail: 'ok', models: ['m1'] }),
+    sessionArgs: () => [],
+    parser: () => ({ line: () => [] }),
+    ...o
+  }
+}
+const OK = { code: 0, stdout: '', stderr: '' }
+
+test('listHarnesses: an uninstalled harness still reports the adapter’s levels, or its note', async () => {
+  const { api } = setup({
+    harnesses: [effortHarness(), effortHarness({ id: 'noeff', efforts: undefined, effortNote: 'It has no effort setting.' })],
+    resolveBin: () => null
+  })
+  const [levels, none] = await api.listHarnesses()
+  expect(levels).toMatchObject({ id: 'eff', path: null, authDetail: 'Not installed', efforts: ['low', 'medium'] })
+  expect(levels.modelEfforts).toBeUndefined()
+  expect(none.efforts).toBeUndefined()
+  expect(none.effortNote).toBe('It has no effort setting.')
+})
+
+test('listHarnesses: an installed CLI’s own levels win, per-model levels pass through', async () => {
+  const h = effortHarness({
+    probe: async () => ({ version: '1', loggedIn: true, detail: '', models: ['m1', 'm2'], efforts: ['low', 'xhigh', 'ultra'], modelEfforts: { m1: ['low', 'xhigh'], m2: [] } })
+  })
+  const { api } = setup({ harnesses: [h], resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [info] = await api.listHarnesses()
+  expect(info).toMatchObject({ path: '/bin/eff', efforts: ['low', 'xhigh', 'ultra'], modelEfforts: { m1: ['low', 'xhigh'], m2: [] } })
+})
+
+test('listHarnesses: an installed CLI that reports no levels falls back to the adapter’s list', async () => {
+  const { api } = setup({ harnesses: [effortHarness()], resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [info] = await api.listHarnesses()
+  expect(info.efforts).toEqual(['low', 'medium'])
+  expect(info.modelEfforts).toBeUndefined()
+  const empty = setup({ harnesses: [effortHarness({ probe: async () => ({ version: null, loggedIn: true, detail: '', models: [], efforts: [] }) })], resolveBin: () => '/bin/eff' })
+  expect((await empty.api.listHarnesses())[0].efforts).toEqual(['low', 'medium'])
+})
+
+test('listHarnesses: the probe gets an RPC runner bound to the installed binary, or the injected one', async () => {
+  const calls: unknown[] = []
+  const h = effortHarness({
+    probe: async (_run, rpc) => {
+      await rpc!(['--mode', 'rpc'], ['{}'], { timeoutMs: 5 })
+      return { version: null, loggedIn: true, detail: '', models: [] }
+    }
+  })
+  const { api } = setup({
+    harnesses: [h], resolveBin: () => '/bin/eff',
+    runRpc: async (bin, args, lines, opts) => (calls.push({ bin, args, lines, opts }), OK)
+  })
+  await api.listHarnesses()
+  expect(calls).toEqual([{ bin: '/bin/eff', args: ['--mode', 'rpc'], lines: ['{}'], opts: { timeoutMs: 5 } }])
+})

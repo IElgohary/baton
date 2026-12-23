@@ -100,6 +100,8 @@ export interface SessionSpec {
   bin: string
   cwd: string
   model: string
+  /** Effort level for the harness (empty or absent: the harness default). Applies when the process starts. */
+  effort?: string
   permission: Permission
   /** Harness session id to continue. */
   resume?: string
@@ -184,7 +186,7 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     }
   }
 
-  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs }
+  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs, effort: s.effort }
   const parser = s.harness.parser(opts)
   const child = s.spawn(s.bin, s.harness.sessionArgs(opts), {
 
