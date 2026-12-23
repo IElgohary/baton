@@ -367,11 +367,12 @@ export function createApi(d: ApiDeps) {
       d.prs.list(d.db.getBoard(boardId).board.repo_path, opts),
     getPrContext: (boardId: number, number: number) => d.prs.getPrContext(boardId, number),
     getPrDetails: (taskId: number) => d.prs.getPrDetails(taskId),
-    async openPrSession(boardId: number, number: number, harness: string, model: string) {
+    async openPrSession(boardId: number, number: number, harness: string, model: string, effort?: string) {
       if (!d.harnesses.some((h) => h.id === harness)) throw new Error(`Unknown harness "${harness}"`)
+      if (effort !== undefined && !isEffort(effort)) throw new Error(`Invalid effort "${effort}"`)
       const res = await d.prs.getPrContext(boardId, number)
       if (!res.reused) {
-        d.db.updateTask(res.task.id, { harness, model: model || null })
+        d.db.updateTask(res.task.id, { harness, model: model || null, effort: effort || null })
         d.runner.startAdhoc(res.task.id)
       }
       return { task: d.db.getTask(res.task.id), reused: res.reused }
@@ -511,11 +512,12 @@ export function createApi(d: ApiDeps) {
      * template's AGENTS.md section into the repository, run by that harness and model: in the board's Ad-hoc ⚡ column
      * (it starts right away), or in Backlog when the board has none.
      */
-    createWorkflowFromTemplate(boardId: number, templateId: string, name: string, agentsMd: { harness: string; model: string } | null) {
+    createWorkflowFromTemplate(boardId: number, templateId: string, name: string, agentsMd: { harness: string; model: string; effort?: string } | null) {
       const template = workflowTemplate(templateId)
       if (!template) throw new Error(`Unknown workflow template "${templateId}"`)
       const isHarness = (id: string) => d.harnesses.some((h) => h.id === id)
       if (agentsMd && !isHarness(agentsMd.harness)) throw new Error(`Unknown harness "${agentsMd.harness}"`)
+      if (agentsMd?.effort !== undefined && !isEffort(agentsMd.effort)) throw new Error(`Invalid effort "${agentsMd.effort}"`)
       const { columns } = d.db.getBoard(boardId)
       // Everything that can fail is checked before the workflow is written, so a refusal leaves the board unchanged.
       const target = agentsMd ? columns.find(isVerifyColumn) ?? columns.find((c) => c.shared_role === 'backlog') : undefined
@@ -537,7 +539,7 @@ export function createApi(d: ApiDeps) {
       let agentsMdTask: number | null = null
       if (agentsMd && target) {
         agentsMdTask = d.db.createTask(boardId, target.id, `Add the ${workflow.name} workflow's guidance to AGENTS.md`, agentsMdTaskDescription(template, workflow.name))
-        d.db.updateTask(agentsMdTask, { harness: agentsMd.harness, model: agentsMd.model.trim() || null })
+        d.db.updateTask(agentsMdTask, { harness: agentsMd.harness, model: agentsMd.model.trim() || null, effort: agentsMd.effort || null })
         d.runner.onEnter(agentsMdTask)
       }
       return { workflow, agentsMdTask }
@@ -870,8 +872,8 @@ export function createApi(d: ApiDeps) {
       if (d.db.getEpic(id)?.attention) d.db.setEpicState(id, { attention: null })
     },
     getBreakdown: (epicId: number) => d.breakdowns.get(epicId),
-    startBreakdown: (epicId: number, harness: string, model: string) => d.breakdowns.start(epicId, harness, model),
-    startBrainstorm: (epicId: number, harness: string, model: string) => d.breakdowns.startBrainstorm(epicId, harness, model),
+    startBreakdown: (epicId: number, harness: string, model: string, effort?: string) => d.breakdowns.start(epicId, harness, model, effort),
+    startBrainstorm: (epicId: number, harness: string, model: string, effort?: string) => d.breakdowns.startBrainstorm(epicId, harness, model, effort),
     answerBreakdown(epicId: number, text: string, attachmentIds: number[] = []) {
       if (!text.trim() && !attachmentIds.length) throw new Error('Answer is empty')
       d.breakdowns.answer(epicId, text.trim(), attachmentIds)

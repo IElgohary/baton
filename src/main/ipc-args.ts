@@ -143,7 +143,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   deleteBoard: [id],
   // workflows
   createWorkflow: [id, str, shape({ name: str })],
-  createWorkflowFromTemplate: [id, queryStr, str, nullable(shape({ harness: queryStr, model: queryStr }))],
+  createWorkflowFromTemplate: [id, queryStr, str, nullable(shape({ harness: queryStr, model: queryStr, effort: opt(isEffort) }))],
   updateWorkflow: [id, patch({ name: str, entry_column_id: id })],
   deleteWorkflow: [id],
   // columns
@@ -208,8 +208,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   dismissEpic: [id],
   listOverview: [],
   getBreakdown: [id],
-  startBreakdown: [id, str, str],
-  startBrainstorm: [id, str, str],
+  startBreakdown: [id, str, str, opt(isEffort)],
+  startBrainstorm: [id, str, str, opt(isEffort)],
   answerBreakdown: [id, str, attachmentIds],
   stopBreakdown: [id],
   discardDraft: [id],
@@ -228,8 +228,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],
   getPrDetails: [id],
-  openPrSession: [id, id, str, str],
-  startReviewGuide: [id, id, shape({ harness: str, model: str })],
+  openPrSession: [id, id, str, str, opt(isEffort)],
+  startReviewGuide: [id, id, shape({ harness: str, model: str, effort: opt(isEffort) })],
   addPrCommentDraft: [
     id,
     (v) =>
