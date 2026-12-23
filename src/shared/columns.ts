@@ -1,3 +1,4 @@
+import { isEffort } from './effort'
 import type { AgentRunnerConfig, Column, Trigger } from './types'
 
 /** The ⚡ column verify cards wait in: one named Verify… or Ad-hoc. */
@@ -13,15 +14,19 @@ export const ADHOC_PROMPT = '{{task.title}}\n\n{{task.description}}'
 /** A defensive cap for renderer/DB input; real groups are normally two or three reviewers. */
 export const MAX_RUNNERS = 16
 
+/** One runner in canonical form. `effort` is left out when empty, so triggers without effort keep their JSON. */
+const runnerOf = ({ harness, model, prompt, effort }: AgentRunnerConfig): AgentRunnerConfig =>
+  effort ? { harness, model, prompt, effort } : { harness, model, prompt }
+
 /** The effective runners of a trigger. An older trigger without `runners` is a group of one. */
-export function runnerConfigs(t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'runners'>): AgentRunnerConfig[] {
+export function runnerConfigs(t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'effort' | 'runners'>): AgentRunnerConfig[] {
   return t.runners && t.runners.length > 0
-    ? t.runners.map(({ harness, model, prompt }) => ({ harness, model, prompt }))
-    : [{ harness: t.harness, model: t.model, prompt: t.prompt }]
+    ? t.runners.map(runnerOf)
+    : [runnerOf({ harness: t.harness, model: t.model, prompt: t.prompt, effort: t.effort })]
 }
 
 /** True when this trigger starts several runners for one card. */
-export const isFanout = (t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'runners'>) => runnerConfigs(t).length > 1
+export const isFanout = (t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'effort' | 'runners'>) => runnerConfigs(t).length > 1
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
@@ -43,6 +48,7 @@ export function validateTriggerShape(t: unknown, o: TriggerValidation = {}): Tri
     || !route(t.onSuccess) || !route(t.onFailure)) {
     throw new Error('Invalid trigger')
   }
+  if (t.effort !== undefined && !isEffort(t.effort)) throw new Error(`Invalid effort "${String(t.effort)}"`)
   if (t.permission !== 'read' && t.permission !== 'full') throw new Error(`Invalid permission "${String(t.permission)}"`)
 
   const raw = t.runners
@@ -54,6 +60,7 @@ export function validateTriggerShape(t: unknown, o: TriggerValidation = {}): Tri
         || typeof r.model !== 'string' || typeof r.prompt !== 'string') {
         throw new Error('Invalid trigger')
       }
+      if (r.effort !== undefined && !isEffort(r.effort)) throw new Error(`Invalid effort "${String(r.effort)}"`)
       if (!r.prompt.trim()) throw new Error('Runner prompt is empty')
       if (o.isHarness && !o.isHarness(r.harness)) throw new Error(`Unknown harness "${r.harness}"`)
     }
@@ -76,9 +83,11 @@ export function validateTriggerShape(t: unknown, o: TriggerValidation = {}): Tri
  * carry the list and mirror the first runner in the top-level fields for older code and databases.
  */
 export function canonicalTrigger(t: Trigger): Trigger {
-  const runners = runnerConfigs(t).map(({ harness, model, prompt }) => ({ harness, model, prompt }))
+  const runners = runnerConfigs(t)
   const first = runners[0]
-  const base: Trigger = { ...t, harness: first.harness, model: first.model, prompt: first.prompt }
+  // Drop any top-level effort first, so a stale one is cleared unless the first runner carries its own.
+  const { effort: _effort, ...rest } = t
+  const base: Trigger = { ...rest, harness: first.harness, model: first.model, prompt: first.prompt, ...(first.effort ? { effort: first.effort } : {}) }
   if (runners.length > 1) return { ...base, runners }
   const { runners: _runners, ...single } = base
   return single

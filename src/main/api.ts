@@ -8,6 +8,7 @@ import type { AnalyticsQuery } from '../shared/analytics'
 import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
 import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
 import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
+import { isEffort } from '../shared/effort'
 import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
 import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
@@ -17,7 +18,8 @@ import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
-import type { ExecResult, Harness } from './harnesses/types'
+import type { ExecResult, Harness, RunRpc } from './harnesses/types'
+import { runRpc as runRpcProcess } from './proc'
 import type { Limits } from './limits'
 import type { PricingCatalogService } from './pricingCatalog'
 import type { ProviderBillingService } from './providerBilling'
@@ -41,6 +43,8 @@ export interface ApiDeps {
   pricing?: PricingCatalogService
   billing?: ProviderBillingService
   exec: (bin: string, args: string[]) => Promise<ExecResult>
+  /** Request/response process for harness catalogs (e.g. per-model effort levels). Defaults to the real runner. */
+  runRpc?: (bin: string, args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
   pickAttachments?: () => Promise<string[]>
@@ -618,8 +622,9 @@ export function createApi(d: ApiDeps) {
       d.runner.onEnter(id)
       return id
     },
-    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
+    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
       if (patch.harness != null && !d.harnesses.some((h) => h.id === patch.harness)) throw new Error(`Unknown harness "${patch.harness}"`)
+      if (patch.effort != null && !isEffort(patch.effort)) throw new Error(`Invalid effort "${patch.effort}"`)
       if (patch.branch !== undefined) {
         const task = d.db.getTask(id)
         if (task.branch !== null) throw new Error('This card already has a branch; existing branches are never renamed.')
@@ -945,10 +950,21 @@ export function createApi(d: ApiDeps) {
       if (harnessCache && !refresh) return harnessCache
       harnessCache = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = resolveBin(h.id)
-        const base = { id: h.id, name: h.name, bin: h.bin, path }
+        // The adapter's static effort levels are reported even when the CLI is missing: users can configure it first.
+        const base = { id: h.id, name: h.name, bin: h.bin, path, efforts: h.efforts, effortNote: h.effortNote }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
-        const p = await h.probe((args) => d.exec(path, args))
-        return { ...base, version: p.version, loggedIn: p.loggedIn, authDetail: p.detail, models: p.models }
+        const rpc: RunRpc = (args, lines, opts) => (d.runRpc ?? runRpcProcess)(path, args, lines, opts)
+        const p = await h.probe((args) => d.exec(path, args), rpc)
+        return {
+          ...base,
+          version: p.version,
+          loggedIn: p.loggedIn,
+          authDetail: p.detail,
+          models: p.models,
+          // The CLI's own levels win; otherwise the adapter's static list stands.
+          efforts: p.efforts?.length ? p.efforts : h.efforts,
+          modelEfforts: p.modelEfforts
+        }
       }))
       return harnessCache
     },

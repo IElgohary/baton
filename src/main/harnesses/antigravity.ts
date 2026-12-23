@@ -82,6 +82,9 @@ export const antigravity: Harness = {
   name: 'Antigravity',
   bin: 'agy',
   loginArgs: [], // first interactive launch signs in
+  // `agy --help` (1.6.3): `--effort` (none|low|medium|high|xhigh|max). Model ids such as `claude-opus-5-5-high`
+  // also carry a level, but `agy models` reports no per-model effort list, so none is claimed.
+  efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
 
   async probe(run) {
     const [v, m] = await Promise.all([run(['--version']), run(['models'])])
@@ -138,12 +141,13 @@ export const antigravity: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, addDirs }) {
+  sessionArgs({ model, permission, resume, addDirs, effort }) {
     return [
       '--print=', // stream mode: the prompt comes from stdin
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',
       ...(model ? ['--model', model] : []),
+      ...(effort ? ['--effort', effort] : []),
       ...(resume ? ['--conversation', resume] : []),
       ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only rules.

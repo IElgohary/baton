@@ -311,3 +311,103 @@ test('encodeTurn includes base64 images only when magic bytes match and omits mi
   ]))
   expect(docOnly).toEqual({ type: 'prompt', message: 'Check doc' })
 })
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Effort: `--thinking <level>`, and per-model levels from the catalog RPC
+ * ------------------------------------------------------------------------------------------------------ */
+
+const PI_READ_ONLY = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve']
+
+test('effort: --thinking follows --model and reaches read-only and full sessions, new and resumed', () => {
+  expect(pi.sessionArgs({ model: 'litellm/x', permission: 'full', resume: 'abc', effort: 'high' }))
+    .toEqual(['--mode', 'rpc', '--model', 'litellm/x', '--thinking', 'high', '--session', 'abc'])
+  expect(pi.sessionArgs({ model: '', permission: 'read', effort: 'low' })).toEqual(['--mode', 'rpc', '--thinking', 'low', ...PI_READ_ONLY])
+  expect(pi.sessionArgs({ model: 'm', permission: 'read', resume: 'abc', effort: 'off' }))
+    .toEqual(['--mode', 'rpc', '--model', 'm', '--thinking', 'off', '--session', 'abc', ...PI_READ_ONLY])
+})
+
+test('effort: no level (absent or empty) leaves the arguments exactly as before', () => {
+  const plain = pi.sessionArgs({ model: '', permission: 'read' })
+  expect(plain).toEqual(['--mode', 'rpc', ...PI_READ_ONLY])
+  expect(pi.sessionArgs({ model: '', permission: 'read', effort: '' })).toEqual(plain)
+  expect(pi.sessionArgs({ model: '', permission: 'read', effort: undefined })).toEqual(plain)
+})
+
+test('effort levels: pi’s thinking levels, lowest to highest', () => {
+  expect(pi.efforts).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+})
+
+const CATALOG_FIXTURE = readFileSync(join(__dirname, '../../../test/fixtures/limits/pi-models.json'), 'utf8')
+/** `pi --list-models` for the catalog fixture's models: the same ids, as provider/model. */
+const fixtureTable = () => {
+  const models: Array<{ provider: string; id: string }> = JSON.parse(CATALOG_FIXTURE).data.models
+  return 'provider  model  context\n' + models.map((m) => `${m.provider}  ${m.id}  1M`).join('\n') + '\n'
+}
+const listRun = async (args: string[]) => args[0] === '--list-models'
+  ? { code: 0, stdout: fixtureTable(), stderr: '' }
+  : { code: 0, stdout: '1.8.0\n', stderr: '' }
+/** An RPC that answers `get_available_models` with the given models (or the captured fixture). */
+const catalogRpc = (models?: unknown) => async () => ({ code: 0, stdout: models === undefined ? CATALOG_FIXTURE : JSON.stringify({ id: 'models', type: 'response', command: 'get_available_models', success: true, data: { models } }), stderr: '' })
+
+test('probe: per-model levels from the captured catalog, keyed by provider/model, with pi’s own rules', async () => {
+  const p = await pi.probe(listRun, catalogRpc())
+  expect(p.models).toEqual([
+    'openrouter/~anthropic/claude-fable-latest', 'openrouter/~anthropic/claude-haiku-latest', 'openrouter/~anthropic/claude-opus-latest'
+  ])
+  expect(p.modelEfforts).toEqual({
+    'openrouter/~anthropic/claude-fable-latest': ['low', 'medium', 'high', 'xhigh', 'max'], // off and minimal are null
+    'openrouter/~anthropic/claude-haiku-latest': ['off', 'low', 'medium', 'high', 'xhigh', 'max'], // off maps to 'none'
+    'openrouter/~anthropic/claude-opus-latest': ['low', 'medium', 'high', 'xhigh', 'max']
+  })
+  expect(p.efforts).toBeUndefined() // the adapter's static list applies
+})
+
+test('probe: reasoning false or missing gives [], null hides a level, xhigh/max need an explicit value', async () => {
+  const models = [
+    { provider: 'p', id: 'plain', reasoning: false, thinkingLevelMap: { low: 'low' } },
+    { provider: 'p', id: 'unmarked' },
+    { provider: 'p', id: 'no-map', reasoning: true },
+    { provider: 'p', id: 'hides-minimal', reasoning: true, thinkingLevelMap: { minimal: null } },
+    { provider: 'p', id: 'xhigh-opt-in', reasoning: true, thinkingLevelMap: { xhigh: 'xhigh' } },
+    { provider: 'p', id: 'xhigh-hidden', reasoning: true, thinkingLevelMap: { xhigh: null, max: 'max' } }
+  ]
+  const p = await pi.probe(async (args) => args[0] === '--list-models'
+    ? { code: 0, stdout: 'provider  model\n' + models.map((m) => `${m.provider}  ${m.id}`).join('\n') + '\n', stderr: '' }
+    : { code: 0, stdout: '1.8.0\n', stderr: '' }, catalogRpc(models))
+  expect(p.modelEfforts).toEqual({
+    'p/plain': [],
+    'p/unmarked': [],
+    'p/no-map': ['off', 'minimal', 'low', 'medium', 'high'],
+    'p/hides-minimal': ['off', 'low', 'medium', 'high'],
+    'p/xhigh-opt-in': ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    'p/xhigh-hidden': ['off', 'minimal', 'low', 'medium', 'high', 'max']
+  })
+})
+
+test('probe: the catalog request is isolated (no session) and time-limited', async () => {
+  const calls: Array<{ args: string[]; lines: string[]; opts?: { timeoutMs?: number } }> = []
+  await pi.probe(listRun, async (args, lines, opts) => (calls.push({ args, lines, opts }), { code: 0, stdout: CATALOG_FIXTURE, stderr: '' }))
+  expect(calls).toHaveLength(1)
+  expect(calls[0].args).toEqual(['--mode', 'rpc', '--no-session'])
+  expect(calls[0].lines.map((l) => JSON.parse(l))).toEqual([{ id: 'models', type: 'get_available_models' }])
+  expect(calls[0].opts).toEqual({ timeoutMs: 15_000 })
+})
+
+test('probe: without an RPC runner, or when the catalog request fails, version, sign-in and models still come back', async () => {
+  const base = { version: '1.8.0', loggedIn: true, models: ['openrouter/~anthropic/claude-fable-latest', 'openrouter/~anthropic/claude-haiku-latest', 'openrouter/~anthropic/claude-opus-latest'] }
+  const withoutRpc = await pi.probe(listRun)
+  expect(withoutRpc).toMatchObject(base)
+  expect(withoutRpc).not.toHaveProperty('modelEfforts')
+
+  const thrown = await pi.probe(listRun, async () => { throw new Error('spawn failed') })
+  expect(thrown).toMatchObject(base)
+  expect(thrown).not.toHaveProperty('modelEfforts')
+
+  const noAnswer = await pi.probe(listRun, async () => ({ code: 1, stdout: '', stderr: 'rpc exited' }))
+  expect(noAnswer).toMatchObject(base)
+  expect(noAnswer).not.toHaveProperty('modelEfforts')
+
+  const rejected = await pi.probe(listRun, async () => ({ code: 0, stdout: JSON.stringify({ id: 'models', type: 'response', success: false, error: 'no' }), stderr: '' }))
+  expect(rejected).toMatchObject(base)
+  expect(rejected).not.toHaveProperty('modelEfforts')
+})
