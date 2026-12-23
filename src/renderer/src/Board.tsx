@@ -5,11 +5,12 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
+import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, Trigger, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/workflowTemplates'
 import { isVerifyColumn } from '../../shared/columns'
+import { modelLabel } from '../../shared/effort'
 import { call, onPush, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
 import { Modal } from './Modal'
@@ -315,6 +316,10 @@ const FINISH_MODES: { value: FinishMode; label: string }[] = [
   { value: 'publish', label: 'publish branch' },
   { value: 'notify', label: 'notify only' }
 ]
+
+/** A column's agent line: harness, model with its effort, and permission. */
+export const triggerSummary = (t: Pick<Trigger, 'harness' | 'model' | 'effort' | 'permission'>): string =>
+  `${t.harness} · ${modelLabel(t.model, t.effort)} · ${t.permission === 'read' ? 'read-only' : 'full-auto'}`
 
 export const MAX_VERIFICATION_CHECKS = 100
 export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
@@ -931,7 +936,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         </div>
         {t && (
           <div className="mt-1 truncate text-xs text-neutral-500" title={t.prompt}>
-            <span className="text-amber-500">⚡</span> {t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
+            <span className="text-amber-500">⚡</span> {triggerSummary(t)}
           </div>
         )}
         {script && (

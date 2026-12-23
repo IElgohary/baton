@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerification, HarnessInfo, Trigger } from '../../shared/types'
 import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
+import { EffortSelect } from './EffortSelect'
 import { Modal } from './Modal'
 
 const VARS = ['task.title', 'task.description', 'task.attachments', 'epic.title', 'epic.description', 'epic.attachments', 'prev.summary', 'script.output', 'verification.output', 'artifacts', 'artifact.<name>', 'diff', 'branch', 'base', 'worktree', 'column.name', 'board.name']
@@ -239,7 +240,7 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
                     <div className="flex gap-3">
                       <label className="flex-1">
                         <span className="label">Harness</span>
-                        <select className="input" value={r.harness} onChange={(e) => setRunner(i, { harness: e.target.value, model: '' })}>
+                        <select className="input" value={r.harness} onChange={(e) => setRunner(i, { harness: e.target.value, model: '', effort: undefined })}>
                           {harnesses.map((h) => (
                             <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>
                           ))}
@@ -253,6 +254,8 @@ export function ColumnDialog({ column, columns, harnesses, act, onClose, scripts
                           {harness?.models.map((m) => <option key={m} value={m} />)}
                         </datalist>
                       </label>
+                      <EffortSelect className="w-40" harness={harness} model={r.model} value={r.effort ?? ''}
+                        onChange={(effort) => setRunner(i, { effort: effort || undefined })} />
                     </div>
                     <label>
                       <span className="label">Prompt</span>
