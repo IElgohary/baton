@@ -6,6 +6,8 @@ export interface AgentRunnerConfig {
   harness: string
   model: string
   prompt: string
+  /** Reasoning effort. Absent or '' means the harness default. */
+  effort?: string
 }
 
 export interface Trigger {
@@ -15,6 +17,8 @@ export interface Trigger {
   permission: Permission
   onSuccess: number | null
   onFailure: number | null
+  /** Reasoning effort for the top-level runner. Absent or '' means the harness default. */
+  effort?: string
   /** The complete runner group. Absent means the top-level harness/model/prompt is the one runner. */
   runners?: AgentRunnerConfig[]
 }
@@ -271,6 +275,8 @@ export interface Task {
   harness: string | null
   /** This card's model (null = the column's, or the harness default when the card picks another harness). */
   model: string | null
+  /** This card's reasoning effort (null = inherit the column's; '' from the API is stored as null). */
+  effort?: string | null
   /** Why the last finish attempt failed (cleared on success). */
   finish_error: string | null
   /** Set when archived from a done column: hidden there, still resolves dependents. Moving the card clears it. */
@@ -472,6 +478,8 @@ export interface Run {
   runner_index: number | null
   /** Human label shown in the card's activity list. */
   runner_label: string | null
+  /** Reasoning effort this run used. '' means the harness default. */
+  effort?: string
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
@@ -561,6 +569,12 @@ export interface HarnessInfo {
   loggedIn: boolean
   authDetail: string
   models: string[]
+  /** Effort levels for the harness, lowest to highest: the installed CLI's when it reports them, else the adapter's. */
+  efforts?: string[]
+  /** Effort levels per model id (an empty list: the model has no effort setting). */
+  modelEfforts?: Record<string, string[]>
+  /** Why the harness has no effort setting, when it has none. */
+  effortNote?: string
 }
 
 /** Kinds of system notification, each switchable in Settings. */

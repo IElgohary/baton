@@ -6,7 +6,7 @@ import type { BoardData, BoardWorktree, Epic, Task, TaskVerification, Verificati
 import {
   addVerificationCheck, Board, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, MOUSE_SENSOR_OPTIONS, moveLocal, moveVerificationCheck,
   newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,
-  TOUCH_SENSOR_OPTIONS, visibleTasks, VerificationColumnIndicator, WorktreeRows, type Meta
+  TOUCH_SENSOR_OPTIONS, triggerSummary, visibleTasks, VerificationColumnIndicator, WorktreeRows, type Meta
 } from './Board'
 import { ColumnDialog, columnDialogPatch, triggerFromRunners } from './ColumnDialog'
 import { EpicDialog } from './EpicDialog'
@@ -532,6 +532,18 @@ test('ColumnDialog edits an ordered read-only runner list and canonicalizes one 
   expect(triggerFromRunners(base, runners)).toMatchObject({ harness: 'h', model: 'logic', prompt: 'review logic', runners })
 })
 
+test('triggerFromRunners carries the first runner\'s effort and clears a stale top-level one', () => {
+  const base = { harness: 'h', model: '', prompt: 'p', permission: 'read' as const, onSuccess: null, onFailure: null, effort: 'max' }
+  const first = { harness: 'h', model: 'logic', prompt: 'review logic', effort: 'low' }
+  const second = { harness: 'h', model: 'x', prompt: 'review x' }
+  expect(triggerFromRunners(base, [first])).toMatchObject({ harness: 'h', effort: 'low' })
+  expect(triggerFromRunners(base, [first, second])).toMatchObject({ harness: 'h', effort: 'low', runners: [first, second] })
+  const stale = triggerFromRunners(base, [second, first])
+  expect(stale).not.toHaveProperty('effort')
+  expect(stale.runners?.[1]).toEqual(first)
+  expect(triggerFromRunners(base, [second])).not.toHaveProperty('effort')
+})
+
 test('ColumnDialog blocks adding runners in a full-auto column', () => {
   const db = createDb(':memory:')
   const board = db.createBoard('b', '/r', 'main', 'h')
@@ -777,4 +789,11 @@ test('touch drag starts on movement (not a hold) and draggable surfaces keep ver
   expect(html).toContain('touch-pan-y select-none [-webkit-touch-callout:none]')
   expect(html).toContain('group cursor-grab touch-pan-y select-none')
   expect(html).toContain('Mobile card')
+})
+
+test('a column summary shows its effort only when it is not the default', () => {
+  const agent = { harness: 'claude', model: 'opus', permission: 'read' as const, prompt: 'go', onSuccess: null, onFailure: null }
+  expect(triggerSummary({ ...agent, effort: 'high' })).toBe('claude · opus · high effort · read-only')
+  expect(triggerSummary({ ...agent, effort: '' })).toBe('claude · opus · read-only')
+  expect(triggerSummary({ ...agent, model: '', permission: 'full' })).toBe('claude · default model · full-auto')
 })

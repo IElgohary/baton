@@ -1,5 +1,6 @@
 import type { Api } from './api'
 import { validateAnalyticsQuery } from '../shared/analytics'
+import { isEffort } from '../shared/effort'
 
 /**
  * Argument checks for every API method, run before the method on each IPC call. Renderer input is untrusted:
@@ -45,9 +46,9 @@ const analyticsQuery: Check = (v) => {
 }
 const attachmentUpload = shape({ name: str, mimeType: str, dataBase64: base64Str })
 const attachmentIds = opt(arrayOf(id, 50))
-const runnerConfig = shape({ harness: str, model: str, prompt: str })
+const runnerConfig = shape({ harness: str, model: str, prompt: str, effort: opt(isEffort) })
 const triggerArg: Check = (v) => nullable(obj)(v) && (v === null || shape({
-  harness: str, model: str, prompt: str, permission: oneOf('read', 'full'),
+  harness: str, model: str, prompt: str, effort: opt(isEffort), permission: oneOf('read', 'full'),
   onSuccess: nullable(index), onFailure: nullable(index), runners: opt(arrayOf(runnerConfig, 16))
 })(v))
 
@@ -157,7 +158,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   moveColumn: [id, index],
   // tasks
   createTask: [id, createTaskArgs, opt(str), opt((v) => str(v) || nullable(id)(v)), opt(nullable(id))],
-  updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), branch: str })],
+  updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), effort: nullable(isEffort), branch: str })],
   setBlockers: [id, arrayOf(id)],
   deleteTask: [id],
   moveTask: [id, id, index, opt(nullable(id))],
