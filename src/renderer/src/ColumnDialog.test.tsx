@@ -5,11 +5,11 @@ import { ColumnDialog } from './ColumnDialog'
 import { clickDom, flushDom, mountDom, type MountedDom, typeInto } from './testDom'
 
 const harnesses: HarnessInfo[] = [
-  { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '',
+  { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', added: false,
     models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { haiku: ['low'] } },
-  { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '',
+  { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', added: false,
     models: [], efforts: ['minimal', 'low', 'high'] },
-  { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1', loggedIn: true, authDetail: '', models: [],
+  { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1', loggedIn: true, authDetail: '', added: false, models: [],
     efforts: [], effortNote: 'pi has no effort setting in this version.' }
 ]
 

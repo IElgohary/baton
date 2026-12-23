@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import {
   hasReportedTokens,
   normalizeHarnessUsage,
@@ -22,7 +23,8 @@ const INLINE_PDF_MIMES = new Set(['application/pdf'])
 
 /**
  * Read-only: only Claude Code's built-in read tools exist in the session (Bash, Edit, Write, Agent… are
- * not loaded, so calls to them fail), no MCP servers, and the repo's own .claude/settings*.json is ignored:
+ * not loaded, so calls to them fail). Strict MCP config limits the session to the supplied Baton
+ * server, if any. The repo's own .claude/settings*.json is ignored:
  * print mode skips the workspace-trust prompt, so its hooks would otherwise run shell commands.
  */
 const READ_ONLY_ARGS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--setting-sources', 'user']
@@ -156,6 +158,7 @@ export const claude: Harness = {
   id: 'claude',
   name: 'Claude Code',
   bin: 'claude',
+  browser: { full: true, read: true },
   loginArgs: ['auth', 'login'],
   // `claude --help` (2.1.355): `--effort <level>` (low, medium, high, xhigh, max). No per-model levels are reported.
   efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -232,7 +235,17 @@ export const claude: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, addDirs, effort }) {
+  sessionArgs({ model, permission, resume, addDirs, browser, effort }) {
+    const full = permission === 'full'
+    const mcpArgs = browser ? ['--mcp-config', JSON.stringify({
+      mcpServers: {
+        baton_browser: {
+          type: 'http',
+          url: browser.url,
+          headers: { Authorization: 'Bearer ${BATON_BROWSER_TOKEN}' }
+        }
+      }
+    })] : []
     return [
       '-p',
       '--input-format', 'stream-json',
@@ -246,7 +259,9 @@ export const claude: Harness = {
       ...(resume ? ['--resume', resume] : []),
       ...(addDirs?.flatMap((d) => ['--add-dir', d]) ?? []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set.
-      ...(permission === 'full' ? ['--permission-mode', 'bypassPermissions'] : READ_ONLY_ARGS)
+      ...(full ? ['--permission-mode', 'bypassPermissions'] : READ_ONLY_ARGS),
+      ...mcpArgs,
+      ...(browser && !full ? ['--allowedTools', 'mcp__baton_browser'] : [])
     ]
   },
 
@@ -268,7 +283,7 @@ export const claude: Harness = {
   },
 
   promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: only the Read, Grep and Glob tools are available. You cannot edit files or run commands.)'
+    ? '(Effective permission: read-only. File writes are unavailable; no command or network tool is available. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
   parser() {
@@ -279,6 +294,8 @@ export const claude: Harness = {
     let lastResultCharge: Charge = null // the previous result's cumulative cost, for the incremental fallback
     // Usage arrives mirrored on stream records: one entry per API message, final usage winning over partials.
     const messages = new Map<string, { usage: TokenCounts | null; final: boolean; timestamp: string | null }>()
+    const streamingMessages = new Map<string | null, string>()
+    const assistantText = new Map<string, string>()
     const names = new Map<string, string>() // tool_use id → tool name, for its result
     return {
       line(line): ParsedEvent[] {
@@ -295,14 +312,17 @@ export const claude: Harness = {
             return []
           case 'stream_event': {
             const ev = e.event
+            const parent = e.parent_tool_use_id ?? null
             if (ev?.type === 'message_start' && ev.message) {
               const id = ev.message.id ?? e.api_message_id
               if (id) {
+                streamingMessages.set(parent, id)
                 // Do not take the initial (partial) usage: `message_delta` carries the final counts.
                 if (!messages.has(id)) messages.set(id, { usage: null, final: false, timestamp: null })
                 latestModel = usableModel(ev.message.model) ?? latestModel
               }
             }
+            if (ev?.type === 'message_stop') streamingMessages.delete(parent)
             if (ev?.type === 'message_delta' && ev.usage) {
               const id = e.api_message_id ?? ev.message?.id ?? e.uuid
               if (id) {
@@ -313,11 +333,14 @@ export const claude: Harness = {
               }
             }
             const d = ev?.type === 'content_block_delta' ? ev.delta : undefined
-            if (d?.type === 'text_delta' && d.text) return [{ kind: 'text', text: d.text }]
+            if (d?.type === 'text_delta' && d.text) {
+              const messageId = e.api_message_id ?? streamingMessages.get(parent)
+              return [{ kind: 'text', text: d.text, ...(messageId ? { messageId } : {}) }]
+            }
             if (d?.type === 'thinking_delta' && d.thinking) return [{ kind: 'thinking', text: d.thinking }]
             return []
           }
-          case 'assistant': { // complete messages: text already streamed above, so only tool calls
+          case 'assistant': {
             latestModel = usableModel(e.message?.model) ?? latestModel
             const timestamp = usageTimestamp(e.timestamp)
             if (timestamp) lastTimestamp = timestamp
@@ -328,10 +351,21 @@ export const claude: Harness = {
               record.timestamp ??= timestamp
               messages.set(id, record)
             }
-            return (e.message?.content as Block[] ?? []).filter((b) => b.type === 'tool_use').map((b): ParsedEvent => {
+            const content = e.message?.content as Block[] | undefined
+            const events: ParsedEvent[] = []
+            const text = textOf(content)
+            if (id && text) {
+              // Claude can publish individual completed content blocks under the same API message ID.
+              const complete = (assistantText.get(id) ?? '') + text
+              assistantText.set(id, complete)
+              events.push({ kind: 'message_end', messageId: id, text: complete })
+            }
+            for (const b of content ?? []) {
+              if (b.type !== 'tool_use') continue
               names.set(b.id!, b.name!)
-              return { kind: 'tool', id: b.id!, name: b.name!, input: b.input, done: false }
-            })
+              events.push({ kind: 'tool', id: b.id!, name: b.name!, input: b.input, done: false })
+            }
+            return events
           }
           case 'user': {
             const content = e.message?.content
@@ -400,12 +434,46 @@ export const claude: Harness = {
               })
             }
             messages.clear()
+            streamingMessages.clear()
+            assistantText.clear()
             events.push({ kind: 'turn_end', ok, response, error: ok ? undefined : response || e.errors?.join('\n') || e.subtype })
             return events
           }
           default:
             return []
         }
+      }
+    }
+  }
+}
+
+export function generateClaudeHarnessId(): string {
+  return `claude-${randomBytes(4).toString('hex')}`
+}
+
+export function claudeAccount({ id, name, configDir }: { id: string; name: string; configDir: string }): Harness {
+  return {
+    ...claude,
+    id,
+    name,
+    env: { ...claude.env, CLAUDE_CONFIG_DIR: configDir },
+    cliEnv: { CLAUDE_CONFIG_DIR: configDir },
+    async probe(run) {
+      const [v, a] = await Promise.all([run(['--version']), run(['auth', 'status'])])
+      let auth: { loggedIn?: boolean; authMethod?: string; orgName?: string } = {}
+      try { auth = JSON.parse(a.stdout) } catch { /* not signed in, or an old CLI */ }
+      const loggedIn = auth.loggedIn === true
+      const orgName = typeof auth.orgName === 'string' ? auth.orgName.trim() : ''
+      const detail = !loggedIn
+        ? 'Not signed in'
+        : orgName
+          ? `Signed in to ${orgName}`
+          : `Signed in (${auth.authMethod ?? 'unknown method'})`
+      return {
+        version: v.code === 0 ? v.stdout.trim() : null,
+        loggedIn,
+        detail,
+        models: loggedIn ? MODELS : []
       }
     }
   }

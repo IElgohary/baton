@@ -2,7 +2,7 @@ import { expect, test } from './app'
 import type { Page } from '@playwright/test'
 
 const openColumn = async (page: Page, name: string) => {
-  await page.getByRole('button', { name: new RegExp(`^${name} \\d`) }).getByRole('button', { name: '⚙' }).click()
+  await page.getByRole('button', { name: new RegExp(`^${name} \\d`) }).getByRole('button', { name: 'Configure column' }).click()
   const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: `Column: ${name}` }) })
   await expect(dialog).toBeVisible()
   return dialog
@@ -170,6 +170,7 @@ test.describe('other places', () => {
   test('the epic dialog has an Effort dropdown with the default selected', async ({ page }) => {
     await page.getByRole('button', { name: '+', exact: true }).nth(1).click()
     const dialog = page.getByRole('dialog')
+    await dialog.getByRole('tab', { name: /^Chat/ }).click()
     await expect(dialog.getByLabel('Effort')).toBeEnabled()
     await expect(dialog.getByLabel('Effort').locator('option:checked')).toHaveText('Harness default')
     await dialog.getByLabel('Effort').selectOption({ label: 'high' })

@@ -1,3 +1,6 @@
+import { join, sep } from 'node:path'
+import { OBSERVE_TOOLS } from '../../shared/browserTools'
+import { randomUUID } from 'node:crypto'
 import {
   derivedUsageEventId,
   hasReportedTokens,
@@ -10,8 +13,21 @@ import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits
 import { numberFrom, unavailable } from './limits-util'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent, type RunRpc } from './types'
 
-/** Read-only: only pi's read tools (the allowlist also drops extension tools), no MCP tools, no repo extensions. */
-const READ_ONLY_ARGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-approve']
+const READ_TOOLS = ['read', 'grep', 'find', 'ls']
+const READ_ONLY_ARGS = ['--tools', READ_TOOLS.join(','), '--no-mcp', '--no-approve']
+// Explicit extensions still load with discovery disabled. Only allow the observer subset.
+const READ_BROWSER_ARGS = [
+  '--tools', [...READ_TOOLS, ...OBSERVE_TOOLS].join(','), '--no-mcp', '--no-approve', '--no-extensions'
+]
+
+function browserExtensionPath() {
+  const file = 'pi-browser-extension.mjs'
+  // Electron runs the bundled main from out/main. The external CLI needs a real filesystem path.
+  return process.versions.electron
+    ? join(__dirname, '../../src/main/harnesses', file).replace(`${sep}app.asar${sep}`, `${sep}app.asar.unpacked${sep}`)
+    : join(__dirname, file)
+}
+
 const MAX_TOOL_OUTPUT = 20_000
 /** Extension dialogs block pi until answered; nobody can answer in a headless session. */
 const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
@@ -115,6 +131,7 @@ export const pi: Harness = {
   id: 'pi',
   name: 'pi',
   bin: 'pi',
+  browser: { full: true, read: true },
   loginArgs: [], // interactive pi; sign in with /login
   // `pi --help` (1.8.0): `--thinking <level>`. Per-model levels come from the catalog RPC in `probe`.
   efforts: THINKING_LEVELS,
@@ -167,14 +184,15 @@ export const pi: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, effort }) {
+  sessionArgs({ model, permission, resume, browser, effort }) {
     return [
       '--mode', 'rpc',
       ...(model ? ['--model', model] : []),
       ...(effort ? ['--thinking', effort] : []),
       ...(resume ? ['--session', resume] : []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set. pi never asks before tool calls.
-      ...(permission === 'full' ? [] : READ_ONLY_ARGS)
+      ...(permission === 'full' ? [] : browser ? READ_BROWSER_ARGS : READ_ONLY_ARGS),
+      ...(browser ? ['--extension', browserExtensionPath()] : [])
     ]
   },
 
@@ -187,12 +205,20 @@ export const pi: Harness = {
     return JSON.stringify(images.length > 0 ? { type: 'prompt', message: text, images } : { type: 'prompt', message: text })
   },
 
-  promptNote: (permission) => permission !== 'full'
-    ? '\n\n(Read-only session: only the read, grep, find and ls tools are available. You cannot edit files or run commands.)'
-    : '',
+  promptNote(permission, browser) {
+    if (browser) {
+      return permission === 'full'
+        ? '\n\n(Use the browser_* tools, such as browser_navigate, browser_snapshot, browser_click and browser_screenshot, to observe and interact with your Baton browser tab.)'
+        : '\n\n(Read-only browser access: use browser_navigate, browser_snapshot, browser_screenshot and the other observe tools. Filesystem access is limited to read, grep, find and ls.)'
+    }
+    return permission !== 'full'
+      ? '(Effective permission: read-only. File writes are unavailable and no shell or network tool is available; the read, grep, find and ls tools can inspect files. If a required action is blocked, report what is needed and why you could not perform it.)'
+      : ''
+  },
 
   parser() {
     let last: AssistantMessage | undefined // final assistant message of the current turn
+    let messageId = randomUUID()
     let sessionId: string | undefined
     return {
       startup: [JSON.stringify({ id: 'baton-state', type: 'get_state' })], // its response carries the session id
@@ -209,7 +235,7 @@ export const pi: Harness = {
             return []
           case 'message_update': {
             const u = e.assistantMessageEvent
-            if (u?.type === 'text_delta' && u.delta) return [{ kind: 'text', text: u.delta }]
+            if (u?.type === 'text_delta' && u.delta) return [{ kind: 'text', text: u.delta, messageId }]
             if (u?.type === 'thinking_delta' && u.delta) return [{ kind: 'thinking', text: u.delta }]
             return []
           }
@@ -217,16 +243,19 @@ export const pi: Harness = {
             if (e.message?.role === 'assistant') {
               const message: AssistantMessage = e.message
               last = message
+              const text = textOf(message.content)
+              const events: ParsedEvent[] = text ? [{ kind: 'message_end', text, messageId }] : []
+              messageId = randomUUID()
               // pi reports one usage block per assistant message; message_update.usage is a cumulative snapshot of
               // the same response, so only the completed message is an observation (incremental semantics).
               const tokens = normalizeTokenCounts(message)
               const charge = normalizeCharge(message)
-              if (!hasReportedTokens(tokens) && charge === null) return []
+              if (!hasReportedTokens(tokens) && charge === null) return events
               const responseId = message.responseId ?? message.id
               const eventId = responseId
                 ? `pi:${responseId}`
                 : derivedUsageEventId('pi', [sessionId, message.provider, message.model, message.timestamp, tokens, message.usage?.cost])
-              return [{
+              return [...events, {
                 kind: 'usage',
                 usage: normalizeHarnessUsage(message, {
                   eventId,
@@ -261,6 +290,7 @@ export const pi: Harness = {
               error: failed ? last?.errorMessage || (e.aborted ? 'Aborted' : 'The model returned an error') : undefined
             }
             last = undefined
+            messageId = randomUUID()
             return [ended]
           }
           case 'auto_retry_start':

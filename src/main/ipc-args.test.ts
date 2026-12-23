@@ -4,6 +4,12 @@ import { checkArgs } from './ipc-args'
 const fanout = { harness: 'fake', model: '', prompt: 'go', permission: 'read', onSuccess: null, onFailure: null,
   runners: [{ harness: 'fake', model: 'a', prompt: 'one' }, { harness: 'fake', model: 'b', prompt: 'two' }] }
 
+test('settings IPC accepts a boolean or omitted browser toggle', () => {
+  expect(() => checkArgs('saveSettings', [{}])).not.toThrow()
+  expect(() => checkArgs('saveSettings', [{ browserEnabled: false }])).not.toThrow()
+  expect(() => checkArgs('saveSettings', [{ browserEnabled: 'false' }])).toThrow(/Invalid arguments/)
+})
+
 test('valid calls pass', () => {
   expect(() => checkArgs('listBoards', [])).not.toThrow()
   expect(() => checkArgs('moveTask', [3, 7, 0])).not.toThrow()
@@ -15,8 +21,7 @@ test('valid calls pass', () => {
   expect(() => checkArgs('updateColumn', [1, { trigger: fanout }])).not.toThrow()
   expect(() => checkArgs('updateTask', [1, { branch: 'feat/login' }])).not.toThrow()
   expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [] }, { title: 'b', description: 'd', blockedBy: [0] }]])).not.toThrow()
-  expect(() => checkArgs('setFinishMode', [1, 'pr'])).not.toThrow()
-  for (const mode of ['merge', 'pr', 'publish', 'notify']) expect(() => checkArgs('setFinishMode', [1, mode])).not.toThrow()
+  expect(() => checkArgs('approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: 42 }, { title: 'b', description: '', blockedBy: [], workflow: undefined }]])).not.toThrow()
   expect(() => checkArgs('startBrainstorm', [1, 'fake', ''])).not.toThrow()
   expect(() => checkArgs('answerBreakdown', [1, 'yes'])).not.toThrow()
   expect(() => checkArgs('seenEpic', [1])).not.toThrow()
@@ -77,8 +82,6 @@ test('malformed calls are rejected before reaching the method', () => {
   const bad: [string, unknown[]][] = [
     ['getBoard', ['1']], ['getBoard', [0]], ['getBoard', [1.5]], ['getBoard', []],
     ['moveTask', [3, 7, -1]], ['getBoard', [1, 'extra']],
-    ['setFinishMode', [1, 'yolo']], ['setFinishMode', [1, '']], ['setFinishMode', [1, null]],
-    ['setFinishMode', [1, 'Merge']], ['setFinishMode', [1, 'pr', 'extra']],
     ['updateColumn', [1, { name: 'x', evil: true }]], ['updateColumn', [1, { is_done: 2 }]], ['updateColumn', [1, null]],
     ['updateColumn', [1, { trigger: { ...fanout, runners: 'x' } }]],
     ['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', extra: true }] } }]],
@@ -100,6 +103,7 @@ test('malformed calls are rejected before reaching the method', () => {
     ['updateTask', [1, { branch: 42 }]], ['updateTask', [1, { branch: null }]],
     ['createEpic', [1, 'E', '', 'red']], ['setBlockers', [1, [2, 'x']]],
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],
+    ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: 0 }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], workflow: {} }]]],
     ['renameBoard', [1, 'x'.repeat(300_000)]],
     ['startBrainstorm', [0, 'fake', '']], ['startBrainstorm', [1, 42, '']], ['startBrainstorm', [1, 'fake', null]],
     ['startBrainstorm', [1, 'fake']], ['startBrainstorm', [1, 'fake', '', '--foo']], ['startBrainstorm', [1, 'fake', '', 'high', 'extra']],
@@ -275,6 +279,7 @@ test('effort is optional on the session-starting calls, and must be a plain word
   const withEffort: Array<[string, (e: unknown) => unknown[]]> = [
     ['startBreakdown', (e) => [1, 'fake', 'm', e]],
     ['startBrainstorm', (e) => [1, 'fake', 'm', e]],
+    ['sendEpicChat', (e) => [1, 'fake', 'm', 'hello', e]],
     ['openPrSession', (e) => [1, 7, 'fake', 'm', e]],
     ['startReviewGuide', (e) => [1, 7, { harness: 'fake', model: 'm', effort: e }]],
     ['createWorkflowFromTemplate', (e) => [1, 'qa', 'QA', { harness: 'fake', model: 'm', effort: e }]]
@@ -289,3 +294,14 @@ test('effort is optional on the session-starting calls, and must be a plain word
   expect(() => checkArgs('createWorkflowFromTemplate', [1, 'qa', 'QA', null])).not.toThrow()
 })
 
+
+test('browser IPC checks tab IDs and URL arguments', () => {
+  expect(() => checkArgs('getBrowserState', [3])).not.toThrow()
+  expect(() => checkArgs('browserNewTab', [3])).not.toThrow()
+  expect(() => checkArgs('browserNewTab', [3, 'about:blank'])).not.toThrow()
+  expect(() => checkArgs('browserNavigate', [2, 'https://example.com'])).not.toThrow()
+  expect(() => checkArgs('browserNavigate', [2])).toThrow()
+  expect(() => checkArgs('browserNewTab', [3, 7])).toThrow()
+  expect(() => checkArgs('browserSelectTab', [0])).toThrow()
+  expect(() => checkArgs('browserNavigate', [2, 'https://example.com/' + 'a'.repeat(2100)])).toThrow()
+})

@@ -5,7 +5,7 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, Trigger, VerificationCheck, Workflow } from '../../shared/types'
+import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, HarnessInfo, Settings, Task, TaskVerification, Trigger, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/workflowTemplates'
@@ -19,6 +19,7 @@ import { ReviewGuideViewer } from './ReviewGuideViewer'
 import { ATTENTION, TONE, VERIFICATION_OUTCOME, VERIFICATION_OVERRIDDEN, VERIFICATION_STALE, verificationSummary } from './status'
 import { Pill, StatusBadge } from './StatusBadge'
 import { TaskDialog } from './TaskDialog'
+import { useMobileLayout } from './useMobileLayout'
 
 // dnd ids: c<id> = column (sortable), b<id> = column body (drop target), t<id> = task
 const num = (dndId: unknown) => Number(String(dndId).slice(1))
@@ -26,8 +27,8 @@ const kind = (dndId: unknown) => String(dndId)[0]
 
 /**
  * Sensor configuration. A mouse drags after 5px. Touch drags after 8px of movement too: a hold would be cancelled
- * by the first bit of finger drift (the app is laid out at desktop width and scaled down on a phone), so a sideways
- * swipe starts the drag instead. Draggable surfaces use `touch-pan-y`, which keeps vertical swipes scrolling and
+ * by the first bit of finger drift, so a sideways swipe starts the drag instead. Narrow screens use explicit
+ * task and column controls instead of drag gestures. Draggable surfaces use `touch-pan-y`, which keeps vertical swipes scrolling and
  * stops the browser from stealing a horizontal one mid-gesture.
  */
 export const MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } } as const
@@ -111,19 +112,28 @@ interface Props {
   /** Show only this epic's tasks (new tasks join it). */
   epicFilter: number | null
   enabledStatuses: readonly EpicStatus[]
+  onBrowseEpics?: () => void
   initialOpenTask?: number | OpenTaskRequest | null
   onInitialOpenTaskHandled?: () => void
+  onOpenEpic?: (id: number) => void
 }
 
 /** Per-card extras: its epic and its board's name (for the number's tooltip). */
 export type Meta = Map<number, { epic?: Epic; boardName?: string }>
 
-export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
+export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, onBrowseEpics, initialOpenTask, onInitialOpenTaskHandled, onOpenEpic }: Props) {
   const { board, columns, tasks } = data
+  const mobile = useMobileLayout()
+  const [selectedColumnId, setSelectedColumnId] = useState<number | null>(null)
+  const [addingColumn, setAddingColumn] = useState(false)
   const workflows = data.workflows ?? []
   const multi = workflows.length > 1
   const [laneFilter, setLaneFilter] = useState<number | null>(null)
   const activeLane = laneFilter !== null && workflows.some((w) => w.id === laneFilter) ? laneFilter : null
+  const displayColumns = columnDisplayOrder(columns, workflows, activeLane)
+  const selectedColumn = displayColumns.find((c) => c.id === selectedColumnId) ?? displayColumns[0]
+  const selectedIndex = displayColumns.findIndex((c) => c.id === selectedColumn?.id)
+  const addToWorkflow = activeLane ?? selectedColumn?.workflow_id ?? defaultWorkflow(workflows, columns)?.id
   const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id), boardName: board.name }]))
   const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
@@ -166,6 +176,11 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
     const req: OpenTaskRequest = typeof initialOpenTask === 'number' ? { taskId: initialOpenTask } : initialOpenTask
     if (!tasks.some((t) => t.id === req.taskId)) return
     setOpenTask(req.taskId)
+    const target = tasks.find((t) => t.id === req.taskId)
+    if (target) {
+      setSelectedColumnId(target.column_id)
+      if (!displayColumns.some((c) => c.id === target.column_id)) setLaneFilter(null)
+    }
     setTaskDeepLink(req.tab || req.runId != null || req.artifactName != null ? {
       tab: req.tab,
       runId: req.runId,
@@ -174,6 +189,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
     } : null)
     onInitialOpenTaskHandled?.()
   }, [initialOpenTask, tasks, onInitialOpenTaskHandled])
+  useEffect(() => { setAddingColumn(false) }, [board.id])
   const sensors = useSensors(
     useSensor(MouseSensor, MOUSE_SENSOR_OPTIONS),
     useSensor(TouchSensor, TOUCH_SENSOR_OPTIONS)
@@ -218,22 +234,53 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const guideTask = reviewGuide ? tasks.find((t) => t.id === reviewGuide.taskId) : null
   const workflowName = (id: number | null) => (multi && id != null ? workflows.find((w) => w.id === id)?.name ?? null : null)
   const renderColumn = (c: Column) => (
-    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
+    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} harnesses={harnesses} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
       workflows={workflows} multi={multi} defaultWorkflowId={defaultWorkflow(workflows, columns)?.id ?? null}
       entry={isEntryColumn(workflows, c)} workflowName={workflowName}
-      collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
+      mobile={mobile} collapsed={!mobile && collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
       onEdit={() => setEditColumn(c)} onOpenTask={(id) => { setTaskDeepLink(null); setOpenTask(id) }} />
   )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <BoardHeader data={data} act={act} harnesses={harnesses} laneFilter={activeLane} onLaneFilter={setLaneFilter} />
+      {mobile && (
+        <div className="shrink-0 space-y-3 border-b border-neutral-200 bg-white px-3 py-3 dark:border-neutral-800 dark:bg-neutral-900">
+          <div className="flex items-center justify-between gap-2">
+            <button className="btn flex min-w-0 items-center gap-2" onClick={onBrowseEpics}>
+              <span className="truncate">{data.epics.find((e) => e.id === epicFilter)?.title ?? 'All tasks'}</span><span aria-hidden="true">⌄</span>
+            </button>
+            <button className="btn-ghost min-w-0 max-w-[55%] truncate" aria-expanded={addingColumn} onClick={() => setAddingColumn(!addingColumn)}>+ Column{multi && addToWorkflow != null ? ` · ${workflowName(addToWorkflow)}` : ''}</button>
+          </div>
+          {(addingColumn || !displayColumns.length) && <AddInline label="+ Add column" placeholder="Column name" mobile startEditing onAdd={async (name) => {
+            const id = await act(addToWorkflow == null ? call('addColumn', board.id, name) : call('addColumn', board.id, name, addToWorkflow))
+            if (id !== undefined) { setSelectedColumnId(id); setAddingColumn(false) }
+            return id
+          }} onCancel={() => setAddingColumn(false)} />}
+          {selectedColumn && (
+            <div className="flex items-center gap-2">
+              <button className="btn min-w-11 text-lg" aria-label="Previous column" disabled={selectedIndex <= 0} onClick={() => setSelectedColumnId(displayColumns[selectedIndex - 1].id)}>‹</button>
+              <label className="min-w-0 flex-1">
+                <span className="sr-only">Board column</span>
+                <select className="input font-medium" aria-label="Board column" value={selectedColumn.id} onChange={(e) => setSelectedColumnId(Number(e.target.value))}>
+                  {displayColumns.map((c) => {
+                    const cards = tasksIn(visible, c.id)
+                    const questions = cards.filter((t) => t.attention === 'question').length
+                    return <option key={c.id} value={c.id}>{multi && c.workflow_id != null ? `${workflowName(c.workflow_id) ?? ''} · ` : ''}{c.name} ({cards.length}){questions ? ` · ${questions} waiting` : ''}</option>
+                  })}
+                </select>
+              </label>
+              <button className="btn min-w-11 text-lg" aria-label="Next column" disabled={selectedIndex >= displayColumns.length - 1} onClick={() => setSelectedColumnId(displayColumns[selectedIndex + 1].id)}>›</button>
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex min-h-0 flex-1">
       <DndContext sensors={sensors} collisionDetection={collision}
         onDragStart={(e) => setDragging(String(e.active.id))} onDragCancel={() => setDragging(null)} onDragEnd={onDragEnd}>
-        <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4">
+        <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 md:p-4">
           <SortableContext items={columnDisplayOrder(columns, workflows, activeLane).map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
-            {multi && activeLane === null ? (
+            {mobile ? (selectedColumn && renderColumn(selectedColumn)) : multi && activeLane === null ? (
               <>
                 {sharedColumn(columns, 'backlog') && renderColumn(sharedColumn(columns, 'backlog')!)}
                 {orderedWorkflows(workflows, columns).map((w) => (
@@ -252,7 +299,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
               columnDisplayOrder(columns, workflows, activeLane).map(renderColumn)
             )}
           </SortableContext>
-          {!multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
+          {!mobile && !multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
         </div>
         <DragOverlay>
           {draggedTask && (
@@ -270,6 +317,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           board={board}
           tasks={tasks}
           columns={columns}
+          workflows={workflows}
           epics={data.epics}
           harnesses={harnesses}
           initialTab={taskDeepLink?.tab}
@@ -277,6 +325,15 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           focusArtifactName={taskDeepLink?.artifactName ?? null}
           focusNonce={taskDeepLink?.nonce ?? 0}
           act={act}
+          onMoveColumn={(id) => {
+            setSelectedColumnId(id)
+            if (!displayColumns.some((c) => c.id === id)) setLaneFilter(null)
+          }}
+          onOpenEpic={onOpenEpic && ((id) => {
+            setOpenTask(null)
+            setTaskDeepLink(null)
+            onOpenEpic(id)
+          })}
           onOpenReviewGuide={(artifactName) => {
             setOpenTask(null)
             setReviewGuide({ taskId: task.id, artifactName, fromTaskDialog: true })
@@ -286,7 +343,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       )}
       </div>
       {editColumn && (
-        <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} scripts={boardScripts(board)} act={act} onClose={() => setEditColumn(null)} />
+        <ColumnDialog column={editColumn} columns={columns} tasks={tasks} harnesses={harnesses} scripts={boardScripts(board)} act={act} onClose={() => setEditColumn(null)} />
       )}
       {reviewGuide && guideTask && (
         <ReviewGuideViewer
@@ -311,16 +368,9 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   )
 }
 
-const FINISH_MODES: { value: FinishMode; label: string }[] = [
-  { value: 'pr', label: 'pull request (stacked for epics)' },
-  { value: 'merge', label: 'local merge' },
-  { value: 'publish', label: 'publish branch' },
-  { value: 'notify', label: 'notify only' }
-]
-
 /** A column's agent line: harness, model with its effort, and permission. */
-export const triggerSummary = (t: Pick<Trigger, 'harness' | 'model' | 'effort' | 'permission'>): string =>
-  `${t.harness} · ${modelLabel(t.model, t.effort)} · ${t.permission === 'read' ? 'read-only' : 'full-auto'}`
+export const triggerSummary = (t: Pick<Trigger, 'harness' | 'model' | 'effort' | 'permission'>, harnesses: Pick<HarnessInfo, 'id' | 'name'>[]): string =>
+  `${harnesses.find((h) => h.id === t.harness)?.name ?? t.harness} · ${modelLabel(t.model, t.effort)} · ${t.permission === 'read' ? 'read-only' : 'full-auto'}`
 
 export const MAX_VERIFICATION_CHECKS = 100
 export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
@@ -473,26 +523,25 @@ export function BoardHeader({ data, act, harnesses = [], laneFilter = null, onLa
   const workflows = data.workflows ?? []
   const [settings, setSettings] = useState(false)
   const [addingWorkflow, setAddingWorkflow] = useState(false)
-  const mode = FINISH_MODES.find((m) => m.value === board.finish_mode)?.label ?? board.finish_mode
   const checkCount = boardScripts(board).length
   const scriptsRequired = (board.scripts_required ?? board.verification_required) === 1
   const gate = scriptsRequired || checkCount > 0
   const gateLabel = scriptsRequired ? 'Verification required' : 'Verification configured'
   return (
     <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
-      <InlineEdit value={board.name} className="shrink-0 text-lg font-semibold" onSave={(v) => act(call('renameBoard', board.id, v))} />
-      <span className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={board.repo_path}>{board.repo_path}</span>
+      <InlineEdit value={board.name} className="min-w-0 flex-1 text-lg font-semibold md:flex-none md:shrink-0" onSave={(v) => act(call('renameBoard', board.id, v))} />
+      <span className="hidden min-w-0 flex-1 truncate text-xs text-neutral-500 md:block" title={board.repo_path}>{board.repo_path}</span>
       {workflows.length > 1 && (
-        <div data-workflow-filters className="flex shrink-0 items-center gap-1 text-xs">
-          <button className={`rounded px-2 py-0.5 ${laneFilter === null ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
+        <div data-workflow-filters className="flex w-full items-center gap-1 overflow-x-auto text-xs md:w-auto md:shrink-0">
+          <button className={`shrink-0 rounded px-2 py-0.5 max-md:min-h-10 ${laneFilter === null ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
             onClick={() => onLaneFilter?.(null)}>All lanes</button>
           {orderedWorkflows(workflows, data.columns).map((w) => (
-            <button key={w.id} data-workflow-filter={w.name} className={`rounded px-2 py-0.5 ${laneFilter === w.id ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
+            <button key={w.id} data-workflow-filter={w.name} className={`shrink-0 rounded px-2 py-0.5 max-md:min-h-10 ${laneFilter === w.id ? 'bg-neutral-200 font-medium dark:bg-neutral-700' : 'hover:bg-neutral-200 dark:hover:bg-neutral-800'}`}
               onClick={() => onLaneFilter?.(w.id)}>{w.name}</button>
           ))}
         </div>
       )}
-      <button className="shrink-0 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
+      <button className="shrink-0 rounded-md px-2 py-1 max-md:min-h-11 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
         title="Add a workflow with its own entry column" onClick={() => setAddingWorkflow(true)}>+ Add workflow</button>
       {gate && (
         <span data-script-gate="true" data-verification-gate="true" className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-300"
@@ -501,8 +550,8 @@ export function BoardHeader({ data, act, harnesses = [], laneFilter = null, onLa
         </span>
       )}
       <button className="flex shrink-0 items-center gap-2 rounded-md px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
-        title="Board settings: base branch, finish mode, scripts, delete" onClick={() => setSettings(true)}>
-        <code>{board.base_branch}</code><span>·</span><span>{mode}</span><span className="text-sm">⚙</span>
+        title="Board settings: base branch, scripts, delete" onClick={() => setSettings(true)}>
+        <span className="hidden md:inline"><code>{board.base_branch}</code></span><span className="text-sm">⚙</span><span className="md:hidden">Settings</span>
       </button>
       {settings && <BoardSettings data={data} act={act} onClose={() => setSettings(false)} />}
       {addingWorkflow && <AddWorkflowDialog boardId={board.id} act={act} harnesses={harnesses} workflows={workflows} columns={data.columns} onClose={() => setAddingWorkflow(false)} />}
@@ -531,6 +580,10 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
   const [saving, setSaving] = useState(false)
   const picked = harnesses.find((h) => h.id === harness)
   const adhoc = columns.find(isVerifyColumn)
+  const sessions = Math.max(1, ...(template?.stages ?? []).map((s) => s.agent?.runners.length ?? 1))
+  const [settings, setSettings] = useState<Settings | null>(null)
+  useEffect(() => { void act(call('getSettings')).then((s) => s && setSettings(s)) }, [])
+  const raise = settings !== null && sessions > settings.maxConcurrency
 
   function pick(t: WorkflowTemplate | null) {
     setTemplate(t)
@@ -543,6 +596,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
     if (!workflowName || saving) return
     setSaving(true)
     try {
+      if (raise && !(await act(call('saveSettings', { ...settings, maxConcurrency: sessions }).then(() => true)))) return
       const created = template
         ? await act(call('createWorkflowFromTemplate', boardId, template.id, workflowName, updateAgents && harness ? { harness, model: model.trim(), effort } : null))
         : await act(call('createWorkflow', boardId, workflowName, { name: entry.trim() || workflowName }))
@@ -574,9 +628,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           <p className="text-xs text-neutral-500">
             <b>Stages:</b> {template.stages.map((s) => s.name).join(' → ')}{template.stages.at(-1)?.agent?.onSuccess === 'done' ? ' → Done' : ''}
             <br /><b>Cards:</b> {template.cards}
-            {Math.max(...template.stages.map((s) => s.agent?.runners.length ?? 0)) > 1 && (
-              <><br /><b>Needs</b> {Math.max(...template.stages.map((s) => s.agent?.runners.length ?? 0))} parallel sessions: raise the concurrency limit in Settings if it is lower.</>
-            )}
+            {raise && <><br /><b>Needs</b> {sessions} sessions at once; your limit is {settings.maxConcurrency}. Adding it raises the limit for all boards.</>}
           </p>
         )}
         <label className="block"><span className="label">Workflow name</span>
@@ -591,14 +643,14 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           <fieldset className="space-y-2 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={updateAgents} onChange={(e) => setUpdateAgents(e.target.checked)} />
-              Add this workflow&apos;s guidance to the repository&apos;s AGENTS.md
+              {template.setup ? 'Set up this workflow in the repository: agree the tooling with an agent, then add its guidance to AGENTS.md' : "Add this workflow's guidance to the repository's AGENTS.md"}
             </label>
             {updateAgents && (
               <>
                 <p className="text-xs text-neutral-500">
-                  An agent adapts the section below to this repository (real commands, paths and conventions) and commits it,
+                  {template.setup ? 'The agent first asks you which tools, dependencies and settings to use, builds what you agree, and ' : 'An agent '}adapts the section below to this repository (real commands, paths and conventions) and commits it,
                   as a card {adhoc ? <>that starts in <b>{adhoc.name}</b></> : <>in <b>Backlog</b> (the board has no Ad-hoc column)</>}.
-                  Review and finish it like any card.
+                  {adhoc && <>This workflow&apos;s new cards wait for it and start with the guidance. </>}Review and finish it like any card.
                 </p>
                 <div className="grid grid-cols-3 gap-2">
                   <label className="block"><span className="label">Agent</span>
@@ -621,7 +673,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           </fieldset>
         )}
         <div className="flex gap-2">
-          <button type="submit" className="btn" disabled={!name.trim() || saving || (Boolean(template) && updateAgents && !harness)}>{saving ? 'Adding…' : 'Add workflow'}</button>
+          <button type="submit" className="btn" disabled={!name.trim() || saving || (Boolean(template) && updateAgents && !harness)}>{saving ? 'Adding…' : raise ? `Raise to ${sessions} and add` : 'Add workflow'}</button>
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
         </div>
       </form>
@@ -667,7 +719,7 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
       </nav>
       {view === 'worktrees' ? <BoardWorktrees boardId={board.id} act={act} /> : (
       <div className="flex flex-col gap-4">
-        <label title="Branch tasks start from (and merge or target PRs into)">
+        <label title="Branch tasks start from">
           <span className="label">Base branch</span>
           <select className="input font-mono" value={board.base_branch} onFocus={loadBranches}
             onChange={(e) => act(call('updateBaseBranch', board.id, e.target.value))}>
@@ -676,14 +728,6 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
           </select>
           <span className="mt-1 block text-xs text-neutral-500">New tasks and epic planning start from the latest <code>origin/{board.base_branch}</code>.</span>
         </label>
-        <label title="What happens when a task enters a finish column">
-          <span className="label">When a card is finished</span>
-          <select className="input" value={board.finish_mode}
-            onChange={(e) => act(call('setFinishMode', board.id, e.target.value as FinishMode))}>
-            {FINISH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </label>
-
         <section data-script-settings="true" data-verification-settings className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800" aria-labelledby="verification-settings-title">
           <div className="flex items-start gap-3">
             <input id="verification-required" type="checkbox" className="mt-0.5" checked={verification.scripts_required === 1}
@@ -820,7 +864,7 @@ function BoardWorktrees({ boardId, act }: { boardId: number; act: Act }) {
   const [purged, setPurged] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const load = () => act(call('listWorktrees', boardId)).then((v) => v && setList(v))
-  useEffect(() => { load() }, [boardId]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load() }, [boardId])
 
   /** Remove one worktree: a card's, an epic's, or a folder nothing uses. */
   const remove = async (w: BoardWorktree) => {
@@ -887,15 +931,15 @@ export function VerificationColumnIndicator({ compact = false }: { compact?: boo
 /** Script terminology alias of the column indicator. */
 export const ScriptColumnIndicator = VerificationColumnIndicator
 
-function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilter, verification, workflows, multi, defaultWorkflowId, entry, workflowName, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
-  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; act: Act; meta: Meta; epicFilter: number | null
+function ColumnView({ column, tasks, archived, restoreIndex, harnesses, act, meta, epicFilter, verification, workflows, multi, defaultWorkflowId, entry, workflowName, mobile, collapsed, onToggleCollapsed, onEdit, onOpenTask }: {
+  column: Column; tasks: Task[]; archived: Task[]; restoreIndex: number; harnesses: HarnessInfo[]; act: Act; meta: Meta; epicFilter: number | null
   verification: Map<number, TaskVerification>; workflows: Workflow[]; multi: boolean; defaultWorkflowId: number | null; entry: boolean
   workflowName: (id: number | null) => string | null
-  collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
+  mobile: boolean; collapsed: boolean; onToggleCollapsed: () => void; onEdit: () => void; onOpenTask: (id: number) => void
 }) {
-  const sortable = useSortable({ id: `c${column.id}` })
+  const sortable = useSortable({ id: `c${column.id}`, disabled: mobile })
   const [showArchived, setShowArchived] = useState(false)
-  const body = useDroppable({ id: `b${column.id}` })
+  const body = useDroppable({ id: `b${column.id}`, disabled: mobile })
   const t = column.trigger
   const script = column.script ?? column.verify
   const style = { transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition, opacity: sortable.isDragging ? 0.4 : 1 }
@@ -917,29 +961,29 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   }
 
   return (
-    <section ref={sortable.setNodeRef} style={style} className="flex w-72 shrink-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900">
-      <div {...sortable.attributes} {...sortable.listeners} className="group cursor-grab touch-pan-y select-none px-3 pt-3 pb-2 [-webkit-touch-callout:none]">
+    <section ref={sortable.setNodeRef} style={style} className="flex w-full min-w-0 flex-col rounded-lg bg-neutral-100 dark:bg-neutral-900 md:w-72 md:shrink-0">
+      <div {...(!mobile ? sortable.attributes : {})} {...(!mobile ? sortable.listeners : {})} className={mobile ? "group px-3 pt-3 pb-2" : "group cursor-grab touch-pan-y select-none px-3 pt-3 pb-2 [-webkit-touch-callout:none]"}>
         <div className="flex items-center gap-2">
           <InlineEdit value={column.name} className="text-sm font-semibold" onSave={(v) => act(call('updateColumn', column.id, { name: v }))} />
           <span className="text-xs text-neutral-500">{tasks.length}</span>
-          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done: cards that enter are finished (per the board's finish mode) and their worktrees removed">✓</span> : null}
+          {column.is_done ? <span className={`text-xs ${TONE.success.text}`} title="Done: cards that enter are finished: their work is committed to their branch and the worktree removed">✓</span> : null}
           {entry ? <span className="text-xs text-indigo-600 dark:text-indigo-400" title="Workflow entry column">▸ entry</span> : null}
           {script ? <VerificationColumnIndicator /> : null}
           <div className="flex-1" />
           {column.is_done && tasks.length > 0 ? (
-            <button className="text-xs text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
+            <button className="text-xs text-neutral-500 md:opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
               title="Hide this column's cards. They keep their history and can be restored." onClick={() => act(call('archiveDone', column.id))}>Archive all</button>
           ) : null}
           {multi && !column.shared_role ? (
-            <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
+            <button className="text-neutral-500 md:opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100"
               title="Duplicate column" onClick={() => act(call('duplicateColumn', column.id))}>⧉</button>
           ) : null}
-          <button className="text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100" title="Collapse column" onClick={onToggleCollapsed}>‹</button>
-          <button className="text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100" title="Configure column" onClick={onEdit}>⚙</button>
+          <button className="hidden text-neutral-500 opacity-0 group-hover:opacity-100 hover:text-neutral-900 dark:hover:text-neutral-100 md:block" title="Collapse column" onClick={onToggleCollapsed}>‹</button>
+          <button className="text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 max-md:min-h-11 max-md:min-w-11 max-md:text-lg" aria-label="Configure column" title="Configure column" onClick={onEdit}>⚙</button>
         </div>
         {t && (
           <div className="mt-1 truncate text-xs text-neutral-500" title={t.prompt}>
-            <span className="text-amber-500">⚡</span> {triggerSummary(t)}
+            <span className="text-amber-500">⚡</span> {triggerSummary(t, harnesses)}
           </div>
         )}
         {script && (
@@ -950,11 +994,14 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
       </div>
       <div ref={body.setNodeRef} className={`flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto px-2 pt-1 pb-2 ${body.isOver ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''}`}>
         <SortableContext items={tasks.map((x) => `t${x.id}`)} strategy={verticalListSortingStrategy}>
-          {tasks.map((x) => <SortableCard key={x.id} task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} onOpen={() => onOpenTask(x.id)} />)}
+          {tasks.map((x) => <SortableCard key={x.id} mobile={mobile} task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} onOpen={() => onOpenTask(x.id)} />)}
         </SortableContext>
+        <div className="flex flex-col max-md:order-first">
         {multi && column.shared_role === 'backlog'
-          ? <AddTaskWorkflow workflows={workflows} defaultWorkflowId={defaultWorkflowId} onAdd={(title, workflowId) => act(call('createTask', column.board_id, title, '', epicFilter, workflowId))} />
-          : <AddTask onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />}
+          ? <AddTaskWorkflow mobile={mobile} workflows={workflows} defaultWorkflowId={defaultWorkflowId} onAdd={(title, workflowId) => act(call('createTask', column.board_id, title, '', epicFilter, workflowId))} />
+          : <AddTask mobile={mobile} onAdd={(title) => act(call('createTask', column.board_id, column.id, title, '', epicFilter))} />}
+        </div>
+        {mobile && !tasks.length && <p className="py-5 text-center text-sm text-neutral-500">No tasks in this column.</p>}
         {archived.length > 0 && (
           <button className="mt-1 rounded-md px-2 py-1 text-left text-xs text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800"
             onClick={() => setShowArchived(!showArchived)}>{showArchived ? '▾' : '▸'} Archived ({archived.length})</button>
@@ -962,7 +1009,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         {showArchived && archived.map((x) => (
           <div key={x.id} className="relative opacity-60 hover:opacity-100" onClick={() => onOpenTask(x.id)}>
             <CardView task={x} meta={meta} verification={verification.get(x.id)} workflowName={workflowName(x.workflow_id ?? null)} act={act} />
-            <button className="btn absolute right-1.5 bottom-1.5 px-1.5 py-0 text-xs" title="Put it back in this column"
+            <button className="btn mt-1 w-full px-1.5 py-0 text-xs md:absolute md:right-1.5 md:bottom-1.5 md:mt-0 md:w-auto" title="Put it back in this column"
               onClick={(e) => { e.stopPropagation(); act(call('moveTask', x.id, column.id, restoreIndex)) }}>Restore</button>
           </div>
         ))}
@@ -971,10 +1018,13 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
   )
 }
 
-function SortableCard({ task, meta, verification, workflowName, act, onOpen }: {
-  task: Task; meta: Meta; verification?: TaskVerification; workflowName?: string | null; act: Act; onOpen: () => void
+function SortableCard({ task, meta, verification, workflowName, act, mobile, onOpen }: {
+  task: Task; meta: Meta; verification?: TaskVerification; workflowName?: string | null; act: Act; mobile: boolean; onOpen: () => void
 }) {
-  const s = useSortable({ id: `t${task.id}` })
+  const s = useSortable({ id: `t${task.id}`, disabled: mobile })
+  if (mobile) return <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={(e) => {
+    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen() }
+  }}><CardView task={task} meta={meta} verification={verification} workflowName={workflowName} act={act} /></div>
   return (
     <div ref={s.setNodeRef} {...s.attributes} {...s.listeners} onClick={onOpen}
       className="touch-pan-y select-none [-webkit-touch-callout:none]"
@@ -992,11 +1042,9 @@ const RING: Record<NonNullable<Task['attention']>, string> = {
   blocked: 'ring-2 ring-amber-400'
 }
 
-/** Where the card's work went, if it has been finished: one pill. */
+/** The card's pull request, or that it has been finished: one pill. */
 function finishState(task: Task): string | null {
-  if (task.merged_at) return 'Merged'
   if (task.pr_number != null || task.pr_url) return task.pr_number != null ? `PR #${task.pr_number}` : 'PR'
-  if (task.published_at) return 'Published'
   if (task.finished_at) return 'Finished'
   return null
 }
@@ -1015,8 +1063,9 @@ export function CardView({ task, meta, verification, workflowName, act, boardNam
   return (
     <div data-card title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
       style={epic ? { borderLeftColor: epic.color } : undefined}
-      className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-2.5 py-2 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
-      <div className="text-sm leading-snug">{task.title}</div>
+      className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-3 py-3 shadow-sm md:px-2.5 md:py-2 hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
+      <div className="break-words text-sm leading-snug max-md:text-base">{task.title}</div>
+      {epic && <div className="mt-1 truncate text-xs text-neutral-500 md:hidden">{epic.title}</div>}
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500 empty:hidden">
         {workflowName && <span data-card-workflow={workflowName} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300">{workflowName}</span>}
         {task.number != null && <Pill tone="neutral" label={`#${task.number}`} title={name ? `${name} #${task.number}` : `#${task.number}`} />}
@@ -1053,24 +1102,28 @@ export function CardView({ task, meta, verification, workflowName, act, boardNam
   )
 }
 
-function AddTask({ onAdd }: { onAdd: (title: string) => void }) {
-  return <AddInline label="+ Add task" placeholder="Task title" onAdd={onAdd} />
+function AddTask({ onAdd, mobile }: { onAdd: (title: string) => Promise<unknown>; mobile: boolean }) {
+  return <AddInline label="+ Add task" placeholder="Task title" mobile={mobile} onAdd={onAdd} />
 }
 
 /** In a multi-workflow board, Backlog creation can pick a lane (and start at its entry column). */
-function AddTaskWorkflow({ workflows, defaultWorkflowId, onAdd }: {
-  workflows: Workflow[]; defaultWorkflowId: number | null; onAdd: (title: string, workflowId: number | null) => void
+function AddTaskWorkflow({ workflows, defaultWorkflowId, onAdd, mobile }: {
+  workflows: Workflow[]; defaultWorkflowId: number | null; onAdd: (title: string, workflowId: number | null) => Promise<unknown>; mobile: boolean
 }) {
   const [editing, setEditing] = useState(false)
   const [title, setTitle] = useState('')
   const [workflowId, setWorkflowId] = useState<number | null>(null)
+  const [adding, setAdding] = useState(false)
   if (!editing) {
     return <button className="rounded-md px-2 py-1 text-left text-sm text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800" onClick={() => setEditing(true)}>+ Add task</button>
   }
-  const submit = () => {
+  const submit = async () => {
     const value = title.trim()
-    if (!value) return
-    onAdd(value, workflowId)
+    if (!value || adding) return
+    setAdding(true)
+    const result = await onAdd(value, workflowId)
+    setAdding(false)
+    if (result === undefined) return
     setTitle('')
     setEditing(false)
   }
@@ -1081,24 +1134,43 @@ function AddTaskWorkflow({ workflows, defaultWorkflowId, onAdd }: {
         {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
       </select>
       <input autoFocus className="input" placeholder="Task title" value={title} onChange={(e) => setTitle(e.target.value)}
-        onBlur={() => setEditing(false)}
+        onBlur={() => { if (!mobile) setEditing(false) }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') submit()
           if (e.key === 'Escape') setEditing(false)
         }} />
+      {mobile && <div className="flex gap-2"><button className="btn-primary" disabled={!title.trim() || adding} onClick={() => void submit()}>Add</button><button className="btn" disabled={adding} onClick={() => setEditing(false)}>Cancel</button></div>}
     </div>
   )
 }
 
-function AddColumn({ onAdd }: { onAdd: (name: string) => void }) {
+function AddColumn({ onAdd }: { onAdd: (name: string) => Promise<unknown> }) {
   return <div className="w-72 shrink-0"><AddInline label="+ Add column" placeholder="Column name" onAdd={onAdd} /></div>
 }
 
-function AddInline({ label, placeholder, onAdd }: { label: string; placeholder: string; onAdd: (v: string) => void }) {
-  const [editing, setEditing] = useState(false)
+function AddInline({ label, placeholder, onAdd, mobile, startEditing, onCancel }: {
+  label: string; placeholder: string; onAdd: (v: string) => Promise<unknown>; mobile?: boolean; startEditing?: boolean; onCancel?: () => void
+}) {
+  const [editing, setEditing] = useState(!!startEditing)
+  const [value, setValue] = useState('')
+  const [adding, setAdding] = useState(false)
   if (!editing) {
-    return <button className="rounded-md px-2 py-1 text-left text-sm text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800" onClick={() => setEditing(true)}>{label}</button>
+    return <button className="rounded-md px-2 py-1 text-left text-sm text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800 max-md:border max-md:border-dashed max-md:border-neutral-300 max-md:py-3 max-md:font-medium max-md:text-indigo-600 dark:max-md:border-neutral-700 dark:max-md:text-indigo-400" onClick={() => setEditing(true)}>{label}</button>
   }
+  if (mobile) return (
+    <form className="flex flex-wrap gap-2" onSubmit={async (e) => {
+      e.preventDefault()
+      if (!value.trim() || adding) return
+      setAdding(true)
+      const result = await onAdd(value.trim())
+      setAdding(false)
+      if (result !== undefined) { setValue(''); setEditing(false) }
+    }}>
+      <input autoFocus className="input min-w-0 flex-1" aria-label={placeholder} placeholder={placeholder} value={value} onChange={(e) => setValue(e.target.value)} />
+      <button type="submit" className="btn-primary" disabled={!value.trim() || adding}>{adding ? 'Adding…' : 'Add'}</button>
+      <button type="button" className="btn-ghost" disabled={adding} onClick={() => { setEditing(false); setValue(''); onCancel?.() }}>Cancel</button>
+    </form>
+  )
   return (
     <input autoFocus className="input" placeholder={placeholder}
       onBlur={() => setEditing(false)}
@@ -1113,7 +1185,8 @@ function AddInline({ label, placeholder, onAdd }: { label: string; placeholder: 
 /** Text that turns into an input on double-click; saves on Enter/blur. */
 function InlineEdit({ value, onSave, className }: { value: string; onSave: (v: string) => void; className?: string }): ReactNode {
   const [editing, setEditing] = useState(false)
-  if (!editing) return <span className={`cursor-text truncate ${className ?? ''}`} onDoubleClick={() => setEditing(true)} title="Double-click to edit">{value}</span>
+  const mobile = useMobileLayout()
+  if (!editing) return <span className={`cursor-text truncate ${className ?? ''}`} onDoubleClick={() => setEditing(true)} onClick={() => { if (mobile) setEditing(true) }} title={mobile ? "Tap to edit" : "Double-click to edit"}>{value}</span>
   const save = (v: string) => { setEditing(false); if (v.trim() && v.trim() !== value) onSave(v.trim()) }
   return (
     <input autoFocus defaultValue={value} className={`input w-auto select-text ${className ?? ''}`}

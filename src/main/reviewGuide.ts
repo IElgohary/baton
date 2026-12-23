@@ -7,7 +7,8 @@ import { supportedEffort, type Harness } from './harnesses/types'
 import { buildPrReviewAttribution } from '../shared/analytics'
 import { modelLabel } from '../shared/effort'
 import type { PrContext, Prs } from './prs'
-import { startSession, type Marker, type Spawn } from './session'
+import type { Marker, Spawn } from './session'
+import { startCardSession, type SessionBrowser } from './session-browser'
 
 export const REVIEW_ARTIFACT = 'review-guide.json'
 
@@ -69,6 +70,7 @@ export interface ReviewGuideDeps {
   git: Pick<Git, 'fetchPrRef' | 'checkoutRef' | 'removeWorktree'>
   prs: Pick<Prs, 'getPrContext' | 'prContext'>
   harnesses: Harness[]
+  browser?: SessionBrowser
   resolveBin: (harnessId: string) => string | null
   spawn: Spawn
   push: (e: PushEvent) => void
@@ -102,13 +104,18 @@ export function createReviewGuides(d: ReviewGuideDeps) {
       const pr = await d.prs.getPrContext(boardId, prNumber)
       const task = pr.task
       if (running.has(task.id)) throw new Error(`A review guide for PR #${prNumber} is already being generated`)
-      running.set(task.id, { kill: () => {}, forceKill: () => {} }) // claim it while we set up
+      let stopped: string | undefined
+      running.set(task.id, {
+        kill: (reason) => { stopped = reason },
+        forceKill: () => { stopped = 'Interrupted (app closed)' }
+      }) // claim it while we set up
       const { board } = d.db.getBoard(boardId)
       const dir = join(d.worktreeRoot, String(boardId), `guide-${task.id}`)
       let runId: number
       try {
         const context = pr.context ?? await d.prs.prContext(boardId, prNumber) // an existing card has none: fetch it
         await d.git.checkoutRef(board.repo_path, await d.git.fetchPrRef(board.repo_path, prNumber), dir)
+        if (stopped) throw new Error(stopped)
         runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model, effort })
         const record = (event: SessionEvent) => {
           if (d.db.appendEvent(runId, event)) d.push({ type: 'session', runId, taskId: task.id, event })
@@ -118,9 +125,9 @@ export function createReviewGuides(d: ReviewGuideDeps) {
         let guide: string | null = null
         let problem = 'it was not saved'
         const settings = d.db.getSettings()
-        const session = startSession({
+        const session = startCardSession(d.browser, task.id, {
           harness, bin, cwd: dir, model: opts.model, effort: effort || undefined, permission: 'read',
-          firstTurn: reviewGuidePrompt(context) + (harness.promptNote?.('read') ?? ''),
+          firstTurn: reviewGuidePrompt(context),
           maxTurns: settings.maxTurns,
           idleTimeoutMin: settings.idleTimeoutMin,
           spawn: d.spawn,
@@ -129,7 +136,10 @@ export function createReviewGuides(d: ReviewGuideDeps) {
           onArtifact: (a) => {
             if (a.name !== REVIEW_ARTIFACT) return
             if (parseReviewGuide(a.content)) guide = a.content
-            else problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+            else {
+              guide = null
+              problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+            }
           },
           usage: {
             attribution: buildPrReviewAttribution({ boardId, taskId: task.id, prNumber, prUrl: task.pr_url ?? null }),

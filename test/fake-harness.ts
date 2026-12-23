@@ -60,15 +60,32 @@ process.stdin.on('data', (c) => {
       else usage('uq-1', 100, 50, { semantics: 'cumulative' })
     }
     if (scenario === 'usageerror') usage('ue-1', 9, 4)
+    if (scenario === 'multidraft') out({ t: 'end', v: '<artifact name="tasks.json">first</artifact><artifact name="tasks.json">[{"title":"Final"}]</artifact>\\n[DONE]' })
     if (scenario === 'draft') {
       usage('draft-1', 100, 50, { semantics: 'cumulative' })
       out({ t: 'end', v: '<artifact name="tasks.json">\\n' + JSON.stringify([
         { title: 'Schema', description: 'db', blockedBy: [] }, { title: 'API', blockedBy: [0, 5] }, { title: '' }]) + '\\n</artifact>\\n[DONE]' })
     }
+    if (scenario === 'epicdocs') out({ t: 'end', v: '<artifact name="ux-audit.md">\\n# Audit\\nThe menu is too deep.\\n</artifact>\\n<artifact name="tasks.json">\\n[{"title":"A","description":"Flatten the menu. See ux-audit.md."}]\\n</artifact>\\n[DONE]' })
     if (scenario === 'baddraft') out({ t: 'end', v: msg.includes('not valid JSON')
       ? '<artifact name="tasks.json">\\n[{"title": "Fixed", "description": "show a \\\\"hint\\\\""}]\\n</artifact>\\n[DONE]'
       : '<artifact name="tasks.json">\\n[{"title": "Broken", "description": "show a "hint""}]\\n</artifact>\\n[DONE]' })
     if (scenario === 'echo') out({ t: 'end', v: first + '\\n[DONE]' })
+    if (scenario === 'stock-inconclusive') out({ t: 'end', v: 'Cannot determine whether the reported behavior is safe.\\n[INCONCLUSIVE] The required current-revision check output is unavailable, so this verdict depends on missing evidence.' })
+    if (scenario === 'stock-defect') out({ t: 'end', v: 'The change drops writes when the optional field is absent.\\n[FAILED] Preserve existing writes when the field is omitted.' })
+    if (scenario === 'epic-chat') {
+      if (resume) {
+        if (msg.includes('Include archived results')) {
+          out({ t: 'text', v: 'The original indexing task is in Backlog.' })
+          out({ t: 'end', v: 'The original indexing task is in Backlog.\\n[DONE]' })
+        } else out({ t: 'end', v: 'Missing the updated description.\\n[FAILED]' })
+      } else {
+        const artifacts = '<artifact name="epic.md">Include archived results</artifact>\\n<artifact name="tasks.json">' +
+          JSON.stringify([{ title: 'Archive API', blockedByCards: [1] }, { title: 'Archive QA', blockedBy: [0] }]) + '</artifact>'
+        out({ t: 'end', v: msg.includes('#1 Index records') && msg.includes('Backlog · idle')
+          ? artifacts + '\\n[DONE]' : 'Missing existing card context.\\n[FAILED]' })
+      }
+    }
     if (scenario === 'ok') out({ t: 'end', v: 'ok\\n[DONE]' })
     if (scenario === 'ask') out({ t: 'end', v: resume
       ? 'Using ' + first + '\\n<artifact name="choice.md">\\ncolor: ' + first + '\\n</artifact>\\n[DONE]'
@@ -82,6 +99,22 @@ process.stdin.on('data', (c) => {
         ? 'Got it.\\n<artifact name="epic.md">\\n# Auth epic\\n\\nGoals: sign in with the providers.\\nScope: web only.\\nAcceptance: tests pass.\\n</artifact>\\n[DONE]'
         : 'I need a detail first.\\n[QUESTION] Which login providers?' })
     }
+    if (scenario === 'revisedepic' || scenario === 'revertedepic' || scenario === 'repeatedepic') {
+      const older = '<artifact name="epic.md">Older spec</artifact>'
+      const newer = '<artifact name="epic.md">Newer spec</artifact>'
+      if (scenario !== 'revisedepic') out({ t: 'text', v: older })
+      out({ t: 'text', v: newer })
+      if (scenario === 'repeatedepic') out({ t: 'text', v: newer })
+      const final = scenario === 'revisedepic' ? older + newer : scenario === 'revertedepic' ? older : newer
+      out({ t: 'end', v: final + '\\n[DONE]' })
+    }
+    if (scenario === 'repeatedepicsequence') {
+      const a = '<artifact name="epic.md">A</artifact>'
+      const b = '<artifact name="epic.md">B</artifact>'
+      out({ t: 'text', v: a + b + a })
+      out({ t: 'end', v: a + b + '\\n[DONE]' })
+    }
+    if (scenario === 'guideinvalid') out({ t: 'end', v: '<artifact name="review-guide.json">{"steps":[{"id":"step-1","title":"Read","description":"d","files":["a.ts"],"comments":[]}]}</artifact><artifact name="review-guide.json">invalid</artifact>[DONE]' })
     if (scenario === 'guide') out({ t: 'end', v: '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' })
     if (scenario === 'guidelate') out({ t: 'end', v: msg.includes('review-guide.json artifact') ? '<artifact name="review-guide.json">\\n{\\"summary\\":\\"Adds a flag\\",\\"steps\\":[{\\"id\\":\\"step-1\\",\\"title\\":\\"Read the flag\\",\\"description\\":\\"d\\",\\"files\\":[\\"a.ts\\"],\\"comments\\":[]}]}\\n</artifact>\\n[DONE]' : 'I looked at the diff.\\n[DONE]' })
     if (scenario === 'chatty') out({ t: 'end', v: 'All set!\\n[DONE]' })
@@ -171,4 +204,62 @@ export function recordingFake(overrides: Partial<Harness> = {}) {
   const seen: SessionOpts[] = []
   const harness: Harness = { ...fake, ...overrides, sessionArgs: (o) => { seen.push(o); return fake.sessionArgs(o) } }
   return { seen, harness }
+}
+
+// Claude's CLI wire format, for the real Electron app in browser QA. All state is under its temporary data folder.
+export function fakeClaude(node: string, root: string): string {
+  return `#!${node}
+const { appendFileSync, existsSync, mkdirSync, writeFileSync } = require('node:fs')
+const { join, basename } = require('node:path')
+const { createInterface } = require('node:readline')
+const args = process.argv.slice(2)
+const root = ${JSON.stringify(root)}
+const configDir = process.env.CLAUDE_CONFIG_DIR ?? null
+const config = configDir ?? join(root, 'home', '.claude')
+const login = join(config, 'fake-login')
+const out = (value) => console.log(JSON.stringify(value))
+appendFileSync(join(root, 'claude.jsonl'), JSON.stringify({ args, configDir, pid: process.pid }) + '\\n')
+
+if (args.includes('--version')) {
+  console.log('2.1.100 (Claude Code)')
+} else if (args[0] === 'auth' && args[1] === 'login') {
+  mkdirSync(config, { recursive: true })
+  writeFileSync(login, '')
+} else if (args[0] === 'auth' && args[1] === 'status') {
+  const loggedIn = configDir === null || existsSync(login)
+  out({ loggedIn, ...(loggedIn && {
+    email: 'qa@example.invalid',
+    orgName: configDir === null ? 'Built-in Organization' : 'QA Organization ' + basename(configDir)
+  }) })
+} else if (args.includes('stream-json') && args.includes('--input-format')) {
+  const session_id = '00000000-0000-4000-8000-' + String(process.pid).padStart(12, '0')
+  const model = 'claude-sonnet-4-5-20250929'
+  const usage = { input_tokens: 100, output_tokens: 20 }
+  const send = (result, type) => {
+    if (type === 'assistant') {
+      out({ type, session_id, message: { model, usage, content: [{ type: 'text', text: result }] } })
+    } else {
+      out({ type, subtype: 'success', session_id, result, usage, total_cost_usd: 0.01, duration_ms: 100 })
+    }
+  }
+  out({ type: 'system', subtype: 'init', session_id, model })
+  const input = createInterface({ input: process.stdin })
+  input.on('close', () => process.exit(0))
+  input.on('line', (line) => {
+    const prompt = JSON.stringify(JSON.parse(line))
+    send('Fake Claude is running', 'assistant')
+    if (prompt.includes('Hold for concurrent QA')) {
+      const timer = setInterval(() => {
+        if (!existsSync(join(root, 'release-sessions'))) return
+        clearInterval(timer)
+        send('Fake Claude finished [DONE]', 'result')
+      }, 50)
+    } else {
+      send('Fake Claude finished [DONE]', 'result')
+    }
+  })
+} else {
+  process.exitCode = 1
+}
+`
 }

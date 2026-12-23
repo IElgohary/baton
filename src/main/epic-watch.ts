@@ -5,6 +5,8 @@ import type { Db } from './db'
 export interface EpicWatchDeps {
   db: Db
   push: (e: PushEvent) => void
+  /** True while a card's finish is running: its epic's state isn't settled yet. */
+  isFinishing?: (taskId: number) => boolean
   notify?: (kind: NotifyKind, title: string, body: string) => void
 }
 
@@ -36,6 +38,7 @@ export function createEpicWatcher(d: EpicWatchDeps) {
       const statuses = deriveEpicStatuses(board)
       for (const epic of board.epics) {
         alive.add(epic.id)
+        if (board.tasks.some((t) => t.epic_id === epic.id && d.isFinishing?.(t.id))) continue // the finish pushes again when it ends
         const next = statuses.get(epic.id)!
         // A newly created epic starts in 'created'; if tasks were added before the first check, it moved from 'created'.
         const prev = last.get(epic.id) ?? 'created'

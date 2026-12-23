@@ -15,28 +15,29 @@ Baton is a desktop app for running local coding agents through a workflow you de
 ## Features
 
 - **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. Each column picks a model and an effort level (the reasoning depth, such as low or high) for its agent, and a card can override both with its own. A read-only column can run several reviewers in parallel on the same card.
-- **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. Full-auto columns run exactly one agent.
-- **Workflow templates.** **+ Add workflow** starts a lane blank or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Templates use the board's agent with its default model, and can add the AGENTS.md section their prompts rely on: pick an agent and model, and a card adapts the section to your repository and commits it.
-- **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown, or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
+- **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. In a PR review, bugs are the result rather than a failure, and one reviewer without enough evidence doesn't hold up the others. Full-auto columns run exactly one agent.
+- **Workflow templates.** **+ Add workflow** starts a lane blank or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Templates use the board's agent with its default model, and can add the AGENTS.md section their prompts rely on: pick an agent and model, and a card adapts the section to your repository and commits it. The workflow's new cards wait for that card and start with its guidance; if it fails, they start without it. For **QA**, that card also checks whether the repository can run isolated browser tests; if not, the agent discusses the options with you (test library, database, locales, new dependencies) and builds what you agree.
+- **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown (the agent can suggest a different one per task, e.g. QA for browser tests), or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
 - **Live agent sessions.** One session per card per column, with the full transcript streamed live: prompts, agent text, and every tool call with its input and output. If the agent stops early, Baton tells it to continue in the same session. When Review sends a card back, Build resumes its earlier session with the findings instead of starting over.
 - **Questions, artifacts and notifications.** Agents can pause and ask you something; your reply continues the same session. Agents can also save documents (plans, review findings) that later columns use as prompt variables. Artifacts render as Markdown, including Mermaid diagrams, and a link to a local report, image or video opens with a click. Desktop notifications and unread rings/counts mark cards and boards when an agent asks a question, finishes, or fails.
 - **Overview.** One page across all boards: what needs you (questions, failures, blocked cards, which stay until you answer, retry or dismiss them), what's running, and active epics.
 - **Search.** Press **⌘K** to search card titles and descriptions, session conversations, artifacts and epics across boards.
 - **Usage analytics.** Tokens and cost per card, board and harness, a daily activity graph, subscription limits, and API-rate estimates labelled as such.
 - **Attachments.** Attach screenshots and documents to cards, epics, answers and follow-up messages; agents get them with the prompt.
-- **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards.
+- **Epics and brainstorming.** Describe a larger piece of work—or click **💬 Brainstorm** to let a read-only agent explore the repo, ask clarifying questions, and write the scope and acceptance criteria—then break it down into tasks with dependencies and edit the draft before creating the cards. Approving it starts them (or leaves them in Backlog); when they are done, a combined card merges their branches, resolves conflicts, runs the checks and tells you which branch holds the whole epic.
 - **Dependencies.** A blocked card waits, then moves to the next ⚡ column and starts once all its blockers have succeeded. Its worktree merges in the blockers' branches first.
-- **Finishing and archiving.** Per board, configure one of four finish modes: pull request (stacked for epics), local merge, publish branch, or notify only. Finishing (the card's button, or the card entering Done) delivers the work that way, removes the card's worktree and keeps its branch. Once all of an epic's tasks are done it gets a single combined worktree with every branch merged. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies. Worktrees nobody needs any more (archived cards, work already merged) are cleaned up, and the board settings list every worktree, with the card or epic it belongs to, so leftovers can be removed.
+- **Finishing and archiving.** Finishing (the card's button, or the card entering Done) commits leftover work, removes the card's worktree, keeps its branch and notifies you. Baton never merges into your base branch, pushes or opens a pull request: you decide what happens to the branch. Archive completed cards in **Done** in one click while keeping their history and resolved dependencies. Worktrees nobody needs any more (archived cards, work already merged) are cleaned up, and the board settings list every worktree, with the card or epic it belongs to, so leftovers can be removed.
 - **Isolation.** Every card works on its own branch in its own worktree, so several agents can run in parallel (the limit is configurable). Cards are numbered per board (`#12`) and branches are named after the card's title.
 - **Talk to any card's agent.** A composer under each card's conversation answers the agent's question, steers a running session (the current turn stops and it continues with your message), follows up on a finished one, or starts a new session with your instruction, in any column.
 - **Pull request viewer.** Browse open/closed PRs via `gh`, open or reuse a PR-linked card with its context and diff in an isolated worktree, and send follow-up messages in the same session. Cross-repository (fork) PRs are not supported yet.
+- **Browser.** Open a card's **Browser** tab to watch the live page an agent is using. You can click and type into the same page to sign in, then tell the agent to continue. Each card keeps its tabs and site logins across restarts. Over Remote access (phone), the tab shows the page as a live image of the card's current tab (the page keeps its desktop size): tap to click, drag to scroll, and type with the on-screen keyboard. Anyone with the remote link can see and drive the pages the card is logged in to.
 - **Remote access over Tailscale.** Turn on **Settings → Remote access** and open the link it shows on your phone or another computer in your tailnet: the whole app runs in the browser, with live updates. Needs the built app (`npm start` or a release), not `npm run dev`.
 
 ## Screenshots
 
-**The board.** Cards run through Plan → Build → Review → Done. One is building, one is waiting for an answer, epic tasks start automatically once their blockers are done, and finished work is merged.
+**The board.** Cards run through Plan → Build → Review → Done. One is building, one is waiting for an answer, epic tasks start automatically once their blockers are done, and finished work waits on its own branch.
 
-<img src="docs/media/board.png" alt="Board with running, waiting, blocked and merged cards">
+<img src="docs/media/board.png" alt="Board with running, waiting, blocked and finished cards">
 
 **Workflow templates.** Add a lane from a template, and optionally have an agent add the guidance its prompts rely on to your AGENTS.md.
 
@@ -50,7 +51,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/question.png" alt="A plan agent's open questions and an answer box">
 
-**Epics.** Describe the work, let an agent break it into tasks with dependencies, edit the draft, then create the cards.
+**Epics.** Describe the work, let an agent break it into tasks with dependencies, edit the draft, then approve it. The cards run on their own, a combined card merges their branches into one, and Baton tells you when the epic is ready.
 
 <img src="docs/media/epic-breakdown.png" alt="Epic dialog with an agent-proposed task list and dependencies">
 
@@ -58,9 +59,9 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/column-trigger.png" alt="Column settings: harness, model, read-only or full-auto, prompt template, success and failure routing">
 
-**Finishing.** Review the diff (or the review agent's step-by-step guide), then finish via pull request (stacked for epics), local merge, publish branch, or notify only, automatically when a card reaches Done. Finishing removes the card's worktree, and a finished epic gets one combined worktree with all its branches merged.
+**Finishing.** Review the diff (or the review agent's step-by-step guide), then finish, automatically when a card reaches Done. Finishing commits leftover work and removes the card's worktree; the branch stays for you to merge or push.
 
-<img src="docs/media/finish-diff.png" alt="A merged card's Changes tab: review guide, finish result and the diff">
+<img src="docs/media/finish-diff.png" alt="A finished card's Changes tab: review guide, the diff">
 
 **Search.** ⌘K finds cards, session conversations, artifacts and epics.
 
@@ -92,7 +93,7 @@ You still need an agent harness installed and signed in (see below). Baton finds
 - macOS, or Linux with a desktop session (experimental)
 - git
 - At least one agent harness, signed in: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [pi](https://pi.dev) (`pi`) or the [Antigravity CLI](https://antigravity.google) (`agy`)
-- For pull requests: the [GitHub CLI](https://cli.github.com) (`gh`), signed in
+- To review pull requests: the [GitHub CLI](https://cli.github.com) (`gh`), signed in
 
 ## Getting started
 
@@ -105,7 +106,7 @@ npm install
 npm run dev
 ```
 
-1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks and epic verify cards. **Backlog** and **Done** are shared by every workflow; Plan, Build, Review and Ad-hoc belong to the default workflow. Use **+ Add workflow** in the header to create another lane: start blank (one entry column, then add or duplicate columns inside it) or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Template stages use the board's agent with its default model. A template can also add the AGENTS.md section its prompts rely on: pick the agent and model, and a card adapts the section to your repository and commits it.
+1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks. **Backlog** and **Done** are shared by every workflow; Plan, Build, Review and Ad-hoc belong to the default workflow. Use **+ Add workflow** in the header to create another lane: start blank (one entry column, then add or duplicate columns inside it) or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Template stages use the board's agent with its default model. A template can also add the AGENTS.md section its prompts rely on: pick the agent and model, and a card adapts the section to your repository and commits it. The workflow's new cards wait for that card and start with its guidance; if it fails, they start without it.
 2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `codex`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
 3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session. With several workflows, choose a workflow when adding the card to start it at that lane's entry, or drag it from Backlog onto any lane stage.
 4. Click **⚙** on a column to change its harness, model, permissions, prompt, or where cards go on success or failure.
@@ -126,11 +127,12 @@ Prompts are templates. Available variables:
 | `{{artifact.<name>}}`, `{{artifacts}}` | One saved artifact, or all of them |
 | `{{diff}}` | The card's changes vs the base branch |
 | `{{branch}}`, `{{base}}`, `{{worktree}}` | Git details |
+| `{{card.files}}` | A folder for the card's reports, videos and screenshots. It outlives the worktree and is deleted with the card |
 | `{{column.name}}`, `{{board.name}}` | Where it runs |
 
 In a read-only fan-out column, every runner gets its own prompt rendered against the same card, worktree and `{{diff}}`. Each runner is a separate session in the card's Activity tab. The column's success/failure routes run once, after every runner has a terminal result.
 
-Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks. A link to a local file in an artifact or result (`[Report](/abs/path/index.html)` or a `file://` URL) opens with a click, if it is a report, image, video, PDF or text file inside the board's repository or the card's worktree.
+Baton appends a short protocol to every session's first message. The agent ends its reply with `[DONE]`, `[FAILED] <reason>` or `[QUESTION] <question>`, and saves documents as `<artifact name="…">…</artifact>` blocks. A link to a local file in an artifact or result (`[Report](/abs/path/index.html)` or a `file://` URL) opens with a click, if it is a report, image, video, PDF or text file inside the board's repository, the card's worktree or its files folder.
 
 ## Scripts, script columns and preflight
 
@@ -145,8 +147,8 @@ The finish gate is unchanged: when **Require scripts for this board** is on, eve
 ## Safety
 
 - **Full-auto columns run agents without permission prompts.** They can edit files and run any command. The worktree isolates git state, not your machine. Use full-auto only for repositories and prompts you trust.
-- **Read-only columns are enforced by the harness.** For Claude Code, only the `Read`, `Grep` and `Glob` tools are loaded (no Bash, edits or subagents), with no MCP servers and no settings or hooks from the repository's `.claude/` folder. For Codex, sessions run in its read-only sandbox (shell commands can read but not write or reach the network) with MCP servers, apps, plugins, computer use and browser use turned off. For pi, only the `read`, `grep`, `find` and `ls` tools are enabled, with no MCP tools and no project extensions. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
-- **Local merges** only run when your main checkout is clean and on the base branch, and are aborted on conflict.
+- **Read-only columns are enforced by the harness.** For Claude Code, the built-in file tools are limited to `Read`, `Grep` and `Glob`. When Baton's browser is enabled, the `baton_browser` MCP server adds observe tools. Claude Code ignores other MCP configurations and the repository's `.claude/` settings and hooks. For Codex, sessions run in its read-only sandbox (shell commands can read but cannot write or reach the network) with apps, plugins, computer use and native browser use turned off. Baton adds no MCP servers to them, and Codex still loads MCP servers from your own `config.toml`, which Baton cannot remove. For pi, the file tools are limited to `read`, `grep`, `find` and `ls`, with native MCP and project extensions disabled. When Baton’s browser is enabled, pi also gets its observe tools through Baton’s bundled extension. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
+- **Finishing never touches your base branch, main checkout or remote.** A finished card's work stays on its own branch.
 - **PR sessions are comment-only and gated.** Agents in PR sessions never push or post directly to GitHub; proposed comments are saved as drafts and require explicit user approval before posting.
 - **Remote access is off by default.** When on, Baton listens on port 4747 but only answers Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and loopback addresses. Every request also needs the secret from the Settings link (kept as a cookie after the first visit). Anyone with that link can run agents on your machine, so open it only on your own devices. To revoke it, delete `remote-token` from the data folder and restart.
 - **Quitting** stops all agent sessions. Anything still running after a short grace period is killed.
@@ -179,6 +181,7 @@ Bump `version` in `package.json` (through a PR), then push a matching tag: `git 
 npm test           # unit + integration tests (real git, fake agent harness)
 npm run typecheck
 npm run e2e        # real Claude Code, Codex, pi and Antigravity sessions in temp repos: needs `claude`, `codex`, `pi` and `agy`, costs model usage
+npx vitest run e2e/autonomy   # before a release: an epic and a PR review run hands-off on Claude Code (a few minutes)
 npm run qa         # browser tests in a hidden window, with video; results go to qa-runs/ in the main checkout
 npm run smoke      # launch the built app and check it starts (run `npm run build` first; on Linux CI use xvfb-run;
                    # SMOKE_APP=<path to executable> checks a packaged app)

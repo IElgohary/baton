@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { validateTriggerShape } from './columns'
-import { agentsMdTaskDescription, NO_COMMANDS, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
+import { agentsMdTaskDescription, agentsMdTaskTitle, setupTaskDescription, WORKFLOW_TEMPLATES, workflowTemplate } from './workflowTemplates'
 
 test('the built-in templates are Default, Review PR and QA', () => {
   expect(WORKFLOW_TEMPLATES.map((t) => t.name)).toEqual(['Default', 'Review PR', 'QA'])
@@ -36,9 +36,52 @@ for (const t of WORKFLOW_TEMPLATES) {
   })
 }
 
-test('read-only review stages are told they cannot run commands, so they never fail a card for it', () => {
-  const reviewers = WORKFLOW_TEMPLATES.flatMap((t) => t.stages)
-    .filter((s) => s.agent?.permission === 'read' && s.key !== 'plan')
-  expect(reviewers.map((s) => s.name)).toEqual(['Review', 'Review', 'Draft comments'])
-  for (const s of reviewers) for (const r of s.agent!.runners) expect(r.prompt).toContain(NO_COMMANDS)
+test('stock reviewers inspect supplied evidence and distinguish missing evidence from actionable defects', () => {
+  const defaultReview = workflowTemplate('default')!.stages.find((s) => s.role === 'review')!
+  const prReview = workflowTemplate('pr-review')!.stages.find((s) => s.role === 'pr-review')!
+  const prompts = [...defaultReview.agent!.runners, ...prReview.agent!.runners].map((r) => r.prompt)
+  expect(prompts).toHaveLength(5)
+  for (const prompt of prompts) {
+    expect(prompt).toContain('{{review.evidence}}')
+    expect(prompt).toMatch(/source/i)
+    expect(prompt).toMatch(/revision/i)
+    expect(prompt).toMatch(/freshness/i)
+    expect(prompt).toContain('[INCONCLUSIVE]')
+    expect(prompt).toMatch(/what is missing/i)
+    expect(prompt).not.toMatch(/cannot run commands|do not try to run tests|run tests/i)
+  }
+  // A Default review bounces defects to Build; a PR review has no Build, so its defects are the result.
+  expect(prompts[0]).toMatch(/\[FAILED\].*Build can fix/)
+  for (const s of workflowTemplate('pr-review')!.stages) for (const r of s.agent?.runners ?? []) {
+    expect(r.prompt).toContain('end with [DONE]')
+    expect(r.prompt).not.toContain('[FAILED]')
+  }
+})
+
+test('PR guidance relies on Baton evidence and does not assume a branch or prescribe test commands', () => {
+  const t = workflowTemplate('pr-review')!
+  const guidance = agentsMdTaskDescription(t, 'My flow')
+  expect(guidance).toMatch(/metadata, checks and diff supplied by Baton/i)
+  expect(guidance).toMatch(/source, revision and freshness/i)
+  expect(guidance).not.toContain('gh pr view')
+  expect(guidance).not.toContain('gh pr diff')
+  expect(guidance).not.toMatch(/base branch/i)
+  expect(guidance).not.toMatch(/run (the )?tests/i)
+  for (const s of t.stages.filter((s) => s.role === 'pr-review' || s.name === 'Draft comments')) {
+    for (const r of s.agent!.runners) expect(r.prompt).not.toMatch(/gh pr view|gh pr diff|cannot run commands|do not try to run tests|run tests/i)
+  }
+})
+
+test('only QA has setup work: its card agrees the tooling with you before building and documenting it', () => {
+  expect(WORKFLOW_TEMPLATES.filter((t) => t.setup).map((t) => t.id)).toEqual(['qa'])
+  const qa = workflowTemplate('qa')!
+  const text = setupTaskDescription(qa, 'QA')
+  expect(text).toContain('Discuss it with me first')
+  expect(text).toContain('qa-setup.md')
+  expect(text).toContain('built-in HTML reporter')
+  expect(text).toContain(qa.agentsMd)
+  expect(agentsMdTaskTitle(qa, 'QA')).toBe('Set up the QA workflow: test runner and AGENTS.md')
+  const plain = workflowTemplate('default')!
+  expect(setupTaskDescription(plain, 'D')).toBe(agentsMdTaskDescription(plain, 'D'))
+  expect(agentsMdTaskTitle(plain, 'D')).toBe("Add the D workflow's guidance to AGENTS.md")
 })

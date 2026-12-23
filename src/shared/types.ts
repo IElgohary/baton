@@ -23,16 +23,11 @@ export interface Trigger {
   runners?: AgentRunnerConfig[]
 }
 
-/** How a finished task gets into the base branch: a local merge, a pull request, a pushed branch (publish), or
- * nothing at all (notify only). */
-export type FinishMode = 'merge' | 'pr' | 'publish' | 'notify'
-
 export interface Board {
   id: number
   name: string
   repo_path: string
   base_branch: string
-  finish_mode: FinishMode
   /** 1 = every required board script must pass before the board's cards can be considered verified. */
   verification_required: number
   /** Script terminology alias of `verification_required`; the two always carry the same value. */
@@ -216,7 +211,7 @@ export interface Column {
   name: string
   position: number
   is_done: number
-  /** 1 = finish cards that enter this column (merged, PR'd, published or just notified, per the board's finish mode). */
+  /** 1 = finish cards that enter this column (see finish.ts). */
   finish_on_enter: number
   trigger: Trigger | null
   /** Deterministic board scripts run when a card enters. Mutually exclusive with `trigger` and `finish_on_enter`. */
@@ -227,6 +222,9 @@ export interface Column {
   workflow_id?: number | null
   /** Set on the board's shared Backlog/Done columns; null on workflow-owned stages. */
   shared_role?: SharedColumnRole | null
+  /** Stable stage purpose; survives renames and prompt customization. */
+  review_role?: 'review' | 'pr-review' | null
+  build_role?: 'build' | null
 }
 
 export interface Task {
@@ -235,6 +233,10 @@ export interface Task {
   /** Board-local, user-facing number (#1, #2…): assigned on creation and never reused. */
   number: number
   epic_id: number | null
+  /** Include the linked epic and its cards in agent sessions. */
+  uses_epic_context?: boolean
+  /** Base commit from before the epic branches were combined for this card. */
+  epic_base_sha?: string
   column_id: number
   /** The workflow this card belongs to (metadata; routing still follows the column chain). */
   workflow_id?: number | null
@@ -252,24 +254,20 @@ export interface Task {
   blocked_by: number[]
   /** A blocker is still unresolved (computed). */
   blocked: boolean
-  /** No longer holds up dependents: its latest session succeeded, or it sits in a done column (computed). */
+  /** No longer holds up dependents: its latest session succeeded or it sits in a done column, and no finish failed (computed). */
   resolved: boolean
   /** 1 = once unblocked, move to the next ⚡ column and start (cleared when that happens or you move the card). */
   auto_start: number
-  /** Set once finished by a local merge. */
-  merged_at: string | null
   /**
    * The card's immutable diff baseline: the worktree commit (base plus blocker context) its own changes are measured
    * from. Recorded once when the card first runs; finishing never replaces it.
    */
   merge_base: string | null
-  /** Set once finished by opening a pull request. */
+  /** The pull request the card is linked to (or, on older cards, was finished with). */
   pr_url: string | null
   /** PR number when the card was created from a pull request. */
   pr_number: number | null
-  /** Set once finished by pushing the branch (publish mode). */
-  published_at: string | null
-  /** Set once a finish ran in notify mode: the card is done, nothing was merged, pushed or opened. */
+  /** Set once finished: leftover work is committed, the worktree removed and the branch kept. */
   finished_at: string | null
   /** This card's harness, overriding its ⚡ column's (null = the column's). */
   harness: string | null
@@ -377,11 +375,17 @@ export interface InboxItem {
   detail: string | null
 }
 
-/** A task proposed by "Break down", before the user approves it. `blockedBy` = indexes into the draft. */
+export const EPIC_TASKS_ARTIFACT = 'tasks.json'
+
+/** A proposed epic task before approval. `blockedBy` = indexes into the draft. */
 export interface DraftTask {
   title: string
   description: string
   blockedBy: number[]
+  /** Board-local numbers of existing blocker cards in the same epic. */
+  blockedByCards?: number[]
+  /** The workflow this task starts in (its id, or text the agent wrote that isn't one). Absent: the one chosen at approval. */
+  workflow?: number | string
 }
 
 export type EpicStatus = 'created' | 'ready' | 'in_progress' | 'done'
@@ -392,7 +396,7 @@ export interface Epic {
   title: string
   description: string
   color: string
-  /** Notify-mode only: one worktree holding every finished task branch merged, for reviewing the whole epic. */
+  /** One worktree holding every finished task branch merged, for reviewing the whole epic. */
   worktree_path: string | null
   /** Latest breakdown proposal awaiting approval. */
   draft: DraftTask[] | null
@@ -407,7 +411,43 @@ export interface Breakdown {
   error: string | null
   /** Set while the session is paused on a [QUESTION], waiting for `answer()`. */
   question: string | null
-  mode?: 'brainstorm' | 'breakdown'
+  mode?: 'brainstorm' | 'breakdown' | 'chat'
+}
+
+/** Summary row for a persisted epic chat session. */
+export interface EpicSessionSummary {
+  id: number
+  epic_id: number
+  mode: string
+  harness_id: string
+  model: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  event_count: number
+}
+
+/** An artifact saved during an epic chat session (e.g. `epic.md`, `tasks.json`). */
+export interface EpicSessionArtifact {
+  id: number
+  session_id: number
+  name: string
+  content: string
+  created_at: string
+}
+
+/** Full persisted epic chat session with its ordered transcript events and artifacts. */
+export interface EpicSessionDetail {
+  id: number
+  epic_id: number
+  mode: string
+  harness_id: string
+  model: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  events: SessionEvent[]
+  artifacts: EpicSessionArtifact[]
 }
 
 /** A document an agent saved for the user and later steps (plan, report…). Same name = replaced. */
@@ -416,6 +456,15 @@ export interface Artifact {
   task_id: number
   run_id: number
   column_id: number
+  name: string
+  content: string
+  updated_at: string
+}
+
+/** A document an epic's planning session (or the user) saved. Tickets of the epic read it on demand. */
+export interface EpicArtifact {
+  id: number
+  epic_id: number
   name: string
   content: string
   updated_at: string
@@ -446,7 +495,8 @@ export interface UploadAttachmentInput {
 /** One entry of a session transcript, normalized across harnesses. */
 export type SessionEvent =
   | { kind: 'user'; text: string; attachments?: Attachment[] } // a turn the app sent
-  | { kind: 'text'; text: string } // assistant text (streamed in chunks)
+  | { kind: 'text'; text: string; messageId?: string } // assistant text (streamed in chunks)
+  | { kind: 'message_end'; messageId: string; text: string } // complete text of one assistant message
   | { kind: 'thinking'; text: string } // assistant reasoning, when the harness streams it
   | { kind: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }
   | { kind: 'info'; text: string } // app notes, harness stderr
@@ -465,6 +515,7 @@ export interface Run {
   started_at: string
   ended_at: string | null
   ok: number | null
+  outcome?: 'done' | 'failed' | 'inconclusive' | null
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
@@ -480,10 +531,12 @@ export interface Run {
   runner_label: string | null
   /** Reasoning effort this run used. '' means the harness default. */
   effort?: string
+  /** Captured when the session starts; survives later stage renames. */
+  build_role?: 'build' | null
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
-export type FanoutOutcome = 'done' | 'failed'
+export type FanoutOutcome = 'done' | 'failed' | 'inconclusive'
 
 /** One fan-out execution: several read-only runners on the same card and worktree, with a single route decision. */
 export interface FanoutGroup {
@@ -575,6 +628,7 @@ export interface HarnessInfo {
   modelEfforts?: Record<string, string[]>
   /** Why the harness has no effort setting, when it has none. */
   effortNote?: string
+  added: boolean
 }
 
 /** Kinds of system notification, each switchable in Settings. */
@@ -594,6 +648,8 @@ export interface Settings {
   notifications: Record<NotifyKind, boolean>
   /** Serve the app to this machine's Tailscale network. */
   remoteAccess: boolean
+  /** Allow new card sessions with a capable harness to use the card browser. */
+  browserEnabled: boolean
 }
 
 /** Where the app can be opened remotely: links carrying the access token, or why it can't be. */
@@ -602,9 +658,26 @@ export interface RemoteAccess {
   error: string | null
 }
 
+export interface BrowserTabState {
+  id: number
+  url: string
+  title: string | null
+  loading: boolean
+  canGoBack: boolean
+  canGoForward: boolean
+  lastActive: boolean
+  heldBy: string | null
+  agentActive: boolean
+}
+
+export interface BrowserState {
+  tabs: BrowserTabState[]
+}
+
 /** Events pushed main → renderer. */
 export type PushEvent =
   | { type: 'changed' }
+  | { type: 'browser'; taskId: number }
   | { type: 'session'; runId: number; taskId: number; event: SessionEvent }
   | { type: 'breakdown'; epicId: number; event: SessionEvent }
 
@@ -788,4 +861,46 @@ export interface EpicSearchResult {
 }
 
 export type SearchResult = TaskSearchResult | EpicSearchResult
+
+export type EpicDesignAuthor = 'user' | 'agent'
+
+export interface EpicDesignVersion {
+  id: number
+  epic_id: number
+  version: number
+  content: string
+  author: EpicDesignAuthor
+  change_note: string
+  session_id: number | null
+  created_at: string
+}
+
+export interface EpicDesignVersionMeta {
+  version: number
+  author: EpicDesignAuthor
+  change_note: string
+  session_id: number | null
+  created_at: string
+}
+
+export interface SaveEpicDesignInput {
+  content: string
+  author: EpicDesignAuthor
+  changeNote?: string
+  sessionId?: number | null
+}
+
+/** Skeleton Markdown template for an epic's technical design document. */
+export const DESIGN_DOC_TEMPLATE = `## Context and problem
+
+## Architecture or approach
+
+## Diagrams
+
+## Trade-offs and alternatives considered
+
+## Decisions made
+
+## Open questions
+`
 

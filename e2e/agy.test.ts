@@ -1,5 +1,7 @@
-import { spawn, execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { execFile, spawn, execFileSync } from 'node:child_process'
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -68,3 +70,33 @@ test('agy: asks a question, resumes the same session with the answer, saves an a
   expect(run.ok).toBe(1)
   expect(db.listArtifacts(id).map((a) => a.name)).toContain('greeting.md')
 }, 420_000)
+
+test('agy: full-auto uses the Baton browser MCP in a real worktree', async ({ skip }) => {
+  const bin = which('agy')
+  if (!bin) return skip('agy is required for the real CLI browser test')
+  const require = createRequire(import.meta.url)
+  let electron: string
+  try {
+    electron = require('electron')
+  } catch {
+    return skip('Electron is required to host the card browser')
+  }
+  if (!existsSync(electron)) return skip('The Electron executable is missing')
+  const root = mkdtempSync(join(tmpdir(), 'baton-agy-browser-e2e-'))
+  try {
+    const bundle = join(root, 'agy-browser.cjs')
+    const run = promisify(execFile)
+    await run(join(process.cwd(), 'node_modules/.bin/rolldown'), [
+      join(__dirname, 'fixtures/agy-browser.ts'), '-p', 'node', '-f', 'cjs', '-e', 'electron', '-o', bundle
+    ])
+    const args = [bundle, root, bin, model]
+    const xvfb = process.platform === 'linux' && !process.env.DISPLAY
+    if (xvfb && !which('xvfb-run')) return skip('Xvfb is required to host Electron without a display')
+    await run(xvfb ? 'xvfb-run' : electron, xvfb ? ['-a', electron, ...args] : args, {
+      env: { ...process.env, BATON_HEADLESS: '1' },
+      timeout: 90_000
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 100_000)

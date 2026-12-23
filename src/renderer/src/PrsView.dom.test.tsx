@@ -4,16 +4,16 @@ import type { Board, HarnessInfo, PrSummary } from '../../shared/types'
 import { PrsView } from './PrsView'
 import { clickDom, flushDom, mountDom, type MountedDom, typeInto } from './testDom'
 
-const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
+const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
 const pr: PrSummary = {
   number: 42, title: 'Add search', author: 'octocat', headRefName: 'feat/search', headRepositoryOwner: 'octocat',
   isCrossRepository: false, state: 'OPEN', checks: 'passing', reviewDecision: null, updatedAt: '2026-12-01T00:00:00Z',
   url: 'https://example.test/pr/42',
 }
 const harnesses: HarnessInfo[] = [
-  { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '',
+  { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', added: false,
     models: ['opus', 'haiku'], efforts: ['low', 'high'], modelEfforts: { opus: ['low', 'max'] } },
-  { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '',
+  { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', added: false,
     models: [], efforts: ['minimal', 'low'] },
 ]
 

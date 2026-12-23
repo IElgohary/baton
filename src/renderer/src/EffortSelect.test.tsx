@@ -6,15 +6,15 @@ import { EffortSelect } from './EffortSelect'
 import { mountDom, type MountedDom } from './testDom'
 
 const claude: HarnessInfo = {
-  id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '',
+  id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', added: false,
   models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { opus: ['low', 'medium', 'high', 'max'], haiku: [] }
 }
 const pi: HarnessInfo = {
-  id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1', loggedIn: true, authDetail: '', models: [],
+  id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1', loggedIn: true, authDetail: '', added: false, models: [],
   efforts: [], effortNote: 'pi has no effort setting in this version.'
 }
 const antigravity: HarnessInfo = {
-  id: 'antigravity', name: 'Antigravity', bin: 'agy', path: null, version: null, loggedIn: false, authDetail: '', models: [], efforts: []
+  id: 'antigravity', name: 'Antigravity', bin: 'agy', path: null, version: null, loggedIn: false, authDetail: '', added: false, models: [], efforts: []
 }
 
 const renderSelect = (props: Partial<Parameters<typeof EffortSelect>[0]>) =>
