@@ -532,6 +532,18 @@ test('ColumnDialog edits an ordered read-only runner list and canonicalizes one 
   expect(triggerFromRunners(base, runners)).toMatchObject({ harness: 'h', model: 'logic', prompt: 'review logic', runners })
 })
 
+test('triggerFromRunners carries the first runner\'s effort and clears a stale top-level one', () => {
+  const base = { harness: 'h', model: '', prompt: 'p', permission: 'read' as const, onSuccess: null, onFailure: null, effort: 'max' }
+  const first = { harness: 'h', model: 'logic', prompt: 'review logic', effort: 'low' }
+  const second = { harness: 'h', model: 'x', prompt: 'review x' }
+  expect(triggerFromRunners(base, [first])).toMatchObject({ harness: 'h', effort: 'low' })
+  expect(triggerFromRunners(base, [first, second])).toMatchObject({ harness: 'h', effort: 'low', runners: [first, second] })
+  const stale = triggerFromRunners(base, [second, first])
+  expect(stale).not.toHaveProperty('effort')
+  expect(stale.runners?.[1]).toEqual(first)
+  expect(triggerFromRunners(base, [second])).not.toHaveProperty('effort')
+})
+
 test('ColumnDialog blocks adding runners in a full-auto column', () => {
   const db = createDb(':memory:')
   const board = db.createBoard('b', '/r', 'main', 'h')
