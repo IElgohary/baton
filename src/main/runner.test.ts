@@ -1136,7 +1136,7 @@ test('ticket usage: a PR follow-up stays attributed to pr_review and resumes the
 })
 
 /** A read-only column that runs several fake harness sessions on the same card. */
-const fanoutTrigger = (runners: { model: string; prompt: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
+const fanoutTrigger = (runners: { model: string; prompt: string; effort?: string; harness?: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
   harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
   onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
 })
@@ -2893,4 +2893,257 @@ test('an answer to the resumed builder queued at shutdown replays in the same se
   expect(runs[0].session_id).toBe(builder.session_id)
   expect(db.runEvents(correction.id)).toContainEqual({ kind: 'user', text: 'yes' })
   expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+})
+
+/** The options one session process was started with (what the harness's `sessionArgs` received). */
+type SessionCall = { model?: string; effort?: string; resume?: string }
+/** A harness that records each session start, then plays the fake script. */
+const recording = (base: Harness, calls: SessionCall[]): Harness => ({
+  ...base,
+  sessionArgs: (o) => {
+    calls.push({ model: o.model, effort: o.effort, resume: o.resume })
+    return base.sessionArgs(o)
+  }
+})
+/** A harness with no effort setting: `efforts` absent, so the runner must send and store nothing. */
+const plain: Harness = { ...fake, id: 'plain', name: 'Plain', efforts: undefined }
+const hasInfo = (db: ReturnType<typeof createDb>, runId: number, prefix: string) =>
+  db.runEvents(runId).some((e) => e.kind === 'info' && e.text.startsWith(prefix))
+
+test('a column effort is sent to the harness, stored on the run and shown in the start line', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const [run] = db.listRuns(id)
+  expect(run.effort).toBe('low')
+  expect(calls).toEqual([{ model: 'ok', effort: 'low', resume: undefined }])
+  expect(hasInfo(db, run.id, 'Started Fake session · ok · low effort · read-only · ')).toBe(true)
+})
+
+test('a card effort wins over the column effort', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { effort: 'high' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)[0].effort).toBe('high')
+  expect(calls[0].effort).toBe('high')
+})
+
+test('the column effort carries over only to a card on the column harness', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls), recording(fakeOther, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const other = db.createTask(boardId, plan.id, 'other')
+  db.updateTask(other, { harness: 'fake-other', model: 'ok' }) // the fake script is chosen by model
+  runner.onEnter(other)
+  await until(() => db.getTask(other).status === 'succeeded')
+  expect(db.listRuns(other)[0]).toMatchObject({ harness: 'fake-other', effort: '' })
+  expect(calls).toEqual([{ model: 'ok', effort: undefined, resume: undefined }])
+
+  const same = db.createTask(boardId, plan.id, 'same')
+  db.updateTask(same, { harness: 'fake' })
+  runner.onEnter(same)
+  await until(() => db.getTask(same).status === 'succeeded')
+  expect(db.listRuns(same)[0]).toMatchObject({ harness: 'fake', effort: 'low' })
+  expect(calls[1].effort).toBe('low')
+})
+
+test('a new session uses the column effort only when the card runs the column harness', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls), recording(fakeOther, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const same = db.createTask(boardId, plan.id, 'same')
+  const other = db.createTask(boardId, plan.id, 'other')
+  db.updateTask(other, { harness: 'fake-other', model: 'ok' })
+  runner.newSession(same, 'one')
+  await until(() => db.getTask(same).status === 'succeeded')
+  runner.newSession(other, 'two')
+  await until(() => db.getTask(other).status === 'succeeded')
+  expect(db.listRuns(same)[0].effort).toBe('low')
+  expect(db.listRuns(other)[0].effort).toBe('')
+})
+
+test('a follow-up in a column without a trigger uses the last run effort when its harness matches', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, backlog, runner } = setup({ harnesses: [recording(fake, calls)] })
+  db.updateColumn(backlog.id, { trigger: null })
+  const id = db.createTask(boardId, backlog.id, 'x')
+  const prev = db.createRun({ task_id: id, column_id: backlog.id, harness: 'fake', model: 'ok', effort: 'high' })
+  db.setRunSession(prev, 'sess-prev')
+  db.finishRun(prev, true, 'done')
+  runner.followUp(id, 'more')
+  await until(() => calls.length === 1)
+  await until(() => !runner.isActive(id))
+  expect(calls).toEqual([{ model: 'ok', effort: 'high', resume: 'sess-prev' }])
+  expect(db.listRuns(id)[0]).toMatchObject({ id: expect.any(Number), effort: 'high' })
+})
+
+test('each parallel runner sends and stores its own effort, and the card effort does not apply', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner } = setup({ maxConcurrency: 3, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'logic', effort: 'low' },
+    { model: 'slow', prompt: 'security', effort: 'high' }
+  ]) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { effort: 'low' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id).sort((a, b) => (a.runner_index ?? 0) - (b.runner_index ?? 0))
+  expect(runs.map((r) => r.effort)).toEqual(['low', 'high'])
+  expect(runs.map((r) => r.runner_label)).toEqual([
+    'Runner 1 — Fake · slow · low effort', 'Runner 2 — Fake · slow · high effort'
+  ])
+  expect(calls.map((c) => c.effort).sort()).toEqual(['high', 'low'])
+  expect(hasInfo(db, runs[1].id, 'Started Fake session · slow · high effort · read-only · ')).toBe(true)
+})
+
+test('a removed parallel runner resumes its paused session at the effort saved on its run', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'slow', effort: 'low' },
+    { model: 'ask', prompt: 'ask', effort: 'high' }
+  ], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 0 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 1)!
+  expect(askRun.effort).toBe('high')
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'slow', effort: 'low' }], backlog.id) })
+  db.recover()
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(calls[calls.length - 1]).toEqual({ model: 'ask', effort: 'high', resume: askRun.session_id })
+  expect(db.listRuns(id).find((r) => r.id === askRun.id)!.effort).toBe('high')
+})
+
+test('an answer after an effort change resumes the same session at the new level and updates the run', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), effort: 'high' } })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(calls[1]).toEqual({ model: 'ask', effort: 'high', resume: paused.session_id })
+  expect(db.listRuns(id)[0]).toMatchObject({ id: paused.id, effort: 'high' })
+  expect(hasInfo(db, paused.id, 'Resumed Fake session · ask · high effort · read-only · ')).toBe(true)
+})
+
+test('an answer after the effort is cleared sends nothing and records the harness default', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: trigger('ask', '{{artifact.choice.md}}', null) })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(calls[1]).toEqual({ model: 'ask', effort: undefined, resume: paused.session_id })
+  expect(db.listRuns(id)[0].effort).toBe('')
+})
+
+test('an automatic Review to Build correction resumes the builder after the card effort changed', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(build.id, { trigger: { ...trigger('ok', 'BUILD', review.id, null, 'full'), effort: 'low' } })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  expect(builder.effort).toBe('low')
+  db.updateTask(id, { effort: 'high' })
+
+  await until(() => !!runWithInfo(db, id, 'Resumed builder session'))
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  expect(correction.session_id).toBe(builder.session_id)
+  expect(correction.effort).toBe('high')
+  expect(calls).toContainEqual({ model: 'ok', effort: 'high', resume: builder.session_id })
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('the fallback fresh builder after a failed resume carries the effort', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(build.id, { trigger: { ...trigger('nosession', 'BUILD', review.id, null, 'full'), effort: 'low' } })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => !!runWithInfo(db, id, 'Could not resume builder session'))
+  const fallback = runWithInfo(db, id, 'Could not resume builder session')!
+  expect(fallback.effort).toBe('low')
+  expect(hasInfo(db, fallback.id, 'Started Fake session · nosession · low effort · full-auto · ')).toBe(true)
+  expect(calls.filter((c) => c.model === 'nosession').every((c) => c.effort === 'low')).toBe(true)
+  expect(calls).toContainEqual({ model: 'nosession', effort: 'low', resume: undefined })
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('a harness without an effort setting stores no effort and shows none, single and parallel', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 3, harnesses: [recording(plain, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), harness: 'plain', effort: 'low' } })
+  const single = db.createTask(boardId, plan.id, 'single')
+  runner.onEnter(single)
+  await until(() => db.getTask(single).status === 'succeeded')
+  const [run] = db.listRuns(single)
+  expect(run.effort).toBe('')
+  expect(calls[0]).toEqual({ model: 'ok', effort: undefined, resume: undefined })
+  expect(hasInfo(db, run.id, 'Started Plain session · ok · read-only · ')).toBe(true)
+
+  db.updateColumn(plan.id, { trigger: {
+    ...fanoutTrigger([
+      { harness: 'plain', model: 'slow', prompt: 'a', effort: 'low' },
+      { harness: 'plain', model: 'slow', prompt: 'b', effort: 'high' }
+    ]), harness: 'plain'
+  } })
+  const parallel = db.createTask(boardId, plan.id, 'parallel')
+  runner.onEnter(parallel)
+  await until(() => db.getTask(parallel).status === 'succeeded')
+  const runs = db.listRuns(parallel)
+  expect(runs.map((r) => r.effort)).toEqual(['', ''])
+  expect(runs.map((r) => r.runner_label).sort()).toEqual(['Runner 1 — Plain · slow', 'Runner 2 — Plain · slow'])
+  expect(calls.slice(1).map((c) => c.effort)).toEqual([undefined, undefined])
+})
+
+test('with no effort set, the start line, runner labels and harness options are unchanged', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 3, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: trigger('ok', 'go') })
+  const single = db.createTask(boardId, plan.id, 'single')
+  runner.onEnter(single)
+  await until(() => db.getTask(single).status === 'succeeded')
+  expect(db.listRuns(single)[0].effort).toBe('')
+  expect(hasInfo(db, db.listRuns(single)[0].id, 'Started Fake session · ok · read-only · ')).toBe(true)
+  expect(calls[0]).toEqual({ model: 'ok', effort: undefined, resume: undefined })
+
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }]) })
+  const parallel = db.createTask(boardId, plan.id, 'parallel')
+  runner.onEnter(parallel)
+  await until(() => db.getTask(parallel).status === 'succeeded')
+  expect(db.listRuns(parallel).map((r) => r.runner_label).sort()).toEqual(['Runner 1 — Fake · slow', 'Runner 2 — Fake · slow'])
+  expect(calls.slice(1).map((c) => c.effort)).toEqual([undefined, undefined])
 })
