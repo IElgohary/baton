@@ -40,11 +40,11 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 |---|---|
 | `boards` | repository path, base branch, finish mode (`merge` / `pr` / `publish` / `notify`), next task number |
 | `workflows` | one lane per board: name and entry column |
-| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
-| `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model overriding the column trigger's |
+| `columns` | position, done flag, finish-on-enter flag, trigger (JSON: harness, model, optional effort, permission, prompt, on-success / on-failure column, optional read-only runner group), owning workflow, or shared role (`backlog` / `done`) |
+| `tasks` | board-local number (the global id stays internal), column, position, workflow, epic, branch, worktree, status, finish state, auto-start flag, archived timestamp, unread attention kind, persisted environment blocker, optional harness/model/effort overriding the column trigger's (`effort` null = inherit) |
 | `task_deps` | blocked-by edges (no cycles; checked on write) |
 | `epics` | title, description, color, pending breakdown draft, unread attention kind |
-| `runs` | one agent session: column, harness, model, harness session id, result, pending question, optional fan-out group/index/label |
+| `runs` | one agent session: column, harness, model, effort (`''` = harness default), harness session id, result, pending question, optional fan-out group/index/label |
 | `fanout_groups` | one parallel read-only execution: expected runners, status, combined summary, and the single route claim |
 | `run_events` | the session transcript, one normalized event per row |
 | `run_search` | folded human/agent conversation text per session, updated at turn boundaries |
@@ -91,7 +91,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 ### Read-only fan-out
 
-A column with `permission: read` may define several runners in its trigger (`runners: [{ harness, model, prompt }]`). One runner is the ordinary single-session path; several runners form one **fan-out group**:
+A column with `permission: read` may define several runners in its trigger (`runners: [{ harness, model, prompt, effort? }]`). One runner is the ordinary single-session path; several runners form one **fan-out group**:
 
 - The worktree, blocker merges and `{{diff}}` are prepared once. Each runner's prompt is rendered against that shared context and every child session starts with `permission: read` (the harness enforces it), all under the global parallel-session limit. A group is admitted only when all of its child slots fit, so it never starts partially.
 - Child runs carry `fanout_group_id`, `runner_index` and a `runner_label`, so the card's Activity tab lists and opens each session separately.
