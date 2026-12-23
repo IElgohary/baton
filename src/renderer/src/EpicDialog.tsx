@@ -5,6 +5,7 @@ import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
+import { EffortSelect } from './EffortSelect'
 import { Modal } from './Modal'
 import { Transcript } from './Transcript'
 
@@ -25,6 +26,7 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   const [color, setColor] = useState(epic.color)
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [draft, setDraft] = useState<DraftTask[] | null>(epic.draft)
@@ -100,11 +102,11 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
   }
   async function breakDown() {
     if (dirty) await save() // the agent reads the saved description
-    await act(call('startBreakdown', epic.id, harness, model))
+    await act(call('startBreakdown', epic.id, harness, model, effort))
   }
   async function brainstorm() {
     if (dirty) await save() // the agent starts from the saved title and description
-    await act(call('startBrainstorm', epic.id, harness, model))
+    await act(call('startBrainstorm', epic.id, harness, model, effort))
   }
   /** Verify cards wait in an Ad-hoc ⚡ column: offer to add one when the board has none. False = not added. */
   async function ensureVerifyColumn(): Promise<boolean> {
@@ -187,10 +189,10 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
 
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <div className="mb-2 text-sm font-semibold">Break down into tasks</div>
-          <div className="flex items-end gap-3">
+          <div className="flex items-start gap-3">
             <label className="flex-1">
               <span className="label">Harness</span>
-              <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel('') }}>
+              <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel(''); setEffort('') }}>
                 {harnesses.map((x) => <option key={x.id} value={x.id}>{x.name}{x.path ? '' : ' (not installed)'}</option>)}
               </select>
             </label>
@@ -199,12 +201,15 @@ export function EpicDialog({ epic, columns, workflows = [], harnesses, act, onCl
               <input className="input" list="epic-models" placeholder="Harness default" value={model} onChange={(e) => setModel(e.target.value)} />
               <datalist id="epic-models">{h?.models.map((m) => <option key={m} value={m} />)}</datalist>
             </label>
-            {bd.running
-              ? <button className="btn" onClick={() => act(call('stopBreakdown', epic.id))}>■ Stop</button>
-              : <>
-                <button className="btn-primary" disabled={!description.trim() || !!bd.question} onClick={breakDown}>✨ Break down</button>
-                <button className="btn" disabled={!!bd.question} title="Interview me, then write the epic description" onClick={brainstorm}>💬 Brainstorm</button>
-              </>}
+            <EffortSelect className="w-40" harness={h} model={model} value={effort} onChange={setEffort} />
+            <div className="mt-5 flex gap-3">
+              {bd.running
+                ? <button className="btn" onClick={() => act(call('stopBreakdown', epic.id))}>■ Stop</button>
+                : <>
+                  <button className="btn-primary" disabled={!description.trim() || !!bd.question} onClick={breakDown}>✨ Break down</button>
+                  <button className="btn" disabled={!!bd.question} title="Interview me, then write the epic description" onClick={brainstorm}>💬 Brainstorm</button>
+                </>}
+            </div>
           </div>
           <p className="mt-1 text-xs text-neutral-500">Runs a read-only agent session in the repository. Break down proposes tasks for you to review; brainstorm asks you questions and saves the epic description.</p>
           {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}

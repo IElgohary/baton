@@ -200,7 +200,8 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   })
 
   api.startBrainstorm(epic, 'fake', 'model-x')
-  expect(started).toEqual([[epic, 'fake', 'model-x']])
+  api.startBrainstorm(epic, 'fake', 'model-x', 'high')
+  expect(started).toEqual([[epic, 'fake', 'model-x', undefined], [epic, 'fake', 'model-x', 'high']])
 
   expect(() => api.answerBreakdown(epic, '')).toThrow(/Answer is empty/)
   expect(() => api.answerBreakdown(epic, '   ')).toThrow(/Answer is empty/)
@@ -405,16 +406,47 @@ test('openPrSession reuses the card on second call without spawning a second see
     openExternal: async () => {}
   })
 
-  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model')
+  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model', 'high')
   expect(first.reused).toBe(false)
   expect(first.task.harness).toBe('fake')
   expect(first.task.model).toBe('custom-model')
+  expect(first.task.effort).toBe('high')
   expect(startAdhocCalls).toEqual([first.task.id])
 
-  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
+  // A reused card keeps what it was opened with: the effort passed now is not applied.
+  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model', 'low')
   expect(second.reused).toBe(true)
   expect(second.task.id).toBe(first.task.id)
+  expect(second.task.effort).toBe('high')
   expect(startAdhocCalls).toHaveLength(1)
+})
+
+test('openPrSession without an effort saves none on the new card', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
+  const colId = db.getBoard(boardId).columns[0].id
+  const api = createApi({
+    limits: limitsStub,
+    db,
+    harnesses: [fake],
+    runner: { onEnter: () => {}, retry: () => {}, answer: () => {}, stop: () => {}, forget: () => {}, pump: () => {}, startAdhoc: () => {} } as never,
+    breakdowns: {} as never,
+    finisher: {} as never,
+    prs: {
+      list: async () => [],
+      getPrContext: async (_bId: number, num: number) => {
+        const task = db.getTask(db.createTask(boardId, colId, `PR #${num}`, 'Seed prompt'))
+        return { task, seedPrompt: 'Seed prompt', reused: false }
+      }
+    } as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {},
+    openTerminal: async () => {},
+    openExternal: async () => {}
+  })
+  const { task } = await api.openPrSession(boardId, 9, 'fake', 'custom-model')
+  expect(db.getTask(task.id)).toMatchObject({ harness: 'fake', model: 'custom-model', effort: null })
 })
 
 test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff helpers', async () => {
@@ -1616,3 +1648,27 @@ test('listHarnesses: the probe gets an RPC runner bound to the installed binary,
   await api.listHarnesses()
   expect(calls).toEqual([{ bin: '/bin/eff', args: ['--mode', 'rpc'], lines: ['{}'], opts: { timeoutMs: 5 } }])
 })
+
+test('openPrSession and createWorkflowFromTemplate refuse an effort that is not a plain word', async () => {
+  const { db, api, boardId } = setup()
+  await expect(api.openPrSession(boardId, 7, 'fake', 'm', '--foo')).rejects.toThrow(/Invalid effort/)
+  const before = db.getBoard(boardId).columns.length
+  expect(() => api.createWorkflowFromTemplate(boardId, 'qa', 'Bad', { harness: 'fake', model: '', effort: 'a b' })).toThrow(/Invalid effort/)
+  expect(db.getBoard(boardId).columns.length).toBe(before)
+})
+
+test('createWorkflowFromTemplate saves the effort on the AGENTS.md card only, and the stages get none', () => {
+  const { db, api, boardId } = setup()
+  const { workflow, agentsMdTask } = api.createWorkflowFromTemplate(boardId, 'qa', 'QA effort', { harness: 'fake', model: 'big', effort: 'high' })
+  expect(db.getTask(agentsMdTask!).effort).toBe('high')
+  const stages = db.getBoard(boardId).columns.filter((c) => c.workflow_id === workflow.id && c.trigger)
+  expect(stages.length).toBeGreaterThan(0)
+  for (const c of stages) {
+    expect(c.trigger!.effort || '').toBe('')
+    for (const r of c.trigger!.runners ?? []) expect(r.effort || '').toBe('')
+  }
+
+  const plain = api.createWorkflowFromTemplate(boardId, 'default', 'No effort', { harness: 'fake', model: '' })
+  expect(db.getTask(plain.agentsMdTask!).effort).toBeNull()
+})
+

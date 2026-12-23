@@ -7,7 +7,7 @@ import type { NotifyKind, PushEvent } from '../shared/types'
 import { createAttachments } from './attachments'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
 import { createDb } from './db'
-import { fake } from '../../test/fake-harness'
+import { fake, recordingFake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
 
 /** Fake git for planning checkouts: records calls and creates the folder the session runs in. */
@@ -391,3 +391,53 @@ test('brainstorm & answer pass epic and message attachments to the harness', asy
   expect(userEvents[0].kind === 'user' && userEvents[0].attachments?.map((a) => a.name)).toEqual(['flow.png'])
   expect(userEvents[1].kind === 'user' && userEvents[1].attachments?.map((a) => a.name)).toEqual(['providers.txt'])
 })
+
+test('breakdown sends the chosen effort to the harness and shows it in the start line', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'E', 'Build auth', '#000')
+  const rec = recordingFake()
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [rec.harness], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.start(epic, 'fake', 'draft', 'high')
+  await waitFor(() => !bd.get(epic).running)
+  expect(rec.seen[0]).toMatchObject({ effort: 'high' })
+  expect(JSON.stringify(bd.get(epic).events)).toContain('draft · high effort')
+})
+
+test('brainstorm sends the effort on its first turn and again when the answer resumes the session', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const epic = db.createEpic(db.createBoard('b', process.cwd(), 'main', 'fake'), 'Auth', '', '#000')
+  const rec = recordingFake()
+  const bd = createBreakdowns({ ...checkouts(), db, harnesses: [rec.harness], resolveBin: () => process.execPath, spawn, push: () => {} })
+  bd.startBrainstorm(epic, 'fake', 'brainstorm', 'low')
+  await waitFor(() => bd.get(epic).question !== null || !bd.get(epic).running)
+  bd.answer(epic, 'GitHub and Google')
+  await waitFor(() => !bd.get(epic).running)
+  expect(rec.seen).toHaveLength(2)
+  expect(rec.seen.map((o) => o.effort)).toEqual(['low', 'low'])
+  expect(rec.seen[1].resume).toBeTruthy()
+})
+
+test('without an effort, or with a harness that has no effort levels, nothing is sent and the start line has no effort', async () => {
+  const db = createDb(':memory:')
+  db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
+  const boardId = db.createBoard('b', process.cwd(), 'main', 'fake')
+
+  const plain = recordingFake()
+  const bdPlain = createBreakdowns({ ...checkouts(), db, harnesses: [plain.harness], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const epicA = db.createEpic(boardId, 'A', 'Build auth', '#000')
+  bdPlain.start(epicA, 'fake', 'draft')
+  await waitFor(() => !bdPlain.get(epicA).running)
+  expect(plain.seen[0].effort).toBeUndefined()
+  expect(JSON.stringify(bdPlain.get(epicA).events)).not.toContain('effort')
+
+  const noLevels = recordingFake({ efforts: undefined })
+  const bdNoLevels = createBreakdowns({ ...checkouts(), db, harnesses: [noLevels.harness], resolveBin: () => process.execPath, spawn, push: () => {} })
+  const epicB = db.createEpic(boardId, 'B', 'Build auth', '#000')
+  bdNoLevels.start(epicB, 'fake', 'draft', 'high')
+  await waitFor(() => !bdNoLevels.get(epicB).running)
+  expect(noLevels.seen[0].effort).toBeUndefined()
+  expect(JSON.stringify(bdNoLevels.get(epicB).events)).not.toContain('effort')
+})
+

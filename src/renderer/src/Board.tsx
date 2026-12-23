@@ -5,13 +5,15 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
+import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, Trigger, VerificationCheck, Workflow } from '../../shared/types'
 import { deriveEpicStatuses } from '../../shared/epicStatus'
 import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
 import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/workflowTemplates'
 import { isVerifyColumn } from '../../shared/columns'
+import { modelLabel } from '../../shared/effort'
 import { call, onPush, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
+import { EffortSelect } from './EffortSelect'
 import { Modal } from './Modal'
 import { ReviewGuideViewer } from './ReviewGuideViewer'
 import { ATTENTION, TONE, VERIFICATION_OUTCOME, VERIFICATION_OVERRIDDEN, VERIFICATION_STALE, verificationSummary } from './status'
@@ -316,6 +318,10 @@ const FINISH_MODES: { value: FinishMode; label: string }[] = [
   { value: 'notify', label: 'notify only' }
 ]
 
+/** A column's agent line: harness, model with its effort, and permission. */
+export const triggerSummary = (t: Pick<Trigger, 'harness' | 'model' | 'effort' | 'permission'>): string =>
+  `${t.harness} · ${modelLabel(t.model, t.effort)} · ${t.permission === 'read' ? 'read-only' : 'full-auto'}`
+
 export const MAX_VERIFICATION_CHECKS = 100
 export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -521,6 +527,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
   const [updateAgents, setUpdateAgents] = useState(true)
   const [harness, setHarness] = useState(() => (harnesses.find((h) => h.loggedIn) ?? harnesses[0])?.id ?? '')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [saving, setSaving] = useState(false)
   const picked = harnesses.find((h) => h.id === harness)
   const adhoc = columns.find(isVerifyColumn)
@@ -537,7 +544,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
     setSaving(true)
     try {
       const created = template
-        ? await act(call('createWorkflowFromTemplate', boardId, template.id, workflowName, updateAgents && harness ? { harness, model: model.trim() } : null))
+        ? await act(call('createWorkflowFromTemplate', boardId, template.id, workflowName, updateAgents && harness ? { harness, model: model.trim(), effort } : null))
         : await act(call('createWorkflow', boardId, workflowName, { name: entry.trim() || workflowName }))
       if (created) onClose()
     } finally {
@@ -593,9 +600,9 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
                   as a card {adhoc ? <>that starts in <b>{adhoc.name}</b></> : <>in <b>Backlog</b> (the board has no Ad-hoc column)</>}.
                   Review and finish it like any card.
                 </p>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <label className="block"><span className="label">Agent</span>
-                    <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel('') }}>
+                    <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel(''); setEffort('') }}>
                       {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.loggedIn ? '' : ' (not signed in)'}</option>)}
                     </select>
                   </label>
@@ -603,6 +610,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
                     <input className="input" list="agents-md-models" placeholder="Harness default" value={model} onChange={(e) => setModel(e.target.value)} />
                     <datalist id="agents-md-models">{picked?.models.map((m) => <option key={m} value={m} />)}</datalist>
                   </label>
+                  <EffortSelect harness={picked} model={model.trim()} value={effort} onChange={setEffort} />
                 </div>
                 <details className="text-xs">
                   <summary className="cursor-pointer text-neutral-500">Preview the AGENTS.md section</summary>
@@ -931,7 +939,7 @@ function ColumnView({ column, tasks, archived, restoreIndex, act, meta, epicFilt
         </div>
         {t && (
           <div className="mt-1 truncate text-xs text-neutral-500" title={t.prompt}>
-            <span className="text-amber-500">⚡</span> {t.harness} · {t.model || 'default model'} · {t.permission === 'read' ? 'read-only' : 'full-auto'}
+            <span className="text-amber-500">⚡</span> {triggerSummary(t)}
           </div>
         )}
         {script && (
