@@ -199,6 +199,24 @@ The **Worktrees** view of a board's settings lists what is left: every card's an
 
 - `limits`: optional; returns normalized readings (and the kinds it cannot report) from an isolated, short-lived probe. It never touches a Baton session.
 
+**Effort.** `SessionOpts.effort` is the user's chosen reasoning level. Empty or absent means "Harness default": the adapter sends nothing, so the CLI arguments and protocol messages are exactly what they were before effort existed. Otherwise each adapter passes the level to its CLI as-is (values are not validated; an unsupported level shows up as the CLI's own error), in read-only and full-auto sessions alike, for new and resumed sessions. Effort applies when the process starts (or, for Codex, on each `turn/start`); it is not changed during a running turn.
+
+- `efforts`: static levels the harness accepts, lowest to highest. Absent: the harness has no effort setting, and `effortNote` says why (shown in place of the dropdown).
+- `probe(run, rpc?)`: may report `efforts` (what the installed CLI reports) and `modelEfforts` (per model id, keyed like `models`; `[]` means that model has no effort setting, and a model left out means the CLI does not say). `rpc` is the same short-lived request/response runner as `limits`; the probe must still answer without it.
+- `supportedEffort(harness, effort)` returns the level only when the harness has `efforts`, else `''`. Session code uses it so a run never records an effort that was not sent.
+- `listHarnesses` (`src/main/api.ts`) reports the probe's levels when it has any, else the adapter's, and reports the adapter's static levels even when the CLI is not installed.
+
+How each CLI receives the level (verified against the installed CLI's `--help`, `codex debug models` and `codex app-server generate-ts`, and pi's package docs and source):
+
+| Harness | Argument or message | Levels | Per-model levels |
+|---|---|---|---|
+| Claude Code (2.1.355) | `--effort <level>` after `--model` | `low`, `medium`, `high`, `xhigh`, `max` | none reported |
+| Codex (0.179.0) | `effort` on each `turn/start` (thread settings unchanged) | static `low`–`max`; the union over listed models adds `ultra` | `supported_reasoning_levels[].effort` from `codex debug models`; hidden models left out; a model without the field is not claimed |
+| pi (1.8.0) | `--thinking <level>` after `--model` (an explicit level overrides a `model:level` suffix; it is not written to the user's settings) | `off` … `max` | `get_available_models` over RPC: `reasoning`, and `thinkingLevelMap` (`null` hides a level; `xhigh`/`max` need a value); `reasoning` false gives `[]` |
+| Antigravity (1.6.3) | `--effort <level>` after `--model` | `none`, `low`, `medium`, `high`, `xhigh`, `max` | none reported; model ids such as `claude-opus-5-5-high` also carry a level, which Baton does not use |
+
+A resumed pi session keeps the level it recorded when no `--thinking` is passed, so "Harness default" on resume means "whatever the session had". Codex stores the effort in thread settings, so a resumed thread probably keeps its level too; this was not checked by running a turn (that costs model usage).
+
 The read-only permission must be **enforced by the harness**, not just requested in the prompt, and must fail closed.
 
 | Harness | Session | Turn ends on | Read-only |

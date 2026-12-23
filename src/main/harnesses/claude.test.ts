@@ -441,3 +441,39 @@ test('sessionArgs passes --add-dir and encodeTurn embeds base64 images and PDFs 
   ]))
   expect(plain.message.content).toBe('Read notes')
 })
+
+/** The arguments with the `--effort <level>` pair taken out: everything else must match the session without one. */
+function withoutEffortPair(args: string[], level: string): string[] {
+  const i = args.indexOf('--effort')
+  expect(i).toBeGreaterThan(-1)
+  expect(args[i + 1]).toBe(level)
+  return [...args.slice(0, i), ...args.slice(i + 2)]
+}
+
+test.each([
+  ['new, read-only', { permission: 'read' as const }],
+  ['new, full-auto', { permission: 'full' as const }],
+  ['resumed, read-only', { permission: 'read' as const, resume: 'abc' }],
+  ['resumed, full-auto', { permission: 'full' as const, resume: 'abc' }]
+])('--effort reaches the CLI on a %s session and nothing else changes', (_name, o) => {
+  const plain = claude.sessionArgs({ model: 'opus', ...o })
+  const tuned = claude.sessionArgs({ model: 'opus', ...o, effort: 'high' })
+  expect(withoutEffortPair(tuned, 'high')).toEqual(plain)
+  expect(tuned.slice(tuned.indexOf('--effort') - 2, tuned.indexOf('--effort'))).toEqual(['--model', 'opus'])
+})
+
+test('no effort (absent or empty): the arguments are exactly today’s, with no --effort', () => {
+  const plain = claude.sessionArgs({ model: '', permission: 'read' })
+  expect(plain).not.toContain('--effort')
+  expect(claude.sessionArgs({ model: '', permission: 'read', effort: '' })).toEqual(plain)
+  expect(claude.sessionArgs({ model: '', permission: 'read', effort: undefined })).toEqual(plain)
+  expect(plain).toEqual([
+    '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+    '--permission-prompts', 'none', '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--setting-sources', 'user'
+  ])
+})
+
+test('effort levels are the ones the CLI accepts, lowest to highest, with no per-model list', () => {
+  expect(claude.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  expect(claude.effortNote).toBeUndefined()
+})

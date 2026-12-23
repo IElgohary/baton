@@ -561,6 +561,12 @@ export interface HarnessInfo {
   loggedIn: boolean
   authDetail: string
   models: string[]
+  /** Effort levels for the harness, lowest to highest: the installed CLI's when it reports them, else the adapter's. */
+  efforts?: string[]
+  /** Effort levels per model id (an empty list: the model has no effort setting). */
+  modelEfforts?: Record<string, string[]>
+  /** Why the harness has no effort setting, when it has none. */
+  effortNote?: string
 }
 
 /** Kinds of system notification, each switchable in Settings. */

@@ -17,7 +17,8 @@ import type { Prs } from './prs'
 import type { ReviewGuideOptions, ReviewGuides } from './reviewGuide'
 import type { Db } from './db'
 import type { Git } from './git'
-import type { ExecResult, Harness } from './harnesses/types'
+import type { ExecResult, Harness, RunRpc } from './harnesses/types'
+import { runRpc as runRpcProcess } from './proc'
 import type { Limits } from './limits'
 import type { PricingCatalogService } from './pricingCatalog'
 import type { ProviderBillingService } from './providerBilling'
@@ -41,6 +42,8 @@ export interface ApiDeps {
   pricing?: PricingCatalogService
   billing?: ProviderBillingService
   exec: (bin: string, args: string[]) => Promise<ExecResult>
+  /** Request/response process for harness catalogs (e.g. per-model effort levels). Defaults to the real runner. */
+  runRpc?: (bin: string, args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
   pickAttachments?: () => Promise<string[]>
@@ -945,10 +948,21 @@ export function createApi(d: ApiDeps) {
       if (harnessCache && !refresh) return harnessCache
       harnessCache = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = resolveBin(h.id)
-        const base = { id: h.id, name: h.name, bin: h.bin, path }
+        // The adapter's static effort levels are reported even when the CLI is missing: users can configure it first.
+        const base = { id: h.id, name: h.name, bin: h.bin, path, efforts: h.efforts, effortNote: h.effortNote }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
-        const p = await h.probe((args) => d.exec(path, args))
-        return { ...base, version: p.version, loggedIn: p.loggedIn, authDetail: p.detail, models: p.models }
+        const rpc: RunRpc = (args, lines, opts) => (d.runRpc ?? runRpcProcess)(path, args, lines, opts)
+        const p = await h.probe((args) => d.exec(path, args), rpc)
+        return {
+          ...base,
+          version: p.version,
+          loggedIn: p.loggedIn,
+          authDetail: p.detail,
+          models: p.models,
+          // The CLI's own levels win; otherwise the adapter's static list stands.
+          efforts: p.efforts?.length ? p.efforts : h.efforts,
+          modelEfforts: p.modelEfforts
+        }
       }))
       return harnessCache
     },

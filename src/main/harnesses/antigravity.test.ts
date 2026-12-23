@@ -216,3 +216,30 @@ test('sessionArgs forwards --add-dir for attachments', () => {
   const args = antigravity.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1', '/tmp/att-2'] })
   expect(args).toEqual(expect.arrayContaining(['--add-dir', '/tmp/att-1', '--add-dir', '/tmp/att-2']))
 })
+
+test('effort: --effort follows --model and reaches read-only and full sessions, new and resumed', () => {
+  for (const o of [
+    { model: 'm', permission: 'read' as const },
+    { model: 'm', permission: 'full' as const },
+    { model: 'm', permission: 'read' as const, resume: 'abc' },
+    { model: 'm', permission: 'full' as const, resume: 'abc' }
+  ]) {
+    const plain = antigravity.sessionArgs(o)
+    const tuned = antigravity.sessionArgs({ ...o, effort: 'xhigh' })
+    expect(tuned.slice(tuned.indexOf('--model'), tuned.indexOf('--model') + 4)).toEqual(['--model', 'm', '--effort', 'xhigh'])
+    const i = tuned.indexOf('--effort')
+    expect([...tuned.slice(0, i), ...tuned.slice(i + 2)]).toEqual(plain)
+  }
+})
+
+test('effort: no level (absent or empty) leaves the arguments unchanged', () => {
+  const plain = antigravity.sessionArgs({ model: 'm', permission: 'read' })
+  expect(plain).not.toContain('--effort')
+  expect(antigravity.sessionArgs({ model: 'm', permission: 'read', effort: '' })).toEqual(plain)
+  expect(antigravity.sessionArgs({ model: 'm', permission: 'read', effort: undefined })).toEqual(plain)
+})
+
+test('effort levels come from `agy --help` (none|low|medium|high|xhigh|max); no per-model list or note', () => {
+  expect(antigravity.efforts).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+  expect(antigravity.effortNote).toBeUndefined()
+})
