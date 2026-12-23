@@ -102,7 +102,7 @@ test('malformed calls are rejected before reaching the method', () => {
     ['approveDraft', [1, [{ title: 'a', description: '' }]]], ['approveDraft', [1, [{ title: 'a', description: '', blockedBy: [], x: 1 }]]],
     ['renameBoard', [1, 'x'.repeat(300_000)]],
     ['startBrainstorm', [0, 'fake', '']], ['startBrainstorm', [1, 42, '']], ['startBrainstorm', [1, 'fake', null]],
-    ['startBrainstorm', [1, 'fake']], ['startBrainstorm', [1, 'fake', '', 'extra']],
+    ['startBrainstorm', [1, 'fake']], ['startBrainstorm', [1, 'fake', '', '--foo']], ['startBrainstorm', [1, 'fake', '', 'high', 'extra']],
     ['answerBreakdown', ['1', 'yes']], ['answerBreakdown', [1, null]], ['answerBreakdown', [1, 'x'.repeat(300_000)]],
     ['answerBreakdown', [1]], ['answerBreakdown', [1, 'yes', 'extra']],
     ['seenEpic', []], ['seenEpic', [0]], ['seenEpic', ['1']], ['seenEpic', [1, 'extra']],
@@ -197,6 +197,20 @@ const trustedCheck = (patch: Record<string, unknown> = {}) => ({
 const trustedConfig = (checks: unknown[], required: unknown = 1) =>
   ({ verification_required: required, verification_checks: checks })
 
+test('effort is accepted in triggers, runners and updateTask, and rejected when it could read as a flag', () => {
+  const withEffort = { ...fanout, effort: 'high', runners: [{ harness: 'fake', model: 'a', prompt: 'one', effort: 'low' }, { harness: 'fake', model: 'b', prompt: 'two' }] }
+  expect(() => checkArgs('updateColumn', [1, { trigger: withEffort }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { trigger: { ...fanout, effort: '' } }])).not.toThrow()
+  for (const effort of [null, '', 'high', 'xhigh']) expect(() => checkArgs('updateTask', [1, { effort }])).not.toThrow()
+  const bad: [string, unknown[]][] = []
+  for (const effort of ['--foo', 'a b', 42, '-x', 'high\n']) {
+    bad.push(['updateColumn', [1, { trigger: { ...fanout, effort } }]])
+    bad.push(['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', effort }] } }]])
+    bad.push(['updateTask', [1, { effort }]])
+  }
+  for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args)}`).toThrow(/Invalid arguments/)
+})
+
 test('updateBoardVerification accepts a complete trusted config', () => {
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([
@@ -256,3 +270,22 @@ test('updateBoardVerification rejects malformed checks, unsafe paths, GIT_* env 
   ]
   for (const [label, args] of bad) expect(() => checkArgs('updateBoardVerification', args), label).toThrow(/Invalid arguments/)
 })
+
+test('effort is optional on the session-starting calls, and must be a plain word', () => {
+  const withEffort: Array<[string, (e: unknown) => unknown[]]> = [
+    ['startBreakdown', (e) => [1, 'fake', 'm', e]],
+    ['startBrainstorm', (e) => [1, 'fake', 'm', e]],
+    ['openPrSession', (e) => [1, 7, 'fake', 'm', e]],
+    ['startReviewGuide', (e) => [1, 7, { harness: 'fake', model: 'm', effort: e }]],
+    ['createWorkflowFromTemplate', (e) => [1, 'qa', 'QA', { harness: 'fake', model: 'm', effort: e }]]
+  ]
+  for (const [name, args] of withEffort) {
+    expect(() => checkArgs(name, args(undefined)), name).not.toThrow()
+    for (const e of ['', 'high']) expect(() => checkArgs(name, args(e)), `${name} ${e}`).not.toThrow()
+    for (const e of ['--foo', 'a b', 42]) expect(() => checkArgs(name, args(e)), `${name} ${String(e)}`).toThrow(/Invalid arguments/)
+  }
+  expect(() => checkArgs('startBreakdown', [1, 'fake', 'm'])).not.toThrow()
+  expect(() => checkArgs('openPrSession', [1, 7, 'fake', 'm'])).not.toThrow()
+  expect(() => checkArgs('createWorkflowFromTemplate', [1, 'qa', 'QA', null])).not.toThrow()
+})
+

@@ -11,6 +11,7 @@ import { createPrs } from './prs'
 import { deriveEpicStatus } from '../shared/epicStatus'
 import { ARGS } from './ipc-args'
 import { fake } from '../../test/fake-harness'
+import type { Harness } from './harnesses/types'
 
 /** The limits service is not what these validation tests exercise. */
 const limitsStub = {
@@ -93,6 +94,25 @@ test('updateBaseBranch refuses names that are not real branches', async () => {
   await expect(api.updateBaseBranch(boardId, '--output=/tmp/x')).rejects.toThrow()
   await api.updateBaseBranch(boardId, ' main ')
   expect(db.getBoard(boardId).board.base_branch).toBe('main')
+})
+
+test('updateColumn and updateTask persist effort and reject invalid values without changing anything', async () => {
+  const { api, db, col, boardId } = setup()
+  const t = { harness: 'fake', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  api.updateColumn(col.id, { trigger: { ...t, effort: 'high' } })
+  expect(db.getColumn(col.id)?.trigger?.effort).toBe('high')
+  const id = db.createTask(boardId, col.id, 't')
+  await api.updateTask(id, { effort: 'low' })
+  expect(db.getTask(id).effort).toBe('low')
+  await api.updateTask(id, { effort: '' })
+  expect(db.getTask(id).effort).toBeNull()
+
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, effort: '--foo' } as never })).toThrow(/Invalid effort/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [{ harness: 'fake', model: '', prompt: 'x', effort: 'a b' }] } as never })).toThrow(/Invalid effort/)
+  expect(db.getColumn(col.id)?.trigger?.effort).toBe('high')
+  await expect(api.updateTask(id, { effort: '--foo' })).rejects.toThrow(/Invalid effort/)
+  await expect(api.updateTask(id, { effort: 42 as never })).rejects.toThrow(/Invalid effort/)
+  expect(db.getTask(id).effort).toBeNull()
 })
 
 test('updateTask accepts a valid free branch only while the card has none', async () => {
@@ -180,7 +200,8 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   })
 
   api.startBrainstorm(epic, 'fake', 'model-x')
-  expect(started).toEqual([[epic, 'fake', 'model-x']])
+  api.startBrainstorm(epic, 'fake', 'model-x', 'high')
+  expect(started).toEqual([[epic, 'fake', 'model-x', undefined], [epic, 'fake', 'model-x', 'high']])
 
   expect(() => api.answerBreakdown(epic, '')).toThrow(/Answer is empty/)
   expect(() => api.answerBreakdown(epic, '   ')).toThrow(/Answer is empty/)
@@ -385,16 +406,47 @@ test('openPrSession reuses the card on second call without spawning a second see
     openExternal: async () => {}
   })
 
-  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model')
+  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model', 'high')
   expect(first.reused).toBe(false)
   expect(first.task.harness).toBe('fake')
   expect(first.task.model).toBe('custom-model')
+  expect(first.task.effort).toBe('high')
   expect(startAdhocCalls).toEqual([first.task.id])
 
-  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
+  // A reused card keeps what it was opened with: the effort passed now is not applied.
+  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model', 'low')
   expect(second.reused).toBe(true)
   expect(second.task.id).toBe(first.task.id)
+  expect(second.task.effort).toBe('high')
   expect(startAdhocCalls).toHaveLength(1)
+})
+
+test('openPrSession without an effort saves none on the new card', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
+  const colId = db.getBoard(boardId).columns[0].id
+  const api = createApi({
+    limits: limitsStub,
+    db,
+    harnesses: [fake],
+    runner: { onEnter: () => {}, retry: () => {}, answer: () => {}, stop: () => {}, forget: () => {}, pump: () => {}, startAdhoc: () => {} } as never,
+    breakdowns: {} as never,
+    finisher: {} as never,
+    prs: {
+      list: async () => [],
+      getPrContext: async (_bId: number, num: number) => {
+        const task = db.getTask(db.createTask(boardId, colId, `PR #${num}`, 'Seed prompt'))
+        return { task, seedPrompt: 'Seed prompt', reused: false }
+      }
+    } as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {},
+    openTerminal: async () => {},
+    openExternal: async () => {}
+  })
+  const { task } = await api.openPrSession(boardId, 9, 'fake', 'custom-model')
+  expect(db.getTask(task.id)).toMatchObject({ harness: 'fake', model: 'custom-model', effort: null })
 })
 
 test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff helpers', async () => {
@@ -1531,5 +1583,92 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   db.saveSettings({ maxConcurrency: 3 })
   expect(() => api.createWorkflowFromTemplate(boardId, 'pr-review', 'Review PR', null)).toThrow(/4 parallel sessions/)
   expect(count()).toBe(before)
+})
+
+
+/* ---------------------------------------------------------------------------------------------------------
+ * listHarnesses: effort levels for installed and uninstalled harnesses
+ * ------------------------------------------------------------------------------------------------------ */
+
+/** A harness with static effort levels and a probe that reports a version, sign-in and one model. */
+function effortHarness(o: Partial<Harness> = {}): Harness {
+  return {
+    id: 'eff', name: 'Eff', bin: 'eff', loginArgs: [],
+    efforts: ['low', 'medium'],
+    probe: async () => ({ version: '1.0', loggedIn: true, detail: 'ok', models: ['m1'] }),
+    sessionArgs: () => [],
+    parser: () => ({ line: () => [] }),
+    ...o
+  }
+}
+const OK = { code: 0, stdout: '', stderr: '' }
+
+test('listHarnesses: an uninstalled harness still reports the adapter’s levels, or its note', async () => {
+  const { api } = setup({
+    harnesses: [effortHarness(), effortHarness({ id: 'noeff', efforts: undefined, effortNote: 'It has no effort setting.' })],
+    resolveBin: () => null
+  })
+  const [levels, none] = await api.listHarnesses()
+  expect(levels).toMatchObject({ id: 'eff', path: null, authDetail: 'Not installed', efforts: ['low', 'medium'] })
+  expect(levels.modelEfforts).toBeUndefined()
+  expect(none.efforts).toBeUndefined()
+  expect(none.effortNote).toBe('It has no effort setting.')
+})
+
+test('listHarnesses: an installed CLI’s own levels win, per-model levels pass through', async () => {
+  const h = effortHarness({
+    probe: async () => ({ version: '1', loggedIn: true, detail: '', models: ['m1', 'm2'], efforts: ['low', 'xhigh', 'ultra'], modelEfforts: { m1: ['low', 'xhigh'], m2: [] } })
+  })
+  const { api } = setup({ harnesses: [h], resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [info] = await api.listHarnesses()
+  expect(info).toMatchObject({ path: '/bin/eff', efforts: ['low', 'xhigh', 'ultra'], modelEfforts: { m1: ['low', 'xhigh'], m2: [] } })
+})
+
+test('listHarnesses: an installed CLI that reports no levels falls back to the adapter’s list', async () => {
+  const { api } = setup({ harnesses: [effortHarness()], resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [info] = await api.listHarnesses()
+  expect(info.efforts).toEqual(['low', 'medium'])
+  expect(info.modelEfforts).toBeUndefined()
+  const empty = setup({ harnesses: [effortHarness({ probe: async () => ({ version: null, loggedIn: true, detail: '', models: [], efforts: [] }) })], resolveBin: () => '/bin/eff' })
+  expect((await empty.api.listHarnesses())[0].efforts).toEqual(['low', 'medium'])
+})
+
+test('listHarnesses: the probe gets an RPC runner bound to the installed binary, or the injected one', async () => {
+  const calls: unknown[] = []
+  const h = effortHarness({
+    probe: async (_run, rpc) => {
+      await rpc!(['--mode', 'rpc'], ['{}'], { timeoutMs: 5 })
+      return { version: null, loggedIn: true, detail: '', models: [] }
+    }
+  })
+  const { api } = setup({
+    harnesses: [h], resolveBin: () => '/bin/eff',
+    runRpc: async (bin, args, lines, opts) => (calls.push({ bin, args, lines, opts }), OK)
+  })
+  await api.listHarnesses()
+  expect(calls).toEqual([{ bin: '/bin/eff', args: ['--mode', 'rpc'], lines: ['{}'], opts: { timeoutMs: 5 } }])
+})
+
+test('openPrSession and createWorkflowFromTemplate refuse an effort that is not a plain word', async () => {
+  const { db, api, boardId } = setup()
+  await expect(api.openPrSession(boardId, 7, 'fake', 'm', '--foo')).rejects.toThrow(/Invalid effort/)
+  const before = db.getBoard(boardId).columns.length
+  expect(() => api.createWorkflowFromTemplate(boardId, 'qa', 'Bad', { harness: 'fake', model: '', effort: 'a b' })).toThrow(/Invalid effort/)
+  expect(db.getBoard(boardId).columns.length).toBe(before)
+})
+
+test('createWorkflowFromTemplate saves the effort on the AGENTS.md card only, and the stages get none', () => {
+  const { db, api, boardId } = setup()
+  const { workflow, agentsMdTask } = api.createWorkflowFromTemplate(boardId, 'qa', 'QA effort', { harness: 'fake', model: 'big', effort: 'high' })
+  expect(db.getTask(agentsMdTask!).effort).toBe('high')
+  const stages = db.getBoard(boardId).columns.filter((c) => c.workflow_id === workflow.id && c.trigger)
+  expect(stages.length).toBeGreaterThan(0)
+  for (const c of stages) {
+    expect(c.trigger!.effort || '').toBe('')
+    for (const r of c.trigger!.runners ?? []) expect(r.effort || '').toBe('')
+  }
+
+  const plain = api.createWorkflowFromTemplate(boardId, 'default', 'No effort', { harness: 'fake', model: '' })
+  expect(db.getTask(plain.agentsMdTask!).effort).toBeNull()
 })
 

@@ -195,6 +195,8 @@ coverage per harness.
 
 A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts) or [`codex.test.ts`](src/main/harnesses/codex.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness; [`codex.ts`](src/main/harnesses/codex.ts) shows a JSON-RPC one where a turn needs state from an earlier reply. Settings, the column dialog and the runner all pick it up from the registry. A harness can also implement the optional `limits` capability to report per-model or account allowances (and to say which limit kinds it cannot report); see [`src/shared/limits.ts`](src/shared/limits.ts) and `createLimits` in [`src/main/limits.ts`](src/main/limits.ts).
 
+For reasoning effort, pass `SessionOpts.effort` to the CLI when it is set (send nothing when it is empty, so the default stays the CLI's own) and declare the levels the CLI accepts in `efforts`, lowest to highest. A harness with no such setting sets `effortNote` instead, explaining why. If the CLI reports levels per model, have `probe` return them in `modelEfforts`, keyed by the ids in `models`; a probe may also take an optional `rpc` runner for catalogs that need one. See "Harnesses" in [`ARCHITECTURE.md`](ARCHITECTURE.md) for the fields and how the four built-in CLIs receive the level.
+
 ## License
 
 [MIT](LICENSE)

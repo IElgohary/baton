@@ -59,6 +59,40 @@ function timestampOf(seconds: unknown): string | null {
   return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? usageTimestamp(seconds * 1000) : null
 }
 
+/**
+ * Effort levels in order, lowest to highest. A level the CLI reports that is not listed here sorts last.
+ * Reported by `codex debug models` (codex-cli 0.179.0) in each model's `supported_reasoning_levels`.
+ */
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+/**
+ * Levels every listed model in codex-cli 0.179.0 accepts: the static list for an uninstalled harness or a CLI that
+ * reports no levels. Per-model levels from `probe` narrow it (and can add `ultra`).
+ */
+const STATIC_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * Per-model levels from `codex debug models` (`supported_reasoning_levels`, each entry with an `effort`). A model
+ * without that field (an older CLI) is left out, so no per-model list is claimed for it; a model that lists none
+ * gets `[]`. `efforts` is the union over the models that report levels, ordered from lowest to highest.
+ */
+function codexEffortsOf(listed: any[]): { efforts?: string[]; modelEfforts?: Record<string, string[]> } {
+  const modelEfforts: Record<string, string[]> = {}
+  for (const model of listed) {
+    const levels = model?.supported_reasoning_levels
+    if (typeof model?.slug !== 'string' || !Array.isArray(levels)) continue
+    modelEfforts[model.slug] = levels.flatMap((l: any) => typeof l?.effort === 'string' && l.effort !== '' ? [l.effort] : [])
+  }
+  const rank = (level: string) => {
+    const i = EFFORT_ORDER.indexOf(level)
+    return i === -1 ? EFFORT_ORDER.length : i
+  }
+  const efforts = [...new Set(Object.values(modelEfforts).flat())].sort((a, b) => rank(a) - rank(b))
+  return {
+    ...(efforts.length > 0 ? { efforts } : {}),
+    ...(Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {})
+  }
+}
+
 /** The app-server read that returns plan allowance windows; absent on older app-servers. */
 const RATE_LIMIT_METHOD = 'account/rateLimits/read'
 
@@ -175,17 +209,19 @@ export const codex: Harness = {
   name: 'Codex',
   bin: 'codex',
   loginArgs: ['login'],
+  efforts: STATIC_EFFORTS,
 
   async probe(run) {
     const [v, a, m] = await Promise.all([run(['--version']), run(['login', 'status']), run(['debug', 'models'])])
-    let models: string[] = []
-    try { models = JSON.parse(m.stdout).models.filter((x: any) => x.visibility === 'list').map((x: any) => x.slug) } catch { /* old CLI */ }
+    let listed: any[] = []
+    try { listed = JSON.parse(m.stdout).models.filter((x: any) => x.visibility === 'list') } catch { /* old CLI */ }
     const loggedIn = a.code === 0
     return {
       version: v.code === 0 ? v.stdout.trim() : null,
       loggedIn,
       detail: loggedIn ? (a.stdout || a.stderr).trim() : 'Not signed in: run `codex login`',
-      models
+      models: listed.map((x: any) => x.slug),
+      ...codexEffortsOf(listed)
     }
   },
 
@@ -281,7 +317,7 @@ export const codex: Harness = {
     ? '\n\n(Read-only session: the sandbox blocks file edits, writes and network access. Shell commands can only read. Don\'t work around it: describe the changes needed instead of making them.)'
     : '',
 
-  parser({ model, permission, resume }) {
+  parser({ model, permission, resume, effort }) {
     // Fail closed: anything but an explicit 'full' gets the read-only sandbox, and never asks: nobody can answer.
     const full = permission === 'full'
     const settings = {
@@ -298,8 +334,9 @@ export const codex: Harness = {
     let queued: unknown[][] = [] // turn inputs sent before the thread exists
     let last = '' // last agent message of the current turn
     let n = 0
+    // The effort rides on each turn (new and resumed threads alike); the thread settings above stay as they are.
     const turnStart = (input: unknown[]) =>
-      JSON.stringify({ id: `turn-${++n}`, method: 'turn/start', params: { threadId: thread, input } })
+      JSON.stringify({ id: `turn-${++n}`, method: 'turn/start', params: { threadId: thread, input, ...(effort ? { effort } : {}) } })
 
     return {
       startup: [
