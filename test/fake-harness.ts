@@ -1,4 +1,4 @@
-import type { Harness, ParsedEvent } from '../src/main/harnesses/types'
+import type { Harness, ParsedEvent, SessionOpts } from '../src/main/harnesses/types'
 
 // Test-only: a scriptable session harness (run with `node -e`). Not imported by the app.
 
@@ -166,3 +166,9 @@ export const fake: Harness = {
   })
 }
 
+/** The fake harness (with `overrides`), recording the options of every session it starts: what reaches the CLI. */
+export function recordingFake(overrides: Partial<Harness> = {}) {
+  const seen: SessionOpts[] = []
+  const harness: Harness = { ...fake, ...overrides, sessionArgs: (o) => { seen.push(o); return fake.sessionArgs(o) } }
+  return { seen, harness }
+}

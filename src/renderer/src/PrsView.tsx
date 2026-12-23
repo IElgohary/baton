@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Board, HarnessInfo, PrCheckStatus, PrReviewDecision, PrState, PrSummary, Task } from '../../shared/types'
 import { call } from './api'
+import { EffortSelect } from './EffortSelect'
 import { TONE, type Tone } from './status'
 import { Pill } from './StatusBadge'
 
@@ -90,6 +91,7 @@ export function PrsView({
   const [error, setError] = useState<string | null>(null)
   const [harness, setHarness] = useState<string>(() => harnesses.find((h) => h.path)?.id ?? harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [working, setWorking] = useState<{ pr: number; what: 'session' | 'guide' } | null>(null)
   const [rowError, setRowError] = useState<{ prNumber: number; message: string } | null>(null)
   const latest = useRef(0)
@@ -105,8 +107,8 @@ export function PrsView({
     setRowError(null)
     try {
       const taskId = what === 'session'
-        ? (await call('openPrSession', board.id, prNumber, harness, model)).task.id
-        : (await call('startReviewGuide', board.id, prNumber, { harness, model })).taskId
+        ? (await call('openPrSession', board.id, prNumber, harness, model, effort)).task.id
+        : (await call('startReviewGuide', board.id, prNumber, { harness, model, effort })).taskId
       onOpenTask?.(taskId)
     } catch (e) {
       setRowError({ prNumber, message: e instanceof Error ? e.message : String(e) })
@@ -151,15 +153,17 @@ export function PrsView({
         </label>
         <button className="btn shrink-0" onClick={() => void loadPrs()} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
       </header>
-      <div className="flex items-center gap-2 border-b border-neutral-200 px-4 py-1.5 text-xs text-neutral-500 dark:border-neutral-800">
+      <div className="flex items-baseline gap-2 border-b border-neutral-200 px-4 py-1.5 text-xs text-neutral-500 dark:border-neutral-800">
         <span>New sessions and review guides use</span>
         <select aria-label="Agent" className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 dark:border-neutral-700" value={harness}
-          onChange={(e) => { setHarness(e.target.value); setModel('') }}>
+          onChange={(e) => { setHarness(e.target.value); setModel(''); setEffort('') }}>
           {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>)}
         </select>
         <input key={harness} aria-label="Model" list="pr-models" placeholder="default model" defaultValue={model}
           className="w-48 rounded border border-neutral-300 bg-transparent px-1 py-0.5 dark:border-neutral-700" onBlur={(e) => setModel(e.target.value.trim())} />
         <datalist id="pr-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
+        <EffortSelect className="w-44 [&_select]:bg-transparent [&_select]:py-0.5 [&_select]:text-xs" compact harness={harnesses.find((h) => h.id === harness)}
+          model={model} value={effort} onChange={setEffort} />
       </div>
 
       <div className="flex-1 overflow-y-auto p-4">

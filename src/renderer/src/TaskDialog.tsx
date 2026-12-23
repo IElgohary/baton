@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
 import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
 import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import { modelLabel } from '../../shared/effort'
+import { effectiveEffort, modelLabel } from '../../shared/effort'
 import type {
   Artifact,
   Attachment,
@@ -200,6 +200,7 @@ export function TaskDialog({
   const column = columns.find((c) => c.id === task.column_id)
   const defaultGuideHarness = task.harness || column?.trigger?.harness || harnesses.find((h) => h.path)?.id || harnesses[0]?.id || ''
   const defaultGuideModel = task.model ?? column?.trigger?.model ?? ''
+  const defaultGuideEffort = effectiveEffort(task, column?.trigger, defaultGuideHarness)
 
   const generateGuide = async () => {
     if (task.pr_number == null || generatingGuide) return
@@ -210,7 +211,7 @@ export function TaskDialog({
     setGeneratingGuide(true)
     setGuideError(null)
     try {
-      await call('startReviewGuide', board.id, task.pr_number, { harness: defaultGuideHarness, model: defaultGuideModel })
+      await call('startReviewGuide', board.id, task.pr_number, { harness: defaultGuideHarness, model: defaultGuideModel, effort: defaultGuideEffort })
       const updated = await act(call('listArtifacts', task.id))
       if (updated) setArtifacts(updated)
     } catch (err) {
@@ -441,7 +442,8 @@ export function TaskDialog({
         <PrimaryAction task={task} board={board} column={column} busy={busy} act={act} verification={verification}
           guide={task.pr_number != null ? {
             exists: primaryGuide !== null,
-            harness: task.harness || column?.trigger?.harness || (harnesses.find((h) => h.path) ?? harnesses[0])?.id || '',
+            harness: defaultGuideHarness,
+            effort: defaultGuideEffort,
             onStarted: () => setTab('activity')
           } : undefined} />
 
@@ -615,13 +617,13 @@ export function TaskDialog({
 function PrimaryAction({ task, board, column, busy, act, verification, guide }: {
   task: Task; board: Board; column?: Column; busy: boolean; act: Act; verification?: TaskVerification | null
   /** PR cards: generate (or redo) the review guide with this agent. */
-  guide?: { exists: boolean; harness: string; onStarted: () => void }
+  guide?: { exists: boolean; harness: string; effort: string; onStarted: () => void }
 }) {
   const [working, setWorking] = useState(false)
   const [guiding, setGuiding] = useState(false)
   async function startGuide() {
     setGuiding(true)
-    const ok = await act(call('startReviewGuide', board.id, task.pr_number!, { harness: guide!.harness, model: task.model ?? '' }).then(() => true))
+    const ok = await act(call('startReviewGuide', board.id, task.pr_number!, { harness: guide!.harness, model: task.model ?? '', effort: guide!.effort }).then(() => true))
     setGuiding(false)
     if (ok) guide!.onStarted()
   }

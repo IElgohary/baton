@@ -1248,7 +1248,7 @@ index 1111111..2222222 100644
     await flushDom()
     await flushDom()
 
-    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '' })
+    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '', effort: '' })
 
     const openBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Review Guide')
     expect(openBtn).toBeDefined()
@@ -1372,5 +1372,76 @@ describe('card agent effort', () => {
       const saved = await mountCard({ harness: null, model: null, effort: 'high' }, bare)
       expect(effortSelect(saved).disabled).toBe(false)
     })
+  })
+})
+
+describe('review guide effort', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
+  const harnesses: HarnessInfo[] = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', models: ['opus'], efforts: ['low', 'high'] },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
+  ]
+  const column = (trigger: Column['trigger']): Column => ({ id: 2, board_id: 1, name: 'Review', position: 1, is_done: 0, finish_on_enter: 0, trigger, verify: null })
+  const columnAgent = { harness: 'claude', model: 'opus', effort: 'high', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const prCard: Task = {
+    id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'PR card', description: 'd', branch: 'baton/10-x',
+    worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
+    pr_number: 42,
+  }
+
+  let mounted: MountedDom | null = null
+  let invoke: ReturnType<typeof vi.fn>
+  afterEach(async () => {
+    await mounted?.unmount()
+    mounted = null
+  })
+
+  /** Mount a PR card whose column runs `trigger`; `task` overrides the card's own agent. */
+  const mountCard = async (task: Partial<Task>, trigger: Column['trigger'] = columnAgent) => {
+    invoke = vi.fn(async (channel: string) => {
+      if (channel === 'getPrDetails') return { title: 'PR', body: '', comments: [], reviews: [], inlineComments: [] }
+      if (channel === 'startReviewGuide') return { taskId: 10, artifactName: 'review-guide.json' }
+      if (channel === 'getChanges') return ''
+      return []
+    })
+    window.api = { invoke, on: () => () => {} } as unknown as typeof window.api
+    mounted = await mountDom(
+      <TaskDialog task={{ ...prCard, ...task }} tasks={[prCard]} columns={[column(trigger)]} board={board} epics={[]} harnesses={harnesses}
+        act={(p) => p} onClose={() => {}} />
+    )
+    await flushDom()
+    return mounted.container
+  }
+
+  /** Press the guide button at the given starting point: the card header, or the Changes tab. */
+  const generateFrom = async (c: HTMLElement, where: 'header' | 'changes') => {
+    if (where === 'changes') {
+      await clickDom([...c.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.startsWith('Changes'))!)
+      await flushDom()
+    }
+    const label = where === 'header' ? '🧭 Generate review guide' : 'Generate review guide'
+    await clickDom([...c.querySelectorAll('button')].find((b) => b.textContent === label)!)
+    await flushDom()
+    await flushDom()
+  }
+  const sentGuideArgs = () => invoke.mock.calls.find((call) => call[0] === 'startReviewGuide')?.[3]
+
+  it.each(['header', 'changes'] as const)('%s: sends the card\'s own effort over the column\'s', async (where) => {
+    const c = await mountCard({ harness: 'claude', model: 'opus', effort: 'low' })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toEqual({ harness: 'claude', model: 'opus', effort: 'low' })
+  })
+
+  it.each(['header', 'changes'] as const)('%s: inherits the column\'s effort on the same harness', async (where) => {
+    const c = await mountCard({ harness: null, model: null, effort: null })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toMatchObject({ harness: 'claude', effort: 'high' })
+  })
+
+  it.each(['header', 'changes'] as const)('%s: sends no effort when the card uses another harness', async (where) => {
+    const c = await mountCard({ harness: 'codex', model: null, effort: null })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toMatchObject({ harness: 'codex', effort: '' })
   })
 })
