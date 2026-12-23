@@ -95,6 +95,25 @@ test('updateBaseBranch refuses names that are not real branches', async () => {
   expect(db.getBoard(boardId).board.base_branch).toBe('main')
 })
 
+test('updateColumn and updateTask persist effort and reject invalid values without changing anything', async () => {
+  const { api, db, col, boardId } = setup()
+  const t = { harness: 'fake', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  api.updateColumn(col.id, { trigger: { ...t, effort: 'high' } })
+  expect(db.getColumn(col.id)?.trigger?.effort).toBe('high')
+  const id = db.createTask(boardId, col.id, 't')
+  await api.updateTask(id, { effort: 'low' })
+  expect(db.getTask(id).effort).toBe('low')
+  await api.updateTask(id, { effort: '' })
+  expect(db.getTask(id).effort).toBeNull()
+
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, effort: '--foo' } as never })).toThrow(/Invalid effort/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [{ harness: 'fake', model: '', prompt: 'x', effort: 'a b' }] } as never })).toThrow(/Invalid effort/)
+  expect(db.getColumn(col.id)?.trigger?.effort).toBe('high')
+  await expect(api.updateTask(id, { effort: '--foo' })).rejects.toThrow(/Invalid effort/)
+  await expect(api.updateTask(id, { effort: 42 as never })).rejects.toThrow(/Invalid effort/)
+  expect(db.getTask(id).effort).toBeNull()
+})
+
 test('updateTask accepts a valid free branch only while the card has none', async () => {
   const taken = new Set(['main', 'taken'])
   const git = {

@@ -617,6 +617,12 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
+  },
+  // 33: reasoning effort. Columns keep theirs inside the trigger JSON; cards and runs get a column each.
+  // NULL on a card means inherit; '' on a run means the harness default.
+  ({ addColumn }) => {
+    addColumn('tasks', 'effort', 'TEXT')
+    addColumn('runs', 'effort', "TEXT NOT NULL DEFAULT ''")
   }
 ]
 
@@ -2024,12 +2030,13 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
           boardId, columnId, taskIds(columnId).length, title, description, owner, number).lastInsertRowid)
       })
     },
-    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
+    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
       if (patch.title !== undefined) run('UPDATE tasks SET title = ? WHERE id = ?', patch.title, id)
       if (patch.description !== undefined) run('UPDATE tasks SET description = ? WHERE id = ?', patch.description, id)
       if (patch.branch !== undefined) run('UPDATE tasks SET branch = ? WHERE id = ?', patch.branch, id)
       if (patch.harness !== undefined) run('UPDATE tasks SET harness = ? WHERE id = ?', patch.harness, id)
       if (patch.model !== undefined) run('UPDATE tasks SET model = ? WHERE id = ?', patch.model, id)
+      if (patch.effort !== undefined) run('UPDATE tasks SET effort = ? WHERE id = ?', patch.effort || null, id)
       if (patch.epic_id !== undefined) {
         if (patch.epic_id !== null && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', patch.epic_id)?.board_id !== mustTask(id).board_id)
           throw new Error('Epic is not on this board')
@@ -2268,10 +2275,10 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     },
 
     // runs
-    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label'>>): number {
+    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'effort' | 'fanout_group_id' | 'runner_index' | 'runner_label'>>): number {
       // prompt '' keeps older DBs (prompt NOT NULL, no default) working
-      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label) VALUES (?, ?, ?, ?, '', ?, ?, ?)",
-        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null).lastInsertRowid)
+      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, effort, fanout_group_id, runner_index, runner_label) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)",
+        r.task_id, r.column_id, r.harness, r.model, r.effort ?? '', r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null).lastInsertRowid)
       if (r.fanout_group_id != null) {
         run('UPDATE fanout_groups SET last_run_id = ? WHERE id = ? AND (last_run_id IS NULL OR last_run_id < ?)', id, r.fanout_group_id, id)
       }
@@ -2280,6 +2287,8 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     /** Reopen a finished session so "Run again" continues it. */
     reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
+    /** Record the effort a resumed run continues with ('' = harness default). */
+    setRunEffort: (id: number, effort: string) => void run('UPDATE runs SET effort = ? WHERE id = ?', effort, id),
     /** Append one session event; drops it (and warns) if the run no longer exists. Returns whether it was persisted. */
     appendEvent: (id: number, e: SessionEvent): boolean => {
       // `INSERT ... SELECT ... WHERE EXISTS` is atomic and never trips the FK when the run is gone.

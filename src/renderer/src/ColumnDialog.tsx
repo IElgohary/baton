@@ -75,6 +75,7 @@ export function triggerFromRunners(base: Trigger, runners: AgentRunnerConfig[]):
     harness: first.harness,
     model: first.model,
     prompt: first.prompt,
+    effort: first.effort,
     runners: runners.length > 1 ? runners : undefined
   })
 }
