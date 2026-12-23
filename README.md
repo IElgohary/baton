@@ -14,7 +14,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 ## Features
 
-- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. A read-only column can run several reviewers in parallel on the same card.
+- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. Each column picks a model and an effort level (the reasoning depth, such as low or high) for its agent, and a card can override both with its own. A read-only column can run several reviewers in parallel on the same card.
 - **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. Full-auto columns run exactly one agent.
 - **Workflow templates.** **+ Add workflow** starts a lane blank or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Templates use the board's agent with its default model, and can add the AGENTS.md section their prompts rely on: pick an agent and model, and a card adapts the section to your repository and commits it.
 - **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown, or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
@@ -54,7 +54,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/epic-breakdown.png" alt="Epic dialog with an agent-proposed task list and dependencies">
 
-**Columns are configurable.** Pick a harness, model, permissions and prompt for each column, and choose where a card goes on success or failure.
+**Columns are configurable.** Pick a harness, model, effort level, permissions and prompt for each column, and choose where a card goes on success or failure. A card's own agent, model and effort override its column's; the effort list shows only the levels the chosen agent supports.
 
 <img src="docs/media/column-trigger.png" alt="Column settings: harness, model, read-only or full-auto, prompt template, success and failure routing">
 
