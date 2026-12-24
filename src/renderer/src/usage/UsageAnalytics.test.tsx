@@ -8,7 +8,8 @@ import {
   type AnalyticsRollup,
   type TokenCategory
 } from '../../../shared/usage/analytics'
-import { EMPTY_USAGE_FILTERS, UsageSummary, usageQuery } from './UsageAnalytics'
+import { UsageSummary } from './UsageAnalytics'
+import { EMPTY_USAGE_FILTERS, usageQuery } from './usage-query'
 
 const coverageFor = (
   observations: number,

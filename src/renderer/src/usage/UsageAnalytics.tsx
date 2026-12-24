@@ -1,60 +1,9 @@
 import type { ReactNode } from 'react'
-import { TOKEN_CATEGORIES, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsQuery, type AnalyticsResult, type AnalyticsRollup, type TokenCategory } from '../../../shared/usage/analytics'
+import { TOKEN_CATEGORIES, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsResult, type AnalyticsRollup, type TokenCategory } from '../../../shared/usage/analytics'
 import type { HarnessInfo } from '../../../shared/harnesses/types'
 import { Pill } from '../ui/Pill'
-
-/** The Analytics filters shared by every usage summary. Empty means "not filtered". */
-export interface UsageFilters {
-  /** Inclusive UTC calendar date (`YYYY-MM-DD`). */
-  startDate: string
-  /** Inclusive UTC calendar date (`YYYY-MM-DD`). */
-  endDate: string
-  harness: string
-  /** Exact resolved model id. Never falls back to the requested model. */
-  resolvedModel: string
-}
-
-export const EMPTY_USAGE_FILTERS: UsageFilters = {
-  startDate: '',
-  endDate: '',
-  harness: '',
-  resolvedModel: ''
-}
-
-/**
- * Build the one query both ticket and chat summaries use: the same common filters as Analytics, always grouped by
- * the resolved model. Empty form fields become `null` (unfiltered) instead of empty-string filters.
- */
-export function usageQuery(filters: UsageFilters): AnalyticsQuery {
-  return {
-    startDate: filters.startDate.trim() || null,
-    endDate: filters.endDate.trim() || null,
-    harness: filters.harness.trim() || null,
-    resolvedModel: filters.resolvedModel.trim() || null,
-    groupBy: ['resolved_model']
-  }
-}
-
-const TOKEN_LABELS: Record<TokenCategory, string> = {
-  input: 'Input',
-  output: 'Output',
-  cache_read: 'Cache read',
-  cache_write: 'Cache write',
-  reasoning: 'Reasoning'
-}
-
-const numberFormat = new Intl.NumberFormat('en-US')
-
-export function formatTokens(value: number): string {
-  return numberFormat.format(value)
-}
-
-export function formatMoney(money: AnalyticsMoneyTotal): string {
-  return `${money.currency} ${money.amount.toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 9
-  })}`
-}
+import { TOKEN_LABELS, formatGroupedMoney, formatTokens } from './format'
+import { EMPTY_USAGE_FILTERS, type UsageFilters } from './usage-query'
 
 function totalTokens(tokens: AnalyticsRollup['tokens']): number {
   return TOKEN_CATEGORIES.reduce((sum, category) => sum + tokens[category], 0)
@@ -98,7 +47,7 @@ function moneyCell(money: AnalyticsMoneyTotal[], empty: string, title: string): 
   return {
     content: (
       <span className="flex flex-col items-end gap-0.5">
-        {money.map((entry) => <span key={entry.currency}>{formatMoney(entry)}</span>)}
+        {money.map((entry) => <span key={entry.currency}>{formatGroupedMoney(entry)}</span>)}
       </span>
     ),
     title
@@ -131,7 +80,7 @@ function EstimateCell({ rollup }: { rollup: AnalyticsRollup }) {
   return (
     <div className="flex flex-col items-end gap-1" title="API-equivalent estimate from a rate card, not an incurred charge">
       <span className="flex flex-col items-end gap-0.5">
-        {rollup.estimates.map((entry) => <span key={entry.currency}>{formatMoney(entry)}</span>)}
+        {rollup.estimates.map((entry) => <span key={entry.currency}>{formatGroupedMoney(entry)}</span>)}
       </span>
       <span className="text-[10px] text-neutral-500">API-equivalent</span>
       {partial > 0 && <span className="text-[10px] text-amber-700 dark:text-amber-300">partial — may undercount</span>}
@@ -173,11 +122,11 @@ function UsageRow({ model, rollup, total, aggregate = false }: {
           </td>
         )
       })}
-      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.verifiedCharges.length ? rollup.verifiedCharges.map(formatMoney).join(' · ') : 'Not verified'}</td>
+      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.verifiedCharges.length ? rollup.verifiedCharges.map(formatGroupedMoney).join(' · ') : 'Not verified'}</td>
       <td className="px-2 py-1.5 text-right align-top whitespace-nowrap"><ReportedCharges rollup={rollup} /></td>
-      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.piReportedCosts.length ? rollup.piReportedCosts.map(formatMoney).join(' · ') : '—'}</td>
+      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.piReportedCosts.length ? rollup.piReportedCosts.map(formatGroupedMoney).join(' · ') : '—'}</td>
       <td className="px-2 py-1.5 text-right align-top whitespace-nowrap"><EstimateCell rollup={rollup} /></td>
-      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.googleApiEstimates.length ? rollup.googleApiEstimates.map(formatMoney).join(' · ') : '—'}</td>
+      <td className="px-2 py-1.5 text-right align-top whitespace-nowrap">{rollup.googleApiEstimates.length ? rollup.googleApiEstimates.map(formatGroupedMoney).join(' · ') : '—'}</td>
       <td className="px-2 py-1.5 text-right align-top"><PricingCoverage rollup={rollup} /></td>
     </tr>
   )
@@ -202,7 +151,7 @@ function PreCollectionNotice({ result, scope }: { result: AnalyticsResult; scope
       </div>
       {pre.reportedCharges.length > 0 && (
         <div className="mt-1">
-          Reported charges: {pre.reportedCharges.map(formatMoney).join(' · ')}
+          Reported charges: {pre.reportedCharges.map(formatGroupedMoney).join(' · ')}
         </div>
       )}
     </div>

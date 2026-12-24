@@ -1,5 +1,5 @@
 import type { AnalyticsRollup } from '../../../shared/usage/analytics'
-import { formatMoney, formatTokens } from './UsageAnalytics'
+import { formatGroupedMoney, formatTokens } from './format'
 
 /** Show recorded amounts by source without adding estimates and reported charges together. */
 export function UsageAtGlance({ rollup, loading = false, error = null }: { rollup: AnalyticsRollup | null; loading?: boolean; error?: string | null }) {
@@ -7,7 +7,7 @@ export function UsageAtGlance({ rollup, loading = false, error = null }: { rollu
     if (!rollup || rollup.tokenCoverage[category].observations === 0) return 'Not reported'
     return formatTokens(rollup.tokens[category])
   }
-  const money = (values: AnalyticsRollup['reportedCharges']) => values.map(formatMoney).join(' · ')
+  const money = (values: AnalyticsRollup['reportedCharges']) => values.map(formatGroupedMoney).join(' · ')
   const hasCosts = rollup && [rollup.verifiedCharges, rollup.reportedCharges, rollup.estimates, rollup.googleApiEstimates].some((items) => items.length > 0)
   return <div className="text-sm">
     {error && <p role="alert" className="mb-2 text-xs text-red-700 dark:text-red-300">{error}</p>}

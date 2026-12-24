@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { PrCommentDraft, PrInlineComment } from '../../../shared/review/types'
 import { DiffViewer } from './DiffViewer'
-import { buildChangesEntries } from '../board/TaskDialog'
+import { buildChangesEntries } from './changes'
 import { clickDom, flushDom, mountDom } from '../testDom'
 
 const sampleDiff = `diff --git a/src/app.ts b/src/app.ts

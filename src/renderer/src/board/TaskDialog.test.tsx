@@ -1,162 +1,21 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import {
-  ArtifactView,
-  buildChangesEntries,
-  CHANGES_DIFF_LAYOUT_KEY,
-  ChangesTab,
-  closesPanel,
-  composerCall,
-  composerModes,
-  FinishPanel,
-  finishButtonLabel,
-  parseDiffLayout,
-  PrDetailsSections,
-  readDiffLayout,
-  shouldLoadPrDetails,
-  TaskDialog,
-  writeDiffLayout,
-  type DiffState,
-  type PrDetailsState
-} from './TaskDialog'
+import { ArtifactView } from '../execution/ArtifactView'
+import { FinishPanel } from '../delivery/FinishPanel'
+import { finishButtonLabel } from '../delivery/finish-rules'
+import { ChangesTab } from '../review/ChangesTab'
+import { buildChangesEntries } from '../review/changes'
+import { shouldLoadPrDetails } from './task-panel'
+import { TaskDialog } from './TaskDialog'
 import { ensureLanguageLoaded } from '../review/highlight'
-import type { DiffLayout } from '../review/DiffViewer'
+import type { DiffLayout } from '../review/diff-layout'
 import type { AddPrCommentInput, PrCommentDraft, PrDetails, PrInlineComment } from '../../../shared/review/types'
 import type { Artifact, Run } from '../../../shared/execution/types'
 import type { Attachment } from '../../../shared/attachments/types'
 import type { Board, Column, Task } from '../../../shared/board/types'
-import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationRun } from '../../../shared/verification/types'
+import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationOverride, VerificationRun } from '../../../shared/verification/types'
 import { clickDom, flushDom, mountDom, typeInto } from '../testDom'
-
-describe('finishButtonLabel', () => {
-  it('returns appropriate labels for merge mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'merge', base_branch: 'main' }, { pr_url: null })).toBe('⇡ Merge into main')
-    expect(finishButtonLabel({ finish_mode: 'merge', base_branch: 'develop' }, { pr_url: 'https://github.com/foo/bar/pull/1' })).toBe('⇡ Merge into develop')
-  })
-
-  it('returns appropriate labels for pr mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: null })).toBe('⇡ Open PR')
-    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: 'https://github.com/foo/bar/pull/1' })).toBe('⇡ Update PR')
-  })
-
-  it('returns appropriate labels for publish mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'publish', base_branch: 'main' }, { pr_url: null })).toBe('⇡ Publish branch')
-  })
-
-  it('returns appropriate labels for notify mode', () => {
-    expect(finishButtonLabel({ finish_mode: 'notify', base_branch: 'main' }, { pr_url: null })).toBe('✓ Finish')
-  })
-})
-
-describe('FinishPanel', () => {
-  const dummyBoard: Board = {
-    id: 1,
-    name: 'Test Board',
-    repo_path: '/path/to/repo',
-    base_branch: 'main',
-    finish_mode: 'merge',
-    verification_required: 0,
-    verification_checks: [],
-  }
-
-  const baseTask: Task = {
-    id: 10,
-    board_id: 1,
-    number: 10,
-    epic_id: null,
-    column_id: 2,
-    position: 0,
-    title: 'Test task',
-    description: '',
-    branch: 'task-10',
-    worktree_path: '/path/to/repo/.worktrees/10',
-    status: 'idle',
-    artifacts: 0,
-    blocked_by: [],
-    blocked: false,
-    resolved: false,
-    auto_start: 0,
-    merged_at: null,
-    merge_base: null,
-    pr_url: null,
-    published_at: null,
-    finished_at: null,
-    finish_error: null,
-    archived_at: null,
-    attention: null,
-  }
-
-  const dummyAct = () => Promise.resolve()
-
-  it('renders null when task has no branch', () => {
-    const html = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, branch: null }} board={dummyBoard} busy={false} act={dummyAct} />
-    )
-    expect(html).toBe('')
-  })
-
-  it('renders mode-specific primary button labels', () => {
-    const mergeHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'merge' }} busy={false} act={dummyAct} />
-    )
-    expect(mergeHtml).toContain('⇡ Merge into main')
-
-    const prOpenHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, pr_url: null }} board={{ ...dummyBoard, finish_mode: 'pr' }} busy={false} act={dummyAct} />
-    )
-    expect(prOpenHtml).toContain('⇡ Open PR')
-
-    const prUpdateHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, pr_url: 'https://github.com/foo/bar/pull/1' }} board={{ ...dummyBoard, finish_mode: 'pr' }} busy={false} act={dummyAct} />
-    )
-    expect(prUpdateHtml).toContain('⇡ Update PR')
-
-    const publishHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'publish' }} busy={false} act={dummyAct} />
-    )
-    expect(publishHtml).toContain('⇡ Publish branch')
-
-    const notifyHtml = renderToStaticMarkup(
-      <FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
-    )
-    expect(notifyHtml).toContain('✓ Finish')
-  })
-
-  it('renders completion status indicators for all modes', () => {
-    const mergedHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, merged_at: '2026-01-01T00:00:00Z' }} board={dummyBoard} busy={false} act={dummyAct} />
-    )
-    expect(mergedHtml).toContain('✓ merged into main')
-
-    const prHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, pr_url: 'https://github.com/foo/bar/pull/42' }} board={{ ...dummyBoard, finish_mode: 'pr' }} busy={false} act={dummyAct} />
-    )
-    expect(prHtml).toContain('https://github.com/foo/bar/pull/42')
-
-    const publishedHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, branch: 'feature-abc', published_at: '2026-01-01T00:00:00Z' }} board={{ ...dummyBoard, finish_mode: 'publish' }} busy={false} act={dummyAct} />
-    )
-    expect(publishedHtml).toContain('✓ pushed to origin/feature-abc')
-
-    const finishedHtml = renderToStaticMarkup(
-      <FinishPanel task={{ ...baseTask, finished_at: '2026-01-01T00:00:00Z' }} board={{ ...dummyBoard, finish_mode: 'notify' }} busy={false} act={dummyAct} />
-    )
-    expect(finishedHtml).toContain('✓ finished')
-  })
-
-  it('offers no separate worktree actions: Finish removes the worktree itself', () => {
-    for (const mode of ['notify', 'merge', 'pr', 'publish'] as const) {
-      const html = renderToStaticMarkup(<FinishPanel task={baseTask} board={{ ...dummyBoard, finish_mode: mode }} busy={false} act={dummyAct} />)
-      expect(html).not.toContain('Finish &amp; remove worktree')
-      expect(html).not.toContain('Remove worktree')
-    }
-  })
-
-  it('a PR-review card finishes with a plain Finish (pushing is a Changes-tab action)', () => {
-    expect(finishButtonLabel({ finish_mode: 'pr', base_branch: 'main' }, { pr_url: 'u', pr_number: 3 })).toBe('✓ Finish')
-  })
-})
 
 describe('TaskDialog Copy path button', () => {
   const dummyBoard: Board = {
@@ -181,6 +40,12 @@ describe('TaskDialog Copy path button', () => {
   }
 
   const taskWithPath: Task = {
+    pr_number: null,
+    harness: null,
+    model: null,
+    failure_bounces: 0,
+    blocker: null,
+    pr_comment_drafts: null,
     id: 10,
     board_id: 1,
     number: 10,
@@ -207,7 +72,7 @@ describe('TaskDialog Copy path button', () => {
     attention: null,
   }
 
-  const dummyAct = () => Promise.resolve()
+  const dummyAct = () => Promise.resolve(undefined)
 
   it('renders Open worktree and Copy path when worktree_path is non-null across all finish modes', () => {
     for (const mode of ['merge', 'pr', 'publish', 'notify'] as const) {
@@ -329,32 +194,18 @@ describe('TaskDialog Copy path button', () => {
   })
 })
 
-describe('ArtifactView local file links', () => {
-  it('passes a linked local file to openFile on click', async () => {
-    const { createRoot } = await import('react-dom/client')
-    const { act } = await import('react')
-    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-    const opened: string[] = []
-    const artifact: Artifact = { id: 3, task_id: 10, run_id: 1, column_id: 2, name: 'findings.md', updated_at: '2026-12-14 10:00:00',
-      content: 'Videos: [review page](/repo/storage/verification/runs/b/1/index.html)' }
-    const host = document.createElement('div')
-    document.body.append(host)
-    const root = createRoot(host)
-    await act(async () => { root.render(<ArtifactView artifact={artifact} openFile={(p) => opened.push(p)} />) })
-    const link = [...host.querySelectorAll('a')].find((a) => a.textContent === 'review page')!
-    expect(link.getAttribute('href')).toBe('file:///repo/storage/verification/runs/b/1/index.html')
-    await act(async () => { link.click() })
-    expect(opened).toEqual(['/repo/storage/verification/runs/b/1/index.html'])
-    await act(async () => { root.unmount() })
-    host.remove()
-  })
-})
 
 describe('TaskDialog side panel', () => {
   const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
   const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
     trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null }
   const base: Task = {
+    pr_number: null,
+    harness: null,
+    model: null,
+    failure_bounces: 0,
+    blocker: null,
+    pr_comment_drafts: null,
     id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
     merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
@@ -480,9 +331,19 @@ describe('TaskDialog side panel', () => {
 })
 
 describe('TaskDialog Changes tab', () => {
-  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
-  const column: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
+  const board: Board = {
+    verification_required: 0,
+    verification_checks: [], id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
+  const column: Column = {
+    verify: null, id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
   const task: Task = {
+    number: 1,
+    pr_number: null,
+    harness: null,
+    model: null,
+    failure_bounces: 0,
+    blocker: null,
+    pr_comment_drafts: null,
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Changes task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
     merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
@@ -505,84 +366,6 @@ index 0000000..3333333
 @@ -0,0 +1,2 @@
 +# Baton
 +Run it.`
-  const renderChanges = (diff: DiffState, opts: { layout?: DiffLayout; viewed?: Set<string> } = {}) =>
-    renderToStaticMarkup(
-      <ChangesTab
-        task={task}
-        board={board}
-        busy={false}
-        act={(p) => p}
-        diff={diff}
-        layout={opts.layout ?? 'unified'}
-        onLayoutChange={() => {}}
-        viewedFiles={opts.viewed ?? new Set()}
-        onToggleViewed={() => {}}
-        onRetry={() => {}}
-      />
-    )
-
-  it('renders a loading state before the diff arrives', () => {
-    const html = renderChanges({ status: 'loading' })
-    expect(html).toContain('Loading changes…')
-    expect(html).not.toContain('No changes found')
-  })
-
-  it('renders an error state with its detail and a retry action', () => {
-    const html = renderChanges({ status: 'error', message: 'git diff exited with status 128' })
-    expect(html).toContain('Could not load changes')
-    expect(html).toContain('git diff exited with status 128')
-    expect(html).toContain('>Retry<')
-  })
-
-  it('renders an explicit empty state only for a loaded empty diff', () => {
-    const html = renderChanges({ status: 'loaded', rawDiff: '' })
-    expect(html).toContain('No changes found for this task.')
-    expect(html).not.toContain('Loading changes')
-  })
-
-  it('parses the raw diff into per-file cards with status, counts, and viewed checkboxes', () => {
-    const entries = buildChangesEntries(sampleDiff)
-    expect(entries.map((e) => e.file)).toEqual(['src/app.ts', 'README.md'])
-    expect(entries[0].visibleHunks).toBe(entries[0].fileDiff?.hunks)
-    expect(entries[1].fileDiff?.status).toBe('added')
-
-    const html = renderChanges({ status: 'loaded', rawDiff: sampleDiff })
-    expect(html).toContain('src/app.ts')
-    expect(html).toContain('README.md')
-    expect(html).toContain('title="Modified"')
-    expect(html).toContain('title="Added"')
-    expect(html).toContain('+2')
-    expect(html).toContain('-1')
-    expect(html).toContain('Viewed')
-    expect(html).toContain('aria-label="Collapse src/app.ts"')
-    expect(html).toContain('aria-label="Collapse README.md"')
-  })
-
-  it('renders unified and split layouts with the expected structure', () => {
-    const unified = renderChanges({ status: 'loaded', rawDiff: sampleDiff }, { layout: 'unified' })
-    expect(unified).toContain('aria-label="Diff layout"')
-    expect(unified).toContain('@@ -1,3 +1,4 @@')
-    expect(unified).not.toContain('<colgroup>')
-
-    const split = renderChanges({ status: 'loaded', rawDiff: sampleDiff }, { layout: 'split' })
-    expect(split).toContain('<colgroup>')
-    expect(split).toContain('@@ -1,3 +1,4 @@')
-  })
-
-  it('shows already-viewed files as checked', () => {
-    const html = renderChanges(
-      { status: 'loaded', rawDiff: sampleDiff },
-      { viewed: new Set(['src/app.ts']) }
-    )
-    expect(html).toMatch(/id="diff-file-src_app_ts"[\s\S]*?<input type="checkbox" class="accent-indigo-600" checked=""\/>Viewed/)
-  })
-
-  it('uses DiffViewer syntax highlighting once the language is loaded', async () => {
-    await ensureLanguageLoaded('typescript')
-    const html = renderChanges({ status: 'loaded', rawDiff: sampleDiff })
-    expect(html).toContain('shiki-token')
-    expect(html).toMatch(/--shiki-light/)
-  })
 
   it('shows PR Description and Conversation sections for PR-linked cards only', () => {
     const renderTask = (overrides: Partial<Task>) => renderToStaticMarkup(
@@ -718,135 +501,6 @@ index 0000000..3333333
   })
 })
 
-
-describe('PR details above the Changes diff', () => {
-  const prDetails: PrDetails = {
-    title: 'Forgot PIN flow',
-    body: 'Adds **forgot PIN** flow with OTP reset.',
-    comments: [
-      { id: 'c1', author: 'octocat', body: 'Looks **good** to me.' },
-      { id: 'c2', author: 'hubot', body: '' }
-    ],
-    reviews: [
-      { id: 'r1', author: 'reviewer', state: 'APPROVED', body: 'Ship it.' },
-      { id: 'r2', author: 'critic', state: 'CHANGES_REQUESTED', body: '' }
-    ],
-    inlineComments: []
-  }
-
-  const renderPr = (state: PrDetailsState) => renderToStaticMarkup(<PrDetailsSections state={state} />)
-
-  it('renders collapsible Description and Conversation with Markdown, authors, and review states', () => {
-    const html = renderPr({ status: 'loaded', details: prDetails })
-    expect(html).toContain('>Description</summary>')
-    expect(html).toContain('>Conversation</summary>')
-    expect(html).toContain('<strong>forgot PIN</strong>')
-    expect(html).toContain('@octocat')
-    expect(html).toContain('Looks <strong>good</strong> to me.')
-    expect(html).toContain('@hubot')
-    expect(html).toContain('No comment text.')
-    expect(html).toContain('@reviewer')
-    expect(html).toContain('APPROVED')
-    expect(html).toContain('@critic')
-    expect(html).toContain('CHANGES_REQUESTED')
-    expect(html).toContain('No review text.')
-    expect(html.indexOf('@octocat')).toBeLessThan(html.indexOf('@reviewer')) // comments, then reviews
-  })
-
-  it('keeps both section shells with explicit loading and error states', () => {
-    const loading = renderPr({ status: 'loading' })
-    expect(loading).toContain('>Description</summary>')
-    expect(loading).toContain('Loading PR description…')
-    expect(loading).toContain('>Conversation</summary>')
-    expect(loading).toContain('Loading conversation…')
-
-    const error = renderPr({ status: 'error', message: 'HTTP 502: Bad Gateway' })
-    expect(error).toContain('>Description</summary>')
-    expect(error).toContain('>Conversation</summary>')
-    expect(error.match(/HTTP 502: Bad Gateway/g)).toHaveLength(2)
-  })
-
-  it('shows explicit empty states when the PR has no description or conversation', () => {
-    const html = renderPr({ status: 'loaded', details: { ...prDetails, body: '', comments: [], reviews: [] } })
-    expect(html).toContain('No description provided.')
-    expect(html).toContain('No comments or reviews yet.')
-  })
-})
-
-describe('Changes diff layout storage', () => {
-  afterEach(() => vi.unstubAllGlobals())
-
-  it('accepts only unified or split and defaults safely', () => {
-    expect(parseDiffLayout('split')).toBe('split')
-    expect(parseDiffLayout('unified')).toBe('unified')
-    expect(parseDiffLayout('side-by-side')).toBe('unified')
-    expect(parseDiffLayout(null)).toBe('unified')
-    expect(parseDiffLayout(undefined)).toBe('unified')
-  })
-
-  it('reads and writes the shared reviewGuide:diffLayout key', () => {
-    const store = new Map<string, string>()
-    vi.stubGlobal('window', {
-      localStorage: {
-        getItem: (key: string) => store.get(key) ?? null,
-        setItem: (key: string, value: string) => { store.set(key, value) }
-      }
-    })
-    expect(readDiffLayout()).toBe('unified')
-    writeDiffLayout('split')
-    expect(store.get(CHANGES_DIFF_LAYOUT_KEY)).toBe('split')
-    expect(readDiffLayout()).toBe('split')
-  })
-
-  it('tolerates storage failures', () => {
-    vi.stubGlobal('window', {
-      localStorage: {
-        getItem: () => { throw new Error('denied') },
-        setItem: () => { throw new Error('denied') }
-      }
-    })
-    expect(readDiffLayout()).toBe('unified')
-    expect(() => writeDiffLayout('split')).not.toThrow()
-  })
-})
-
-describe('composerModes', () => {
-  it('answers a question first, continues an existing session, and can always start a new one', () => {
-    expect(composerModes('Which?', true)).toEqual(['answer', 'new'])
-    expect(composerModes(null, true)).toEqual(['continue', 'new'])
-    expect(composerModes(null, false)).toEqual(['new'])
-  })
-})
-
-describe('closesPanel', () => {
-  const el = (matches: string[] = []) => ({ closest: (sel: string) => (sel.split(', ').some((s) => matches.includes(s)) ? {} : null) }) as unknown as Element
-  const panel = (inside: Element | null) => ({ contains: (n: Node | null) => n === inside })
-
-  it('closes on a press outside the panel, but not inside it, on a card, or in a dialog on top', () => {
-    const board = el()
-    expect(closesPanel(board, panel(null))).toBe(true)
-    const field = el()
-    expect(closesPanel(field, panel(field))).toBe(false)
-    expect(closesPanel(el(['[data-card]']), panel(null))).toBe(false) // switches to that card instead
-    expect(closesPanel(el(['[aria-modal="true"]']), panel(null))).toBe(false)
-    expect(closesPanel(null, panel(null))).toBe(false)
-  })
-})
-
-describe('composerCall', () => {
-  it('maps every Composer mode to its existing API call', () => {
-    expect(composerCall('answer')).toBe('answerQuestion')
-    expect(composerCall('continue')).toBe('followUpTask') // Steer: the session continues with the message
-    expect(composerCall('new')).toBe('newTaskSession')
-  })
-
-  it('steers a running card with no question and answers a card that asks one', () => {
-    expect(composerModes(null, true).map(composerCall)).toContain('followUpTask')
-    expect(composerModes('Which color?', true).map(composerCall)).toEqual(['answerQuestion', 'newTaskSession'])
-    expect(composerModes(null, false).map(composerCall)).toEqual(['newTaskSession'])
-  })
-})
-
 describe('TaskDialog verification', () => {
   const check: VerificationCheck = {
     id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, timeoutSeconds: 60
@@ -860,6 +514,13 @@ describe('TaskDialog verification', () => {
     trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null
   }
   const task: Task = {
+    number: 1,
+    pr_number: null,
+    harness: null,
+    model: null,
+    failure_bounces: 0,
+    blocker: null,
+    pr_comment_drafts: null,
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Verified task', description: '',
     branch: 'baton/10-verified', worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [],
     blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null,
@@ -913,7 +574,7 @@ describe('TaskDialog verification', () => {
     expect(passing).not.toMatch(/<button class="btn-primary" disabled=""/)
     expect(passing).not.toContain('Required verification has not passed')
 
-    const failed = { check, run: run({ outcome: 'failed', exit_code: 1 }), outcome: 'failed' as const, stale: false, override: override, override_applies: true }
+    const failed = { check, run: run({ outcome: 'failed', exit_code: 1 }), outcome: 'failed' as const, stale: false, override: override as unknown as VerificationOverride, override_applies: true }
     const overridden = renderToStaticMarkup(
       <FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot({ checks: [failed], override, override_applies: true })} />
     )
@@ -938,9 +599,18 @@ describe('TaskDialog verification', () => {
 })
 
 describe('TaskDialog inline PR comment composer and go-to-file navigation', () => {
-  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
-  const column: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
+  const board: Board = {
+    verification_required: 0,
+    verification_checks: [], id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
+  const column: Column = {
+    verify: null, id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
   const task: Task = {
+    number: 1,
+    harness: null,
+    model: null,
+    failure_bounces: 0,
+    blocker: null,
+    pr_comment_drafts: null,
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Inline PR task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
     merged_at: null, merge_base: null, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', published_at: null,

@@ -6,7 +6,7 @@ import { call, type Act } from '../app/api'
 import { ATTENTION } from '../board/status'
 import { TONE, type Tone } from '../ui/tones'
 import { Pill } from '../ui/Pill'
-import { Composer } from '../board/TaskDialog'
+import { Composer } from '../execution/Composer'
 
 const key = (i: OverviewItem) => `${i.kind}-${i.id}`
 /** A short preview of Markdown: no heading marks or emphasis, blank lines collapsed. */
