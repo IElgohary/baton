@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, test } from 'vitest'
-import type { VerificationCheck } from '../shared/types'
+import type { VerificationCheck } from '../shared/verification/types'
 import { createDb } from './db'
 import { createGit } from './git'
 import { exec } from './proc'

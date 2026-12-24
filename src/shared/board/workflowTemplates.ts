@@ -1,4 +1,4 @@
-import type { Permission } from './types'
+import type { Permission } from '../harnesses/types'
 
 /** The stock Plan prompt (new boards and the Default template). */
 export const STOCK_PLAN_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nInvestigate the repository and write a concise, step-by-step implementation plan for this task. Save the full plan as an artifact named plan.md. Ask me if a requirement is unclear.'

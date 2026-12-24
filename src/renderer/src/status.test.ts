@@ -1,13 +1,6 @@
 import { describe, expect, test } from 'vitest'
-import type {
-  Board,
-  TaskVerification,
-  TaskVerificationOverride,
-  VerificationCheck,
-  VerificationCheckEvaluation,
-  VerificationOutcome,
-  VerificationRun
-} from '../../shared/types'
+import type { Board } from '../../shared/board/types'
+import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationCheckEvaluation, VerificationOutcome, VerificationRun } from '../../shared/verification/types'
 import {
   overrideStaleReasons,
   staleExplanation,

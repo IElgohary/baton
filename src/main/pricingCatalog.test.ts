@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createPricingCatalog, parseModelsCatalog } from './pricingCatalog'
-import { priceUsage } from '../shared/pricing'
-import { emptyTokenCounts } from '../shared/analytics'
+import { priceUsage } from '../shared/usage/pricing'
+import { emptyTokenCounts } from '../shared/usage/analytics'
 
 const payload = (input = 2) => ({ openai: { models: {
   'test-model': { cost: { input, output: 8, cache_read: 0.2 } },

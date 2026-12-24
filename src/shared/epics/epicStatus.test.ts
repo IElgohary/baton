@@ -7,7 +7,8 @@ import {
   deriveEpicStatuses,
   isEpicStatus,
 } from './epicStatus'
-import type { Column, Epic, Task, TaskStatus } from './types'
+import type { Column, Task, TaskStatus } from '../board/types'
+import type { Epic } from './types'
 
 function makeColumn(overrides: Partial<Column> & Pick<Column, 'id' | 'position'>): Column {
   return {

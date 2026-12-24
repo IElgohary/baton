@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { parseUnifiedDiff, type DiffLine } from '../../shared/diff'
+import { parseUnifiedDiff, type DiffLine } from '../../shared/review/diff'
 
 function formatDiffLine(line: DiffLine): string {
   const prefix = line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '

@@ -1,5 +1,6 @@
 import type { Api } from './api'
-import { validateAnalyticsQuery } from '../shared/analytics'
+import { validateAnalyticsQuery } from '../shared/usage/analytics'
+import { ENV_NAME, FORBIDDEN_GIT_ENV, MAX_COMMAND, MAX_ENV_ENTRIES, MAX_ENV_KEY, MAX_SUGGESTED_ACTION, MAX_VERIFICATION_CHECKS, MAX_VERIFICATION_TIMEOUT_SECONDS } from '../shared/verification/script-rules'
 
 /**
  * Argument checks for every API method, run before the method on each IPC call. Renderer input is untrusted:
@@ -51,11 +52,6 @@ const triggerArg: Check = (v) => nullable(obj)(v) && (v === null || shape({
   onSuccess: nullable(index), onFailure: nullable(index), runners: opt(arrayOf(runnerConfig, 16))
 })(v))
 
-const MAX_VERIFICATION_CHECKS = 100
-const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
-const MAX_SUGGESTED_ACTION = 2_000
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
-const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
 const noNullByte = (v: string) => !v.includes('\u0000')
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && !!v.trim() && noNullByte(v)
 const MAX_OVERRIDE_REASON = 10_000
@@ -63,12 +59,12 @@ const overrideReason: Check = (v) => nonEmpty(v) && v.length <= MAX_OVERRIDE_REA
 const verificationCmd: Check = (v) =>
   nonEmpty(v) && !/\s/.test(v.trim()) && !/[;&|<>`]/.test(v.trim())
 const verificationCwd: Check = (v) =>
-  typeof v === 'string' && v.length <= 4096 && noNullByte(v) &&
+  typeof v === 'string' && v.length <= MAX_COMMAND && noNullByte(v) &&
   !/^(?:[A-Za-z]:|[\\/])/.test(v) && !v.split(/[\\/]+/).includes('..')
 const verificationEnv: Check = (v) =>
-  obj(v) && Object.entries(v as Record<string, unknown>).length <= 100 &&
+  obj(v) && Object.entries(v as Record<string, unknown>).length <= MAX_ENV_ENTRIES &&
   Object.entries(v as Record<string, unknown>).every(([key, value]) =>
-    key.length <= 200 && ENV_NAME.test(key) && !GIT_MOUNT_OVERRIDES.has(key.toUpperCase()) &&
+    key.length <= MAX_ENV_KEY && ENV_NAME.test(key) && !FORBIDDEN_GIT_ENV.has(key.toUpperCase()) &&
     typeof value === 'string' && noNullByte(value))
 const verificationTimeout: Check = (v) =>
   Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= MAX_VERIFICATION_TIMEOUT_SECONDS

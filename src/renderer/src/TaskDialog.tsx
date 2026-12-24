@@ -1,21 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AnalyticsResult, AnalyticsRollup } from '../../shared/analytics'
-import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/diff'
-import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/reviewGuide'
-import type {
-  Artifact,
-  Attachment,
-  Board,
-  Column,
-  Epic,
-  HarnessInfo,
-  PrDetails,
-  PrInlineComment,
-  Run,
-  SessionEvent,
-  Task,
-  TaskVerification
-} from '../../shared/types'
+import type { AnalyticsResult, AnalyticsRollup } from '../../shared/usage/analytics'
+import { parseUnifiedDiff, type DiffLine, type ParsedFileDiff } from '../../shared/review/diff'
+import { countComments, findReviewGuideArtifacts, parseReviewGuide } from '../../shared/review/reviewGuide'
+import type { Artifact, Run, SessionEvent } from '../../shared/execution/types'
+import type { Attachment } from '../../shared/attachments/types'
+import type { Board, Column, Task } from '../../shared/board/types'
+import type { Epic } from '../../shared/epics/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
+import type { PrDetails, PrInlineComment } from '../../shared/review/types'
+import type { TaskVerification } from '../../shared/verification/types'
 import { call, onPush, type Act } from './api'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Pill, StatusBadge } from './StatusBadge'

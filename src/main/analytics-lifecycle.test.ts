@@ -10,7 +10,7 @@ import {
   emptyTokenCounts,
   type TokenCounts,
   type UsageObservation
-} from '../shared/analytics'
+} from '../shared/usage/analytics'
 import {
   fixtureLines,
   fixtureText,

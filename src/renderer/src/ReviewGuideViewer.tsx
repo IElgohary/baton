@@ -5,14 +5,15 @@ import {
   resolveStepFileView,
   type DiffLine,
   type ParsedFileDiff
-} from '../../shared/diff'
+} from '../../shared/review/diff'
 import {
   countComments,
   findReviewGuideArtifacts,
   normalizeGuidePath,
   type ReviewGuideComment
-} from '../../shared/reviewGuide'
-import type { Artifact, Board, Column, Task } from '../../shared/types'
+} from '../../shared/review/reviewGuide'
+import type { Artifact } from '../../shared/execution/types'
+import type { Board, Column, Task } from '../../shared/board/types'
 import { call, onPush, type Act } from './api'
 import { DiffViewer, fileCardDomId, type DiffLayout, type DiffViewerEntry } from './DiffViewer'
 import { Markdown } from './Markdown'

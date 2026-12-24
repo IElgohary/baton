@@ -1,16 +1,8 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-/** Read-only provider billing endpoints. The caller supplies credentials; no keys are stored or returned. */
-export type BillingProvider = 'openai' | 'anthropic'
-export interface ProviderBillingReport {
-  provider: BillingProvider
-  start: string
-  end: string
-  /** Provider-wide cost, not attributed to Baton sessions. */
-  amounts: Array<{ currency: string; amount: number }>
-  dataRefreshedAt: string | null
-}
+import type { Db } from './db'
+import type { BillingProvider, BillingRefreshResult, LocalBillingStatus, ProviderBillingReport } from '../shared/usage/types'
 
 const number = (v: unknown): number | null => {
   if (typeof v !== 'number' && (typeof v !== 'string' || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(v))) return null
@@ -18,7 +10,10 @@ const number = (v: unknown): number | null => {
   return Number.isFinite(n) && n >= 0 ? n : null
 }
 
-/** Fetch a complete account report; reject incomplete pagination rather than presenting a partial total. */
+/**
+ * Read-only provider billing endpoints. The caller supplies credentials; no keys are stored or returned.
+ * Fetch a complete account report; reject incomplete pagination rather than presenting a partial total.
+ */
 export async function fetchProviderBilling(provider: BillingProvider, key: string, start: string, end: string, fetcher: typeof fetch = fetch): Promise<ProviderBillingReport> {
   const from = Date.parse(start), until = Date.parse(end)
   if (!Number.isFinite(from) || !Number.isFinite(until) || until <= from || until - from > 31 * 86_400_000) throw new Error('Select a valid period of at most 31 days')
@@ -85,15 +80,6 @@ export async function fetchOpenRouterGeneration(key: string, id: string, fetcher
   return { amount, currency: 'USD' }
 }
 
-import type { Db } from './db'
-
-export interface LocalBillingStatus { openai: boolean; anthropic: boolean; openrouter: boolean; piCredentialsFile: boolean }
-export interface BillingRefreshResult {
-  start: string
-  end: string
-  accounts: Array<{ provider: BillingProvider; report: ProviderBillingReport | null; error: string | null }>
-  openrouter: { verified: number; failed: number; remaining: number; error: string | null }
-}
 
 /** Credentials are checked in-process and never included in the returned status or stored by Baton. */
 export function createProviderBillingService(db: Db, environment: () => NodeJS.ProcessEnv = () => process.env, fetcher: typeof fetch = fetch, files: { exists: (path: string) => boolean; read: (path: string) => string } = {

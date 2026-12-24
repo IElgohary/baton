@@ -3,14 +3,14 @@
 Baton is an Electron app: a React renderer for the board, and a Node main process that owns the database, git and the agent processes. The renderer calls the main process over IPC.
 
 ```
-src/shared/types.ts                 types shared by both sides
-src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
-src/shared/workflows.ts             pure lane helpers shared by the main process and renderer
+src/shared/<domain>/types.ts      types shared by both sides, one file per domain
+src/shared/usage/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
+src/shared/board/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
 src/main/db.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
-src/main/search.ts                  conversation folding, query parsing, and snippet highlighting for FTS5 search
+src/shared/search/text.ts            conversation folding, query parsing, and snippet highlighting for FTS5 search
 src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
 src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
@@ -20,7 +20,7 @@ src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or
 src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
 src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
 src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
-src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
+src/shared/usage/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
 src/main/security.ts                isAppUrl(): what counts as the app's own page
 src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
@@ -127,7 +127,7 @@ The workflows migration creates one `Default` workflow per existing board, marks
 
 ## Verify cards
 
-Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
+Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/board/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
 
 ## Review guides
 
@@ -210,7 +210,7 @@ The read-only permission must be **enforced by the harness**, not just requested
 
 ## Usage observations
 
-`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
+`src/shared/usage/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
 persistence live in `src/main`, and renderer surfacing is a later step. One `UsageObservation` records token
 counts (input, output, cache read, cache write, reasoning), provider and requested/resolved model identity, an
 optional reported charge, the billing basis (subscription / metered / unknown), and the activity it belongs to.
@@ -299,7 +299,7 @@ foreign keys to tasks/runs, so history survives archiving, deletion or a removed
 
 ## Pricing and cost coverage
 
-`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+`src/shared/usage/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
 observation timestamp and an optional reported charge, and returns a result without reading the database or
 mutating its inputs. `db.ts` applies it when building analytics rollups; the renderer only formats the returned
 coverage and estimates.
@@ -391,7 +391,7 @@ activity.
 
 ### Limits
 
-`src/shared/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
+`src/shared/usage/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
 
 A missing field is `null`, never `0` and never "unlimited". A provider that reports only a percentage gets `unit: 'percent'` with an implicit cap of 100; its absolute allowance stays unknown. A kind the source does not expose is listed in `LimitReport.unavailable` with a reason (`unsupported`, `inaccessible`, `unauthenticated`, `unsupported_version`, `malformed`), and a wholly unusable source fails the refresh with a short, credential-free error.
 

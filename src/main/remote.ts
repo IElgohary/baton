@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import { extname, resolve, sep } from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
-import type { PushEvent } from '../shared/types'
+import type { PushEvent } from '../shared/app/types'
 
 export const REMOTE_PORT = 4747
 const MAX_BODY = 30_000_000 // above ipc-args MAX_ATTACHMENT_BASE64

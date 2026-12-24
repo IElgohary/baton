@@ -1,11 +1,14 @@
-import type { Breakdown, DraftTask, NotifyKind, PushEvent } from '../shared/types'
+import type { Breakdown, DraftTask } from '../shared/epics/types'
+import type { NotifyKind } from '../shared/settings/types'
+import type { PushEvent } from '../shared/app/types'
 import { join } from 'node:path'
-import { buildEpicSessionAttribution } from '../shared/analytics'
+import { buildEpicSessionAttribution } from '../shared/usage/analytics'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { protocol, startSession, type Marker, type Spawn } from './session'
+import { startSession, type Spawn } from './session'
+import { protocol, type Marker } from '../shared/execution/protocol'
 
 export interface BreakdownDeps {
   db: Db

@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { HarnessLimitsSnapshot, LimitsSnapshot, SharedLimitRecord } from '../../shared/limits'
+import type { HarnessLimitsSnapshot, LimitsSnapshot, SharedLimitRecord } from '../../shared/usage/limits'
 import { formatScope, formatUtc, LimitsSection, limitsView, timeLimitRows } from './LimitsSection'
 
 const CHECKED_AT = '2026-02-01T09:30:00.000Z'

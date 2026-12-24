@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type { Artifact, Board, Column, Task } from '../../shared/types'
+import type { Artifact } from '../../shared/execution/types'
+import type { Board, Column, Task } from '../../shared/board/types'
 import { ReviewGuideViewer } from './ReviewGuideViewer'
 import { detectLanguage, ensureLanguageLoaded, highlightBlockSync, mergeTokensAndSpans } from './highlight'
 

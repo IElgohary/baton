@@ -9,7 +9,7 @@ import {
   type ModelIdentity,
   type TokenCounts,
   type UsageSemantics
-} from '../../shared/analytics'
+} from '../../shared/usage/analytics'
 
 /**
  * One usage observation as a harness parser reports it, before the session adds the Baton identity

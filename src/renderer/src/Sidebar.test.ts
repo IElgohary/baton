@@ -1,16 +1,9 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
-import type {
-  Board,
-  BoardSummary,
-  Column,
-  Epic,
-  OverviewEpicItem,
-  OverviewResponse,
-  OverviewTaskItem,
-  Task
-} from '../../shared/types'
+import type { Board, BoardSummary, Column, Task } from '../../shared/board/types'
+import type { Epic } from '../../shared/epics/types'
+import type { OverviewEpicItem, OverviewResponse, OverviewTaskItem } from '../../shared/overview/types'
 import { runningCount, Sidebar, type View } from './Sidebar'
 
 const board = (id = 1, name = 'alpha'): Board => ({

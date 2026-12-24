@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import type { SearchResult, SearchSubHit } from '../../shared/types'
+import type { SearchResult, SearchSubHit } from '../../shared/search/types'
+import { MARK_END, MARK_START } from '../../shared/search/text'
 import { call } from './api'
 import { Pill, StatusBadge } from './StatusBadge'
-
-const MARK_START = '\u0001'
-const MARK_END = '\u0002'
 
 export interface TaskOpenTarget {
   taskId: number

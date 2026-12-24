@@ -1,4 +1,4 @@
-import type { Artifact } from './types'
+import type { Artifact } from '../execution/types'
 
 export type CommentSeverity = 'info' | 'warning' | 'error'
 
