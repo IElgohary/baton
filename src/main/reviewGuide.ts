@@ -1,12 +1,14 @@
 import { join } from 'node:path'
-import { parseReviewGuide } from '../shared/reviewGuide'
-import type { PushEvent, SessionEvent } from '../shared/types'
+import { parseReviewGuide } from '../shared/review/reviewGuide'
+import type { PushEvent } from '../shared/app/types'
+import type { SessionEvent } from '../shared/execution/types'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness } from './harnesses/types'
-import { buildPrReviewAttribution } from '../shared/analytics'
+import { buildPrReviewAttribution } from '../shared/usage/analytics'
 import type { PrContext, Prs } from './prs'
-import { startSession, type Marker, type Spawn } from './session'
+import { startSession, type Spawn } from './session'
+import type { Marker } from '../shared/execution/protocol'
 
 export const REVIEW_ARTIFACT = 'review-guide.json'
 

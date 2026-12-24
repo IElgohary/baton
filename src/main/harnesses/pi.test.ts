@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { isDuplicateObservation, observationDedupeKey } from '../../shared/analytics'
+import { isDuplicateObservation, observationDedupeKey } from '../../shared/usage/analytics'
 import { pi } from './pi'
 import type { ParsedEvent } from './types'
 

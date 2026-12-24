@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
-import { formatBytes, MAX_ATTACHMENT_BYTES } from '../shared/attachments'
-import type { Attachment, AttachmentScope, UploadAttachmentInput } from '../shared/types'
+import { formatBytes, MAX_ATTACHMENT_BYTES } from '../shared/attachments/attachments'
+import type { Attachment, AttachmentScope, UploadAttachmentInput } from '../shared/attachments/types'
 import type { Db, StoredAttachment } from './db'
 import { detectMagicMime, type HarnessAttachment } from './harnesses/types'
 

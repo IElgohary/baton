@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import type { QuotaLimitReading } from '../shared/limits'
+import type { QuotaLimitReading } from '../shared/usage/limits'
 import type { Harness } from './harnesses/types'
 import { createApi } from './api'
 import { createDb } from './db'

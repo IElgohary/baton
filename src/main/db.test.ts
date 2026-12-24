@@ -11,11 +11,12 @@ import {
   type AnalyticsRollup,
   type TokenCounts,
   type UsageObservation
-} from '../shared/analytics'
-import type { VerificationCheck } from '../shared/types'
+} from '../shared/usage/analytics'
+import type { VerificationCheck } from '../shared/verification/types'
 import { createDb, LEGACY_STOCK_BUILD_PROMPT, STOCK_BUILD_PROMPT } from './db'
-import { deriveEpicStatus } from '../shared/epicStatus'
-import type { Attention, Breakdown } from '../shared/types'
+import { deriveEpicStatus } from '../shared/epics/epicStatus'
+import type { Attention } from '../shared/board/types'
+import type { Breakdown } from '../shared/epics/types'
 
 const setup = () => {
   const db = createDb(':memory:')
@@ -1509,7 +1510,7 @@ test('chat summaries keep unpriced and partial pricing visible and exclude pre-c
 })
 
 test('analytics uses the refreshed catalog without changing stored usage', () => {
-  let catalog: import('../shared/pricing').PricingCatalog = { rateCards: [] }
+  let catalog: import('../shared/usage/pricing').PricingCatalog = { rateCards: [] }
   const db = createDb(':memory:', () => catalog)
   db.startUsageCollection('2026-01-01T10:00:00.000Z')
   db.recordUsageObservation(usageObservation({
@@ -1559,7 +1560,7 @@ test('verified OpenRouter charges are attributed only once to a matching collect
 })
 
 test('Google usage has a separate API-rate estimate without treating it as an actual charge', () => {
-  const catalog: import('../shared/pricing').PricingCatalog = { rateCards: [{ provider: 'google', model: 'test-model', aliases: [], effectiveFrom: '2026-01-01T00:00:00.000Z', effectiveTo: null, rates: { input: 2, output: 8 }, source: 'test' }] }
+  const catalog: import('../shared/usage/pricing').PricingCatalog = { rateCards: [{ provider: 'google', model: 'test-model', aliases: [], effectiveFrom: '2026-01-01T00:00:00.000Z', effectiveTo: null, rates: { input: 2, output: 8 }, source: 'test' }] }
   const db = createDb(':memory:', () => catalog)
   db.startUsageCollection('2026-01-01T00:00:00.000Z')
   const base = usageObservation({ model: { provider: 'google', requestedModel: null, resolvedModel: 'test-model' }, tokens: usageTokens({ input: 1_000_000, output: 0 }), semantics: 'incremental', billingBasis: 'metered', charge: null })
