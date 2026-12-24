@@ -17,7 +17,7 @@ src/main/platform/db/migrations.ts                  schema and the numbered upgr
 src/main/app/db.ts                                  createDb(path): opens and migrates the database, composes the domain repositories
 src/shared/search/text.ts            conversation folding, query parsing, and snippet highlighting for FTS5 search
 src/main/execution/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
-src/main/execution/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
+src/main/execution/runner.ts                  createRunner(deps): public methods and wiring; the steps live in queue, control, agent-step, fanout, script-step, checkout, prompt and routing
 src/main/epics/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
 src/main/review/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
 src/main/epics/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
@@ -76,7 +76,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 ## Runner
 
-`execution/runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `board/rows.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
+`execution/active.ts` holds the active work (one entry per task: a session, a script column, a preflight, or a fan-out group). `execution/queue.ts` admits queued work in order and moves ready cards on. The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `board/rows.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**

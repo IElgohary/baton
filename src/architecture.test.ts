@@ -156,6 +156,7 @@ function rendererImportRule(file: string, target: string): string | null {
 }
 
 const MAIN_PREFIX = 'src/main/'
+const EXECUTION_PREFIX = 'src/main/execution/'
 const ENTRY = 'src/main/index.ts'
 const MAIN_FOLDERS = ['platform', 'app', ...Object.keys(DOMAIN_IMPORTS)]
 const isDomain = (name: string | null): name is string => name !== null && Object.prototype.hasOwnProperty.call(DOMAIN_IMPORTS, name)
@@ -225,18 +226,20 @@ export function findViolations(sources: Record<string, string>, exceptions: Boun
   const known = new Set(files)
   const raw: Violation[] = []
   const add = (v: Violation) => raw.push(v)
-  type Graph = Map<string, { to: string; specifier: string; line: number }[]>
-  const sharedGraph: Graph = new Map()
-  const rendererGraph: Graph = new Map()
+  const sharedGraph = new Map<string, RuntimeEdge[]>()
+  const rendererGraph = new Map<string, RuntimeEdge[]>()
+  const executionGraph = new Map<string, RuntimeEdge[]>()
 
   for (const file of files) {
     const isShared = file.startsWith('src/shared/')
     const isRenderer = file.startsWith(RENDERER)
+    const isExecution = file.startsWith(EXECUTION_PREFIX)
     const module = mainModule(file)
     if (module !== null) checkMainLocation(file, module, add)
     if (!isShared && !isRenderer && module === null) continue
     if (isShared) sharedGraph.set(file, [])
     if (isRenderer) rendererGraph.set(file, [])
+    if (isExecution) executionGraph.set(file, [])
 
     for (const edge of scanImports(sources[file])) {
       const where = `${file}: imports "${edge.specifier}" (line ${edge.line})`
@@ -253,6 +256,10 @@ export function findViolations(sources: Record<string, string>, exceptions: Boun
           continue
         }
         if (!edge.typeOnly) sharedGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
+      }
+
+      if (isExecution && target?.startsWith(EXECUTION_PREFIX) && !edge.typeOnly) {
+        executionGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
       }
 
       if (isRenderer && target && (target === 'src/main' || target.startsWith('src/main/'))) {
@@ -279,6 +286,7 @@ export function findViolations(sources: Record<string, string>, exceptions: Boun
 
   for (const message of findCycles(sharedGraph, 'shared code')) add({ file: '', target: null, message })
   for (const message of findCycles(rendererGraph, 'renderer code')) add({ file: '', target: null, message })
+  for (const message of findCycles(executionGraph, 'execution code')) add({ file: '', target: null, message })
   return applyExceptions(raw, exceptions)
 }
 
@@ -298,11 +306,18 @@ function applyExceptions(raw: Violation[], exceptions: BoundaryException[]): str
   return messages
 }
 
-/** Each runtime cycle in a graph of runtime imports, described as the files and imports that close it. */
-function findCycles(graph: Map<string, { to: string; specifier: string; line: number }[]>, label: string): string[] {
+/** A runtime import between two files of one graph: the target file, and where the import is written. */
+interface RuntimeEdge {
+  to: string
+  specifier: string
+  line: number
+}
+
+/** Each runtime cycle in a graph, described as the files and imports that close it. `label` names the graph. */
+function findCycles(graph: Map<string, RuntimeEdge[]>, label: string): string[] {
   const done = new Set<string>()
   const onPath: string[] = []
-  const pathEdges: { to: string; specifier: string; line: number }[] = []
+  const pathEdges: RuntimeEdge[] = []
   const cycles: string[] = []
 
   const visit = (node: string) => {
@@ -416,6 +431,26 @@ describe('module boundary checker', () => {
       })
       expect(out).toHaveLength(1)
       expect(out[0]).toContain('import cycle in shared code')
+    })
+  })
+
+  describe('execution code', () => {
+    it('rejects a runtime cycle between execution files, naming the files and imports', () => {
+      const out = check({
+        'src/main/execution/queue.ts': "import { step } from './agent-step'\nexport const pump = () => step",
+        'src/main/execution/agent-step.ts': "import { pump } from './queue'\nexport const step = () => pump"
+      })
+      expect(out).toHaveLength(1)
+      expect(out[0]).toContain('import cycle in execution code')
+      expect(out[0]).toContain('src/main/execution/queue.ts imports "./agent-step" (line 1)')
+      expect(out[0]).toContain('src/main/execution/agent-step.ts imports "./queue" (line 1)')
+    })
+
+    it('allows a type-only cycle between execution files', () => {
+      expect(check({
+        'src/main/execution/runner.ts': "import type { Core } from './control'\nexport const run = (c: Core) => c",
+        'src/main/execution/control.ts': "import { run } from './runner'\nexport type Core = ReturnType<typeof run>"
+      })).toEqual([])
     })
   })
 
