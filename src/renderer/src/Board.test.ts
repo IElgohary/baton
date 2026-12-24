@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
-import { createDb } from '../../main/db'
+import { createDb } from '../../main/platform/db'
 import type { BoardData, BoardWorktree, Task } from '../../shared/board/types'
 import type { Epic } from '../../shared/epics/types'
 import type { TaskVerification, VerificationCheck } from '../../shared/verification/types'

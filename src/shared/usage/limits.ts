@@ -3,7 +3,7 @@
  *
  * This module is pure: it describes the shape of provider/harness limit data and the rules for safely
  * identifying a logical limit. It does not spawn a harness or read the database (the refresh service in
- * `src/main/limits.ts` does that).
+ * `src/main/usage/limits.ts` does that).
  *
  * ## Availability
  * - `available`: a value was checked successfully and is within the refresh threshold.
