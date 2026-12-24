@@ -7,8 +7,11 @@ src/shared/<domain>/types.ts      types shared by both sides, one file per domai
 src/shared/usage/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
 src/shared/board/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
-src/main/app/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
-src/main/app/ipc-args.ts                argument checks for every API method, run before it on each IPC call
+src/main/app/api.ts                     createApi(deps): composes the domain APIs into the flat object the renderer may call (each method = an IPC channel); exports Api
+src/main/app/ipc-args.ts                composes every domain's argument checks into ARGS; checkArgs runs them before each IPC call
+src/main/<domain>/api.ts                createXApi(deps) and xArgs: one domain's methods and their argument checks
+src/main/app/{delete,pr-session,workflow-template,verify-card,open}.ts   operations that span several domains
+src/main/platform/ipc-checks.ts         generic argument checks (id, str, opt, shape, patch…) shared by every domain
 src/main/platform/db/connection.ts                  openConnection(path): SQLite (node:sqlite) with all/get/run and re-entrant tx
 src/main/platform/db/migrations.ts                  schema and the numbered upgrade steps (PRAGMA user_version)
 src/main/app/db.ts                                  createDb(path): opens and migrates the database, composes the domain repositories
@@ -412,6 +415,6 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.
-- Every IPC call's arguments are checked against `app/ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `app/api.ts`.
+- Every IPC call's arguments are checked against `app/ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in the methods themselves, in each domain's `api.ts`.
 - All processes are started with `execFile` / `spawn` and argument arrays, never a shell string.
 - Only one app instance can use a given data folder.
