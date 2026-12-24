@@ -1,3 +1,4 @@
+import { createHarnessRepository } from '../harnesses'
 import type { PricingCatalog } from '../../shared/usage/pricing'
 import { openConnection, migrate } from '../platform/db'
 import { createAttachmentsRepository } from '../attachments'
@@ -47,6 +48,7 @@ export function createDb(file: string, pricingCatalog?: () => PricingCatalog) {
     ...executionApi,
     ...review,
     ...usage,
+    ...createHarnessRepository(conn),
     ...search,
     ...overview,
     /** After a restart: close runs that were cut off. Queued tasks stay queued. One transaction, in this order. */

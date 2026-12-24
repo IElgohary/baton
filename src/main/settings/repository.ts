@@ -2,7 +2,7 @@ import type { Settings } from '../../shared/settings/types'
 import type { Connection } from '../platform/db/connection'
 
 const DEFAULT_SETTINGS: Settings = {
-  maxConcurrency: 3, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {}, remoteAccess: false,
+  maxConcurrency: 4, idleTimeoutMin: 10, maxTurns: 8, maxFailureBounces: 3, binPaths: {}, billingModes: {}, remoteAccess: false, browserEnabled: true,
   notifications: { question: true, done: true, failed: true, finished: true, epic: true, blocked: true }
 }
 
@@ -13,6 +13,7 @@ export function createSettingsRepository(conn: Connection) {
     const saved: Partial<Settings> = row ? JSON.parse(row.value) : {}
     return { ...DEFAULT_SETTINGS, ...saved, notifications: { ...DEFAULT_SETTINGS.notifications, ...saved.notifications } }
   }
+
 
   return {
     // settings

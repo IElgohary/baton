@@ -1,18 +1,11 @@
 import { useEffect, useState } from 'react'
-import type { BoardData, FinishMode } from '../../../shared/board/types'
+import type { BoardData } from '../../../shared/board/types'
 import type { BoardScript, BoardScriptConfig } from '../../../shared/verification/types'
 import { MAX_VERIFICATION_TIMEOUT_SECONDS } from '../../../shared/verification/script-rules'
 import { call, type Act } from '../app/api'
 import { Modal } from '../ui/Modal'
 import { addVerificationCheck, boardScriptsSavePayload, moveVerificationCheck, removeVerificationCheck, removeVerificationEnvEntry, scriptDraft, updateVerificationCheck, verificationArgs, verificationEnvEntry } from '../verification/script-config'
 import { BoardWorktrees } from './BoardWorktrees'
-
-export const FINISH_MODES: { value: FinishMode; label: string }[] = [
-  { value: 'pr', label: 'pull request (stacked for epics)' },
-  { value: 'merge', label: 'local merge' },
-  { value: 'publish', label: 'publish branch' },
-  { value: 'notify', label: 'notify only' }
-]
 
 /** Everything about the board itself in one place; deleting it lives here, out of the way. */
 export function BoardSettings({ data: { board }, act, onClose }: { data: BoardData; act: Act; onClose: () => void }) {
@@ -52,7 +45,7 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
       </nav>
       {view === 'worktrees' ? <BoardWorktrees boardId={board.id} act={act} /> : (
       <div className="flex flex-col gap-4">
-        <label title="Branch tasks start from (and merge or target PRs into)">
+        <label title="Branch tasks start from">
           <span className="label">Base branch</span>
           <select className="input font-mono" value={board.base_branch} onFocus={loadBranches}
             onChange={(e) => act(call('updateBaseBranch', board.id, e.target.value))}>
@@ -61,14 +54,6 @@ export function BoardSettings({ data: { board }, act, onClose }: { data: BoardDa
           </select>
           <span className="mt-1 block text-xs text-neutral-500">New tasks and epic planning start from the latest <code>origin/{board.base_branch}</code>.</span>
         </label>
-        <label title="What happens when a task enters a finish column">
-          <span className="label">When a card is finished</span>
-          <select className="input" value={board.finish_mode}
-            onChange={(e) => act(call('setFinishMode', board.id, e.target.value as FinishMode))}>
-            {FINISH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </label>
-
         <section data-script-settings="true" data-verification-settings className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800" aria-labelledby="verification-settings-title">
           <div className="flex items-start gap-3">
             <input id="verification-required" type="checkbox" className="mt-0.5" checked={verification.scripts_required === 1}

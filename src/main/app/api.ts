@@ -1,3 +1,6 @@
+import { createBrowserApi } from './browser-api'
+import { type Browsers } from './browser'
+import { type BrowserStream } from './browser-stream'
 import type { RemoteAccess } from '../../shared/settings/types'
 import type { TaskVerification } from '../../shared/verification/types'
 import { createAttachmentsApi, type AttachmentTarget, type Attachments } from '../attachments'
@@ -32,13 +35,20 @@ export interface ApiDeps {
   finisher: Finisher
   prs: Prs
   reviewGuides?: ReviewGuides
+  browsers?: Pick<Browsers, 'destroy' | 'getState' | 'newTab' | 'closeTab' | 'selectTab' | 'navigate' | 'back' | 'forward' | 'reload' | 'view'>
+  /** Pointer, keyboard and scroll input for a card's page (the remote view and the desktop window both use it). */
+  browserInput?: Pick<BrowserStream, 'click' | 'type' | 'key' | 'scroll'>
   git: Git
   harnesses: Harness[]
+  /** Electron userData directory, used for per-harness config directories. */
+  userData?: string
   /** The isolated limit refresh service; reads are side-effect free, refreshes are explicit. */
   limits: Limits
   pricing?: PricingCatalogService
   billing?: ProviderBillingService
-  exec: (bin: string, args: string[]) => Promise<ExecResult>
+  exec: (bin: string, args: string[], opts?: { env?: Record<string, string> }) => Promise<ExecResult>
+  /** Request/response process for harness catalogs (e.g. per-model effort levels). Defaults to the real runner. */
+  runRpc?: (bin: string, args: string[], lines: string[], opts?: { timeoutMs?: number; env?: Record<string, string> }) => Promise<ExecResult>
   resolveBin: (harnessId: string) => string | null
   attachments?: Attachments
   pickAttachments?: () => Promise<string[]>
@@ -68,11 +78,15 @@ export function createApi(d: ApiDeps) {
     else if (!d.db.getEpic(target.id)) throw new Error(`Epic ${target.id} not found`)
   }
 
+  const combined = createVerifyCardApi(d)
   return mergeUnique(
+    createBrowserApi(d),
     createBoardApi({
       db: d.db,
       git: d.git,
       ports: {
+        includeInCombined: combined.includeInCombined,
+        archiveBrowser: async (id) => { await d.browsers?.destroy(id, { allowRestore: true }) },
         onEnter: (taskId) => d.runner.onEnter(taskId),
         pump: () => d.runner.pump(),
         removeDoneWorktrees: () => d.finisher.removeDone(),
@@ -109,19 +123,19 @@ export function createApi(d: ApiDeps) {
       remoteAccess: d.remoteAccess,
       onSaved: () => { harnessCache.value = null }
     }),
-    createHarnessApi({
+    createHarnessApi({ db: d.db, limits: d.limits, userData: d.userData, runRpc: d.runRpc,
       harnesses: d.harnesses, exec: d.exec, resolveBin: d.resolveBin, openTerminal: d.openTerminal, cache: harnessCache
     }),
     createSearchApi({ db: d.db }),
     createOverviewApi({ db: d.db, breakdowns: d.breakdowns }),
-    createDeleteApi({
+    createDeleteApi({ browsers: d.browsers,
       db: d.db, runner: d.runner, breakdowns: d.breakdowns, finisher: d.finisher,
       attachments: d.attachments, reviewGuides: d.reviewGuides
     }),
     createPrSessionApi({ db: d.db, prs: d.prs, runner: d.runner, harnesses: d.harnesses }),
     createWorkflowTemplateApi({ db: d.db, runner: d.runner, harnesses: d.harnesses }),
-    createVerifyCardApi({ db: d.db, runner: d.runner }),
-    createOpenApi({
+    combined.api,
+    createOpenApi({ attachments: d.attachments,
       db: d.db,
       openPath: (path) => d.openPath(path),
       openExternal: (url) => d.openExternal(url)

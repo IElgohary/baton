@@ -1,7 +1,8 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { rolldown } from 'rolldown'
 import { expect, test } from 'vitest'
 import { createDb } from '../src/main/app/db'
 import { createGit } from '../src/main/platform/git'
@@ -65,3 +66,29 @@ test('claude: asks a question, resumes the same session with the answer, saves a
   expect(run.ok).toBe(1)
   expect(db.listArtifacts(id).map((a) => a.name)).toContain('greeting.md')
 }, 300_000)
+
+test.each(['full', 'read'] as const)('claude: %s session uses the Baton card browser', async (permission) => {
+  const bin = which('claude')
+  expect(bin).toBeTruthy()
+  const root = mkdtempSync(join(tmpdir(), 'baton-e2e-claude-browser-'))
+  const entry = join(root, 'claude-browser.cjs')
+  try {
+    const bundle = await rolldown({
+      input: join(__dirname, 'fixtures/claude-browser.ts'), platform: 'node', external: ['electron']
+    })
+    try {
+      await bundle.write({ file: entry, format: 'cjs' })
+    } finally {
+      await bundle.close()
+    }
+    const electron = require('electron') as string
+    const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env
+    const run = await exec(electron, [entry, root, permission, bin!, model], {
+      cwd: root, env: { ...env, BATON_HEADLESS: '1' }, timeoutMs: 120_000
+    })
+    expect(run.code, run.stdout + run.stderr).toBe(0)
+    process.stdout.write(run.stdout)
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+}, 130_000)

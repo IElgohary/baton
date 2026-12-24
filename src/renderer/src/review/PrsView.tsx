@@ -1,3 +1,4 @@
+import { EffortSelect } from '../board/EffortSelect'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Board, Task } from '../../../shared/board/types'
 import type { HarnessInfo } from '../../../shared/harnesses/types'
@@ -92,6 +93,7 @@ export function PrsView({
   const [error, setError] = useState<string | null>(null)
   const [harness, setHarness] = useState<string>(() => harnesses.find((h) => h.path)?.id ?? harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [working, setWorking] = useState<{ pr: number; what: 'session' | 'guide' } | null>(null)
   const [rowError, setRowError] = useState<{ prNumber: number; message: string } | null>(null)
   const latest = useRef(0)
@@ -107,8 +109,8 @@ export function PrsView({
     setRowError(null)
     try {
       const taskId = what === 'session'
-        ? (await call('openPrSession', board.id, prNumber, harness, model)).task.id
-        : (await call('startReviewGuide', board.id, prNumber, { harness, model })).taskId
+        ? (await call('openPrSession', board.id, prNumber, harness, model, effort)).task.id
+        : (await call('startReviewGuide', board.id, prNumber, { harness, model, effort })).taskId
       onOpenTask?.(taskId)
     } catch (e) {
       setRowError({ prNumber, message: e instanceof Error ? e.message : String(e) })
@@ -146,22 +148,24 @@ export function PrsView({
       <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 px-4 py-2 dark:border-neutral-800">
         <h1 className="shrink-0 text-lg font-semibold">Pull requests</h1>
         <span className="min-w-0 flex-1 truncate text-xs text-neutral-500" title={board.repo_path}>{board.name}</span>
-        <input className="input w-56" type="search" placeholder="Search title, author, branch, #" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <input className="input w-full md:w-56" type="search" placeholder="Search title, author, branch, #" value={query} onChange={(e) => setQuery(e.target.value)} />
         <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
           <input type="checkbox" checked={includeClosed} onChange={(e) => setIncludeClosed(e.target.checked)} />
           Closed &amp; merged
         </label>
         <button className="btn shrink-0" onClick={() => void loadPrs()} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
       </header>
-      <div className="flex items-center gap-2 border-b border-neutral-200 px-4 py-1.5 text-xs text-neutral-500 dark:border-neutral-800">
+      <div className="flex flex-wrap items-baseline gap-2 border-b border-neutral-200 px-4 py-1.5 text-xs text-neutral-500 dark:border-neutral-800">
         <span>New sessions and review guides use</span>
         <select aria-label="Agent" className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 dark:border-neutral-700" value={harness}
-          onChange={(e) => { setHarness(e.target.value); setModel('') }}>
+          onChange={(e) => { setHarness(e.target.value); setModel(''); setEffort('') }}>
           {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>)}
         </select>
         <input key={harness} aria-label="Model" list="pr-models" placeholder="default model" defaultValue={model}
-          className="w-48 rounded border border-neutral-300 bg-transparent px-1 py-0.5 dark:border-neutral-700" onBlur={(e) => setModel(e.target.value.trim())} />
+          className="min-w-0 w-40 md:w-48 rounded border border-neutral-300 bg-transparent px-1 py-0.5 dark:border-neutral-700" onBlur={(e) => setModel(e.target.value.trim())} />
         <datalist id="pr-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
+        <EffortSelect className="w-44 [&_select]:bg-transparent [&_select]:py-0.5 [&_select]:text-xs" compact harness={harnesses.find((h) => h.id === harness)}
+          model={model} value={effort} onChange={setEffort} />
       </div>
 
       <div className="flex-1 overflow-y-auto p-4">
@@ -206,11 +210,11 @@ export function PrRow({ pr, card, working, error, onStart, onOpenCard }: {
   const closeMenu = (e: { currentTarget: Element }) => e.currentTarget.closest('details')?.removeAttribute('open')
   return (
     <li className="flex flex-col gap-2 px-4 py-3 text-sm hover:bg-neutral-50 dark:hover:bg-neutral-900/50">
-      <div className="flex items-center gap-3">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-center gap-3 md:flex-nowrap">
+        <div className="min-w-0 basis-full md:flex-1">
           <div className="flex items-center gap-2">
             <span className="font-mono text-xs text-neutral-500">#{pr.number}</span>
-            <span className="truncate font-medium">{pr.title}</span>
+            <span className="break-words font-medium md:truncate">{pr.title}</span>
             {pr.state !== 'OPEN' && <Pill tone={state.tone} label={state.label} />}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-neutral-500">

@@ -1,8 +1,13 @@
+import { createApi } from '../app/api'
+import { browserHarness, fakeBrowser } from '../../../test/fake-browser'
+import { STOCK_REVIEW_PROMPT, workflowTemplate } from '../../shared/board/workflowTemplates'
+import type { PrReviewEvidence } from '../../shared/review/types'
+import { createPrs } from '../review/prs'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import type { PushEvent } from '../../shared/app/types'
@@ -19,6 +24,81 @@ import { slug } from './checkout'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from '../../shared/execution/protocol'
 
 const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
+const noticedFake: Harness = { ...fake, promptNote: (permission) => permission === 'full' ? '' : 'NOTICE FOR FAKE' }
+const noticedOther: Harness = { ...fakeOther, promptNote: (permission) => permission === 'full' ? '' : 'NOTICE FOR OTHER' }
+
+test('read-only notices are prepended to saved prompts for renamed and custom columns', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [noticedFake] })
+  db.updateColumn(plan.id, { name: 'Renamed stage', trigger: trigger('echo', 'Previously saved instructions for renamed stage') })
+  const id = db.createTask(boardId, plan.id, 'renamed')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('NOTICE FOR FAKE')
+  expect(turn.indexOf('NOTICE FOR FAKE')).toBeLessThan(turn.indexOf('Previously saved instructions for renamed stage'))
+
+  const customStage = db.addColumn(boardId, 'My custom stage')
+  db.updateColumn(customStage, { trigger: trigger('echo', 'Previously saved instructions for custom stage') })
+  const customId = db.createTask(boardId, customStage, 'custom')
+  runner.onEnter(customId)
+  await until(() => db.getTask(customId).status === 'succeeded')
+  const customTurn = firstUserTurn(db, db.listRuns(customId)[0].id)
+  expect(customTurn).toContain('NOTICE FOR FAKE')
+  expect(customTurn.indexOf('NOTICE FOR FAKE')).toBeLessThan(customTurn.indexOf('Previously saved instructions for custom stage'))
+})
+
+test('parallel read-only harnesses receive only their own notice before their instructions', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [noticedFake, noticedOther] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('echo'), runners: [
+    { harness: noticedFake.id, model: 'echo', prompt: 'Instructions for first' },
+    { harness: noticedOther.id, model: 'echo', prompt: 'Instructions for second' }
+  ] } })
+  const id = db.createTask(boardId, plan.id, 'parallel notices')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id)
+  const byIndex = new Map(runs.map((run) => [run.runner_index, firstUserTurn(db, run.id)]))
+  expect(byIndex.get(0)).toContain('NOTICE FOR FAKE')
+  expect(byIndex.get(0)).toContain('Instructions for first')
+  expect(byIndex.get(0)!.indexOf('NOTICE FOR FAKE')).toBeLessThan(byIndex.get(0)!.indexOf('Instructions for first'))
+  expect(byIndex.get(0)).not.toContain('NOTICE FOR OTHER')
+  expect(byIndex.get(1)).toContain('NOTICE FOR OTHER')
+  expect(byIndex.get(1)).toContain('Instructions for second')
+  expect(byIndex.get(1)!.indexOf('NOTICE FOR OTHER')).toBeLessThan(byIndex.get(1)!.indexOf('Instructions for second'))
+  expect(byIndex.get(1)).not.toContain('NOTICE FOR FAKE')
+})
+
+test('a new session in a read-only column has full permission and no read-only notice', async () => {
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [noticedFake] })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'saved read-only prompt') })
+  const id = db.createTask(boardId, plan.id, 'writable override')
+  runner.newSession(id, 'Writable override instructions')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('Writable override instructions')
+  expect(turn).not.toContain('NOTICE FOR FAKE')
+})
+
+test('a relaunched read-only session receives the notice and resumes its stored session id', async () => {
+  const { db, boardId, plan, runner, trigger, restart } = setup({ harnesses: [noticedFake] })
+  db.updateColumn(plan.id, { trigger: trigger('ask', 'Saved read-only instructions') })
+  const id = db.createTask(boardId, plan.id, 'resume notice')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const prior = db.listRuns(id)[0]
+  const sessionId = prior.session_id!
+  runner.killAll({ force: true })
+  await until(() => runner.activeCount() === 0)
+  db.recover()
+  restart().answer(id, 'resume answer')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].session_id === sessionId)
+  const events = db.runEvents(prior.id)
+  const turns = events.filter((event) => event.kind === 'user').map((event) => (event as { text: string }).text)
+  expect(turns[0]).toContain('NOTICE FOR FAKE')
+  expect(turns[0]).toContain('Saved read-only instructions')
+  expect(turns[1]).toContain('NOTICE FOR FAKE')
+  expect(events).toContainEqual({ kind: 'text', text: `resumed:${sessionId}` })
+})
 
 test('render fills known vars and blanks unknown ones', () => {
   expect(render('{{task.title}} on {{ branch }} {{nope}}!', { 'task.title': 'T', branch: 'b' })).toBe('T on b !')
@@ -26,6 +106,8 @@ test('render fills known vars and blanks unknown ones', () => {
 
 test('markerOf reads [DONE] / [FAILED] / [QUESTION] at the end of a reply', () => {
   expect(markerOf('All good.\n[DONE]')).toEqual({ type: 'done', text: 'All good.' })
+  expect(markerOf('Could not verify the behavior.\n[INCONCLUSIVE] missing staging access, so production behavior cannot be checked.')).toEqual({ type: 'inconclusive', text: 'Could not verify the behavior.\nmissing staging access, so production behavior cannot be checked.' })
+  expect(markerOf('[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
   expect(markerOf('All good. **[DONE]**\n')).toEqual({ type: 'done', text: 'All good.' })
   expect(markerOf('Tried.\n[FAILED] no access')).toEqual({ type: 'failed', text: 'Tried.\nno access' })
   expect(markerOf('Two options.\n[QUESTION]\nPostgres or SQLite?\nI recommend SQLite.'))
@@ -72,14 +154,18 @@ function setup(o: {
   verifier?: RunnerDeps['verifier']
   git?: Partial<RunnerDeps['git']>
   spawn?: RunnerDeps['spawn']
+  browser?: RunnerDeps['browser']
   diffs?: string[]
   merge?: RunnerDeps['git']['merge']
   headSha?: (dir: string) => Promise<string>
   log?: string
   stat?: string
   harnesses?: Harness[]
+  collectPrReviewEvidence?: RunnerDeps['collectPrReviewEvidence']
+  dbFile?: string
+  attachments?: (db: ReturnType<typeof createDb>) => RunnerDeps['attachments']
 } = {}) {
-  const db = createDb(':memory:')
+  const db = createDb(o.dbFile ?? ':memory:')
   db.startUsageCollection()
   db.saveSettings({
     maxConcurrency: o.maxConcurrency ?? 3,
@@ -92,15 +178,17 @@ function setup(o: {
   const [backlog, plan, build, review] = db.getBoard(boardId).columns
   db.updateColumn(review.id, { trigger: null })
   const events: PushEvent[] = []
-  const root = mkdtempSync(join(tmpdir(), 'baton-runner-'))
+  const root = mkdtempSync(join(tmpdir(), 'baton runner-'))
   const merges: [string, string][] = [] // [worktree, branch]
   const notes: string[] = [] // notification titles
   const diffs: { dir: string; base: string; from?: string }[] = []
   const heads = new Map<string, string>() // worktree → its fake HEAD (tests that care set it)
   const branches = new Set<string>() // local branches the fake repo already has
   const deps: RunnerDeps = {
-    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier,
+    db, harnesses: o.harnesses ?? [fake], spawn: o.spawn ?? spawn, verifier: o.verifier, browser: o.browser, attachments: o.attachments?.(db),
+    collectPrReviewEvidence: o.collectPrReviewEvidence,
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async (_r, name) => branches.has(name),
       diff: async (dir, base, opts) => { diffs.push({ dir, base, from: opts?.from }); return o.diffs?.[diffs.length - 1] ?? 'DIFF' },
@@ -112,6 +200,7 @@ function setup(o: {
       logOneline: async () => o.log ?? 'abc123 Build the widget',
       diffStat: async () => o.stat ?? ' src/x.ts | 2 +-',
       isAncestor: async (_repo, a, b) => a === b,
+      remoteUrl: async () => 'https://github.com/acme/widget.git',
       ...o.git
     },
     resolveBin: () => process.execPath,
@@ -127,7 +216,7 @@ function setup(o: {
   return {
     db, boardId, backlog, plan, build, review, runner, events, trigger, merges, notes, diffs, heads, root, branches,
     diffCalls: () => diffs.length,
-    restart: () => createRunner(deps)
+    restart: (database = db) => createRunner({ ...deps, db: database })
   }
 }
 
@@ -144,6 +233,669 @@ const firstUserTurn = (db: ReturnType<typeof createDb>, runId: number) =>
   (db.runEvents(runId).find((e) => e.kind === 'user') as { text: string } | undefined)?.text ?? ''
 const runWithInfo = (db: ReturnType<typeof createDb>, taskId: number, prefix: string) =>
   db.listRuns(taskId).find((r) => db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith(prefix)))
+
+const passingPrEvidence = (number: number): PrReviewEvidence => ({
+  requestedNumber: number, source: 'GitHub',
+  identity: { available: true, value: { number, url: `https://github.com/acme/widget/pull/${number}` } },
+  metadata: { title: { available: true, value: 'PR title' }, description: { available: true, value: 'PR body' }, headRefName: { available: true, value: 'feature' }, baseRefName: { available: true, value: 'main' }, headRefOid: 'head-1' },
+  changedFiles: { available: true, value: ['src/feature.ts'] },
+  diff: { available: true, value: 'PR-DIFF-DETAIL' }, diffTruncated: false,
+  checks: { available: true, value: [{ name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }] },
+  revision: { status: 'verified', headRefOid: 'head-1' }
+})
+
+test('saved single Review prompt receives local and GitHub evidence without placeholders', async () => {
+  let collections = 0
+  const { db, boardId, build, review, runner, trigger, diffs } = setup({
+    diffs: ['BASELINE-DIFF'],
+    git: { isDirty: async () => true },
+    collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) }
+  })
+  db.updateColumn(review.id, { trigger: trigger('echo', STOCK_REVIEW_PROMPT) })
+  const id = db.createTask(boardId, review.id, 'Review this change')
+  db.setTaskState(id, { pr_number: 7, pr_url: 'https://github.com/acme/widget/pull/7' })
+  db.setScriptConfig(boardId, { scripts_required: 0, scripts: [{ id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '.', env: {}, required: true, timeoutSeconds: 60 }] })
+  const outputRef = 'review-script-output'
+  db.saveVerificationRun({ board_id: boardId, task_id: id, check_id: 'unit', commit_sha: 'old-revision', cmd: 'npm', args: ['test'], cwd: '.', worktree_dirty: 0, outcome: 'passed', exit_code: 0, output_ref: outputRef })
+  db.saveVerificationOutput({ output_ref: outputRef, board_id: boardId, content: 'all tests passed' })
+  const buildRun = db.createRun({ task_id: id, column_id: build.id, harness: 'fake', model: 'echo', build_role: build.build_role })
+  db.finishRun(buildRun, true, 'Build agent reports compilation passed.', { worktree: '/repo/build', branch: 'feature', head_sha: 'old-revision' })
+  db.saveArtifact({ task_id: id, run_id: buildRun, column_id: db.getBoard(boardId).columns.find((c) => c.name === 'Build')!.id, name: 'test-report.md', content: 'Agent-reported test summary.' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('Inspect the evidence Baton supplies below and the diff')
+  expect(turn).toContain('## Runtime review evidence')
+  expect(turn).toContain('BASELINE-DIFF')
+  expect(turn).toContain('PR-DIFF-DETAIL')
+  expect(turn).toContain('CI: SUCCESS')
+  expect(turn).toContain('src/feature.ts')
+  expect(turn).toContain('Unit tests (unit)')
+  expect(turn).toContain('Outcome: passed')
+  expect(turn).toContain('Freshness: stale')
+  expect(turn).toContain('Current worktree: dirty')
+  expect(turn).toContain('all tests passed')
+  expect(turn).toContain('agent-reported; not a check result')
+  expect(turn).toContain('Agent-reported test summary.')
+  expect(diffs).toHaveLength(1)
+  expect(diffs[0]?.from).toMatch(/^sha:/)
+  expect(collections).toBe(1)
+})
+
+test('a custom Build stage records evidence while Plan and earlier Review runs stay out of the snapshot', async () => {
+  const { db, boardId, plan, review, runner, trigger } = setup()
+  const build = db.addColumn(boardId, 'Implement feature')
+  db.updateColumn(build, { build_role: 'build', trigger: trigger('echo', 'Custom Build summary', review.id, null, 'full') })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'Plan-only summary', build) })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Audit the result') })
+  const id = db.createTask(boardId, plan.id, 'Custom workflow')
+  const previous = db.createRun({ task_id: id, column_id: review.id, harness: 'fake', model: 'echo' })
+  db.finishRun(previous, false, 'Old review-only summary')
+  db.saveArtifact({ task_id: id, run_id: previous, column_id: review.id, name: 'test-review.md', content: 'Old review-only artifact' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.getTask(id).column_id === review.id)
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('Custom Build summary')
+  expect(turn).not.toContain('Plan-only summary')
+  expect(turn).not.toContain('Old review-only summary')
+  expect(turn).not.toContain('Old review-only artifact')
+})
+
+test.each(['single', 'parallel'])('custom steps need no stage setting: a %s reviewer gets the diff and the build report', async (mode) => {
+  const { db, boardId, plan, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'] })
+  const write = db.addColumn(boardId, 'Write it')
+  const audit = db.addColumn(boardId, 'Audit')
+  db.updateColumn(write, { trigger: trigger('echo', 'Report from the custom step', audit, null, 'full') })
+  db.updateColumn(audit, { trigger: mode === 'single' ? trigger('stock-inconclusive', 'Look it over', null, write)
+    : { ...fanoutTrigger([{ model: 'stock-inconclusive', prompt: 'Look it over' }, { model: 'stock-inconclusive', prompt: 'Look again' }]), onFailure: write } })
+  const id = db.createTask(boardId, write, 'Custom lane')
+  const asked = db.createRun({ task_id: id, column_id: plan.id, harness: 'fake', model: 'echo' })
+  db.finishRun(asked, true, 'Plan chat')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id)).toMatchObject({ column_id: audit, failure_bounces: 0 })
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('LOCAL-DIFF')
+  expect(turn).toContain('Report from the custom step')
+  expect(turn).not.toContain('Plan chat')
+})
+
+test.each(['single', 'parallel'])('an epic card gets bounded background and its scope, not other cards\' content (%s)', async (mode) => {
+  const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
+  const epic = db.createEpic(boardId, 'Search', `Use trigram matching. ${'detail '.repeat(3_000)}`, '#000000')
+  const id = db.createTask(boardId, plan.id, 'Index the cards')
+  db.updateTask(id, { epic_id: epic })
+  for (let i = 0; i < 200; i++) db.updateTask(db.createTask(boardId, backlog.id, `Sibling ${i}`, 'SIBLING DETAILS'), { epic_id: epic })
+  db.createTask(boardId, backlog.id, 'Outside the epic')
+  db.updateColumn(plan.id, { trigger: mode === 'single' ? trigger('echo', 'My own prompt')
+    : fanoutTrigger([{ model: 'echo', prompt: 'My own prompt' }, { model: 'echo', prompt: 'My own prompt' }]) })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  for (const run of db.listRuns(id)) {
+    const turn = firstUserTurn(db, run.id)
+    expect(turn).toContain('My own prompt')
+    expect(turn).toContain('Use trigram matching.')
+    expect(turn).toContain('Sibling 0')
+    expect(turn).toMatch(/… and \d+ more/)
+    expect(turn).toContain('## Before you start')
+    expect(turn).not.toContain('SIBLING DETAILS')
+    expect(turn).not.toContain('Outside the epic')
+    expect(turn.length).toBeLessThan(12_000)
+  }
+
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Epic: {{epic.description}}', null, build.id) })
+  db.moveTask(id, review.id, 0)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].column_id === review.id)
+  const reviewTurn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(reviewTurn.match(/Use trigram matching/g)).toHaveLength(1)
+  expect(reviewTurn).toContain('## Scope of this review')
+  expect(reviewTurn).not.toContain('## Before you start')
+})
+
+test('a card without an epic gets the scope check and no background; a PR review gets neither', async () => {
+  const { db, boardId, plan, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(plan.id, { trigger: trigger('echo', 'Plan it') })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review it') })
+  const ids = [db.createTask(boardId, plan.id, 'Alone'), db.createTask(boardId, review.id, 'PR #51')]
+  ids.forEach((id) => runner.onEnter(id))
+  await until(() => ids.every((id) => db.getTask(id).status === 'succeeded'))
+  const [alone, pr] = ids.map((id) => userTurns(db, id)[0])
+  expect(alone).toContain('## Before you start')
+  expect(alone).not.toContain('## Background')
+  expect(pr).not.toMatch(/## (Before you start|Scope of this review|Background)/)
+})
+
+test('stock Default Review keeps evidence gaps inconclusive and routes confirmed defects to Build', async () => {
+  const { db, boardId, review, build, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'] })
+  db.updateColumn(build.id, { trigger: null })
+  db.updateColumn(review.id, { trigger: trigger('stock-inconclusive', STOCK_REVIEW_PROMPT, null, build.id) })
+  const uncertain = db.createTask(boardId, review.id, 'Review with a missing check')
+  runner.onEnter(uncertain)
+  await until(() => db.getTask(uncertain).status === 'failed')
+  expect(db.getTask(uncertain)).toMatchObject({ column_id: review.id, failure_bounces: 0 })
+  expect(db.listRuns(uncertain)[0]?.outcome).toBe('inconclusive')
+  expect(db.listRuns(uncertain)[0]?.summary).toContain('required current-revision check output is unavailable')
+  expect(firstUserTurn(db, db.listRuns(uncertain)[0]!.id)).toContain('Freshness:')
+
+  db.updateColumn(review.id, { trigger: trigger('stock-defect', STOCK_REVIEW_PROMPT, null, build.id) })
+  const defect = db.createTask(boardId, review.id, 'Review a confirmed defect')
+  runner.onEnter(defect)
+  await until(() => db.getTask(defect).column_id === build.id && db.getTask(defect).status === 'failed')
+  expect(db.getTask(defect).failure_bounces).toBe(1)
+  expect(db.listRuns(defect)[0]?.summary).toContain('Preserve existing writes when the field is omitted.')
+})
+
+test('a truncated local diff tells Review to read the full change in its checkout instead', async () => {
+  const { db, boardId, review, runner, trigger } = setup({ diffs: ['d'.repeat(20_000) + 'DIFF TAIL'], stat: ' src/omitted.ts | 9 +++++++++' })
+  db.updateColumn(review.id, { trigger: trigger('echo', 'Review this') })
+  const id = db.createTask(boardId, review.id, 'Big change')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).not.toContain('DIFF TAIL')
+  expect(turn).toContain('Local diff truncated')
+  expect(turn).toContain('Your working directory is this checkout')
+  expect(turn).toContain('src/omitted.ts')
+  expect(turn).toContain('a truncated excerpt is not missing evidence')
+})
+
+test('an inconclusive review survives reopening, can be rerun, and leaves its dependent queued', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-review-restart-')), 'db.sqlite')
+  const { db, boardId, plan, review, build, runner, trigger, restart } = setup({ dbFile: file })
+  db.updateColumn(review.id, { trigger: trigger('stock-inconclusive', STOCK_REVIEW_PROMPT, null, build.id) })
+  const id = db.createTask(boardId, review.id, 'Needs check evidence')
+  const dependent = db.createTask(boardId, plan.id, 'Dependent')
+  db.setBlockers(dependent, [id])
+  runner.onEnter(dependent)
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(dependent).status).toBe('queued')
+  db.close()
+
+  const reopened = createDb(file)
+  try {
+    reopened.recover()
+    expect(reopened.getTask(id)).toMatchObject({ column_id: review.id, failure_bounces: 0 })
+    expect(reopened.listRuns(id)[0].outcome).toBe('inconclusive')
+    const resumed = restart(reopened)
+    resumed.retry(id)
+    await until(() => reopened.getTask(id).status === 'failed')
+    expect(reopened.getTask(id)).toMatchObject({ column_id: review.id, failure_bounces: 0 })
+    expect(reopened.listRuns(id)[0].outcome).toBe('inconclusive')
+    expect(userTurns(reopened, id)).toHaveLength(2)
+    expect(userTurns(reopened, id)[1]).toContain('Runtime review evidence')
+    expect(reopened.getTask(dependent).status).toBe('queued')
+    expect(reopened.listRuns(dependent)).toHaveLength(0)
+  } finally { reopened.close() }
+})
+
+test.each([
+  ['ok', 'chatty', 'done', 0],
+  ['ok', 'stock-inconclusive', 'done', 0],
+  ['stock-inconclusive', 'stock-inconclusive', 'inconclusive', 0],
+  ['stock-defect', 'stock-inconclusive', 'failed', 1],
+  ['ask', 'stock-inconclusive', 'done', 0]
+] as const)('parallel %s and %s reviews aggregate as %s and attribute both results', async (first, second, outcome, bounces) => {
+  let collections = 0
+  const { db, boardId, review, build, runner } = setup({
+    collectPrReviewEvidence: async (_repo, number) => {
+      collections++
+      return { ...passingPrEvidence(number), diff: { available: true, value: `Revision snapshot ${collections}` } }
+    }
+  })
+  db.updateColumn(build.id, { trigger: null })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: { ...fanoutTrigger([{ model: first, prompt: 'First reviewer' }, { model: second, prompt: 'Second reviewer' }]), onFailure: build.id } })
+  const id = db.createTask(boardId, review.id, 'PR #38')
+  runner.onEnter(id)
+  if (first === 'ask') {
+    await until(() => db.getTask(id).status === 'waiting')
+    runner.answer(id, 'Use the updated output')
+  }
+  await until(() => db.getTask(id).status === (outcome === 'done' ? 'succeeded' : 'failed'))
+  const runs = db.listRuns(id)
+  const group = db.getFanoutGroup(runs[0].fanout_group_id!)!
+  expect(group.outcome).toBe(outcome)
+  expect(db.getTask(id)).toMatchObject({ column_id: bounces ? build.id : review.id, failure_bounces: bounces })
+  const summary = group.combined_summary!
+  for (const run of runs) {
+    const part = summary.split('## ').find((line) => line.startsWith(run.runner_label!))!
+    expect(part).toContain(run.summary)
+  }
+  if (first === 'ask') {
+    const asked = runs.find((run) => run.runner_index === 0)!
+    const turns = db.runEvents(asked.id).flatMap((e) => e.kind === 'user' ? [e.text] : [])
+    expect(turns).toHaveLength(2)
+    expect(turns[0]).toContain('Revision snapshot 1')
+    expect(turns[1]).toContain('Revision snapshot 2')
+    expect(turns[1]).toContain('Use the updated output')
+  }
+})
+
+test('a PR review keeps going when one reviewer lacks evidence, and the next step is told about the gap', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(build.id, { review_role: 'pr-review', trigger: trigger('echo', 'Draft from:\n{{prev.summary}}') })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: {
+    ...fanoutTrigger([{ model: 'ok', prompt: 'A' }, { model: 'stock-inconclusive', prompt: 'B' }]), onSuccess: build.id
+  } })
+  const id = db.createTask(boardId, review.id, 'PR #60')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === build.id && db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('— Inconclusive')
+  expect(turn).toContain('required current-revision check output is unavailable')
+  expect(turn).toContain('Use [FAILED] only if the review itself could not run.') // even when the saved prompt says otherwise
+})
+
+test('a PR review without a PR asks for it before starting reviewers, and the answer lands on the card', async () => {
+  const { db, boardId, review, runner, notes } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: fanoutTrigger([{ model: 'ok', prompt: 'A' }, { model: 'ok', prompt: 'B' }]) })
+  const id = db.createTask(boardId, review.id, 'Review the login change', 'Look at sessions.')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0].question).toContain('Which pull request')
+  expect(notes).toEqual(['Question: Review the login change'])
+  runner.answer(id, 'not sure') // still no PR: ask again
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'waiting')
+  runner.answer(id, '61')
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.getTask(id).description).toContain('PR: 61')
+  expect(userTurns(db, id)[0]).toContain('PR-DIFF-DETAIL')
+})
+
+test('new cards wait for their workflow\'s guidance card and start without it when it fails', async () => {
+  for (const [model, expected] of [['ok', true], ['stock-defect', false]] as const) {
+    const { db, boardId, plan, build, runner, trigger, merges, notes } = setup({ maxConcurrency: 4 })
+    db.updateColumn(plan.id, { trigger: trigger(model, 'Write AGENTS.md', null, null, 'full') })
+    const qa = db.createWorkflowWithStages(boardId, 'QA', [{ name: 'Write', trigger: { ...trigger('ok'), permission: 'full' }, onSuccess: null, onFailure: null }])
+    const guidance = db.createTask(boardId, plan.id, 'Guidance', '## QA browser testing')
+    db.setGuidance(qa.id, guidance)
+    runner.onEnter(guidance)
+    const card = db.createTask(boardId, qa.entry_column_id, 'Test login')
+    const other = db.createTask(boardId, build.id, 'Unrelated')
+    ;[card, other].forEach((id) => runner.onEnter(id))
+    expect(db.getTask(card)).toMatchObject({ status: 'queued', blocked_by: [guidance] })
+    expect(db.getTask(other).blocked_by).toEqual([])
+    await until(() => db.getTask(card).status === 'succeeded')
+    expect(merges.map(([, branch]) => branch).includes('guidance')).toBe(expected)
+    expect(notes.includes('Continuing without: Guidance')).toBe(!expected)
+  }
+})
+
+test('stock Review PR fan-out aggregates evidence gaps as inconclusive instead of routing to Build', async () => {
+  let collections = 0
+  const { db, boardId, review, build, runner, trigger } = setup({
+    maxConcurrency: 4,
+    collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) }
+  })
+  db.updateColumn(build.id, { trigger: null })
+  const stockRunners = workflowTemplate('pr-review')!.stages.find((s) => s.role === 'pr-review')!.agent!.runners
+    .map((r) => ({ harness: 'fake' as const, model: 'stock-inconclusive', prompt: r.prompt }))
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: {
+    ...trigger('stock-inconclusive', stockRunners[0]!.prompt, null, build.id), runners: stockRunners
+  } })
+  const id = db.createTask(boardId, review.id, 'Review PR #91')
+  db.setTaskState(id, { pr_number: 91, pr_url: 'https://github.com/acme/widget/pull/91' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'failed')
+  expect(db.getTask(id).column_id).toBe(review.id)
+  expect(db.getTask(id).failure_bounces).toBe(0)
+  const runs = db.listRuns(id)
+  expect(runs.map((run) => run.outcome)).toEqual(Array(4).fill('inconclusive'))
+  const turns = runs.map((run) => firstUserTurn(db, run.id))
+  expect(turns).toHaveLength(4)
+  for (const turn of turns) {
+    expect(turn).toContain('PR-DIFF-DETAIL')
+    expect(turn).toContain('CI: SUCCESS')
+    expect(turn).toMatch(/revision:/i)
+    expect(turn).toContain('Freshness:')
+  }
+  expect(collections).toBe(1)
+})
+
+test('parallel reviewers share one PR evidence snapshot, including missing components', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { trigger: {
+    ...trigger('echo', 'saved base prompt'),
+    runners: [{ harness: 'fake', model: 'echo', prompt: 'Reviewer A saved prompt' }, { harness: 'fake', model: 'echo', prompt: 'Reviewer B saved prompt' }]
+  } })
+  const id = db.createTask(boardId, review.id, 'Review this change')
+  db.setTaskState(id, { pr_number: 8, pr_url: 'https://github.com/acme/widget/pull/8' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turns = db.listRuns(id).map((run) => firstUserTurn(db, run.id))
+  expect(turns).toHaveLength(2)
+  expect(turns.some((turn) => turn.includes('Reviewer A saved prompt'))).toBe(true)
+  expect(turns.some((turn) => turn.includes('Reviewer B saved prompt'))).toBe(true)
+  for (const turn of turns) {
+    expect(turn).toContain('PR-DIFF-DETAIL')
+    expect(turn).toContain('CI: SUCCESS')
+    expect(turn).toContain('src/feature.ts')
+  }
+  expect(turns[0]?.match(/## Runtime review evidence/g)).toHaveLength(1)
+  expect(turns[1]?.match(/## Runtime review evidence/g)).toHaveLength(1)
+  expect(collections).toBe(1)
+})
+
+test('conflicting PR references produce a reason and do not issue a GitHub lookup', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, review.id, 'Review PR #9', 'PR: #10')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(userTurns(db, id)[0]).toContain('conflicting PR references were found (#9, #10)')
+  expect(collections).toBe(0)
+})
+
+test.each([
+  ['linked PR', 'Add 3 retries and fix #12', 'Follow-up to PR 9', 5],
+  ['PR URL', 'Fix 2 bugs (#45)', 'https://github.com/acme/widget/pull/46', 46],
+  ['named PR', 'Review PR #47 in 3 steps', 'Fixes #12', 47],
+  ['hash reference', 'Fix 2 bugs (#48)', '', 48],
+  ['bare number', 'Review 49', '', 49]
+] as const)('the most authoritative PR reference wins: %s', async (kind, title, description, expected) => {
+  const requested: number[] = []
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { requested.push(number); return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, review.id, title, description)
+  if (kind === 'linked PR') db.setTaskState(id, { pr_number: 5, pr_url: 'https://github.com/acme/widget/pull/5' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(requested).toEqual([expected])
+  expect(userTurns(db, id)[0]).toContain('PR-DIFF-DETAIL')
+})
+
+test('a PR review stage after Build also receives the recorded Build evidence, without the local diff', async () => {
+  const { db, boardId, build, review, runner, trigger } = setup({ diffs: ['LOCAL-DIFF'], collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(build.id, { trigger: trigger('echo', 'Build summary for the PR', review.id, null, 'full') })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, build.id, 'PR #50')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded' && db.getTask(id).column_id === review.id)
+  const turn = firstUserTurn(db, db.listRuns(id)[0].id)
+  expect(turn).toContain('PR-DIFF-DETAIL')
+  expect(turn).toContain('agent-reported; not a check result')
+  expect(turn).toContain('Build summary for the PR')
+  expect(turn).not.toContain('LOCAL-DIFF')
+})
+
+test('a PR URL for another repository is rejected before lookup', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review the PR') })
+  const id = db.createTask(boardId, review.id, 'https://github.com/other/project/pull/17')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('does not match this board')
+  expect(turn).toContain('no PR lookup was made')
+  expect(collections).toBe(0)
+})
+
+test('Review eligibility survives renaming and a different stage named Review stays ineligible', async () => {
+  const { db, boardId, review, runner, trigger, diffCalls } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(review.id, { name: 'Audit', trigger: trigger('echo', 'Saved instructions without evidence placeholders') })
+  const eligible = db.createTask(boardId, review.id, 'Eligible')
+  db.setTaskState(eligible, { pr_number: 20 })
+  runner.onEnter(eligible)
+  await until(() => db.getTask(eligible).status === 'succeeded')
+  const turn = userTurns(db, eligible)[0]
+  expect(turn).toContain('Saved instructions without evidence placeholders')
+  expect(turn).toContain('## Runtime review evidence')
+  expect(turn).toContain('PR-DIFF-DETAIL')
+  expect(turn).toContain('CI: SUCCESS')
+  expect(diffCalls()).toBe(1)
+
+  const unmarked = db.addColumn(boardId, 'Review')
+  db.updateColumn(unmarked, { trigger: trigger('echo', 'A read-only stage with a similar name') })
+  const ordinary = db.createTask(boardId, unmarked, 'Ordinary')
+  runner.onEnter(ordinary)
+  await until(() => db.getTask(ordinary).status === 'succeeded')
+  expect(userTurns(db, ordinary)[0]).not.toContain('Runtime review evidence')
+  expect(diffCalls()).toBe(1)
+})
+
+test('Review resolves PR URLs in the card and reports partial and truncated GitHub evidence', async () => {
+  let requested = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => {
+    requested = number
+    const evidence = passingPrEvidence(number)
+    return {
+      ...evidence,
+      identity: { available: false, reason: 'GitHub did not return usable PR identity metadata.' },
+      changedFiles: { available: false, reason: 'GitHub returned an invalid files list.' },
+      diff: { available: false, reason: 'GitHub diff endpoint was unavailable.' },
+      diffTruncated: true,
+      revision: { status: 'changed', headRefOid: 'head-old', observedHeadRefOid: 'head-new', reason: 'The PR head changed during collection.' }
+    }
+  } })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review this saved prompt') })
+  const id = db.createTask(boardId, review.id, 'Review https://github.com/acme/widget/pull/22')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(requested).toBe(22)
+  expect(turn).toContain('Identity\nUnavailable: GitHub did not return usable PR identity metadata.')
+  expect(turn).toContain('CI: SUCCESS')
+  expect(turn).toContain('Freshness: stale')
+  expect(turn).toContain('Changed files\nUnavailable: GitHub returned an invalid files list.')
+  expect(turn).toContain('Diff\nUnavailable: GitHub diff endpoint was unavailable.')
+  expect(turn).toContain('GitHub diff was truncated')
+  expect(turn).toContain('Head revision: changed')
+  expect(turn).toContain('head-new')
+})
+
+test('large GitHub responses retain branch names, checks, diff and revision through collection and delivery', async () => {
+  const diffStart = 'diff --git a/feature.ts b/feature.ts'
+  const prs = createPrs({
+    gh: async (args) => ({
+      code: 0, stderr: '', stdout: JSON.stringify(args.at(-1) === 'headRefOid' ? { headRefOid: 'pr-revision' } : {
+        number: 37, title: 'Large feature', url: 'https://github.com/acme/widget/pull/37', headRefName: 'feature-branch',
+        baseRefName: 'target-branch', headRefOid: 'pr-revision', files: [{ path: 'feature.ts' }],
+        statusCheckRollup: [{ name: 'CI', conclusion: 'SUCCESS' }], body: 'D'.repeat(120_000) + 'DESCRIPTION TAIL'
+      })
+    }),
+    ghDiff: async () => ({ code: 0, stderr: '', stdout: `${diffStart}
+${'d'.repeat(75_000)}DIFF TAIL`, truncated: false })
+  })
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: (path, number) => prs.collectReviewEvidence(path, number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review {{ diff }}') })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const text = userTurns(db, id)[0]
+  for (const part of ['Head branch: feature-branch', 'Base branch: target-branch', 'CI: SUCCESS',
+    diffStart, 'Head revision: verified (pr-revision)', 'Full diff saved to', 'Description truncated']) {
+    expect(text).toContain(part)
+  }
+  expect(text).not.toContain('DESCRIPTION TAIL')
+  expect(text).not.toContain('DIFF TAIL')
+  expect(text.length).toBeLessThan(45_000)
+})
+
+const bigPrEvidence = (number: number, extra: Partial<PrReviewEvidence> = {}): PrReviewEvidence => ({
+  ...passingPrEvidence(number), diff: { available: true, value: `${'d'.repeat(30_000)}DIFF TAIL` }, ...extra
+})
+/** The diff file a review turn points its reader at. */
+const diffFile = (turn: string) => turn.match(/Full diff saved to (.+\.diff)$/m)?.[1] ?? ''
+
+test('a PR diff too long for the prompt is saved to a file every reviewer can read', async () => {
+  const addDirs: string[][] = []
+  const harness: Harness = { ...fake, sessionArgs: (options) => { addDirs.push(options.addDirs ?? []); return fake.sessionArgs(options) } }
+  const { db, boardId, review, runner, trigger } = setup({ harnesses: [harness], collectPrReviewEvidence: async (_repo, number) => bigPrEvidence(number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: fanoutTrigger([{ model: 'echo', prompt: 'First' }, { model: 'echo', prompt: 'Second' }]) })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turns = db.listRuns(id).map((run) => firstUserTurn(db, run.id))
+  expect(turns).toHaveLength(2)
+  for (const turn of turns) {
+    expect(turn).not.toContain('DIFF TAIL')
+    expect(readFileSync(diffFile(turn), 'utf8')).toBe(`${'d'.repeat(30_000)}DIFF TAIL`)
+  }
+  expect(addDirs).toHaveLength(2)
+  for (const dirs of addDirs) expect(dirs).toContain(dirname(diffFile(turns[0])))
+})
+
+test('a single PR reviewer can read the diff file, and is told when even the file is incomplete', async () => {
+  const addDirs: string[][] = []
+  const harness: Harness = { ...fake, sessionArgs: (options) => { addDirs.push(options.addDirs ?? []); return fake.sessionArgs(options) } }
+  const { db, boardId, review, runner, trigger } = setup({ harnesses: [harness], collectPrReviewEvidence: async (_repo, number) => bigPrEvidence(number, { diffTruncated: true }) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review it') })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('the file holds only the start of the diff')
+  expect(addDirs[0]).toContain(dirname(diffFile(turn)))
+})
+
+test('a PR diff that fits in the prompt writes no file', async () => {
+  const { db, boardId, review, runner, trigger, root } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review it') })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(userTurns(db, id)[0]).not.toContain('Full diff saved to')
+  expect(existsSync(join(root, '.handoffs'))).toBe(false)
+})
+
+test('a resumed Review gets one fresh evidence snapshot appended to its answer turn', async () => {
+  let collections = 0
+  const { db, boardId, review, runner, trigger } = setup({ collectPrReviewEvidence: async (_repo, number) => { collections++; return passingPrEvidence(number) } })
+  db.updateColumn(review.id, { trigger: trigger('ask', 'Saved reviewer prompt without evidence placeholders') })
+  const id = db.createTask(boardId, review.id, 'Review this change')
+  db.setTaskState(id, { pr_number: 24 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  runner.answer(id, 'continue with the available evidence')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turns = userTurns(db, id)
+  expect(turns[0]).toContain('## Runtime review evidence')
+  expect(turns[1]).toContain('continue with the available evidence')
+  expect(turns[1]).toContain('## Runtime review evidence')
+  expect(turns[1]?.match(/## Runtime review evidence/g)).toHaveLength(1)
+  expect(collections).toBe(2)
+})
+
+test.each([
+  { model: 'ok', action: 'done' },
+  { model: 'fail', action: 'failed' },
+  { model: 'ask', action: 'question' },
+  { model: 'hang', action: 'stop' },
+  { model: 'hang', action: 'delete' }
+])('a full-auto ticket releases its browser on $action', async ({ model, action }) => {
+  const { browser, tokens } = fakeBrowser()
+  const sessionArgs = vi.fn(browserHarness.sessionArgs)
+  const spawnChild = vi.fn<RunnerDeps['spawn']>(spawn)
+  const { db, boardId, build, runner, trigger } = setup({
+    browser, harnesses: [{ ...browserHarness, sessionArgs }], spawn: spawnChild
+  })
+  db.updateColumn(build.id, { trigger: trigger(model, 'go', null, null, 'full') })
+  const taskId = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => Boolean(db.listRuns(taskId)[0]?.session_id))
+
+  const [binding] = browser.mcp.issueToken.mock.calls[0]
+  const token = browser.mcp.issueToken.mock.results[0].value
+  expect(binding).toEqual({ taskId, sessionKey: expect.any(String), permission: 'full' })
+  expect(browser.host.assignTab).toHaveBeenCalledExactlyOnceWith(taskId, binding.sessionKey)
+  expect(browser.host.assignTab.mock.invocationCallOrder[0]).toBeLessThan(browser.mcp.issueToken.mock.invocationCallOrder[0])
+  const [, args, options] = spawnChild.mock.calls[0]
+  expect(options.env).toMatchObject({ BATON_BROWSER_TOKEN: token, BATON_BROWSER_URL: browser.url })
+  expect(args.join(' ')).not.toContain(token)
+  expect(sessionArgs.mock.calls[0][0].browser).toEqual({ url: browser.url, scratchDir: expect.any(String) })
+  expect(userTurns(db, taskId)[0]).toContain('ask the user with [QUESTION] to sign in')
+
+  if (action === 'stop' || action === 'delete') {
+    expect(tokens.get(token)).toEqual(binding)
+    if (action === 'stop') runner.stop(taskId)
+    else {
+      runner.forget(taskId)
+      db.deleteTask(taskId)
+    }
+  }
+  await until(() => !tokens.has(token))
+  expect(browser.mcp.revokeToken).toHaveBeenCalledExactlyOnceWith(token)
+  expect(browser.host.releaseSession).toHaveBeenCalledExactlyOnceWith(binding.sessionKey)
+
+  if (action === 'question') {
+    await until(() => db.getTask(taskId).status === 'waiting')
+    runner.answer(taskId, 'blue')
+    await until(() => db.getTask(taskId).status === 'succeeded')
+    const [resumed] = browser.mcp.issueToken.mock.calls[1]
+    const resumedToken = browser.mcp.issueToken.mock.results[1].value
+    expect(resumed).toMatchObject({ taskId, permission: 'full' })
+    expect(resumed.sessionKey).not.toBe(binding.sessionKey)
+    expect(resumedToken).not.toBe(token)
+    expect(userTurns(db, taskId)[1]).toContain("Baton's browser is available")
+    expect(tokens.size).toBe(0)
+  }
+})
+
+test.each(['disabled setting', 'missing capability', 'unsupported permission', 'missing endpoint'])(
+  'a ticket gets no browser with %s', async (reason) => {
+    const { browser } = fakeBrowser()
+    const harness = reason === 'missing capability' ? fake
+      : reason === 'unsupported permission' ? { ...browserHarness, browser: { full: false, read: true } }
+        : browserHarness
+    const spawnChild = vi.fn<RunnerDeps['spawn']>(spawn)
+    const { db, boardId, build, runner, trigger } = setup({
+      browser: { ...browser, enabled: () => db.getSettings().browserEnabled, url: reason === 'missing endpoint' ? undefined : browser.url },
+      harnesses: [harness], spawn: spawnChild
+    })
+    if (reason === 'disabled setting') db.saveSettings({ browserEnabled: false })
+    db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
+    const taskId = db.createTask(boardId, build.id, 'x')
+    runner.onEnter(taskId)
+    await until(() => db.getTask(taskId).status === 'succeeded')
+    expect(browser.host.assignTab).not.toHaveBeenCalled()
+    expect(browser.mcp.issueToken).not.toHaveBeenCalled()
+    expect(spawnChild.mock.calls[0][2].env).not.toHaveProperty('BATON_BROWSER_TOKEN')
+    expect(spawnChild.mock.calls[0][2].env).not.toHaveProperty('BATON_BROWSER_URL')
+    expect(userTurns(db, taskId)[0]).not.toContain('baton_browser')
+  }
+)
+
+test('a synchronous spawn failure releases the browser binding and its scratch directory', async () => {
+  const { browser, tokens } = fakeBrowser()
+  const sessionArgs = vi.fn(browserHarness.sessionArgs)
+  const { db, boardId, build, runner, trigger } = setup({
+    browser, harnesses: [{ ...browserHarness, sessionArgs }], spawn: () => { throw new Error('Could not spawn') }
+  })
+  db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
+  const taskId = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'failed')
+  const [binding] = browser.mcp.issueToken.mock.calls[0]
+  expect(tokens.size).toBe(0)
+  expect(browser.host.releaseSession).toHaveBeenCalledExactlyOnceWith(binding.sessionKey)
+  expect(existsSync(sessionArgs.mock.calls[0][0].browser!.scratchDir)).toBe(false)
+})
+
+test('disabling the browser leaves the running token valid and applies to the next process', async () => {
+  const { browser, tokens } = fakeBrowser()
+  const { db, boardId, build, runner, trigger } = setup({
+    browser: { ...browser, enabled: () => db.getSettings().browserEnabled }, harnesses: [browserHarness]
+  })
+  db.updateColumn(build.id, { trigger: trigger('hang', 'go', null, null, 'full') })
+  const taskId = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => Boolean(db.listRuns(taskId)[0]?.session_id))
+  db.saveSettings({ browserEnabled: false })
+  expect(tokens.size).toBe(1)
+  runner.stop(taskId)
+  await until(() => db.getTask(taskId).status === 'failed')
+  expect(tokens.size).toBe(0)
+
+  db.updateColumn(build.id, { trigger: trigger('ok', 'go', null, null, 'full') })
+  runner.retry(taskId)
+  await until(() => db.getTask(taskId).status === 'succeeded')
+  expect(browser.mcp.issueToken).toHaveBeenCalledTimes(1)
+})
 
 test('[DONE] routes the card; next column gets a new session with prev.summary', async () => {
   const { db, boardId, backlog, plan, build, review, runner, trigger } = setup()
@@ -535,6 +1287,131 @@ test('a blocked task stays queued until its blocker reaches a done column', asyn
   await until(() => db.getTask(id).status === 'succeeded')
 })
 
+test.each(['single', 'parallel'])('%s waits for both blockers and receives safe, attributed handoff files', async (mode) => {
+  const received: { dir: string; files: string[] }[] = []
+  const harness: Harness = { ...fake, sessionArgs: (options) => {
+    for (const dir of options.addDirs ?? []) {
+      received.push({ dir, files: readdirSync(dir).map((file) => readFileSync(join(dir, file), 'utf8')) })
+    }
+    return fake.sessionArgs(options)
+  } }
+  const { db, boardId, backlog, plan, runner, trigger, merges } = setup({ harnesses: [harness] })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const firstTitle = 'First source /private/fake root/index.txt'
+  const first = db.createTask(boardId, backlog.id, firstTitle)
+  const second = db.createTask(boardId, backlog.id, 'Second source')
+  for (const [id, name] of [[first, 'first'], [second, 'second']] as const) {
+    const run = db.createRun({ task_id: id, column_id: backlog.id, harness: 'fake', model: 'echo' })
+    db.finishRun(run, false, `${name} summary`)
+    db.upsertArtifact(id, `${name} /path/to/file.md`, `${name} artifact`)
+    db.setTaskState(id, { branch: `branch-${name}` })
+  }
+  const transitive = db.createTask(boardId, done.id, 'transitive-only')
+  db.setBlockers(first, [transitive])
+  db.setTaskState(first, { auto_start: 0 })
+  for (let i = 0; i < 80; i++) db.upsertArtifact(first, `long-${i}-${'x'.repeat(100)}.md`, 'a'.repeat(900))
+  const dep = db.createTask(boardId, plan.id, 'dependent')
+  db.setBlockers(dep, [first, second])
+  db.updateColumn(plan.id, { trigger: mode === 'single' ? trigger('echo') : fanoutTrigger([{ model: 'echo', prompt: 'First' }, { model: 'echo', prompt: 'Second' }]) })
+  runner.onEnter(dep)
+  expect(db.getTask(dep).status).toBe('queued')
+  db.moveTask(first, done.id, 0)
+  runner.onEnter(first)
+  expect(db.getTask(dep).status).toBe('queued')
+  expect(db.listRuns(dep)).toHaveLength(0)
+  db.moveTask(second, done.id, 0)
+  runner.onEnter(second)
+  await until(() => db.getTask(dep).status === 'succeeded')
+
+  expect(merges.filter(([dir]) => dir === db.getTask(dep).worktree_path).map(([, branch]) => branch)).toEqual(['branch-first', 'branch-second'])
+  expect(received).toHaveLength(mode === 'single' ? 1 : 2)
+  for (const { dir, files } of received) {
+    expect(dir).toContain('baton runner-')
+    expect(dir).not.toContain('/private/fake root')
+    expect(files).toContain('first artifact')
+    expect(files).toContain('second artifact')
+    const index = files.find((file) => file.startsWith('### Source card'))!
+    const [firstSource, secondSource] = index.split(`### Source card #${db.getTask(second).number}: Second source`)
+    expect(firstSource).toContain(firstTitle)
+    expect(firstSource).toContain('first summary')
+    expect(firstSource).toContain('first artifact')
+    expect(firstSource).not.toContain('second artifact')
+    expect(secondSource).toContain('second summary')
+    expect(secondSource).toContain('second artifact')
+    expect(existsSync(dir)).toBe(false)
+  }
+  for (const run of db.listRuns(dep)) {
+    const section = firstUserTurn(db, run.id).split('## Direct blocker references')[1]!
+    expect(section.length + '## Direct blocker references'.length).toBeLessThanOrEqual(8_000)
+    expect(section).toContain(`Source card #${db.getTask(first).number}: ${firstTitle}`)
+    expect(section).toContain(`Source card #${db.getTask(second).number}: Second source`)
+    expect(section).toContain('first artifact')
+    expect(section).toContain('second artifact')
+    expect(section).not.toContain('transitive-only')
+  }
+})
+
+test.each([2, 45, 100, 300])('every one of %i direct blockers stays visible within the section limit', async (count) => {
+  const { db, boardId, plan, runner, trigger } = setup()
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blockers = Array.from({ length: count }, (_, i) => {
+    const id = db.createTask(boardId, done.id, `Source ${i} ${'long title '.repeat(40)}`)
+    db.upsertArtifact(id, 'report.md', 'r'.repeat(900))
+    return id
+  })
+  const id = db.createTask(boardId, plan.id, 'Dependent')
+  db.setBlockers(id, blockers)
+  db.updateColumn(plan.id, { trigger: trigger('echo') })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const section = '## Direct blocker references' + userTurns(db, id)[0].split('## Direct blocker references')[1]
+  expect(section.length).toBeLessThanOrEqual(8_000)
+  for (const blocker of blockers) expect(section).toMatch(new RegExp(`#${db.getTask(blocker).number}\\b`))
+})
+
+test('handoff files left by a crash are removed when the app starts again', () => {
+  const { root, restart } = setup()
+  const stale = join(root, '.handoffs', 'card-1-stale')
+  mkdirSync(stale, { recursive: true })
+  writeFileSync(join(stale, 'index.txt'), 'old')
+  restart()
+  expect(existsSync(stale)).toBe(false)
+})
+
+test.each(['failure', 'cancel', 'resume', 'parallel resume'])('handoff files are cleaned after %s and available to resumed turns', async (scenario) => {
+  const dirs: string[] = []
+  const harness: Harness = { ...fake, sessionArgs: (options) => {
+    for (const dir of options.addDirs ?? []) {
+      dirs.push(dir)
+      expect(readFileSync(join(dir, 'index.txt'), 'utf8')).toContain('Persisted upstream report')
+    }
+    return fake.sessionArgs(options)
+  } }
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+  const blocker = db.createTask(boardId, done.id, 'Upstream')
+  db.upsertArtifact(blocker, 'report.md', 'Persisted upstream report')
+  const id = db.createTask(boardId, plan.id, 'Dependent')
+  db.setBlockers(id, [blocker])
+  const model = scenario === 'failure' ? 'fail' : scenario === 'cancel' ? 'usagehang' : 'ask'
+  db.updateColumn(plan.id, { trigger: scenario === 'parallel resume'
+    ? fanoutTrigger([{ model, prompt: 'First' }, { model: 'ok', prompt: 'Second' }]) : trigger(model) })
+  runner.onEnter(id)
+  await until(() => dirs.length > 0)
+  if (scenario === 'cancel') {
+    expect(existsSync(dirs[0])).toBe(true)
+    runner.stop(id)
+  }
+  if (scenario.endsWith('resume')) {
+    await until(() => db.getTask(id).status === 'waiting' && runner.activeCount() === 0)
+    const before = dirs.length
+    runner.answer(id, 'Blue')
+    await until(() => db.getTask(id).status === 'succeeded')
+    expect(dirs).toHaveLength(before + 1)
+  } else await until(() => db.getTask(id).status === 'failed')
+  await until(() => dirs.every((dir) => !existsSync(dir)))
+})
+
 test('when a blocker succeeds, a parked dependent moves to the next ⚡ column, runs, and gets the blocker branch merged', async () => {
   const { db, boardId, backlog, plan, build, runner, trigger, merges } = setup()
   db.updateColumn(plan.id, { trigger: trigger('echo', 'plan', build.id) })
@@ -561,6 +1438,7 @@ test('the diff baseline is recorded after blockers are merged, before the agent 
   const order: string[] = []
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       merge: async (_dir, branch) => { order.push(`merge:${branch}`); return { ok: true, changed: false, conflicts: [], error: '' } },
       headSha: async () => { order.push('head'); return 'MERGED-HEAD' },
       diff: async (dir, base, opts) => { order.push('diff'); diffs.push({ dir, base, from: opts?.from }); return 'CARD-ONLY-DIFF' }
@@ -590,6 +1468,7 @@ test('later sessions keep the original baseline, so the card’s own changes acc
   let head = 'H1'
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       headSha: async () => head,
       isAncestor: async (_repo, a, b) => a === b || (a === 'H1' && b === 'H2')
     }
@@ -613,6 +1492,7 @@ test('later sessions keep the original baseline, so the card’s own changes acc
 test('a conflicted blocker merge does not become the baseline (blocker content stays out of the card diff)', async () => {
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       merge: async () => ({ ok: false, changed: false, conflicts: ['a.txt'], error: '' }),
       headSha: async () => 'CONFLICTING-HEAD'
     }
@@ -636,6 +1516,7 @@ test('a conflicted blocker merge does not become the baseline (blocker content s
 test('a baseline that is gone or no longer in the card history is re-established from the worktree', async () => {
   const { db, boardId, backlog, plan, runner, diffs } = setup({
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       headSha: async () => 'FRESH-HEAD',
       isAncestor: async () => false // e.g. the branch was recreated: the old baseline is meaningless
     }
@@ -660,7 +1541,7 @@ test('a card entering Done calls the finish hook (not for ⚡ columns)', async (
   const finished: number[] = []
   const runner = createRunner({
     db, harnesses: [fake], spawn, resolveBin: () => null, worktreeRoot: tmpdir(), push: () => {},
-    git: { ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true, logOneline: async () => '', diffStat: async () => '' },
+    git: { branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false, ensureWorktree: async () => {}, branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {}, merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {}, headSha: async () => 'sha', isAncestor: async () => true, logOneline: async () => '', diffStat: async () => '' },
     onFinishColumn: (id) => finished.push(id)
   })
   const id = db.createTask(boardId, cols[0].id, 'x')
@@ -1140,9 +2021,33 @@ test('ticket usage: a PR follow-up stays attributed to pr_review and resumes the
 })
 
 /** A read-only column that runs several fake harness sessions on the same card. */
-const fanoutTrigger = (runners: { model: string; prompt: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
+const fanoutTrigger = (runners: { model: string; prompt: string; effort?: string; harness?: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
   harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
   onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
+})
+
+test('fan-out children each get their own read browser binding', async () => {
+  const { browser, tokens } = fakeBrowser()
+  const { db, boardId, plan, runner } = setup({ browser, harnesses: [browserHarness] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'ok', prompt: 'logic' }, { model: 'ok', prompt: 'design' }]) })
+  const taskId = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(taskId)
+  await until(() => db.getTask(taskId).status === 'succeeded')
+
+  const bindings = browser.mcp.issueToken.mock.calls.map(([binding]) => binding)
+  expect(bindings).toEqual([
+    { taskId, permission: 'read', sessionKey: expect.any(String) },
+    { taskId, permission: 'read', sessionKey: expect.any(String) }
+  ])
+  expect(bindings[0].sessionKey).not.toBe(bindings[1].sessionKey)
+  for (const { sessionKey } of bindings) {
+    expect(browser.host.assignTab).toHaveBeenCalledWith(taskId, sessionKey)
+    expect(browser.host.releaseSession).toHaveBeenCalledWith(sessionKey)
+  }
+  expect(tokens.size).toBe(0)
+  for (const run of db.listRuns(taskId)) {
+    expect(firstUserTurn(db, run.id)).toContain('You can only observe')
+  }
 })
 
 test('fan-out all done: two reviewers start together and route once on success', async () => {
@@ -1640,7 +2545,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 5, binPaths: {} })
   const boardId = db.createBoard('b', '/repo', 'main', 'spy')
   const [backlog, plan] = db.getBoard(boardId).columns
-  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}}', onSuccess: null, onFailure: null } })
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ask', permission: 'read', prompt: 'Inspect {{task.title}} FILES[{{card.files}}]', onSuccess: null, onFailure: null } })
 
   const encoded: { text: string; attachments?: HarnessAttachment[] }[] = []
   const seenAddDirs: (string[] | undefined)[] = []
@@ -1661,6 +2566,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
   const runner = createRunner({
     db, harnesses: [spy], attachments, spawn,
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       ensureWorktree: async (_r, _b, _br, dir) => void mkdirSync(dir, { recursive: true }),
       branchTaken: async () => false, diff: async () => '', isDirty: async () => false, commitAll: async () => {},
       merge: async () => ({ ok: true, changed: false, conflicts: [], error: '' }), abortMerge: async () => {},
@@ -1690,6 +2596,7 @@ test('runner passes task, epic, steering, and answer attachments to the harness 
 
   expect(seenAddDirs[0]).toEqual([attachments.dirForTask(taskId), attachments.dirForEpic(epicId)])
   expect(encoded[0].attachments?.map((a) => a.id)).toEqual([epicDoc.id, taskImg.id])
+  expect(encoded[0].text).toContain(`FILES[${attachments.dirForTask(taskId)}]`)
   expect(encoded[0].text).toContain('mockup.png')
   expect(encoded[0].text).toContain('prd.md')
 
@@ -2104,6 +3011,67 @@ test('a blocked Quick-fix card auto-starts at its own entry, never at Feature Pl
   runner.onEnter(blocker)
   await until(() => db.getTask(id).column_id === quick.entry_column_id && db.getTask(id).status === 'succeeded')
   expect(db.getTask(id).column_id).not.toBe(plan.id)
+})
+
+test('an epic context card gets live epic details in Backlog chat and after entering a workflow', async () => {
+  const { db, boardId, backlog, runner, trigger, root, diffs } = setup()
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'Run QA {{diff}}') })
+  const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
+  const epic = db.createEpic(boardId, 'Search', 'Find archived cards', '#000000')
+  const [implementation] = api.approveDraft(epic, [{ title: 'Index archives', description: 'Include archived titles', blockedBy: [] }])
+  db.updateTask(implementation, { branch: 'index-archives' })
+  const implementationRun = db.createRun({ task_id: implementation, column_id: backlog.id, harness: 'fake', model: 'echo' })
+  db.finishRun(implementationRun, true, 'The index handles title prefixes')
+  const [outside] = api.approveDraft(db.createEpic(boardId, 'Unrelated', '', '#000000'), [{ title: 'Private to another epic', description: '', blockedBy: [] }])
+  const id = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epic)
+  db.setTaskState(id, {
+    branch: 'combined-epic', worktree_path: join(root, 'combined-epic'), epic_base_sha: 'base-before-epic', merge_base: 'combined-tip'
+  })
+  db.updateTask(id, { harness: 'fake', model: 'echo' })
+  api.newTaskSession(id, 'What should we test?')
+  await until(() => db.getTask(id).status === 'succeeded')
+  const [chat] = db.listRuns(id)
+  const prompt = firstUserTurn(db, chat.id)
+  for (const expected of ['What should we test?', 'Find archived cards', 'Include archived titles', 'The index handles title prefixes', 'index-archives', 'QA', 'tasks.json']) {
+    expect(prompt).toContain(expected)
+  }
+  expect(prompt).not.toContain(db.getTask(outside).title)
+  expect(db.getTask(id).column_id).toBe(backlog.id)
+
+  db.updateEpic(epic, { description: 'Find archived cards and match accents' })
+  await api.moveTask(id, qa.entry_column_id, 0, qa.id)
+  await until(() => db.listRuns(id).length === 2 && db.getTask(id).status === 'succeeded')
+  const [stage] = db.listRuns(id)
+  expect(firstUserTurn(db, stage.id)).toContain('Run QA')
+  expect(firstUserTurn(db, stage.id)).toContain('Find archived cards and match accents')
+  expect(firstUserTurn(db, stage.id)).toContain('comparison base is commit base-before-epic')
+  expect(diffs.at(-1)?.from).toBe('base-before-epic')
+  expect(db.getTask(id)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
+})
+
+test('a mixed draft: the QA task waits at its own entry for the code task, then runs only there', async () => {
+  const { db, boardId, backlog, plan, build, runner, trigger } = setup()
+  const qa = db.createWorkflow(boardId, 'QA', 'Write tests')
+  db.updateColumn(qa.entry_column_id, { trigger: trigger('echo', 'test') })
+  const api = createApi({ db, runner, harnesses: [fake] } as unknown as Parameters<typeof createApi>[0])
+  const epic = db.createEpic(boardId, 'Mixed', '', '#000000')
+  const [code, tests] = api.approveDraft(epic, [
+    { title: 'code', description: '', blockedBy: [] }, { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
+  ], true)
+  expect(db.getTask(code).column_id).toBe(plan.id)
+  const verify = db.getBoard(boardId).tasks.find((t) => t.uses_epic_context)!.id
+  expect(db.getTask(tests)).toMatchObject({ column_id: qa.entry_column_id, status: 'queued', blocked: true })
+  expect([...db.getTask(verify).blocked_by].sort()).toEqual([code, tests].sort())
+  runner.pump()
+  expect(db.listRuns(tests)).toEqual([])
+  db.moveTask(code, db.getBoard(boardId).columns.find((c) => c.is_done)!.id, 0)
+  runner.onEnter(code)
+  await until(() => db.getTask(tests).status === 'succeeded')
+  const visited = db.listRuns(tests).map((r) => r.column_id)
+  expect(visited).toEqual([qa.entry_column_id])
+  expect(visited).not.toContain(plan.id)
+  expect(visited).not.toContain(build.id)
 })
 
 test('a script column runs only its selected scripts and routes success', async () => {
@@ -2573,8 +3541,9 @@ test('a manual Review -> Build move starts fresh even when the task has an earli
 })
 
 test('a missing harness session starts one fresh builder from the handoff, without a bounce', async () => {
+  const { browser, tokens } = fakeBrowser()
   const { db, boardId, build, review, runner, trigger } = setup({
-    maxFailureBounces: 2, log: 'LOG-NOSESSION', stat: 'STAT-NOSESSION'
+    browser, harnesses: [browserHarness], maxFailureBounces: 2, log: 'LOG-NOSESSION', stat: 'STAT-NOSESSION'
   })
   db.updateColumn(build.id, { trigger: trigger('nosessionfallbackhang', 'BUILD-PROMPT', review.id, null, 'full') })
   db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
@@ -2609,6 +3578,13 @@ test('a missing harness session starts one fresh builder from the handoff, witho
   expect(turn).toContain('Handoff from the previous builder')
   expect(turn).toContain('LOG-NOSESSION')
   expect(turn).toContain('STAT-NOSESSION')
+  expect(turn).toContain('baton_browser')
+  expect(browser.mcp.issueToken.mock.calls.map(([binding]) => binding.permission)).toEqual(['full', 'read', 'full', 'full'])
+  const resumeToken = browser.mcp.issueToken.mock.results[2].value
+  const fallbackToken = browser.mcp.issueToken.mock.results[3].value
+  expect(tokens.has(resumeToken)).toBe(false)
+  expect([...tokens.keys()]).toEqual([fallbackToken])
+  expect(browser.mcp.revokeToken.mock.invocationCallOrder[2]).toBeLessThan(browser.mcp.issueToken.mock.invocationCallOrder[3])
   expect(turn).not.toContain('Latest review findings')
   expect(runs.filter((r) =>
     db.runEvents(r.id).some((e) => e.kind === 'info' && e.text.startsWith('Could not resume builder session')))).toHaveLength(1)
@@ -2993,4 +3969,284 @@ test('an answer to the resumed builder queued at shutdown replays in the same se
   expect(runs[0].session_id).toBe(builder.session_id)
   expect(db.runEvents(correction.id)).toContainEqual({ kind: 'user', text: 'yes' })
   expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+})
+
+/** The options one session process was started with (what the harness's `sessionArgs` received). */
+type SessionCall = { model?: string; effort?: string; resume?: string }
+/** A harness that records each session start, then plays the fake script. */
+const recording = (base: Harness, calls: SessionCall[]): Harness => ({
+  ...base,
+  sessionArgs: (o) => {
+    calls.push({ model: o.model, effort: o.effort, resume: o.resume })
+    return base.sessionArgs(o)
+  }
+})
+/** A harness with no effort setting: `efforts` absent, so the runner must send and store nothing. */
+const plain: Harness = { ...fake, id: 'plain', name: 'Plain', efforts: undefined }
+const hasInfo = (db: ReturnType<typeof createDb>, runId: number, prefix: string) =>
+  db.runEvents(runId).some((e) => e.kind === 'info' && e.text.startsWith(prefix))
+
+test('a column effort is sent to the harness, stored on the run and shown in the start line', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const [run] = db.listRuns(id)
+  expect(run.effort).toBe('low')
+  expect(calls).toEqual([{ model: 'ok', effort: 'low', resume: undefined }])
+  expect(hasInfo(db, run.id, 'Started Fake session · ok · low effort · read-only · ')).toBe(true)
+})
+
+test('a card effort wins over the column effort', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { effort: 'high' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(db.listRuns(id)[0].effort).toBe('high')
+  expect(calls[0].effort).toBe('high')
+})
+
+test('the column effort carries over only to a card on the column harness', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls), recording(fakeOther, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const other = db.createTask(boardId, plan.id, 'other')
+  db.updateTask(other, { harness: 'fake-other', model: 'ok' }) // the fake script is chosen by model
+  runner.onEnter(other)
+  await until(() => db.getTask(other).status === 'succeeded')
+  expect(db.listRuns(other)[0]).toMatchObject({ harness: 'fake-other', effort: '' })
+  expect(calls).toEqual([{ model: 'ok', effort: undefined, resume: undefined }])
+
+  const same = db.createTask(boardId, plan.id, 'same')
+  db.updateTask(same, { harness: 'fake' })
+  runner.onEnter(same)
+  await until(() => db.getTask(same).status === 'succeeded')
+  expect(db.listRuns(same)[0]).toMatchObject({ harness: 'fake', effort: 'low' })
+  expect(calls[1].effort).toBe('low')
+})
+
+test('a new session uses the column effort only when the card runs the column harness', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [recording(fake, calls), recording(fakeOther, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), effort: 'low' } })
+  const same = db.createTask(boardId, plan.id, 'same')
+  const other = db.createTask(boardId, plan.id, 'other')
+  db.updateTask(other, { harness: 'fake-other', model: 'ok' })
+  runner.newSession(same, 'one')
+  await until(() => db.getTask(same).status === 'succeeded')
+  runner.newSession(other, 'two')
+  await until(() => db.getTask(other).status === 'succeeded')
+  expect(db.listRuns(same)[0].effort).toBe('low')
+  expect(db.listRuns(other)[0].effort).toBe('')
+})
+
+test('a follow-up in a column without a trigger uses the last run effort when its harness matches', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, backlog, runner } = setup({ harnesses: [recording(fake, calls)] })
+  db.updateColumn(backlog.id, { trigger: null })
+  const id = db.createTask(boardId, backlog.id, 'x')
+  const prev = db.createRun({ task_id: id, column_id: backlog.id, harness: 'fake', model: 'ok', effort: 'high' })
+  db.setRunSession(prev, 'sess-prev')
+  db.finishRun(prev, true, 'done')
+  runner.followUp(id, 'more')
+  await until(() => calls.length === 1)
+  await until(() => !runner.isActive(id))
+  expect(calls).toEqual([{ model: 'ok', effort: 'high', resume: 'sess-prev' }])
+  expect(db.listRuns(id)[0]).toMatchObject({ id: expect.any(Number), effort: 'high' })
+})
+
+test('each parallel runner sends and stores its own effort, and the card effort does not apply', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner } = setup({ maxConcurrency: 3, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'logic', effort: 'low' },
+    { model: 'slow', prompt: 'security', effort: 'high' }
+  ]) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { effort: 'low' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id).sort((a, b) => (a.runner_index ?? 0) - (b.runner_index ?? 0))
+  expect(runs.map((r) => r.effort)).toEqual(['low', 'high'])
+  expect(runs.map((r) => r.runner_label)).toEqual([
+    'Runner 1 — Fake · slow · low effort', 'Runner 2 — Fake · slow · high effort'
+  ])
+  expect(calls.map((c) => c.effort).sort()).toEqual(['high', 'low'])
+  expect(hasInfo(db, runs[1].id, 'Started Fake session · slow · high effort · read-only · ')).toBe(true)
+})
+
+test('a removed parallel runner resumes its paused session at the effort saved on its run', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'slow', effort: 'low' },
+    { model: 'ask', prompt: 'ask', effort: 'high' }
+  ], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 0 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 1)!
+  expect(askRun.effort).toBe('high')
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'slow', effort: 'low' }], backlog.id) })
+  db.recover()
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(calls[calls.length - 1]).toEqual({ model: 'ask', effort: 'high', resume: askRun.session_id })
+  expect(db.listRuns(id).find((r) => r.id === askRun.id)!.effort).toBe('high')
+})
+
+test('an answer after an effort change resumes the same session at the new level and updates the run', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), effort: 'high' } })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(calls[1]).toEqual({ model: 'ask', effort: 'high', resume: paused.session_id })
+  expect(db.listRuns(id)[0]).toMatchObject({ id: paused.id, effort: 'high' })
+  expect(hasInfo(db, paused.id, 'Resumed Fake session · ask · high effort · read-only · ')).toBe(true)
+})
+
+test('an answer after the effort is cleared sends nothing and records the harness default', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), effort: 'low' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: trigger('ask', '{{artifact.choice.md}}', null) })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(calls[1]).toEqual({ model: 'ask', effort: undefined, resume: paused.session_id })
+  expect(db.listRuns(id)[0].effort).toBe('')
+})
+
+test('an automatic Review to Build correction resumes the builder after the card effort changed', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(build.id, { trigger: { ...trigger('ok', 'BUILD', review.id, null, 'full'), effort: 'low' } })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  expect(builder.effort).toBe('low')
+  db.updateTask(id, { effort: 'high' })
+
+  await until(() => !!runWithInfo(db, id, 'Resumed builder session'))
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  expect(correction.session_id).toBe(builder.session_id)
+  expect(correction.effort).toBe('high')
+  expect(calls).toContainEqual({ model: 'ok', effort: 'high', resume: builder.session_id })
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('the fallback fresh builder after a failed resume carries the effort', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1, harnesses: [recording(fake, calls)] })
+  db.updateColumn(build.id, { trigger: { ...trigger('nosession', 'BUILD', review.id, null, 'full'), effort: 'low' } })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => !!runWithInfo(db, id, 'Could not resume builder session'))
+  const fallback = runWithInfo(db, id, 'Could not resume builder session')!
+  expect(fallback.effort).toBe('low')
+  expect(hasInfo(db, fallback.id, 'Started Fake session · nosession · low effort · full-auto · ')).toBe(true)
+  expect(calls.filter((c) => c.model === 'nosession').every((c) => c.effort === 'low')).toBe(true)
+  expect(calls).toContainEqual({ model: 'nosession', effort: 'low', resume: undefined })
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
+
+test('a harness without an effort setting stores no effort and shows none, single and parallel', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 3, harnesses: [recording(plain, calls)] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), harness: 'plain', effort: 'low' } })
+  const single = db.createTask(boardId, plan.id, 'single')
+  runner.onEnter(single)
+  await until(() => db.getTask(single).status === 'succeeded')
+  const [run] = db.listRuns(single)
+  expect(run.effort).toBe('')
+  expect(calls[0]).toEqual({ model: 'ok', effort: undefined, resume: undefined })
+  expect(hasInfo(db, run.id, 'Started Plain session · ok · read-only · ')).toBe(true)
+
+  db.updateColumn(plan.id, { trigger: {
+    ...fanoutTrigger([
+      { harness: 'plain', model: 'slow', prompt: 'a', effort: 'low' },
+      { harness: 'plain', model: 'slow', prompt: 'b', effort: 'high' }
+    ]), harness: 'plain'
+  } })
+  const parallel = db.createTask(boardId, plan.id, 'parallel')
+  runner.onEnter(parallel)
+  await until(() => db.getTask(parallel).status === 'succeeded')
+  const runs = db.listRuns(parallel)
+  expect(runs.map((r) => r.effort)).toEqual(['', ''])
+  expect(runs.map((r) => r.runner_label).sort()).toEqual(['Runner 1 — Plain · slow', 'Runner 2 — Plain · slow'])
+  expect(calls.slice(1).map((c) => c.effort)).toEqual([undefined, undefined])
+})
+
+test('with no effort set, the start line, runner labels and harness options are unchanged', async () => {
+  const calls: SessionCall[] = []
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 3, harnesses: [recording(fake, calls)] })
+  db.updateColumn(plan.id, { trigger: trigger('ok', 'go') })
+  const single = db.createTask(boardId, plan.id, 'single')
+  runner.onEnter(single)
+  await until(() => db.getTask(single).status === 'succeeded')
+  expect(db.listRuns(single)[0].effort).toBe('')
+  expect(hasInfo(db, db.listRuns(single)[0].id, 'Started Fake session · ok · read-only · ')).toBe(true)
+  expect(calls[0]).toEqual({ model: 'ok', effort: undefined, resume: undefined })
+
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }]) })
+  const parallel = db.createTask(boardId, plan.id, 'parallel')
+  runner.onEnter(parallel)
+  await until(() => db.getTask(parallel).status === 'succeeded')
+  expect(db.listRuns(parallel).map((r) => r.runner_label).sort()).toEqual(['Runner 1 — Fake · slow', 'Runner 2 — Fake · slow'])
+  expect(calls.slice(1).map((c) => c.effort)).toEqual([undefined, undefined])
+})
+
+test('a card of an epic is told where the epic documents are, without their content, and can read that folder', async () => {
+  const encoded: string[] = []
+  const spy = { ...fake, id: 'spy', encodeTurn: (text: string, atts?: HarnessAttachment[]) => { encoded.push(text); return fake.encodeTurn!(text, atts) } }
+  const root = mkdtempSync(join(tmpdir(), 'baton-runner-docs-'))
+  let attachments!: ReturnType<typeof createAttachments>
+  const { db, boardId, backlog, plan, runner } = setup({ harnesses: [spy], attachments: (db) => (attachments = createAttachments({ db, rootDir: join(root, 'attachments') })) })
+  db.updateColumn(plan.id, { trigger: { harness: 'spy', model: 'ok', permission: 'read', prompt: 'Do {{task.title}}', onSuccess: null, onFailure: null } })
+  const epicId = db.createEpic(boardId, 'UX audit', 'Audit it', '#000000')
+  db.saveEpicArtifact(epicId, 'ux-audit.md', '# SECRET AUDIT BODY')
+  const inEpic = db.createTask(boardId, backlog.id, 'In epic')
+  db.updateTask(inEpic, { epic_id: epicId })
+  const alone = db.createTask(boardId, backlog.id, 'Alone')
+
+  db.moveTask(inEpic, plan.id, 0)
+  runner.onEnter(inEpic)
+  await until(() => db.getTask(inEpic).status === 'succeeded')
+  const path = join(attachments.dirForEpic(epicId), 'artifacts', 'ux-audit.md')
+  expect(encoded[0]).toContain(`- ux-audit.md: ${path}`)
+  expect(encoded[0]).not.toContain('SECRET AUDIT BODY')
+  expect(readFileSync(path, 'utf8')).toBe('# SECRET AUDIT BODY')
+
+  db.moveTask(alone, plan.id, 0)
+  runner.onEnter(alone)
+  await until(() => db.getTask(alone).status === 'succeeded')
+  expect(encoded[1]).not.toContain('Epic documents')
 })

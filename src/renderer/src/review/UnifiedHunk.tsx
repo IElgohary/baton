@@ -96,13 +96,13 @@ export function UnifiedHunkSection({
               <td className={`w-6 select-none text-center font-mono text-xs ${markerColor}`}>
                 {onStartCompose && target ? (
                   <>
-                    <span className="group-hover:hidden">{marker}</span>
+                    <span className="hidden md:inline group-hover:hidden">{marker}</span>
                     <button
                       type="button"
                       onClick={() => onStartCompose(target)}
                       title={`Add PR comment on line ${target.line}`}
                       aria-label={`Add PR comment on ${filePath} line ${target.line}`}
-                      className="hidden h-4 w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
+                      className="inline-flex h-6 w-6 md:hidden md:h-4 md:w-4 items-center justify-center rounded bg-indigo-600 text-[11px] font-bold text-white group-hover:inline-flex hover:bg-indigo-700"
                     >
                       +
                     </button>

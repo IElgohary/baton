@@ -19,6 +19,7 @@ import { BoardHeader } from './BoardHeader'
 import { CardView } from './CardView'
 import { ColumnView } from './ColumnView'
 import { archivedIn, columnDisplayOrder, moveLocal, tasksIn, visibleTasks, type Meta } from './board-view'
+import { useMobileLayout } from '../ui/useMobileLayout'
 
 // dnd ids: c<id> = column (sortable), b<id> = column body (drop target), t<id> = task
 const num = (dndId: unknown) => Number(String(dndId).slice(1))
@@ -26,8 +27,8 @@ const kind = (dndId: unknown) => String(dndId)[0]
 
 /**
  * Sensor configuration. A mouse drags after 5px. Touch drags after 8px of movement too: a hold would be cancelled
- * by the first bit of finger drift (the app is laid out at desktop width and scaled down on a phone), so a sideways
- * swipe starts the drag instead. Draggable surfaces use `touch-pan-y`, which keeps vertical swipes scrolling and
+ * by the first bit of finger drift, so a sideways swipe starts the drag instead. Narrow screens use explicit
+ * task and column controls instead of drag gestures. Draggable surfaces use `touch-pan-y`, which keeps vertical swipes scrolling and
  * stops the browser from stealing a horizontal one mid-gesture.
  */
 export const MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } } as const
@@ -69,16 +70,25 @@ interface Props {
   /** Show only this epic's tasks (new tasks join it). */
   epicFilter: number | null
   enabledStatuses: readonly EpicStatus[]
+  onBrowseEpics?: () => void
   initialOpenTask?: number | OpenTaskRequest | null
   onInitialOpenTaskHandled?: () => void
+  onOpenEpic?: (id: number) => void
 }
 
-export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, initialOpenTask, onInitialOpenTaskHandled }: Props) {
+export function Board({ data, setData, harnesses, act, epicFilter, enabledStatuses, onBrowseEpics, initialOpenTask, onInitialOpenTaskHandled, onOpenEpic }: Props) {
   const { board, columns, tasks } = data
+  const mobile = useMobileLayout()
+  const [selectedColumnId, setSelectedColumnId] = useState<number | null>(null)
+  const [addingColumn, setAddingColumn] = useState(false)
   const workflows = data.workflows ?? []
   const multi = workflows.length > 1
   const [laneFilter, setLaneFilter] = useState<number | null>(null)
   const activeLane = laneFilter !== null && workflows.some((w) => w.id === laneFilter) ? laneFilter : null
+  const displayColumns = columnDisplayOrder(columns, workflows, activeLane)
+  const selectedColumn = displayColumns.find((c) => c.id === selectedColumnId) ?? displayColumns[0]
+  const selectedIndex = displayColumns.findIndex((c) => c.id === selectedColumn?.id)
+  const addToWorkflow = activeLane ?? selectedColumn?.workflow_id ?? defaultWorkflow(workflows, columns)?.id
   const meta: Meta = new Map(tasks.map((t) => [t.id, { epic: data.epics.find((e) => e.id === t.epic_id), boardName: board.name }]))
   const visible = visibleTasks(data, epicFilter, enabledStatuses)
   const [dragging, setDragging] = useState<string | null>(null)
@@ -121,6 +131,11 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
     const req: OpenTaskRequest = typeof initialOpenTask === 'number' ? { taskId: initialOpenTask } : initialOpenTask
     if (!tasks.some((t) => t.id === req.taskId)) return
     setOpenTask(req.taskId)
+    const target = tasks.find((t) => t.id === req.taskId)
+    if (target) {
+      setSelectedColumnId(target.column_id)
+      if (!displayColumns.some((c) => c.id === target.column_id)) setLaneFilter(null)
+    }
     setTaskDeepLink(req.tab || req.runId != null || req.artifactName != null ? {
       tab: req.tab,
       runId: req.runId,
@@ -129,6 +144,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
     } : null)
     onInitialOpenTaskHandled?.()
   }, [initialOpenTask, tasks, onInitialOpenTaskHandled])
+  useEffect(() => { setAddingColumn(false) }, [board.id])
   const sensors = useSensors(
     useSensor(MouseSensor, MOUSE_SENSOR_OPTIONS),
     useSensor(TouchSensor, TOUCH_SENSOR_OPTIONS)
@@ -173,22 +189,53 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   const guideTask = reviewGuide ? tasks.find((t) => t.id === reviewGuide.taskId) : null
   const workflowName = (id: number | null) => (multi && id != null ? workflows.find((w) => w.id === id)?.name ?? null : null)
   const renderColumn = (c: Column) => (
-    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
+    <ColumnView key={c.id} column={c} tasks={tasksIn(visible, c.id)} archived={archivedIn(visible, c.id)} restoreIndex={tasksIn(tasks, c.id).length} harnesses={harnesses} act={act} meta={meta} epicFilter={epicFilter} verification={verification}
       workflows={workflows} multi={multi} defaultWorkflowId={defaultWorkflow(workflows, columns)?.id ?? null}
       entry={isEntryColumn(workflows, c)} workflowName={workflowName}
-      collapsed={collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
+      mobile={mobile} collapsed={!mobile && collapsed.includes(c.id)} onToggleCollapsed={() => toggleCollapsed(c.id)}
       onEdit={() => setEditColumn(c)} onOpenTask={(id) => { setTaskDeepLink(null); setOpenTask(id) }} />
   )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <BoardHeader data={data} act={act} harnesses={harnesses} laneFilter={activeLane} onLaneFilter={setLaneFilter} />
+      {mobile && (
+        <div className="shrink-0 space-y-3 border-b border-neutral-200 bg-white px-3 py-3 dark:border-neutral-800 dark:bg-neutral-900">
+          <div className="flex items-center justify-between gap-2">
+            <button className="btn flex min-w-0 items-center gap-2" onClick={onBrowseEpics}>
+              <span className="truncate">{data.epics.find((e) => e.id === epicFilter)?.title ?? 'All tasks'}</span><span aria-hidden="true">⌄</span>
+            </button>
+            <button className="btn-ghost min-w-0 max-w-[55%] truncate" aria-expanded={addingColumn} onClick={() => setAddingColumn(!addingColumn)}>+ Column{multi && addToWorkflow != null ? ` · ${workflowName(addToWorkflow)}` : ''}</button>
+          </div>
+          {(addingColumn || !displayColumns.length) && <AddInline label="+ Add column" placeholder="Column name" mobile startEditing onAdd={async (name) => {
+            const id = await act(addToWorkflow == null ? call('addColumn', board.id, name) : call('addColumn', board.id, name, addToWorkflow))
+            if (id !== undefined) { setSelectedColumnId(id); setAddingColumn(false) }
+            return id
+          }} onCancel={() => setAddingColumn(false)} />}
+          {selectedColumn && (
+            <div className="flex items-center gap-2">
+              <button className="btn min-w-11 text-lg" aria-label="Previous column" disabled={selectedIndex <= 0} onClick={() => setSelectedColumnId(displayColumns[selectedIndex - 1].id)}>‹</button>
+              <label className="min-w-0 flex-1">
+                <span className="sr-only">Board column</span>
+                <select className="input font-medium" aria-label="Board column" value={selectedColumn.id} onChange={(e) => setSelectedColumnId(Number(e.target.value))}>
+                  {displayColumns.map((c) => {
+                    const cards = tasksIn(visible, c.id)
+                    const questions = cards.filter((t) => t.attention === 'question').length
+                    return <option key={c.id} value={c.id}>{multi && c.workflow_id != null ? `${workflowName(c.workflow_id) ?? ''} · ` : ''}{c.name} ({cards.length}){questions ? ` · ${questions} waiting` : ''}</option>
+                  })}
+                </select>
+              </label>
+              <button className="btn min-w-11 text-lg" aria-label="Next column" disabled={selectedIndex >= displayColumns.length - 1} onClick={() => setSelectedColumnId(displayColumns[selectedIndex + 1].id)}>›</button>
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex min-h-0 flex-1">
       <DndContext sensors={sensors} collisionDetection={collision}
         onDragStart={(e) => setDragging(String(e.active.id))} onDragCancel={() => setDragging(null)} onDragEnd={onDragEnd}>
-        <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-4">
+        <div className="flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 md:p-4">
           <SortableContext items={columnDisplayOrder(columns, workflows, activeLane).map((c) => `c${c.id}`)} strategy={horizontalListSortingStrategy}>
-            {multi && activeLane === null ? (
+            {mobile ? (selectedColumn && renderColumn(selectedColumn)) : multi && activeLane === null ? (
               <>
                 {sharedColumn(columns, 'backlog') && renderColumn(sharedColumn(columns, 'backlog')!)}
                 {orderedWorkflows(workflows, columns).map((w) => (
@@ -207,7 +254,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
               columnDisplayOrder(columns, workflows, activeLane).map(renderColumn)
             )}
           </SortableContext>
-          {!multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
+          {!mobile && !multi && <AddColumn onAdd={(name) => act(call('addColumn', board.id, name))} />}
         </div>
         <DragOverlay>
           {draggedTask && (
@@ -225,6 +272,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           board={board}
           tasks={tasks}
           columns={columns}
+          workflows={workflows}
           epics={data.epics}
           harnesses={harnesses}
           initialTab={taskDeepLink?.tab}
@@ -232,6 +280,15 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
           focusArtifactName={taskDeepLink?.artifactName ?? null}
           focusNonce={taskDeepLink?.nonce ?? 0}
           act={act}
+          onMoveColumn={(id) => {
+            setSelectedColumnId(id)
+            if (!displayColumns.some((c) => c.id === id)) setLaneFilter(null)
+          }}
+          onOpenEpic={onOpenEpic && ((id) => {
+            setOpenTask(null)
+            setTaskDeepLink(null)
+            onOpenEpic(id)
+          })}
           onOpenReviewGuide={(artifactName) => {
             setOpenTask(null)
             setReviewGuide({ taskId: task.id, artifactName, fromTaskDialog: true })
@@ -241,7 +298,7 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
       )}
       </div>
       {editColumn && (
-        <ColumnDialog column={editColumn} columns={columns} harnesses={harnesses} scripts={boardScripts(board)} act={act} onClose={() => setEditColumn(null)} />
+        <ColumnDialog column={editColumn} columns={columns} tasks={tasks} harnesses={harnesses} scripts={boardScripts(board)} act={act} onClose={() => setEditColumn(null)} />
       )}
       {reviewGuide && guideTask && (
         <ReviewGuideViewer
@@ -266,6 +323,6 @@ export function Board({ data, setData, harnesses, act, epicFilter, enabledStatus
   )
 }
 
-function AddColumn({ onAdd }: { onAdd: (name: string) => void }) {
+function AddColumn({ onAdd }: { onAdd: (name: string) => Promise<unknown> }) {
   return <div className="w-72 shrink-0"><AddInline label="+ Add column" placeholder="Column name" onAdd={onAdd} /></div>
 }

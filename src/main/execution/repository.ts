@@ -3,6 +3,14 @@ import { buildRunSearchText } from '../../shared/search/text'
 import type { Connection, Row } from '../platform/db/connection'
 import type { BoardRepository } from '../board'
 
+export interface BrowserTabRow {
+  id: number
+  task_id: number
+  position: number
+  url: string
+  title: string | null
+  last_active_at: string | null
+}
 export function createExecutionRepository(conn: Connection, deps: { getTask: BoardRepository['getTask'] }) {
   const { all, get, run, tx } = conn
   const toFanoutGroup = (r: Row): FanoutGroup => ({
@@ -49,6 +57,21 @@ export function createExecutionRepository(conn: Connection, deps: { getTask: Boa
   }
 
   return {
+
+    // card browsers
+    isLiveBrowserTask: (id: number) => !!get('SELECT id FROM tasks WHERE id = ? AND archived_at IS NULL', id),
+    listBrowserTabs: (taskId: number) =>
+      all<BrowserTabRow>('SELECT * FROM browser_tabs WHERE task_id = ? ORDER BY position, id', taskId),
+    browserTaskIds: () => all<{ task_id: number }>('SELECT DISTINCT task_id FROM browser_tabs').map((row) => row.task_id),
+    insertBrowserTab: (taskId: number, position: number) =>
+      Number(run('INSERT INTO browser_tabs (task_id, position, url) VALUES (?, ?, ?)',
+        taskId, position, 'about:blank').lastInsertRowid),
+    updateBrowserTab: (tab: BrowserTabRow) => {
+      run('UPDATE browser_tabs SET url = ?, title = ?, last_active_at = ? WHERE id = ?',
+        tab.url, tab.title, tab.last_active_at, tab.id)
+    },
+    deleteBrowserTab: (id: number) => { run('DELETE FROM browser_tabs WHERE id = ?', id) },
+    deleteBrowserTabs: (taskId: number) => { run('DELETE FROM browser_tabs WHERE task_id = ?', taskId) },
     recoverRuns,
     // fan-out groups
     createFanoutGroup(r: Pick<FanoutGroup, 'task_id' | 'column_id' | 'expected_count'>): number {
@@ -87,18 +110,20 @@ export function createExecutionRepository(conn: Connection, deps: { getTask: Boa
     },
 
     // runs
-    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'fanout_group_id' | 'runner_index' | 'runner_label'>>): number {
+    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'effort' | 'fanout_group_id' | 'runner_index' | 'runner_label' | 'build_role'>>): number {
       // prompt '' keeps older DBs (prompt NOT NULL, no default) working
-      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, fanout_group_id, runner_index, runner_label) VALUES (?, ?, ?, ?, '', ?, ?, ?)",
-        r.task_id, r.column_id, r.harness, r.model, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null).lastInsertRowid)
+      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, effort, fanout_group_id, runner_index, runner_label, build_role) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
+        r.task_id, r.column_id, r.harness, r.model, r.effort ?? '', r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null, r.build_role ?? null).lastInsertRowid)
       if (r.fanout_group_id != null) {
         run('UPDATE fanout_groups SET last_run_id = ? WHERE id = ? AND (last_run_id IS NULL OR last_run_id < ?)', id, r.fanout_group_id, id)
       }
       return id
     },
     /** Reopen a finished session so "Run again" continues it. */
-    reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL WHERE id = ?', id),
+    reopenRun: (id: number) => void run('UPDATE runs SET ended_at = NULL, ok = NULL, summary = NULL, outcome = NULL WHERE id = ?', id),
     setRunSession: (id: number, sessionId: string) => void run('UPDATE runs SET session_id = ? WHERE id = ?', sessionId, id),
+    /** Record the effort a resumed run continues with ('' = harness default). */
+    setRunEffort: (id: number, effort: string) => void run('UPDATE runs SET effort = ? WHERE id = ?', effort, id),
     /** Append one session event; drops it (and warns) if the run no longer exists. Returns whether it was persisted. */
     appendEvent: (id: number, e: SessionEvent): boolean => {
       // `INSERT ... SELECT ... WHERE EXISTS` is atomic and never trips the FK when the run is gone.
@@ -118,12 +143,12 @@ export function createExecutionRepository(conn: Connection, deps: { getTask: Boa
     /** A session's transcript (kept off Run: listing runs must stay cheap however long the transcripts get). */
     runEvents: (id: number): SessionEvent[] =>
       all<{ event: string }>('SELECT event FROM run_events WHERE run_id = ? ORDER BY id', id).map((e) => JSON.parse(e.event) as SessionEvent),
-    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>) {
+    finishRun(id: number, ok: boolean, summary: string, identity?: Pick<Run, 'worktree' | 'branch' | 'head_sha'>, outcome?: Run['outcome']) {
       if (identity) {
-        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
-          ok ? 1 : 0, summary, identity.worktree, identity.branch, identity.head_sha, id)
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, outcome = ?, worktree = ?, branch = ?, head_sha = ? WHERE id = ?",
+          ok ? 1 : 0, summary, outcome ?? (ok ? 'done' : 'failed'), identity.worktree, identity.branch, identity.head_sha, id)
       } else {
-        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ? WHERE id = ?", ok ? 1 : 0, summary, id)
+        run("UPDATE runs SET ended_at = datetime('now'), ok = ?, summary = ?, outcome = ? WHERE id = ?", ok ? 1 : 0, summary, outcome ?? (ok ? 'done' : 'failed'), id)
       }
       syncRunSearch(id)
     },
@@ -161,6 +186,9 @@ export function createExecutionRepository(conn: Connection, deps: { getTask: Boa
              column_id = excluded.column_id, updated_at = datetime('now')`,
         a.task_id, a.run_id, a.column_id, a.name, a.content)
     },
+    /** The last commit a session left on the card's branch: finds its work after the user merged and deleted the branch. */
+    lastHeadSha: (taskId: number, branch: string): string | null =>
+      get<{ head_sha: string }>('SELECT head_sha FROM runs WHERE task_id = ? AND branch = ? AND head_sha IS NOT NULL ORDER BY id DESC LIMIT 1', taskId, branch)?.head_sha ?? null,
     listArtifacts: (taskId: number) => all<Artifact>('SELECT * FROM artifacts WHERE task_id = ? ORDER BY name', taskId),
     /** Save an artifact that isn't tied to a session run (e.g. a generated review guide); reuses the task's latest run. */
     upsertArtifact(taskId: number, name: string, content: string) {

@@ -1,3 +1,6 @@
+import { supportedEffort } from '../harnesses'
+import { modelLabel } from '../../shared/harnesses/effort'
+import { type SessionBrowser, startCardSession } from '../execution'
 import { join } from 'node:path'
 import { parseReviewGuide } from '../../shared/review/reviewGuide'
 import type { PushEvent } from '../../shared/app/types'
@@ -6,7 +9,6 @@ import type { Git } from '../platform/git'
 import type { Harness } from '../harnesses'
 import { buildPrReviewAttribution } from '../../shared/usage/observations'
 import type { PrContext, Prs } from './prs'
-import { startSession } from '../execution'
 import type { Spawn } from '../platform/proc'
 import type { Marker } from '../../shared/execution/protocol'
 import type { BoardRepository } from '../board'
@@ -77,6 +79,7 @@ export interface ReviewGuideDeps {
   git: Pick<Git, 'fetchPrRef' | 'checkoutRef' | 'removeWorktree'>
   prs: Pick<Prs, 'getPrContext' | 'prContext'>
   harnesses: Harness[]
+  browser?: SessionBrowser
   resolveBin: (harnessId: string) => string | null
   spawn: Spawn
   push: (e: PushEvent) => void
@@ -87,6 +90,8 @@ export interface ReviewGuideDeps {
 export interface ReviewGuideOptions {
   harness: string
   model: string
+  /** Effort level; ignored (stored as '') when the harness has no effort setting. */
+  effort?: string
 }
 
 /**
@@ -103,29 +108,35 @@ export function createReviewGuides(d: ReviewGuideDeps) {
       if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI not found`)
+      const effort = supportedEffort(harness, opts.effort)
 
       const pr = await d.prs.getPrContext(boardId, prNumber)
       const task = pr.task
       if (running.has(task.id)) throw new Error(`A review guide for PR #${prNumber} is already being generated`)
-      running.set(task.id, { kill: () => {}, forceKill: () => {} }) // claim it while we set up
+      let stopped: string | undefined
+      running.set(task.id, {
+        kill: (reason) => { stopped = reason },
+        forceKill: () => { stopped = 'Interrupted (app closed)' }
+      }) // claim it while we set up
       const { board } = d.db.getBoard(boardId)
       const dir = join(d.worktreeRoot, String(boardId), `guide-${task.id}`)
       let runId: number
       try {
         const context = pr.context ?? await d.prs.prContext(boardId, prNumber) // an existing card has none: fetch it
         await d.git.checkoutRef(board.repo_path, await d.git.fetchPrRef(board.repo_path, prNumber), dir)
-        runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model })
+        if (stopped) throw new Error(stopped)
+        runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model, effort })
         const record = (event: SessionEvent) => {
           if (d.db.appendEvent(runId, event)) d.push({ type: 'session', runId, taskId: task.id, event })
         }
-        record({ kind: 'info', text: `Started ${harness.name} review guide · ${opts.model || 'default model'} · read-only · PR #${prNumber} head` })
+        record({ kind: 'info', text: `Started ${harness.name} review guide · ${modelLabel(opts.model, effort)} · read-only · PR #${prNumber} head` })
 
         let guide: string | null = null
         let problem = 'it was not saved'
         const settings = d.db.getSettings()
-        const session = startSession({
-          harness, bin, cwd: dir, model: opts.model, permission: 'read',
-          firstTurn: reviewGuidePrompt(context) + (harness.promptNote?.('read') ?? ''),
+        const session = startCardSession(d.browser, task.id, {
+          harness, bin, cwd: dir, model: opts.model, effort: effort || undefined, permission: 'read',
+          firstTurn: reviewGuidePrompt(context),
           maxTurns: settings.maxTurns,
           idleTimeoutMin: settings.idleTimeoutMin,
           spawn: d.spawn,
@@ -134,7 +145,10 @@ export function createReviewGuides(d: ReviewGuideDeps) {
           onArtifact: (a) => {
             if (a.name !== REVIEW_ARTIFACT) return
             if (parseReviewGuide(a.content)) guide = a.content
-            else problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+            else {
+              guide = null
+              problem = 'it is not a valid guide (it needs a JSON object with a "steps" array)'
+            }
           },
           usage: {
             attribution: buildPrReviewAttribution({ boardId, taskId: task.id, prNumber, prUrl: task.pr_url ?? null }),

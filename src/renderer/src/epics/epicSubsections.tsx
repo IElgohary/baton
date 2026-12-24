@@ -1,3 +1,4 @@
+import { isTaskDone } from '../../../shared/epics/epicStatus'
 import type { Attention, BoardData, Task } from '../../../shared/board/types'
 import type { Epic, EpicStatus } from '../../../shared/epics/types'
 import {
@@ -198,7 +199,7 @@ export function EpicSubsections({
             </button>
             {!isCollapsed &&
               rows.map(({ epic: e, epicTasks, attn }) => {
-                const done = epicTasks.filter((t) => doneColumnIds.has(t.column_id)).length
+                const done = epicTasks.filter((t) => isTaskDone(t, doneColumnIds)).length
                 return (
                   <div
                     key={e.id}
@@ -229,7 +230,7 @@ export function EpicSubsections({
                     </button>
                     <button
                       type="button"
-                      className="px-1.5 text-neutral-500 opacity-0 group-hover:opacity-100"
+                      className="px-1.5 text-neutral-500 md:opacity-0 group-hover:opacity-100"
                       title="Edit epic"
                       onClick={() => onEditEpic(e.id)}
                     >

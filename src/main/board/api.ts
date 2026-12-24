@@ -1,6 +1,7 @@
+import { isEffort } from '../../shared/harnesses/effort'
 import { basename } from 'node:path'
-import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../../shared/board/columns'
-import type { Column, FinishMode, Trigger, Workflow } from '../../shared/board/types'
+import { canonicalTrigger, validateTriggerShape } from '../../shared/board/columns'
+import type { Column, Trigger, Workflow } from '../../shared/board/types'
 import type { Epic } from '../../shared/epics/types'
 import type { BoardScript, ColumnScript, ColumnVerification } from '../../shared/verification/types'
 import type { Git } from '../platform/git'
@@ -13,6 +14,8 @@ import type { BoardRepository } from './repository'
  * passed directly, because board may not import verification.
  */
 export interface BoardPorts {
+  archiveBrowser(id: number): Promise<void>
+  includeInCombined(id: number, create: boolean): void
   /** Start a card that just entered a trigger column. */
   onEnter: (taskId: number) => void
   /** Start queued work now: a column, blocker or board change may have unblocked it. */
@@ -32,10 +35,10 @@ export interface BoardPorts {
 
 export interface BoardApiDeps {
   db: Pick<BoardRepository,
-    'listBoards' | 'getBoard' | 'createBoard' | 'renameBoard' | 'updateBoardBase' | 'setFinishMode'
+    'listBoards' | 'getBoard' | 'createBoard' | 'renameBoard' | 'updateBoardBase'
     | 'getWorkflow' | 'createWorkflow' | 'updateWorkflow' | 'deleteWorkflow'
     | 'addColumn' | 'duplicateColumn' | 'getColumn' | 'updateColumn' | 'deleteColumn' | 'moveColumn'
-    | 'getTask' | 'createTask' | 'updateTask' | 'setBlockers' | 'moveTask' | 'setTaskState' | 'archiveDone'>
+    | 'getTask' | 'createTask' | 'updateTask' | 'setBlockers' | 'moveTask' | 'setTaskState' | 'archiveDoneIds'>
   git: Git
   ports: BoardPorts
 }
@@ -72,9 +75,7 @@ export function createBoardApi(d: BoardApiDeps) {
       if (!dir) return null
       const root = await git.root(dir)
       if (!root) throw new Error(`${dir} is not inside a git repository`)
-      // PRs need a remote: default to them when there is one, local merges otherwise.
-      const mode: FinishMode = (await git.hasRemote(root)) ? 'pr' : 'merge'
-      return db.createBoard(basename(root), root, await git.defaultBranch(root), ports.defaultHarness() ?? '', mode)
+      return db.createBoard(basename(root), root, await git.defaultBranch(root), ports.defaultHarness() ?? '')
     },
     listBranches: (id: number) => git.branches(db.getBoard(id).board.repo_path),
     renameBoard: (id: number, name: string) => db.renameBoard(id, name.trim() || 'Untitled'),
@@ -83,11 +84,6 @@ export function createBoardApi(d: BoardApiDeps) {
       await git.assertBranch(db.getBoard(id).board.repo_path, name) // passed to git later: must be a real branch
       db.updateBoardBase(id, name)
     },
-    setFinishMode(id: number, mode: FinishMode) {
-      if (!['merge', 'pr', 'publish', 'notify'].includes(mode)) throw new Error(`Unknown finish mode "${mode}"`)
-      db.setFinishMode(id, mode)
-    },
-
     // workflows
     createWorkflow(boardId: number, name: string, entryColumn: { name: string }): Workflow {
       if (!Number.isSafeInteger(boardId) || boardId <= 0) throw new Error('Invalid board id')
@@ -104,7 +100,11 @@ export function createBoardApi(d: BoardApiDeps) {
     addColumn: (boardId: number, name: string, workflowId?: number | null) =>
       db.addColumn(boardId, name.trim() || 'New column', workflowId),
     duplicateColumn: (id: number) => db.duplicateColumn(id),
-    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify'>>) {
+    updateColumn(id: number, patch: Partial<Pick<Column, 'name' | 'is_done' | 'finish_on_enter' | 'trigger' | 'script' | 'verify' | 'review_role' | 'build_role'>>) {
+      if (patch.review_role !== undefined && patch.review_role !== null && patch.review_role !== 'review' && patch.review_role !== 'pr-review') {
+        throw new Error('Invalid review role')
+      }
+      if (patch.build_role != null && patch.build_role !== 'build') throw new Error('Invalid build role')
       const valid = patch.trigger !== undefined ? validTrigger(patch.trigger) : undefined
       if (patch.trigger !== undefined) patch = { ...patch, trigger: valid ?? null }
       const current = db.getColumn(id)
@@ -170,12 +170,16 @@ export function createBoardApi(d: BoardApiDeps) {
         columnId = backlog.id
       }
       const id = db.createTask(boardId, columnId, title.trim() || 'Untitled', description, byColumn ? undefined : workflowId ?? undefined)
-      if (epic?.board_id === boardId) db.updateTask(id, { epic_id: epic.id })
+      if (epic?.board_id === boardId) {
+        db.updateTask(id, { epic_id: epic.id })
+        ports.includeInCombined(epic.id, false)
+      }
       ports.onEnter(id)
       return id
     },
-    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
+    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
       if (patch.harness != null && !ports.isHarness(patch.harness)) throw new Error(`Unknown harness "${patch.harness}"`)
+      if (patch.effort != null && !isEffort(patch.effort)) throw new Error(`Invalid effort "${patch.effort}"`)
       if (patch.branch !== undefined) {
         const task = db.getTask(id)
         if (task.branch !== null) throw new Error('This card already has a branch; existing branches are never renamed.')
@@ -183,6 +187,7 @@ export function createBoardApi(d: BoardApiDeps) {
         patch = { ...patch, branch: await validateNewBranch(board.repo_path, patch.branch) }
       }
       db.updateTask(id, patch)
+      if (patch.epic_id && !d.db.getTask(id).uses_epic_context) ports.includeInCombined(patch.epic_id, false)
     },
     setBlockers(id: number, blockerIds: number[]) {
       db.setBlockers(id, blockerIds)
@@ -208,29 +213,20 @@ export function createBoardApi(d: BoardApiDeps) {
       if (db.getTask(id).attention) db.setTaskState(id, { attention: null })
     },
     /** Archive a done column's cards; any worktree they still have is removed in the background. */
-    archiveDone(columnId: number) {
-      const n = db.archiveDone(columnId)
+    async archiveDone(columnId: number) {
+      const ids = db.archiveDoneIds(columnId)
       ports.removeDoneWorktrees().catch((e) => console.error('worktree cleanup failed', e))
-      return n
+      await Promise.all(ids.map((id) => ports.archiveBrowser(id)))
+      return ids.length
     },
-    /** Add the default Ad-hoc ⚡ column (with the agent the board's ⚡ columns use), unless one already exists. */
-    addAdhocColumn(boardId: number) {
-      const { columns } = db.getBoard(boardId)
-      const existing = columns.find(isVerifyColumn)
-      if (existing) return existing.id
-      const harness = columns.find((c) => c.trigger)?.trigger?.harness ?? ports.defaultHarness() ?? ''
-      const id = db.addColumn(boardId, 'Ad-hoc')
-      db.updateColumn(id, { trigger: { harness, model: '', permission: 'full', prompt: ADHOC_PROMPT, onSuccess: null, onFailure: null } })
-      return id
-    }
   }
 }
 
 export type BoardApi = ReturnType<typeof createBoardApi>
 
-const runnerConfig = shape({ harness: str, model: str, prompt: str })
+const runnerConfig = shape({ harness: str, model: str, prompt: str, effort: opt(isEffort) })
 const triggerArg: Check = (v) => nullable(obj)(v) && (v === null || shape({
-  harness: str, model: str, prompt: str, permission: oneOf('read', 'full'),
+  harness: str, model: str, prompt: str, effort: opt(isEffort), permission: oneOf('read', 'full'),
   onSuccess: nullable(index), onFailure: nullable(index), runners: opt(arrayOf(runnerConfig, 16))
 })(v))
 /** Low-level createTask(boardId, columnId, …) takes an id; the high-level form takes a title string. */
@@ -251,7 +247,6 @@ export function createBoardArgs(scripts: { columnScript: Check; columnVerificati
     listBranches: [id],
     renameBoard: [id, str],
     updateBaseBranch: [id, str],
-    setFinishMode: [id, oneOf('merge', 'pr', 'publish', 'notify')],
     createWorkflow: [id, str, shape({ name: str })],
     updateWorkflow: [id, patch({ name: str, entry_column_id: id })],
     deleteWorkflow: [id],
@@ -259,18 +254,19 @@ export function createBoardArgs(scripts: { columnScript: Check; columnVerificati
     duplicateColumn: [id],
     updateColumn: [id, patch({
       name: str, is_done: flag, finish_on_enter: flag, trigger: triggerArg,
+      review_role: nullable(oneOf('review', 'pr-review')),
+      build_role: nullable(oneOf('build')),
       script: scripts.columnScript,
       verify: scripts.columnVerification
     })],
     deleteColumn: [id],
     moveColumn: [id, index],
     createTask: [id, createTaskArgs, opt(str), opt((v) => str(v) || nullable(id)(v)), opt(nullable(id))],
-    updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), branch: str })],
+    updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), effort: nullable(isEffort), branch: str })],
     setBlockers: [id, arrayOf(id)],
     moveTask: [id, id, index, opt(nullable(id))],
     seenTask: [id],
     dismissTask: [id],
-    archiveDone: [id],
-    addAdhocColumn: [id]
+    archiveDone: [id]
   }
 }

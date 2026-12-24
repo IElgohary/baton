@@ -1,7 +1,14 @@
+import type { VerificationCheck } from '../../shared/verification/types'
+const verificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
+  id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: { CI: '1' },
+  required: true, preflight: false, timeoutSeconds: 60, ...patch
+})
+
+import { createPrs } from '../review/prs'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { createApi, type Api } from './api'
 import { createAttachments } from '../attachments/attachments'
 import { createDb } from './db'
@@ -9,7 +16,42 @@ import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatA
 import { deriveEpicStatus } from '../../shared/epics/epicStatus'
 import { ARGS } from './ipc-args'
 import { fake } from '../../../test/fake-harness'
-import { limitsStub, setup, verificationCheck } from '../../../test/api-setup'
+import type { Harness } from '../harnesses/types'
+
+/** The limits service is not what these validation tests exercise. */
+const limitsStub = {
+  snapshot: () => ({ harnesses: [], limits: [] }),
+  refresh: async () => { throw new Error('not used') },
+  refreshAll: async () => ({ harnesses: [], limits: [] })
+} as never
+
+/** API with real DB and stubbed side effects: enough to test input validation. */
+function setup(o: Partial<Parameters<typeof createApi>[0]> = {}) {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('b', '/repo', 'main', 'fake')
+  const api = createApi({
+    limits: limitsStub,
+    db, harnesses: [fake],
+    runner: { pump: () => {}, onEnter: () => {} } as never,
+    breakdowns: {} as never, finisher: {} as never, prs: {} as never,
+    git: { assertBranch: async (_r: string, n: string) => { if (n !== 'main') throw new Error('bad') } } as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {},
+    ...o
+  })
+  return { db, api, col: db.getBoard(boardId).columns[1], boardId }
+}
+
+/** API with a real DB and the real PR service, but a fake gh runner. */
+function setupWithPrs(db: ReturnType<typeof createDb>, prs: ReturnType<typeof createPrs>) {
+  return createApi({
+    limits: limitsStub,
+    db, harnesses: [fake],
+    runner: {} as never, breakdowns: {} as never, finisher: {} as never, prs, git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {}, openExternal: async () => {}, openTerminal: async () => {}
+  })
+}
 
 test('updateColumn rejects malformed triggers and unknown permissions (renderer input is untrusted)', () => {
   const { api, col } = setup()
@@ -41,22 +83,30 @@ test('read-only columns may fan out; full-auto, malformed groups and too-wide gr
   expect(() => api.updateColumn(col.id, { trigger: t })).toThrow(/needs 2 parallel sessions/)
 })
 
-test('setFinishMode accepts all four finish modes and rejects unknown ones', () => {
-  const { api, db, boardId } = setup()
-  expect(db.getBoard(boardId).board.finish_mode).toBe('merge') // a board without a remote default
-  for (const mode of ['merge', 'pr', 'publish', 'notify'] as const) {
-    api.setFinishMode(boardId, mode)
-    expect(db.getBoard(boardId).board.finish_mode).toBe(mode)
-  }
-  expect(() => api.setFinishMode(boardId, 'yolo' as never)).toThrow(/Unknown finish mode "yolo"/)
-  expect(db.getBoard(boardId).board.finish_mode).toBe('notify')
-})
-
 test('updateBaseBranch refuses names that are not real branches', async () => {
   const { api, db, boardId } = setup()
   await expect(api.updateBaseBranch(boardId, '--output=/tmp/x')).rejects.toThrow()
   await api.updateBaseBranch(boardId, ' main ')
   expect(db.getBoard(boardId).board.base_branch).toBe('main')
+})
+
+test('updateColumn and updateTask persist effort and reject invalid values without changing anything', async () => {
+  const { api, db, col, boardId } = setup()
+  const t = { harness: 'fake', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  api.updateColumn(col.id, { trigger: { ...t, effort: 'high' } })
+  expect(db.getColumn(col.id)?.trigger?.effort).toBe('high')
+  const id = db.createTask(boardId, col.id, 't')
+  await api.updateTask(id, { effort: 'low' })
+  expect(db.getTask(id).effort).toBe('low')
+  await api.updateTask(id, { effort: '' })
+  expect(db.getTask(id).effort).toBeNull()
+
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, effort: '--foo' } as never })).toThrow(/Invalid effort/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [{ harness: 'fake', model: '', prompt: 'x', effort: 'a b' }] } as never })).toThrow(/Invalid effort/)
+  expect(db.getColumn(col.id)?.trigger?.effort).toBe('high')
+  await expect(api.updateTask(id, { effort: '--foo' })).rejects.toThrow(/Invalid effort/)
+  await expect(api.updateTask(id, { effort: 42 as never })).rejects.toThrow(/Invalid effort/)
+  expect(db.getTask(id).effort).toBeNull()
 })
 
 test('updateTask accepts a valid free branch only while the card has none', async () => {
@@ -144,7 +194,8 @@ test('startBrainstorm and answerBreakdown delegate to the breakdown session', ()
   })
 
   api.startBrainstorm(epic, 'fake', 'model-x')
-  expect(started).toEqual([[epic, 'fake', 'model-x']])
+  api.startBrainstorm(epic, 'fake', 'model-x', 'high')
+  expect(started).toEqual([[epic, 'fake', 'model-x', undefined], [epic, 'fake', 'model-x', 'high']])
 
   expect(() => api.answerBreakdown(epic, '')).toThrow(/Answer is empty/)
   expect(() => api.answerBreakdown(epic, '   ')).toThrow(/Answer is empty/)
@@ -166,9 +217,22 @@ test('saveSettings rejects out-of-range or malformed values and drops unknown ke
     expect(() => api.saveSettings(bad as never)).toThrow(/Invalid settings/)
   }
   api.saveSettings({ ...ok, extra: 'x', notifications: { ...notifications, extra: true } } as never)
-  expect(db.getSettings()).toEqual({ ...ok, billingModes: {} })
+  expect(db.getSettings()).toEqual({ ...ok, billingModes: {}, browserEnabled: true })
   api.saveSettings({ ...ok, maxFailureBounces: 0 })
   expect(db.getSettings().maxFailureBounces).toBe(0)
+})
+
+test('saveSettings accepts the browser toggle and preserves it for legacy callers', () => {
+  const { api } = setup()
+  const { browserEnabled, ...legacy } = api.getSettings()
+  expect(browserEnabled).toBe(true) // setup saves a legacy row without the field
+  api.saveSettings({ ...legacy, browserEnabled: false })
+  expect(api.getSettings().browserEnabled).toBe(false)
+  api.saveSettings(legacy)
+  expect(api.getSettings().browserEnabled).toBe(false)
+  expect(() => api.saveSettings({ ...legacy, browserEnabled: 'false' } as never)).toThrow(/Invalid settings/)
+  api.saveSettings({ ...legacy, browserEnabled: true })
+  expect(api.getSettings().browserEnabled).toBe(true)
 })
 
 test('opening a card marks only a finished one seen; a question, a failure or a block keeps asking', () => {
@@ -263,7 +327,8 @@ test('openTaskFile opens only viewable files inside the board checkout or the ta
     symlinkSync(join(outside, 'secret.html'), join(repo, 'link.html'))
 
     const opened: string[] = []
-    const { db, api } = setup({ openPath: async (p: string) => { opened.push(p) } })
+    const attachments = createAttachments({ db: createDb(':memory:'), rootDir: join(dir, 'attachments') })
+    const { db, api } = setup({ attachments, openPath: async (p: string) => { opened.push(p) } })
     const boardId = db.createBoard('real', repo, 'main', 'fake')
     const task = db.createTask(boardId, db.getBoard(boardId).columns[1].id, 't')
     db.setTaskState(task, { worktree_path: worktree })
@@ -285,8 +350,14 @@ test('openTaskFile opens only viewable files inside the board checkout or the ta
     for (const [path, error] of refused) await expect(api.openTaskFile(task, path), path).rejects.toThrow(error)
     expect(opened).toHaveLength(2)
 
+    mkdirSync(attachments.dirForTask(task), { recursive: true })
+    const report = join(attachments.dirForTask(task), 'index.html')
+    writeFileSync(report, '<p>QA run</p>')
+    await api.openTaskFile(task, report) // the card's own files folder
+
     const other = db.createTask(boardId, db.getBoard(boardId).columns[1].id, 'no worktree')
     await expect(api.openTaskFile(other, join(worktree, 'clip.webm'))).rejects.toThrow(/inside this board/)
+    await expect(api.openTaskFile(other, report)).rejects.toThrow(/inside this board/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -349,30 +420,96 @@ test('openPrSession reuses the card on second call without spawning a second see
     openExternal: async () => {}
   })
 
-  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model')
+  const first = await api.openPrSession(boardId, 7, 'fake', 'custom-model', 'high')
   expect(first.reused).toBe(false)
   expect(first.task.harness).toBe('fake')
   expect(first.task.model).toBe('custom-model')
+  expect(first.task.effort).toBe('high')
   expect(startAdhocCalls).toEqual([first.task.id])
 
-  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model')
+  // A reused card keeps what it was opened with: the effort passed now is not applied.
+  const second = await api.openPrSession(boardId, 7, 'fake', 'other-model', 'low')
   expect(second.reused).toBe(true)
   expect(second.task.id).toBe(first.task.id)
+  expect(second.task.effort).toBe('high')
   expect(startAdhocCalls).toHaveLength(1)
 })
 
-test('addVerifyTask: a "Verify:" card blocked by every epic task, waiting in the Ad-hoc ⚡ column', () => {
-  const { api, db, boardId } = setup()
-  const adhoc = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!.id // every new board has one
+test('openPrSession without an effort saves none on the new card', async () => {
+  const db = createDb(':memory:')
+  const boardId = db.createBoard('repo', '/tmp/repo', 'main', 'fake')
+  const colId = db.getBoard(boardId).columns[0].id
+  const api = createApi({
+    limits: limitsStub,
+    db,
+    harnesses: [fake],
+    runner: { onEnter: () => {}, retry: () => {}, answer: () => {}, stop: () => {}, forget: () => {}, pump: () => {}, startAdhoc: () => {} } as never,
+    breakdowns: {} as never,
+    finisher: {} as never,
+    prs: {
+      list: async () => [],
+      getPrContext: async (_bId: number, num: number) => {
+        const task = db.getTask(db.createTask(boardId, colId, `PR #${num}`, 'Seed prompt'))
+        return { task, seedPrompt: 'Seed prompt', reused: false }
+      }
+    } as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }), resolveBin: () => null,
+    pickDirectory: async () => null, openPath: async () => {},
+    openTerminal: async () => {},
+    openExternal: async () => {}
+  })
+  const { task } = await api.openPrSession(boardId, 9, 'fake', 'custom-model')
+  expect(db.getTask(task.id)).toMatchObject({ harness: 'fake', model: 'custom-model', effort: null })
+})
+
+test('an epic context card can stage follow-up tasks for approval', () => {
+  const { api, db, boardId } = setup({ breakdowns: { get: () => ({ running: false, question: null }) } as never })
+  const epicId = db.createEpic(boardId, 'Search', 'Find archived cards', '#000')
+  const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const cardId = db.createTask(boardId, backlog.id, 'Epic context: Search', '', undefined, epicId)
+  expect(() => api.reviewEpicTasksFromCard(cardId)).toThrow(/no usable/)
+
+  const proposal = [{ title: 'Test archived search', description: 'Find a hidden card by title', blockedBy: [] }]
+  const runId = db.createRun({ task_id: cardId, column_id: backlog.id, harness: 'fake', model: '' })
+  db.saveArtifact({ task_id: cardId, run_id: runId, column_id: backlog.id, name: 'tasks.json', content: JSON.stringify(proposal) })
+  expect(api.reviewEpicTasksFromCard(cardId)).toBe(epicId)
+  expect(db.getEpic(epicId)?.draft).toEqual(proposal)
+  expect(db.getBoard(boardId).tasks).toHaveLength(1)
+  expect(() => api.reviewEpicTasksFromCard(cardId)).toThrow(/existing epic draft/)
+  const [followUp] = api.approveDraft(epicId, db.getEpic(epicId)!.draft!)
+  expect(db.getTask(followUp)).toMatchObject({ epic_id: epicId, column_id: backlog.id, title: proposal[0].title })
+})
+
+test('approving several cards also creates the card that combines them; later cards join it until it is finished', async () => {
+  const entered: number[] = []
+  const { api, db, boardId } = setup({ runner: { pump: () => {}, onEnter: (id: number) => { entered.push(id) } } as never })
+  const draft = (...titles: string[]) => titles.map((title) => ({ title, description: '', blockedBy: [] as number[] }))
   const epic = db.createEpic(boardId, 'Search', '', '#000')
-  expect(() => api.addVerifyTask(epic)).toThrow(/no tasks/)
-  const ids = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }], true)
-  expect(ids).toHaveLength(3)
-  const v = db.getTask(ids[2])
-  expect(v).toMatchObject({ title: 'Verify: Search', epic_id: epic, column_id: adhoc })
-  expect(v.blocked_by.sort()).toEqual([ids[0], ids[1]].sort())
-  expect(v.description).toMatch(/test/i)
-  expect(api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }])).toHaveLength(1) // verify off by default
+  const combined = () => db.getBoard(boardId).tasks.filter((t) => t.uses_epic_context).sort((a, b) => a.id - b.id)
+
+  const [one] = api.approveDraft(epic, draft('one'), true)
+  expect(combined()).toEqual([]) // a single card needs no combining
+  const [two] = api.approveDraft(epic, draft('two'), true)
+  expect(combined()).toMatchObject([{ title: 'Combined: Search', blocked_by: [one, two] }])
+  const first = combined()[0].id
+
+  // It already combined; a card added by any route makes it combine again.
+  db.setTaskState(first, { merge_base: 'sha' })
+  entered.length = 0
+  const [three] = api.approveDraft(epic, draft('three'), true)
+  expect(entered).toEqual([three, first])
+  const four = api.createTask(boardId, db.getBoard(boardId).columns[0].id, 'four', '', epic)
+  const five = db.createTask(boardId, db.getBoard(boardId).columns[0].id, 'five')
+  await api.updateTask(five, { epic_id: epic })
+  expect(combined()).toMatchObject([{ blocked_by: [one, two, three, four, five], merge_base: null, auto_start: 0 }])
+
+  // A follow-up that builds on the combined card can't feed it: a new card combines everything.
+  const number = db.getTask(first).number
+  const [six] = api.approveDraft(epic, [{ title: 'six', description: '', blockedBy: [], blockedByCards: [number] }], true)
+  expect(combined()).toHaveLength(2)
+  expect(combined()[0].blocked_by).not.toContain(six)
+  expect(combined()[1].blocked_by).toEqual([one, two, first, three, four, five, six].sort((a, b) => a - b))
 })
 
 type TestBreakdown = { running: boolean; events: unknown[]; error: string | null; question: string | null; mode?: 'brainstorm' | 'breakdown' }
@@ -491,24 +628,6 @@ test('listOverview includes in_progress and live-session epics as active, exclud
   const doneColumns = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
   expect(item(inProgress).done).toBe(epicTasks.filter((t) => doneColumns.has(t.column_id)).length)
   expect(item(inProgress).total).toBe(epicTasks.length)
-})
-
-test('without a Verify or Ad-hoc ⚡ column, verify cards are refused (nothing created) until addAdhocColumn adds one', () => {
-  const { api, db, boardId } = setup()
-  const old = db.getBoard(boardId).columns.find((c) => c.name === 'Ad-hoc')!
-  db.deleteColumn(old.id)
-  const epic = db.createEpic(boardId, 'Search', '', '#000')
-  const draft = [{ title: 'one', description: '', blockedBy: [] }]
-  expect(() => api.approveDraft(epic, draft, true)).toThrow(/Ad-hoc/)
-  expect(db.getBoard(boardId).tasks).toHaveLength(0) // checked before creating any task
-  api.approveDraft(epic, draft)
-  expect(() => api.addVerifyTask(epic)).toThrow(/Ad-hoc/)
-
-  const col = api.addAdhocColumn(boardId)
-  const created = db.getBoard(boardId).columns.find((c) => c.id === col)!
-  expect(created).toMatchObject({ name: 'Ad-hoc', trigger: { harness: 'fake', permission: 'full' } }) // the agent the board's ⚡ columns use
-  expect(db.getTask(api.addVerifyTask(epic)).column_id).toBe(col)
-  expect(api.addAdhocColumn(boardId)).toBe(col) // already there: no second one
 })
 
 test('analytics API delegates to the shared query path and validates at the API boundary', () => {
@@ -821,20 +940,57 @@ test('createTask with no workflow starts in shared Backlog; with a workflow it s
   expect(() => api.createTask(boardId, 'foreign', '', null, foreign.id)).toThrow(/not on this board/)
 })
 
-test('approveDraft without a workflow keeps Backlog placement; with one it creates every task in that entry column', () => {
+test('approveDraft parks every task in Backlog, or starts them in the chosen or default workflow', () => {
   const { api, db, boardId } = setup()
   const backlog = db.getBoard(boardId).columns.find((c) => c.shared_role === 'backlog')!
+  const fallback = db.getDefaultWorkflow(boardId)!
   const quick = api.createWorkflow(boardId, 'Quick fix', { name: 'Quick Build' })
+  const draft = [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0], workflow: quick.id }]
+  const placed = (start?: boolean, workflowId?: number) => api.approveDraft(db.createEpic(boardId, 'Epic', '', '#000000'), draft, start, workflowId)
+    .map((id) => db.getTask(id)).map((t) => [t.column_id, t.workflow_id])
+  expect(placed()).toEqual([[backlog.id, fallback.id], [backlog.id, quick.id]])
+  expect(placed(true)).toEqual([[fallback.entry_column_id, fallback.id], [quick.entry_column_id, quick.id]])
+  expect(placed(true, quick.id)).toEqual([[quick.entry_column_id, quick.id], [quick.entry_column_id, quick.id]])
+  const foreign = api.createWorkflow(db.createBoard('o', '/other', 'main', 'fake'), 'Other', { name: 'Other entry' })
+  expect(() => placed(true, foreign.id)).toThrow(/another board/)
+})
+
+test('approveDraft: a task with its own workflow starts there; the others follow the approval choice', () => {
+  const { api, db, boardId } = setup()
+  const fallback = db.getDefaultWorkflow(boardId)!
+  const qa = api.createWorkflow(boardId, 'QA', { name: 'Write tests' })
   const epic = db.createEpic(boardId, 'Epic', '', '#000000')
-  const plain = api.approveDraft(epic, [{ title: 'one', description: '', blockedBy: [] }, { title: 'two', description: '', blockedBy: [0] }])
-  expect(plain.map((id) => db.getTask(id).column_id)).toEqual([backlog.id, backlog.id])
-  expect(plain.map((id) => db.getTask(id).workflow_id)).toEqual([db.getDefaultWorkflow(boardId)!.id, db.getDefaultWorkflow(boardId)!.id])
-  const quickIds = api.approveDraft(epic, [{ title: 'three', description: '', blockedBy: [] }, { title: 'four', description: '', blockedBy: [] }], false, quick.id)
-  expect(quickIds.map((id) => db.getTask(id).column_id)).toEqual([quick.entry_column_id, quick.entry_column_id])
-  expect(quickIds.map((id) => db.getTask(id).workflow_id)).toEqual([quick.id, quick.id])
-  const other = db.createBoard('o', '/other', 'main', 'fake')
-  const foreign = api.createWorkflow(other, 'Other', { name: 'Other entry' })
-  expect(() => api.approveDraft(epic, [{ title: 'x', description: '', blockedBy: [] }], false, foreign.id)).toThrow(/another board/)
+  const ids = api.approveDraft(epic, [
+    { title: 'code', description: '', blockedBy: [] },
+    { title: '', description: 'blank rows are dropped', blockedBy: [], workflow: 999 },
+    { title: 'tests', description: '', blockedBy: [0], workflow: qa.id }
+  ], true)
+  expect(ids.map((id) => db.getTask(id))).toMatchObject([
+    { column_id: fallback.entry_column_id, workflow_id: fallback.id, blocked_by: [] },
+    { column_id: qa.entry_column_id, workflow_id: qa.id, blocked_by: [ids[0]] }
+  ])
+  const [plain, own] = api.approveDraft(epic, [
+    { title: 'follows', description: '', blockedBy: [] }, { title: 'own', description: '', blockedBy: [], workflow: fallback.id }
+  ], true, qa.id)
+  expect(db.getTask(plain)).toMatchObject({ column_id: qa.entry_column_id, workflow_id: qa.id })
+  expect(db.getTask(own)).toMatchObject({ column_id: fallback.entry_column_id, workflow_id: fallback.id })
+})
+
+test('approveDraft names every task with an unknown workflow and creates nothing', () => {
+  const { api, db, boardId } = setup()
+  const foreign = api.createWorkflow(db.createBoard('o', '/other', 'main', 'fake'), 'Other', { name: 'Other entry' })
+  const epic = db.createEpic(boardId, 'Epic', '', '#000000')
+  const draft = [
+    { title: 'fine', description: '', blockedBy: [] },
+    { title: 'deleted', description: '', blockedBy: [], workflow: 999 },
+    { title: 'other board', description: '', blockedBy: [], workflow: foreign.id },
+    { title: 'a name', description: '', blockedBy: [], workflow: 'QA' }
+  ]
+  db.setEpicDraft(epic, draft)
+  db.setEpicState(epic, { attention: 'done' })
+  expect(() => api.approveDraft(epic, draft, true)).toThrow(/"deleted", "other board", "a name"/)
+  expect(db.getBoard(boardId).tasks).toEqual([])
+  expect(db.getEpic(epic)).toMatchObject({ draft, attention: 'done' })
 })
 
 test('moveTask from Backlog assigns the destination lane; moving to Done preserves it', () => {
@@ -886,4 +1042,349 @@ test('listSearchResults returns grouped ticket, session, artifact, and epic matc
   expect(api.listSearchResults('Command palette', { boardId })).toMatchObject([
     { kind: 'epic', epicId }
   ])
+})
+
+
+
+
+
+
+
+/* ---------------------------------------------------------------------------------------------------------
+ * listHarnesses: effort levels for installed and uninstalled harnesses
+ * ------------------------------------------------------------------------------------------------------ */
+
+/** A harness with static effort levels and a probe that reports a version, sign-in and one model. */
+function effortHarness(o: Partial<Harness> = {}): Harness {
+  return {
+    id: 'eff', name: 'Eff', bin: 'eff', loginArgs: [],
+    efforts: ['low', 'medium'],
+    probe: async () => ({ version: '1.0', loggedIn: true, detail: 'ok', models: ['m1'] }),
+    sessionArgs: () => [],
+    parser: () => ({ line: () => [] }),
+    ...o
+  }
+}
+const OK = { code: 0, stdout: '', stderr: '' }
+
+test('listHarnesses: an uninstalled harness still reports the adapter’s levels, or its note', async () => {
+  const { api } = setup({
+    harnesses: [effortHarness(), effortHarness({ id: 'noeff', efforts: undefined, effortNote: 'It has no effort setting.' })],
+    resolveBin: () => null
+  })
+  const [levels, none] = await api.listHarnesses()
+  expect(levels).toMatchObject({ id: 'eff', path: null, authDetail: 'Not installed', efforts: ['low', 'medium'] })
+  expect(levels.modelEfforts).toBeUndefined()
+  expect(none.efforts).toBeUndefined()
+  expect(none.effortNote).toBe('It has no effort setting.')
+})
+
+test('listHarnesses: an installed CLI’s own levels win, per-model levels pass through', async () => {
+  const h = effortHarness({
+    probe: async () => ({ version: '1', loggedIn: true, detail: '', models: ['m1', 'm2'], efforts: ['low', 'xhigh', 'ultra'], modelEfforts: { m1: ['low', 'xhigh'], m2: [] } })
+  })
+  const { api } = setup({ harnesses: [h], resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [info] = await api.listHarnesses()
+  expect(info).toMatchObject({ path: '/bin/eff', efforts: ['low', 'xhigh', 'ultra'], modelEfforts: { m1: ['low', 'xhigh'], m2: [] } })
+})
+
+test('listHarnesses: an installed CLI that reports no levels falls back to the adapter’s list', async () => {
+  const { api } = setup({ harnesses: [effortHarness()], resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [info] = await api.listHarnesses()
+  expect(info.efforts).toEqual(['low', 'medium'])
+  expect(info.modelEfforts).toBeUndefined()
+  const empty = setup({ harnesses: [effortHarness({ probe: async () => ({ version: null, loggedIn: true, detail: '', models: [], efforts: [] }) })], resolveBin: () => '/bin/eff' })
+  expect((await empty.api.listHarnesses())[0].efforts).toEqual(['low', 'medium'])
+})
+
+test('listHarnesses: the probe gets an RPC runner bound to the installed binary, or the injected one', async () => {
+  const calls: unknown[] = []
+  const h = effortHarness({
+    probe: async (_run, rpc) => {
+      await rpc!(['--mode', 'rpc'], ['{}'], { timeoutMs: 5 })
+      return { version: null, loggedIn: true, detail: '', models: [] }
+    }
+  })
+  const { api } = setup({
+    harnesses: [h], resolveBin: () => '/bin/eff',
+    runRpc: async (bin, args, lines, opts) => (calls.push({ bin, args, lines, opts }), OK)
+  })
+  await api.listHarnesses()
+  expect(calls).toEqual([{ bin: '/bin/eff', args: ['--mode', 'rpc'], lines: ['{}'], opts: { timeoutMs: 5 } }])
+})
+
+test('openPrSession and createWorkflowFromTemplate refuse an effort that is not a plain word', async () => {
+  const { db, api, boardId } = setup()
+  await expect(api.openPrSession(boardId, 7, 'fake', 'm', '--foo')).rejects.toThrow(/Invalid effort/)
+  const before = db.getBoard(boardId).columns.length
+  expect(() => api.createWorkflowFromTemplate(boardId, 'qa', 'Bad', { harness: 'fake', model: '', effort: 'a b' })).toThrow(/Invalid effort/)
+  expect(db.getBoard(boardId).columns.length).toBe(before)
+})
+
+test('createWorkflowFromTemplate saves the effort on the AGENTS.md card only, and the stages get none', () => {
+  const { db, api, boardId } = setup()
+  const { workflow, agentsMdTask } = api.createWorkflowFromTemplate(boardId, 'qa', 'QA effort', { harness: 'fake', model: 'big', effort: 'high' })
+  expect(db.getTask(agentsMdTask!).effort).toBe('high')
+  const stages = db.getBoard(boardId).columns.filter((c) => c.workflow_id === workflow.id && c.trigger)
+  expect(stages.length).toBeGreaterThan(0)
+  for (const c of stages) {
+    expect(c.trigger!.effort || '').toBe('')
+    for (const r of c.trigger!.runners ?? []) expect(r.effort || '').toBe('')
+  }
+
+  const plain = api.createWorkflowFromTemplate(boardId, 'default', 'No effort', { harness: 'fake', model: '' })
+  expect(db.getTask(plain.agentsMdTask!).effort).toBeNull()
+})
+
+test('addHarness, renameHarness, and removeHarness manage added Claude harnesses with name and in-use rules', async () => {
+  const { harnesses: liveHarnesses, unregisterAdded } = await import('../harnesses/index')
+  const { existsSync } = await import('node:fs')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const dir = mkdtempSync(join(tmpdir(), 'baton-api-harness-'))
+  const userData = join(dir, 'userData')
+  const db = createDb(join(dir, 'b.db'))
+  const removedLimits: string[] = []
+  const api = createApi({
+    db,
+    harnesses: liveHarnesses,
+    userData,
+    limits: {
+      refresh: async () => { throw new Error('unused') },
+      refreshAll: async () => ({ harnesses: [], shared: [], limits: [] }),
+      snapshot: () => ({ harnesses: [], shared: [], limits: [] }),
+      remove: (id: string) => { removedLimits.push(id) }
+    },
+    runner: { pump: () => {}, onEnter: () => {}, forget: () => {} } as never,
+    breakdowns: { stop: () => {} } as never,
+    finisher: { cleanup: async () => {} } as never,
+    prs: {} as never,
+    git: {} as never,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+    resolveBin: () => null,
+    pickDirectory: async () => null,
+    openPath: async () => {},
+    openExternal: async () => {},
+    openTerminal: async () => {}
+  })
+
+  const createdIds: string[] = []
+  try {
+    const workId = await api.addHarness('claude', '  Work  ')
+    const personalId = await api.addHarness('claude', 'Personal')
+    createdIds.push(workId, personalId)
+
+    expect(workId).toMatch(/^claude-[0-9a-f]{8}$/)
+    expect(personalId).toMatch(/^claude-[0-9a-f]{8}$/)
+    expect(workId).not.toBe(personalId)
+    expect(existsSync(join(userData, 'harnesses', workId))).toBe(true)
+
+    const list = await api.listHarnesses()
+    const builtIns = list.slice(0, 4)
+    const added = list.slice(4)
+    expect(builtIns.every((h) => h.added === false)).toBe(true)
+    expect(added.map((h) => ({ id: h.id, name: h.name, added: h.added }))).toEqual([
+      { id: workId, name: 'Work', added: true },
+      { id: personalId, name: 'Personal', added: true }
+    ])
+
+    // Name & type validation
+    await expect(api.addHarness('claude', '')).rejects.toThrow('Name cannot be empty')
+    await expect(api.addHarness('claude', '   ')).rejects.toThrow('Name cannot be empty')
+    await expect(api.addHarness('claude', 'a'.repeat(41))).rejects.toThrow('Name must be 40 characters or fewer')
+    await expect(api.addHarness('claude', 'claude code')).rejects.toThrow('A harness named "Claude Code" already exists')
+    await expect(api.addHarness('claude', 'work')).rejects.toThrow('A harness named "Work" already exists')
+    await expect(api.addHarness('codex', 'X')).rejects.toThrow('Unknown harness type')
+
+    const maxNameId = await api.addHarness('claude', 'a'.repeat(40))
+    createdIds.push(maxNameId)
+    expect((await api.listHarnesses()).find((h) => h.id === maxNameId)?.name).toBe('a'.repeat(40))
+
+    // Built-ins and unknown IDs cannot be renamed or removed
+    await expect(api.renameHarness('claude', 'Other')).rejects.toThrow('Built-in harnesses cannot be renamed')
+    await expect(api.removeHarness('claude')).rejects.toThrow('Built-in harnesses cannot be removed')
+    await expect(api.renameHarness('claude-00000000', 'Other')).rejects.toThrow(/not found/)
+    await expect(api.removeHarness('claude-00000000')).rejects.toThrow(/not found/)
+
+    // Case-only rename is allowed, and regular rename preserves id + trigger validity
+    await api.renameHarness(workId, 'work')
+    expect((await api.listHarnesses()).find((h) => h.id === workId)?.name).toBe('work')
+    await api.renameHarness(workId, 'Company')
+    expect((await api.listHarnesses()).find((h) => h.id === workId)?.name).toBe('Company')
+
+    // In-use checks: column trigger, runner group, card override, deduplicated board names
+    const alphaId = db.createBoard('Alpha', '/tmp/alpha', 'main', 'claude')
+    const betaId = db.createBoard('Beta', '/tmp/beta', 'main', 'claude')
+    const alphaCols = db.getBoard(alphaId).columns
+    const betaCols = db.getBoard(betaId).columns
+    const alphaBuild = alphaCols.find((c) => c.trigger)!
+    const betaBuild = betaCols.find((c) => c.trigger)!
+    const alphaBacklog = alphaCols.find((c) => c.shared_role === 'backlog')!
+
+    // Validating a column trigger with the renamed harness id succeeds
+    api.updateColumn(alphaBuild.id, {
+      trigger: { ...alphaBuild.trigger!, harness: workId }
+    })
+    // Runner group on Beta
+    api.updateColumn(betaBuild.id, {
+      trigger: {
+        ...betaBuild.trigger!,
+        runners: [{ harness: workId, model: '', prompt: 'Review' }]
+      }
+    })
+    // Card override also on Alpha (should still list Alpha only once)
+    const cardId = db.createTask(alphaId, alphaBacklog.id, 'Task')
+    db.updateTask(cardId, { harness: workId })
+
+    await expect(api.removeHarness(workId)).rejects.toThrow(
+      '"Company" is used by boards: Alpha, Beta. Change those columns and cards first.'
+    )
+
+    // Clear uses and remove
+    api.updateColumn(alphaBuild.id, { trigger: { ...alphaBuild.trigger!, harness: 'claude' } })
+    api.updateColumn(betaBuild.id, { trigger: { ...betaBuild.trigger!, harness: 'claude', runners: undefined } })
+    db.updateTask(cardId, { harness: null })
+
+    await api.removeHarness(workId)
+    expect(removedLimits).toContain(workId)
+    expect(existsSync(join(userData, 'harnesses', workId))).toBe(false)
+    expect((await api.listHarnesses()).some((h) => h.id === workId)).toBe(false)
+  } finally {
+    for (const id of createdIds) unregisterAdded(id)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('listEpicSessions and getEpicSession return sessions newest first with ordered events and artifacts', () => {
+  const { db, api, boardId } = setup()
+  const epicId = db.createEpic(boardId, 'History epic', 'desc', '#6366f1')
+  expect(api.listEpicSessions(epicId)).toEqual([])
+  expect(api.getEpicSession(999999)).toBeUndefined()
+
+  const firstId = db.createEpicSession(epicId, 'brainstorm', 'fake', 'm1')
+  db.addEpicSessionEvent(firstId, { kind: 'text', text: 'First question?' })
+  db.addEpicSessionEvent(firstId, { kind: 'user', text: 'User answer' })
+  db.addEpicSessionArtifact(firstId, 'epic.md', '# Draft 1')
+  db.addEpicSessionArtifact(firstId, 'epic.md', '# Draft 2')
+  db.setEpicSessionStatus(firstId, 'done')
+
+  const secondId = db.createEpicSession(epicId, 'breakdown', 'fake', 'm2')
+  db.addEpicSessionEvent(secondId, { kind: 'text', text: 'Breaking down' })
+  db.addEpicSessionArtifact(secondId, 'tasks.json', '[{"title":"Task 1"}]')
+  db.setEpicSessionStatus(secondId, 'done')
+
+  const list = api.listEpicSessions(epicId)
+  expect(list.map((s) => [s.id, s.mode, s.status, s.event_count])).toEqual([
+    [secondId, 'breakdown', 'done', 1],
+    [firstId, 'brainstorm', 'done', 2],
+  ])
+
+  const firstDetail = api.getEpicSession(firstId)!
+  expect(firstDetail.events).toEqual([
+    { kind: 'text', text: 'First question?' },
+    { kind: 'user', text: 'User answer' },
+  ])
+  expect(firstDetail.artifacts.map((a) => [a.name, a.content])).toEqual([
+    ['epic.md', '# Draft 1'],
+    ['epic.md', '# Draft 2'],
+  ])
+})
+
+test('saveEpicDesign forces user author, stores change note, and lists/fetches versions', () => {
+  const { db, api, boardId } = setup()
+  const epicId = db.createEpic(boardId, 'Design epic', '', '#6366f1')
+
+  expect(api.listEpicDesignVersions(epicId)).toEqual([])
+  expect(api.getEpicDesignVersion(epicId, 1)).toBeNull()
+  expect(() => api.saveEpicDesign(epicId, '   ')).toThrow(/empty/i)
+
+  const v1 = api.saveEpicDesign(epicId, '## Context and problem\n\nFirst draft', 'initial')
+  const v2 = api.saveEpicDesign(epicId, '## Context and problem\n\nSecond draft')
+
+  expect(v1).toMatchObject({ epic_id: epicId, version: 1, author: 'user', change_note: 'initial', session_id: null })
+  expect(v2).toMatchObject({ epic_id: epicId, version: 2, author: 'user', change_note: '', session_id: null })
+  expect(api.listEpicDesignVersions(epicId).map((v) => v.version)).toEqual([2, 1])
+  expect(api.getEpicDesignVersion(epicId, 1)?.content).toBe('## Context and problem\n\nFirst draft')
+  expect(api.getEpicDesignVersion(epicId, 2)?.content).toBe('## Context and problem\n\nSecond draft')
+})
+
+const browserActions = () => ({
+  getState: vi.fn(() => ({ tabs: [] })),
+  newTab: vi.fn(() => 1),
+  closeTab: vi.fn(),
+  selectTab: vi.fn(),
+  navigate: vi.fn(async () => {}),
+  back: vi.fn(),
+  forward: vi.fn(),
+  reload: vi.fn(),
+  view: vi.fn<NonNullable<Parameters<typeof createApi>[0]['browsers']>['view']>()
+})
+
+test('desktop browser API delegates card state and tab operations', async () => {
+  const browsers = { ...browserActions(), destroy: vi.fn(async () => {}) }
+  const { db, api, boardId, col } = setup({ browsers })
+  try {
+    const id = db.createTask(boardId, col.id, 'Browse')
+    expect(api.getBrowserState(id)).toEqual({ tabs: [] })
+    expect(browsers.getState).toHaveBeenCalledWith(id)
+    expect(api.browserNewTab(id)).toBe(1)
+    await api.browserNavigate(1, 'https://example.com')
+    expect(browsers.navigate).toHaveBeenCalledWith(1, 'https://example.com')
+    api.browserSelectTab(1)
+    expect(browsers.selectTab).toHaveBeenCalledWith(1)
+    api.browserCloseTab(1)
+    expect(browsers.closeTab).toHaveBeenCalledWith(1)
+  } finally {
+    db.close()
+  }
+})
+
+test('browser teardown follows archive and deletion, while finish and worktree removal preserve browsers', async () => {
+  const destroyed: number[] = []
+  const { db, api, boardId, col } = setup({
+    runner: {
+      forget: () => {}, waitForIdle: async () => {}, pause: () => {}, resume: () => {}, pump: () => {}
+    } as never,
+    finisher: { finish: async () => {}, cleanup: async () => {}, removeDone: async () => {} } as never,
+    browsers: {
+      ...browserActions(),
+      async destroy(id) {
+        expect(db.getTask(id).id).toBe(id) // SQLite cascades only after the browser is torn down.
+        destroyed.push(id)
+        db.deleteBrowserTabs(id)
+      }
+    }
+  })
+  try {
+    const done = db.getBoard(boardId).columns.find((c) => c.is_done)!
+    const archive = db.createTask(boardId, done.id, 'archive')
+    const waiting = db.createTask(boardId, done.id, 'waiting')
+    db.setStatus(waiting, 'queued')
+    const remove = db.createTask(boardId, col.id, 'delete')
+    const keep = db.createTask(boardId, col.id, 'keep')
+    for (const id of [archive, waiting, remove, keep]) db.insertBrowserTab(id, 0)
+
+    await api.finishTask(keep)
+    await api.removeWorktree(keep)
+    await api.purgeWorktrees(boardId)
+    expect(destroyed).toEqual([])
+    expect(db.listBrowserTabs(keep)).toHaveLength(1)
+
+    expect(await api.archiveDone(done.id)).toBe(1)
+    expect(destroyed.splice(0)).toEqual([archive])
+    expect(db.listBrowserTabs(archive)).toEqual([])
+    expect(db.listBrowserTabs(waiting)).toHaveLength(1)
+
+    await api.deleteTask(remove)
+    expect(destroyed.splice(0)).toEqual([remove])
+    expect(db.listBrowserTabs(remove)).toEqual([])
+
+    await api.deleteBoard(boardId)
+    expect(new Set(destroyed)).toEqual(new Set([archive, waiting, keep]))
+    expect(db.browserTaskIds()).toEqual([])
+  } finally {
+    db.close()
+  }
 })

@@ -9,7 +9,7 @@ const preflight = (): PreflightActive => ({
 const fanout = (liveChildren: number): FanoutActive => ({
   kind: 'fanout', columnId: 1, route: true, updateStatus: true, detached: false, move: true, groupId: 1,
   children: Array.from({ length: liveChildren + 1 }, (_, index) => ({
-    index, config: { harness: 'h', model: '', prompt: '' }, label: `r${index}`, runId: index + 1,
+    index, effort: '', config: { harness: 'h', model: '', prompt: '' }, label: `r${index}`, runId: index + 1,
     live: index < liveChildren, terminal: false, question: false, stop: null, forceStop: null, killReason: null
   })),
   outcomes: new Map(), cancelled: false, killReason: null, context: null

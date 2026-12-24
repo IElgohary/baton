@@ -36,9 +36,9 @@ test('getChanges forwards ignoreWhitespace and expanded maxChars to git diff hel
   expect(await api.getChanges(tMerged, true)).toBe('range-diff')
 
   expect(calls).toEqual([
-    { fn: 'diffBranch', args: ['/repo', 'main', 'baton/1-branch', { ignoreWhitespace: false, maxChars: 1_000_000 }] },
-    { fn: 'diffBranch', args: ['/repo', 'main', 'baton/1-branch', { ignoreWhitespace: true, maxChars: 1_000_000 }] },
-    { fn: 'diffRange', args: ['/repo', 'abc123', 'baton/2-merged', { ignoreWhitespace: true, maxChars: 1_000_000 }] }
+    { fn: 'diffBranch', args: ['/repo', 'main', 'baton/1-branch', { ignoreWhitespace: false, maxChars: Infinity }] },
+    { fn: 'diffBranch', args: ['/repo', 'main', 'baton/1-branch', { ignoreWhitespace: true, maxChars: Infinity }] },
+    { fn: 'diffRange', args: ['/repo', 'abc123', 'baton/2-merged', { ignoreWhitespace: true, maxChars: Infinity }] }
   ])
 })
 
@@ -70,8 +70,8 @@ test('getChanges diffs a worktree card from its recorded baseline, never from th
     expect(await api.getChanges(legacy, true)).toBe('worktree-diff')
     // The base branch is only a name now: with a baseline, git.diff compares from that immutable commit.
     expect(calls).toEqual([
-      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000, from: 'abc123' }] },
-      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: 1_000_000 }] } // legacy fallback
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: Infinity, from: 'abc123' }] },
+      { fn: 'diff', args: [worktree, 'main', { ignoreWhitespace: true, maxChars: Infinity }] } // legacy fallback
     ])
   } finally {
     rmSync(worktree, { recursive: true, force: true })
@@ -109,8 +109,8 @@ test('getChanges uses the GitHub PR diff as the primary source for PR cards', as
   expect(await api.getChanges(task)).toBe('gh-diff-792')
   expect(await api.getChanges(task, true)).toBe('gh-diff-792')
   expect(prDiffCalls).toEqual([
-    ['/repo', 792, 1_000_000],
-    ['/repo', 792, 1_000_000]
+    ['/repo', 792, Infinity],
+    ['/repo', 792, Infinity]
   ])
   expect(prBaseCalls).toEqual([])
   expect(gitCalls).toEqual([])

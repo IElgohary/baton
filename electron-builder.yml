@@ -4,10 +4,13 @@ productName: Baton
 directories:
   output: dist
   buildResources: build # icon.icns lives here
-files: # everything is bundled into out/ by electron-vite; the app has no runtime dependencies
+files: # the app has no runtime package dependencies
   - out/**
+  - src/main/harnesses/pi-browser-extension.mjs
   - package.json
   - build/icon.png # the window icon on Linux (index.ts)
+asarUnpack:
+  - src/main/harnesses/pi-browser-extension.mjs # loaded by the external pi CLI
 npmRebuild: false
 mac:
   category: public.app-category.developer-tools

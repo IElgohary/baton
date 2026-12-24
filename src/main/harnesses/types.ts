@@ -64,6 +64,13 @@ export interface Probe {
   /** Human-readable auth status or error. */
   detail: string
   models: string[]
+  /** Effort levels the installed CLI reports, lowest to highest. Absent: the adapter's static `efforts` apply. */
+  efforts?: string[]
+  /**
+   * Effort levels per model, keyed by the ids in `models`. An empty array means the model has no effort setting.
+   * Absent for a model: the CLI does not say, so the harness-wide `efforts` apply.
+   */
+  modelEfforts?: Record<string, string[]>
 }
 
 /**
@@ -78,8 +85,23 @@ export type ParsedEvent =
   | { kind: 'usage'; usage: HarnessUsageEvent }
   /** A line to write back to the CLI's stdin, e.g. answering a dialog the CLI is blocked on. */
   | { kind: 'reply'; line: string }
+  | { kind: 'approval'; id: string | number; message: string; detail?: string; reply: (action: 'accept' | 'decline' | 'cancel') => string }
+  | { kind: 'approval_resolved'; id: string | number }
 
-export interface SessionOpts { model: string; permission: Permission; resume?: string; addDirs?: string[] }
+export interface SessionOpts {
+  model: string
+  permission: Permission
+  resume?: string
+  addDirs?: string[]
+  /** The chosen effort level, passed to the CLI as-is. Empty or absent: the harness default, nothing is sent. */
+  effort?: string
+  /**
+   * MCP endpoint for this process. The token is only in the child environment (BATON_BROWSER_TOKEN) and must
+   * never go into process arguments (visible in ps). `scratchDir` is a private 0700 directory, removed when the
+   * session ends, for a harness that must write the token to a 0600 file.
+   */
+  browser?: { url: string; scratchDir: string }
+}
 
 /** One per session process. */
 export interface SessionParser {
@@ -104,20 +126,48 @@ export interface Harness {
   bin: string
   /** Extra environment variables for session processes. */
   env?: Record<string, string>
+  /** Browser support by permission. Omit this capability to disable browser access. */
+  browser?: { full: boolean; read: boolean }
+  /** Environment variables for every CLI call (probe, limits, sign-in), not only sessions. */
+  cliEnv?: Record<string, string>
   /** Args for the interactive sign-in, opened in a new terminal window. */
   loginArgs: string[]
-  probe(run: RunBin): Promise<Probe>
+  /**
+   * Reports version, sign-in and models. `rpc` runs a short-lived request/response process for catalogs that
+   * are only available over RPC (e.g. per-model effort levels); it is optional, and a probe must still answer
+   * without it.
+   */
+  probe(run: RunBin, rpc?: RunRpc): Promise<Probe>
   /**
    * Optional limit/quota capability. Returns normalized readings (and explicitly unavailable kinds) only;
    * the refresh service owns availability, `checkedAt` and stale state. Harnesses without a reliable limit
    * source omit this. `rpc` is for protocols that need a short-lived request/response process.
    */
   limits?(run: RunBin, rpc: RunRpc): Promise<LimitReport>
-  /** Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session. */
-  sessionArgs(o: SessionOpts): string[]
+  /**
+   * Args that start a session process. `model` may be '' (harness default); `resume` continues an earlier session.
+   * `env` is the child's environment: a harness that needs the browser token reads BATON_BROWSER_TOKEN from it.
+   * Such a harness may write files only under `o.browser.scratchDir`, which the session removes when it ends.
+   */
+  sessionArgs(o: SessionOpts, env?: Readonly<Record<string, string | undefined>>): string[]
   /** The stdin line that sends one user turn, optionally with attached photos/documents (unless the parser has `turn`). */
   encodeTurn?(text: string, attachments?: HarnessAttachment[]): string
-  /** Harness-specific guidance appended to the first turn, e.g. how its read-only mode behaves. */
-  promptNote?(permission: Permission): string
+  /** Harness-specific permission notice prepended to the first turn; empty when permission is full. With `browser`, the note for a session that has browser access (session-browser.ts appends only what differs). */
+  promptNote?(permission: Permission, browser?: SessionOpts['browser']): string
+  /**
+   * Effort levels the harness accepts, lowest to highest, as passed in `SessionOpts.effort`. Absent: the
+   * harness has no effort setting. Per-model narrowing comes from `probe`.
+   */
+  efforts?: string[]
+  /** Short, user-facing reason when the harness has no effort setting (shown in place of the dropdown). */
+  effortNote?: string
   parser(o: SessionOpts): SessionParser
+}
+
+/**
+ * The effort to send and record for a session: the chosen level when the harness has effort levels, else ''.
+ * Session code uses this so a run never claims an effort that was not sent.
+ */
+export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: string | undefined): string {
+  return harness.efforts?.length ? effort ?? '' : ''
 }

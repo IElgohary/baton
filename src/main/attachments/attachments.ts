@@ -59,6 +59,14 @@ export function formatAttachmentsSection(heading: string, atts: HarnessAttachmen
   return `${heading}:\n${lines.join('\n')}\nUse your file-reading tool (Read / read_file / read) to inspect any attached documents or files by path.`
 }
 
+export interface EpicDoc { name: string; path: string }
+
+/** Index of an epic's documents for a ticket prompt. Only names and paths: the agent reads a file when it needs it. */
+export function formatEpicDocsSection(docs: EpicDoc[]): string {
+  if (!docs.length) return ''
+  return `Epic documents (written by the epic's planning; read one with your file-reading tool only when this task needs it):\n${docs.map((d) => `- ${d.name}: ${d.path}`).join('\n')}`
+}
+
 export function formatUserTurn(text: string, atts: HarnessAttachment[]): string {
   const trimmed = text.trim()
   if (!atts.length) return text
@@ -181,6 +189,25 @@ export function createAttachments({ db, rootDir }: { db: Db; rootDir: string }) 
     },
     removeTaskFiles(taskId: number): void {
       rmSync(dirFor({ kind: 'task', id: taskId }), { recursive: true, force: true })
+    },
+    /**
+     * Write an epic's artifacts as files inside the epic's folder (already readable by its tickets' agents) and
+     * return where each is. Files of removed artifacts are deleted. Agents read them on demand.
+     */
+    writeEpicDocs(epicId: number, docs: { name: string; content: string }[]): EpicDoc[] {
+      const dir = join(dirFor({ kind: 'epic', id: epicId }), 'artifacts')
+      rmSync(dir, { recursive: true, force: true })
+      if (!docs.length) return []
+      mkdirSync(dir, { recursive: true })
+      const used = new Set<string>()
+      return docs.flatMap((doc) => {
+        const file = safeFilename(doc.name)
+        if (used.has(file)) return []
+        used.add(file)
+        const path = join(dir, file)
+        writeFileSync(path, doc.content)
+        return [{ name: doc.name, path }]
+      })
     },
     removeEpicFiles(epicId: number): void {
       rmSync(dirFor({ kind: 'epic', id: epicId }), { recursive: true, force: true })

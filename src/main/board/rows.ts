@@ -4,7 +4,7 @@ import type { BoardScript, ColumnScript, ColumnVerification, TaskBlocker, Verifi
 import type { Row } from '../platform/db/connection'
 
 /** SQL: task `x` no longer holds up its dependents — its latest session succeeded, or it sits in a done column. */
-export const resolved = (x: string) => `(${x}.status = 'succeeded' OR (SELECT is_done FROM columns WHERE id = ${x}.column_id) = 1)`
+export const resolved = (x: string) => `(${x}.finish_error IS NULL AND (${x}.status = 'succeeded' OR (SELECT is_done FROM columns WHERE id = ${x}.column_id) = 1))`
 /** SQL: a blocker of task `t` that isn't resolved yet. The one definition of "blocked", for the runner and the UI. */
 export const UNRESOLVED_BLOCKER = `SELECT 1 FROM task_deps d JOIN tasks b ON b.id = d.blocked_by_id WHERE d.task_id = t.id AND NOT ${resolved('b')}`
 
@@ -41,8 +41,10 @@ export const toBoard = ({ verification_checks_json, scripts_json, scripts_requir
   } as Board
 }
 
-export const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, workflow_id, ...r }: Row): Task => ({
+export const toTask = ({ pr_comment_drafts_json, queued_attachments_json: _qa, blocker_json, workflow_id, uses_epic_context, epic_base_sha, ...r }: Row): Task => ({
   ...r,
+  ...(uses_epic_context ? { uses_epic_context: true } : {}),
+  ...(epic_base_sha ? { epic_base_sha: String(epic_base_sha) } : {}),
   workflow_id: workflow_id == null ? null : Number(workflow_id),
   blocked_by: r.blocked_by ? String(r.blocked_by).split(',').map(Number) : [],
   blocked: !!r.blocked,
@@ -58,6 +60,8 @@ export const toColumn = ({ trigger_json, verify_json, script_json, workflow_id, 
     ...c,
     workflow_id: workflow_id == null ? null : Number(workflow_id),
     shared_role: (shared_role as SharedColumnRole | null) ?? null,
+    review_role: (c.review_role as 'review' | 'pr-review' | null) ?? null,
+    build_role: (c.build_role as 'build' | null) ?? null,
     // Load-time guard: an invalid persisted trigger (e.g. a full-auto fan-out) can never start.
     // Canonicalizing also repairs older one-runner JSON into the top-level-only shape.
     trigger: trigger_json ? canonicalTrigger(validateTriggerShape(JSON.parse(trigger_json as string))) : null,

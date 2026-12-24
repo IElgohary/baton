@@ -56,6 +56,7 @@ function setup() {
     harnesses: [fake],
     spawn: (() => { spawns++; return child }) as unknown as RunnerDeps['spawn'],
     git: {
+      branchSha: async (_repo, branch) => branch, independentCommits: async (_repo, commits) => new Set(commits), hasRef: async () => false,
       ensureWorktree: async () => {},
       branchTaken: async () => false,
       diff: async () => '',

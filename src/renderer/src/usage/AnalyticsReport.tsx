@@ -1,7 +1,8 @@
+import { type HarnessInfo } from '../../../shared/harnesses/types'
 import { useMemo, useState } from 'react'
 import { RATE_CARD_CATALOG } from '../../../shared/usage/pricing'
 import type { PricingSnapshot } from '../../../shared/usage/types'
-import type { AnalyticsResult, AnalyticsRollup } from '../../../shared/usage/analytics'
+import type { AnalyticsResult } from '../../../shared/usage/analytics'
 import { TOKEN_CATEGORIES } from '../../../shared/usage/observations'
 import type { LimitsSnapshot } from '../../../shared/usage/limits'
 import type { BoardSummary } from '../../../shared/board/types'
@@ -17,6 +18,11 @@ import { CardUsageList } from './CardUsageList'
 import { ACTIVITY_LABELS, GroupList, MoneyList, Section, TokenRows } from './ReportParts'
 import { TOKEN_LABELS, formatTokens } from './format'
 
+function harnessLabel(id: string, harnesses: readonly HarnessInfo[]): string {
+  if (id === 'unknown') return 'Unknown harness'
+  return harnesses.find((h) => h.id === id)?.name ?? id
+}
+
 export interface AnalyticsReportProps {
   initialTab?: 'usage' | 'limits'
   pricing?: PricingSnapshot | null
@@ -24,6 +30,7 @@ export interface AnalyticsReportProps {
   onRefreshPricing?: () => void
   onBillingRefreshed?: () => void
   boards: BoardSummary[]
+  harnesses?: readonly HarnessInfo[]
   path: AnalyticsPath
   filters: AnalyticsFilters
   result: AnalyticsResult | null
@@ -50,6 +57,7 @@ export function AnalyticsReport({
   onRefreshPricing,
   onBillingRefreshed,
   boards,
+  harnesses = [],
   path,
   filters,
   result,
@@ -148,7 +156,7 @@ export function AnalyticsReport({
 
       {tab === 'limits' ? (
         <div role="tabpanel" id="analytics-limits-panel" aria-labelledby="analytics-limits-tab" className="flex-1 overflow-y-auto p-4">
-          <LimitsSection snapshot={limits} loading={limitsLoading} refreshing={limitsRefreshing}
+          <LimitsSection snapshot={limits} harnesses={harnesses} loading={limitsLoading} refreshing={limitsRefreshing}
             error={limitsError} onRefresh={onRefreshLimits} />
         </div>
       ) : (
@@ -182,7 +190,7 @@ export function AnalyticsReport({
             <select aria-label="Harness" className="input w-40" value={filters.harness}
               onChange={(e) => onFilterChange('harness', e.target.value)}>
               <option value="">All harnesses</option>
-              {harnessOptions.map((h) => <option key={h} value={h}>{h}</option>)}
+              {harnessOptions.map((h) => <option key={h} value={h}>{harnessLabel(h, harnesses)}</option>)}
             </select>
           </label>
           <label className="text-xs text-neutral-500">
@@ -321,7 +329,7 @@ export function AnalyticsReport({
 
                 <Section title="Usage by harness">
                   <GroupList groups={harnessGroups} empty="No harness usage in this selection."
-                    label={(g) => g.key === 'unknown' ? 'Unknown harness' : g.key} />
+                    label={(g) => harnessLabel(g.key, harnesses)} />
                 </Section>
 
                 <Section title="Usage by resolved model">

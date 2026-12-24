@@ -6,7 +6,7 @@ export function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act:
   const set = (ids: number[]) => act(call('setBlockers', task.id, ids))
   const candidates = tasks.filter((t) => t.id !== task.id && !task.blocked_by.includes(t.id))
   return (
-    <div className="flex-1">
+    <div className="min-w-0 flex-1">
       <span className="label">Blocked by</span>
       <div className="flex flex-wrap items-center gap-1.5">
         {task.blocked_by.map((id) => {
@@ -20,7 +20,7 @@ export function Blockers({ task, tasks, act }: { task: Task; tasks: Task[]; act:
           )
         })}
         {candidates.length > 0 && (
-          <select className="input w-auto text-xs" value="" onChange={(e) => e.target.value && set([...task.blocked_by, Number(e.target.value)])}>
+          <select className="input max-w-full w-auto text-xs" value="" onChange={(e) => e.target.value && set([...task.blocked_by, Number(e.target.value)])}>
             <option value="">+ Add blocker…</option>
             {candidates.map((t) => <option key={t.id} value={t.id}>#{t.number} {t.title}</option>)}
           </select>

@@ -16,6 +16,8 @@ export interface Settings {
   notifications: Record<NotifyKind, boolean>
   /** Serve the app to this machine's Tailscale network. */
   remoteAccess: boolean
+  /** Allow new card sessions with a capable harness to use the card browser. */
+  browserEnabled: boolean
 }
 
 /** Where the app can be opened remotely: links carrying the access token, or why it can't be. */

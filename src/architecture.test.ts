@@ -573,7 +573,7 @@ describe('module boundary checker', () => {
 
     it('lets platform import shared code and its own files, but not a domain, app code or the entry', () => {
       expect(check({
-        'src/main/platform/git.ts': "import { x } from '../../shared/board/columns'\nimport { y } from './proc'\nexport const g = [x, y]",
+        'src/main/platform/git.ts': "import { x } from './shared/board/columns'\nimport { y } from './proc'\nexport const g = [x, y]",
         'src/main/platform/proc.ts': 'export const y = 1',
         'src/shared/board/columns.ts': 'export const x = 1'
       })).toEqual([])

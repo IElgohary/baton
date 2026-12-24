@@ -6,6 +6,7 @@ import type { ReviewMode } from './review-guide-view'
 
 /** The top bar of the review guide: where you are, the mode and layout toggles, step navigation, and PR actions. */
 export function ReviewToolbar({
+  showReviewNav, setShowReviewNav,
   task,
   board,
   column,
@@ -28,6 +29,7 @@ export function ReviewToolbar({
   onToggleGeneralComposer,
   onFinalize
 }: {
+  showReviewNav: boolean; setShowReviewNav: (v: boolean) => void
   task: Task
   board: Board
   column?: Column
@@ -52,14 +54,14 @@ export function ReviewToolbar({
   onFinalize: () => void
 }) {
   return (
-      <header className="flex flex-wrap items-center gap-2.5 border-b border-neutral-200 bg-white px-4 py-2.5 dark:border-neutral-800 dark:bg-neutral-900">
+      <header className="flex flex-wrap items-center gap-1.5 md:gap-2.5 border-b border-neutral-200 bg-white px-4 py-2.5 dark:border-neutral-800 dark:bg-neutral-900">
         {onBack && (
           <button type="button" className="btn text-xs" onClick={onBack}>
             ← Back to card
           </button>
         )}
 
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <h1 className="truncate text-sm font-semibold">{task.title}</h1>
           <StatusBadge status={task.status} />
           {column && (
@@ -94,6 +96,7 @@ export function ReviewToolbar({
           </span>
         )}
 
+        <button className="btn md:hidden" aria-controls="review-navigation" aria-expanded={showReviewNav} onClick={() => setShowReviewNav(!showReviewNav)}>Steps &amp; files</button>
         {/* Mode toggle: Guided vs All changes */}
         <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800">
           <button
@@ -122,7 +125,7 @@ export function ReviewToolbar({
         </div>
 
         {/* Layout toggle: Unified | Split */}
-        <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800">
+        <div className="hidden rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800 md:flex">
           <button
             type="button"
             onClick={() => onLayoutChange('unified')}

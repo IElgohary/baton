@@ -16,11 +16,9 @@ const RING: Record<NonNullable<Task['attention']>, string> = {
   blocked: 'ring-2 ring-amber-400'
 }
 
-/** Where the card's work went, if it has been finished: one pill. */
+/** The card's pull request, or that it has been finished: one pill. */
 function finishState(task: Task): string | null {
-  if (task.merged_at) return 'Merged'
   if (task.pr_number != null || task.pr_url) return task.pr_number != null ? `PR #${task.pr_number}` : 'PR'
-  if (task.published_at) return 'Published'
   if (task.finished_at) return 'Finished'
   return null
 }
@@ -39,8 +37,9 @@ export function CardView({ task, meta, verification, workflowName, act, boardNam
   return (
     <div data-card title={[epic && `Epic: ${epic.title}`, a?.label].filter(Boolean).join(' · ') || undefined}
       style={epic ? { borderLeftColor: epic.color } : undefined}
-      className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-2.5 py-2 shadow-sm hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
-      <div className="text-sm leading-snug">{task.title}</div>
+      className={`cursor-pointer rounded-md border border-neutral-200 bg-white px-3 py-3 shadow-sm md:px-2.5 md:py-2 hover:border-neutral-300 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:border-neutral-700 ${epic ? 'border-l-[3px]' : ''} ${task.attention ? RING[task.attention] : ''}`}>
+      <div className="break-words text-sm leading-snug max-md:text-base">{task.title}</div>
+      {epic && <div className="mt-1 truncate text-xs text-neutral-500 md:hidden">{epic.title}</div>}
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500 empty:hidden">
         {workflowName && <span data-card-workflow={workflowName} className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300">{workflowName}</span>}
         {task.number != null && <Pill tone="neutral" label={`#${task.number}`} title={name ? `${name} #${task.number}` : `#${task.number}`} />}

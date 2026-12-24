@@ -1,3 +1,4 @@
+import { useMobileLayout } from '../ui/useMobileLayout'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { parseUnifiedDiff } from '../../../shared/review/diff'
 import { countComments, findReviewGuideArtifacts } from '../../../shared/review/reviewGuide'
@@ -55,6 +56,8 @@ export function ReviewGuideViewer({
   onBack,
   onClose
 }: ReviewGuideViewerProps) {
+  const mobile = useMobileLayout()
+  const [showReviewNav, setShowReviewNav] = useState(false)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
   const [selectedArtifactName, setSelectedArtifactName] = useState<string | undefined>(initialArtifactName)
   const [rawDiff, setRawDiff] = useState<string | null>(initialDiff ?? null)
@@ -135,6 +138,7 @@ export function ReviewGuideViewer({
   const activeStep = steps[clampedStepIdx] ?? null
 
   const selectStep = useCallback((idx: number) => {
+    setShowReviewNav(false)
     setMode('guided')
     setActiveStepIndex(idx)
     canvasRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
@@ -174,6 +178,7 @@ export function ReviewGuideViewer({
   const activeFiles = useMemo(() => activeStepFileSet(mode, activeStep, parsedDiffs), [mode, activeStep, parsedDiffs])
 
   const scrollToFile = (filePath: string) => {
+    setShowReviewNav(false)
     const jump = () => {
       if (typeof document === 'undefined') return
       const el = document.getElementById(fileCardDomId(filePath))
@@ -219,9 +224,9 @@ export function ReviewGuideViewer({
       role="dialog"
       aria-modal="true"
       aria-label={`Review Guide: ${task.title}`}
-      className="fixed inset-0 z-50 flex flex-col bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100"
+      className="mobile-review-guide fixed inset-0 z-50 flex flex-col bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100"
     >
-      <ReviewToolbar
+      <ReviewToolbar showReviewNav={showReviewNav} setShowReviewNav={setShowReviewNav}
         task={task}
         board={board}
         column={column}
@@ -249,12 +254,13 @@ export function ReviewGuideViewer({
       />
 
       {/* Split Workspace */}
-      <div className="flex min-h-0 flex-1">
-        <ReviewSidebar
+      <div className="relative flex min-h-0 flex-1">
+        <ReviewSidebar showReviewNav={showReviewNav} setShowReviewNav={setShowReviewNav}
           noteCount={totalCommentStats.total}
           hasSummary={Boolean(guide?.summary)}
           onOpenSummary={() => {
             setShowSummary(true)
+            setShowReviewNav(false)
             canvasRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
           }}
           steps={steps}
@@ -273,7 +279,7 @@ export function ReviewGuideViewer({
         />
 
         {/* Main Scrollable Review Canvas */}
-        <main ref={canvasRef} className="min-w-0 flex-1 overflow-y-auto p-5">
+        <main ref={canvasRef} className="min-w-0 flex-1 overflow-y-auto p-3 md:p-5">
           <div className="mx-auto flex max-w-6xl flex-col gap-4">
             {!guide ? (
               <div className="rounded-lg border border-neutral-200 bg-white p-6 text-center text-sm text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900">
@@ -326,7 +332,7 @@ export function ReviewGuideViewer({
                 ) : (mode === 'all' || (activeStep && activeStep.files.length > 0)) ? (
                   <DiffViewer
                     entries={diffEntries}
-                    layout={layout}
+                    layout={mobile ? 'unified' : layout}
                     viewedFiles={viewedFiles}
                     onToggleViewed={toggleFileViewed}
                     prDrafts={task.pr_comment_drafts ?? []}

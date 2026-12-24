@@ -11,7 +11,6 @@ export const boards: BoardSummary[] = [
     repo_path: '/repo/baton',
     base_branch: 'main',
     verification_required: 0, verification_checks: [],
-    finish_mode: 'merge',
     attention: 0,
     questions: 0
   },
@@ -21,7 +20,6 @@ export const boards: BoardSummary[] = [
     repo_path: '/repo/site',
     base_branch: 'main',
     verification_required: 0, verification_checks: [],
-    finish_mode: 'pr',
     attention: 2,
     questions: 1
   }

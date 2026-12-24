@@ -1,3 +1,4 @@
+import { needsCombinedCheckout } from './review-context'
 import type { TicketChatTrigger } from '../../shared/usage/observations'
 import { columnScript } from '../../shared/verification/verification'
 import type { FanoutActive } from './active'
@@ -37,7 +38,8 @@ export function createControl(core: Core, cancelFanout: (taskId: number, a: Fano
     if (!resume) d.db.closeOpenRuns(taskId, 'Card moved before the question was answered')
     const col = d.db.getColumn(task.column_id)
     if (col?.is_done || col?.finish_on_enter) d.db.setTaskState(taskId, { failure_bounces: 0 })
-    if (col?.trigger || columnScript(col)) d.db.enqueue(taskId, resume, null, [], correction, origin)
+    if (!resume && (col?.trigger || columnScript(col))) d.db.waitForGuidance(taskId)
+    if (col && (col.trigger || columnScript(col) || (!col.is_done && needsCombinedCheckout(task)))) d.db.enqueue(taskId, resume, null, [], correction, origin)
     else if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
       if (task.status === 'blocked') d.db.setTaskState(taskId, { attention: null, blocker: null })
       d.db.setStatus(taskId, 'idle')
@@ -46,6 +48,8 @@ export function createControl(core: Core, cancelFanout: (taskId: number, a: Fano
     if (col?.is_done && !col.trigger && !columnScript(col)) d.onFinishColumn?.(taskId) // entering Done finishes the card
     pump() // also advances/starts dependents this card may have just unblocked
   }
+
+  /** A blocker in Done may still fail to finish; the finisher pumps again once it's settled. */
 
   return { kill, enter }
 }

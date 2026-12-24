@@ -1,3 +1,4 @@
+import { markerOf } from '../execution/protocol'
 import type { SessionEvent } from '../execution/types'
 import { PR_RULES_REMINDER } from '../review/comment-drafts'
 import { CONTINUE_PROMPT } from '../execution/protocol'
@@ -55,11 +56,13 @@ export function cleanUserEventText(raw: string): string {
   return stripBoilerplate(raw)
 }
 
-/** Strip `<artifact>…</artifact>` bodies (indexed separately) and trailing `[DONE]/[FAILED]/[QUESTION]` markers. */
+/** Strip `<artifact>…</artifact>` bodies (indexed separately) and session outcome markers. */
 export function cleanAssistantText(raw: string): string {
   let s = raw.replace(ARTIFACT_BLOCK, '').trim()
   s = s.replace(/[`*_\s]+$/, '')
-  if (s.endsWith('[DONE]')) s = s.slice(0, -6).trim()
+  const marker = markerOf(s)
+  if (marker?.type === 'inconclusive') s = marker.text
+  else if (s.endsWith('[DONE]')) s = s.slice(0, -6).trim()
   else {
     const f = s.lastIndexOf('[FAILED]')
     if (f >= 0 && !s.slice(f).includes('\n')) {

@@ -58,7 +58,7 @@ export function ChangesTab({
     <div className="flex flex-col gap-3">
       <FinishPanel task={task} board={board} busy={busy} act={act} verification={verification} />
 
-      <div className="flex rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+      <div className="hidden rounded-md border border-neutral-300 bg-neutral-100 p-0.5 text-xs dark:border-neutral-700 dark:bg-neutral-800 md:flex"
         role="group" aria-label="Diff layout">
         {(['unified', 'split'] as const).map((option) => (
           <button

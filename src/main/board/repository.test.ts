@@ -194,31 +194,9 @@ test('listBoards counts the cards and epics wanting attention (not archived card
   expect(db.listBoards()[0]).toMatchObject({ attention: 2, questions: 1 })
 })
 
-test('all four finish modes persist on createBoard and setFinishMode', () => {
-  const db = createDb(':memory:')
-  const modes = ['merge', 'pr', 'publish', 'notify'] as const
-  for (const mode of modes) {
-    const id = db.createBoard(`b-${mode}`, '/r', 'main', 'h', mode)
-    expect(db.getBoard(id).board.finish_mode).toBe(mode)
-    db.setFinishMode(id, mode)
-    expect(db.getBoard(id).board.finish_mode).toBe(mode)
-  }
-  const id = db.createBoard('b', '/r', 'main', 'h', 'merge')
-  db.setFinishMode(id, 'notify')
-  expect(db.getBoard(id).board.finish_mode).toBe('notify')
-  db.setFinishMode(id, 'publish')
-  expect(db.getBoard(id).board.finish_mode).toBe('publish')
-})
 
-test('setTaskState sets and clears published_at and finished_at', () => {
-  const { db, id, cols } = setup()
-  const task = db.createTask(id, cols[0].id, 't')
-  expect(db.getTask(task)).toMatchObject({ published_at: null, finished_at: null })
-  db.setTaskState(task, { published_at: '2024-01-01', finished_at: '2024-01-02' })
-  expect(db.getTask(task)).toMatchObject({ published_at: '2024-01-01', finished_at: '2024-01-02' })
-  db.setTaskState(task, { published_at: null, finished_at: null })
-  expect(db.getTask(task)).toMatchObject({ published_at: null, finished_at: null })
-})
+
+
 
 test('failure_bounces defaults to 0 and can be updated and reset via setTaskState', () => {
   const { db, id, cols } = setup()
@@ -347,6 +325,7 @@ test('a new board has shared Backlog/Done and one default workflow owning the ot
   expect(workflow).toMatchObject({ board_id: id, name: 'Default', entry_column_id: cols[1].id })
   expect(cols[0]).toMatchObject({ shared_role: 'backlog', workflow_id: null })
   expect(cols[4]).toMatchObject({ shared_role: 'done', workflow_id: null })
+  expect(cols[3].review_role).toBe('review')
   for (const c of [cols[1], cols[2], cols[3], cols[5]]) expect(c.workflow_id).toBe(workflow.id)
   expect(db.getDefaultWorkflow(id)?.id).toBe(workflow.id)
   expect(db.workflowEntryColumn(workflow.id)?.name).toBe('Plan')

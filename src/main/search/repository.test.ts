@@ -1,3 +1,4 @@
+import { cleanAssistantText } from '../../shared/search/text'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +13,11 @@ import { CONTINUE_PROMPT, protocol } from '../../shared/execution/protocol'
 const stripMarks = (s: string | null | undefined) => (s ?? '').replace(/[\u0001\u0002]/g, '')
 
 describe('conversation extraction & highlighting helpers', () => {
+  it('keeps inconclusive evidence searchable without indexing its protocol marker', () => {
+    expect(cleanAssistantText('[INCONCLUSIVE] missing staging logs, so behavior cannot be verified.'))
+      .toBe('missing staging logs, so behavior cannot be verified.')
+    expect(cleanAssistantText('The docs mention [INCONCLUSIVE] as a marker.\n[DONE]')).toBe('The docs mention [INCONCLUSIVE] as a marker.')
+  })
   it('extracts human user prompts while dropping template boilerplate and CONTINUE_PROMPT', () => {
     const rules = protocol({ questions: true })
     expect(cleanUserEventText(CONTINUE_PROMPT)).toBe('')

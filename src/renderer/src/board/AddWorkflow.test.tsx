@@ -1,3 +1,4 @@
+import { flushDom } from '../ui/testDom'
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest'
 import type { BoardData } from '../../../shared/board/types'
@@ -7,7 +8,7 @@ import { BoardHeader } from './BoardHeader'
 import { clickDom, mountDom, typeInto } from '../ui/testDom'
 
 const data: BoardData = {
-  board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', finish_mode: 'notify', verification_required: 0, verification_checks: [] },
+  board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', verification_required: 0, verification_checks: [] },
   columns: [], tasks: [], epics: [], workflows: []
 }
 let mounted: Awaited<ReturnType<typeof mountDom>> | undefined
@@ -43,8 +44,8 @@ test('keeps the form and entered names after creation fails', async () => {
 })
 
 const harnesses: HarnessInfo[] = [
-  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [] },
-  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'] }
+  { id: 'codex', name: 'Codex', bin: 'codex', path: null, version: null, loggedIn: false, authDetail: '', models: [], added: false },
+  { id: 'claude', name: 'Claude Code', bin: 'claude', path: null, version: null, loggedIn: true, authDetail: '', models: ['opus', 'sonnet'], efforts: ['low', 'high'], added: false }
 ]
 const withQa: BoardData = {
   ...data,
@@ -73,7 +74,7 @@ test('a template prefills a free name and adapts AGENTS.md with the chosen agent
   expect((dialog.querySelector('select') as HTMLSelectElement).value).toBe('claude') // the first signed-in agent
   await typeInto(model as HTMLInputElement, 'opus')
   await clickDom(dialog.querySelector('button[type="submit"]')!)
-  expect(invoke).toHaveBeenCalledWith('createWorkflowFromTemplate', 1, 'qa', 'QA 2', { harness: 'claude', model: 'opus' })
+  expect(invoke).toHaveBeenCalledWith('createWorkflowFromTemplate', 1, 'qa', 'QA 2', { harness: 'claude', model: 'opus', effort: '' })
   expect(mounted!.container.querySelector('[role="dialog"]')).toBeNull()
 })
 
@@ -82,13 +83,65 @@ test('unticking AGENTS.md creates only the workflow; without Ad-hoc the card wou
   window.api = { invoke, on: () => () => {} }
   const dialog = await openTemplate(data, 'pr-review')
   expect(dialog.textContent).toContain('in Backlog')
-  expect(dialog.textContent).toContain('Needs 4 parallel sessions')
+  expect(dialog.textContent).not.toContain('Raise to')
   await clickDom(dialog.querySelector('input[type="checkbox"]')!)
   await clickDom(dialog.querySelector('button[type="submit"]')!)
   expect(invoke).toHaveBeenCalledWith('createWorkflowFromTemplate', 1, 'pr-review', 'Review PR', null)
 })
 
+test('a template that needs more sessions than the limit allows offers to raise it', async () => {
+  const invoke = vi.fn(async (channel: string) => channel === 'getSettings' ? { maxConcurrency: 3, maxTurns: 8 } : { workflow: { id: 2 } })
+  window.api = { invoke: invoke as never, on: () => () => {} }
+  const dialog = await openTemplate(data, 'pr-review')
+  const submit = dialog.querySelector('button[type="submit"]')!
+  expect(submit.textContent).toBe('Raise to 4 and add')
+  await clickDom(submit)
+  expect(invoke.mock.calls.map((c) => c[0])).toEqual(['getSettings', 'saveSettings', 'createWorkflowFromTemplate'])
+  expect(invoke).toHaveBeenCalledWith('saveSettings', { maxConcurrency: 4, maxTurns: 8 })
+})
+
 test('freeWorkflowName numbers a taken name', () => {
   expect(freeWorkflowName('QA', [])).toBe('QA')
   expect(freeWorkflowName('QA', [{ name: 'qa' }, { name: 'QA 2' }])).toBe('QA 3')
+})
+
+const effortOf = (dialog: Element) => {
+  const label = [...dialog.querySelectorAll('label')].find((l) => l.querySelector('span')?.textContent === 'Effort')
+  return label ? dialog.querySelector<HTMLSelectElement>(`select[id="${label.htmlFor}"]`) : null
+}
+async function choose(select: HTMLSelectElement, value: string) {
+  await clickDom(select)
+  select.value = value
+  select.dispatchEvent(new Event('change', { bubbles: true }))
+  await flushDom()
+}
+
+test('sends the chosen effort with the AGENTS.md agent', async () => {
+  const invoke = vi.fn().mockResolvedValue({ workflow: { id: 2 }, agentsMdTask: 7 })
+  window.api = { invoke, on: () => () => {} }
+  const dialog = await openTemplate(withQa, 'qa')
+  expect(effortOf(dialog)!.value).toBe('')
+  await choose(effortOf(dialog)!, 'high')
+  await typeInto(dialog.querySelectorAll('input')[2] as HTMLInputElement, 'opus')
+  await clickDom(dialog.querySelector('button[type="submit"]')!)
+  expect(invoke).toHaveBeenLastCalledWith('createWorkflowFromTemplate', 1, 'qa', 'QA 2', { harness: 'claude', model: 'opus', effort: 'high' })
+})
+
+test('changing the agent resets the effort', async () => {
+  const invoke = vi.fn().mockResolvedValue({ workflow: { id: 2 }, agentsMdTask: 7 })
+  window.api = { invoke, on: () => () => {} }
+  const dialog = await openTemplate(withQa, 'qa')
+  await choose(effortOf(dialog)!, 'low')
+  await choose(dialog.querySelector('select')!, 'codex')
+  expect(effortOf(dialog)!.value).toBe('')
+  await clickDom(dialog.querySelector('button[type="submit"]')!)
+  expect(invoke).toHaveBeenLastCalledWith('createWorkflowFromTemplate', 1, 'qa', 'QA 2', { harness: 'codex', model: '', effort: '' })
+})
+
+test('hides the Effort dropdown when AGENTS.md is not updated', async () => {
+  window.api = { invoke: vi.fn().mockResolvedValue({ workflow: { id: 2 }, agentsMdTask: null }), on: () => () => {} }
+  const dialog = await openTemplate(data, 'pr-review')
+  expect(effortOf(dialog)).not.toBeNull()
+  await clickDom(dialog.querySelector('input[type="checkbox"]')!)
+  expect(effortOf(dialog)).toBeNull()
 })

@@ -153,3 +153,25 @@ test('preserves question attention when an epic also changes lifecycle state', (
     { kind: 'epic', title: 'Epic ready: Search', body: 'Created \u2192 Ready' }
   ])
 })
+
+test('waits for a running finish before calling an epic done', () => {
+  const { db, boardId, cols, doneColId } = setup()
+  const notices: string[] = []
+  let finishing = true
+  const watcher = createEpicWatcher({ db, push: () => {}, notify: (_kind, title) => notices.push(title), isFinishing: () => finishing })
+  const epicId = db.createEpic(boardId, 'Auth', '', '#000')
+  const card = addEpicTask(db, boardId, cols[1].id, 't', epicId)
+  finishing = false; watcher.check(); finishing = true
+  notices.length = 0
+
+  db.moveTask(card, doneColId, 0)
+  watcher.check()
+  expect(notices).toEqual([])
+  db.setTaskState(card, { finish_error: 'folder in use' }) // it failed: never announced as done
+  finishing = false
+  watcher.check()
+  expect(notices).toEqual([])
+  db.setTaskState(card, { finish_error: null })
+  watcher.check()
+  expect(notices).toEqual(['Epic done: Auth'])
+})

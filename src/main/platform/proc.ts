@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 import { accessSync, constants } from 'node:fs'
 import { delimiter, join } from 'node:path'
 
@@ -22,6 +23,43 @@ export function exec(bin: string, args: string[], opts: { cwd?: string; timeoutM
   })
 }
 
+/** Stream a command while retaining only a bounded UTF-8 stdout prefix. */
+export function execBounded(bin: string, args: string[], opts: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxChars: number }): Promise<ExecResult & { truncated: boolean }> {
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawn>
+    try { child = spawn(bin, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] }) }
+    catch (error) { resolve({ code: 1, stdout: '', stderr: String((error as Error).message ?? error), truncated: false }); return }
+    let stdout = ''
+    let stderr = ''
+    let truncated = false
+    let settled = false
+    const decoder = new StringDecoder('utf8')
+    const finish = (code: number, extra = '') => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ code, stdout, stderr: (stderr + extra).slice(0, 8_000), truncated })
+    }
+    const timer = setTimeout(() => { child.kill('SIGKILL'); finish(1, `timed out after ${opts.timeoutMs ?? 60_000}ms`) }, opts.timeoutMs ?? 60_000)
+    child.on('error', (error) => finish(1, error.message))
+    child.stdout!.on('data', (chunk: Buffer) => {
+      const text = decoder.write(chunk)
+      const room = opts.maxChars + 1 - stdout.length
+      if (room > 0) stdout += text.slice(0, room)
+      if (stdout.length > opts.maxChars) { stdout = stdout.slice(0, opts.maxChars); truncated = true }
+    })
+    child.stderr!.on('data', (chunk: Buffer) => { if (stderr.length < 8_000) stderr += chunk.toString('utf8').slice(0, 8_000 - stderr.length) })
+    child.on('close', (code) => {
+      const tail = decoder.end()
+      if (!truncated && tail) {
+        stdout += tail.slice(0, opts.maxChars + 1 - stdout.length)
+        if (stdout.length > opts.maxChars) { stdout = stdout.slice(0, opts.maxChars); truncated = true }
+      }
+      finish(code ?? 1)
+    })
+  })
+}
+
 /**
  * Run a JSONL request/response CLI (e.g. `codex app-server`, `pi --mode rpc`) for one bounded probe: write
  * each line once the previous request's response (`id`) has arrived, then close stdin and stop the process.
@@ -32,13 +70,13 @@ export function runRpc(
   bin: string,
   args: string[],
   lines: string[],
-  opts: { timeoutMs?: number } = {}
+  opts: { timeoutMs?: number; env?: Record<string, string> } = {}
 ): Promise<ExecResult> {
   const timeoutMs = opts.timeoutMs ?? 20_000
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], ...(opts.env ? { env: opts.env } : {}) })
     } catch (error) {
       resolve({ code: 1, stdout: '', stderr: String((error as Error).message ?? error) })
       return

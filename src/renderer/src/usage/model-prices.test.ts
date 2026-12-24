@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { expect, it } from 'vitest'
 import { modelPriceMatches } from './model-prices'
 
 it('searches current model prices by model, alias, or provider without listing the catalog by default', () => {

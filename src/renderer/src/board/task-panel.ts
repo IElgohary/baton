@@ -1,7 +1,7 @@
 import type { Task } from '../../../shared/board/types'
 
 /** The panel's tabs. */
-export type CardTab = 'overview' | 'activity' | 'artifacts' | 'changes'
+export type CardTab = 'overview' | 'activity' | 'artifacts' | 'changes' | 'browser'
 
 /** Whether a press on `target` should close the panel: not inside it, not on a card, not in a dialog on top. */
 export function closesPanel(target: Element | null, panel: Pick<Node, 'contains'> | null): boolean {

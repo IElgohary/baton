@@ -32,6 +32,8 @@ export const runningCount = (overview: OverviewResponse) =>
   overview.items.filter((i) => (i.kind === 'task' ? i.status === 'running' || i.status === 'queued' : i.live)).length
 
 interface Props {
+  mobileOpen?: boolean
+  onClose?: () => void
   boards: BoardSummary[]
   boardId: number | null
   view: View
@@ -46,14 +48,14 @@ interface Props {
 const IS_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
 /** Overview, boards (the selected one opens its Board / Pull requests pages), epics, settings. */
-export function Sidebar({ boards, boardId, view, overview, onSelect, onNewBoard, onSearch, epics }: Props) {
+export function Sidebar({ boards, boardId, view, overview, onSelect, onNewBoard, onSearch, epics, mobileOpen, onClose }: Props) {
   const current = (v: View, id?: number) => (view === v && (id === undefined || id === boardId) ? 'page' : undefined)
   const attention = overview.items.filter((i) => i.attention !== null).length
   const questions = overview.items.filter((i) => i.attention === 'question').length
 
   return (
-    <aside className="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-neutral-200 bg-neutral-100/60 p-3 dark:border-neutral-800 dark:bg-neutral-900/40">
-      <div className="px-2 pt-1 text-sm font-semibold">Baton</div>
+    <aside id="workspace-navigation" className={`${mobileOpen ? 'flex' : 'hidden'} mobile-drawer fixed inset-y-0 left-0 z-40 w-[min(340px,88vw)] shrink-0 flex-col gap-4 overflow-y-auto border-r border-neutral-200 bg-neutral-50 p-3 dark:border-neutral-800 dark:bg-neutral-900 md:static md:z-auto md:flex md:w-60 md:bg-neutral-100/60 md:dark:bg-neutral-900/40`}>
+      <div className="flex items-center justify-between px-2 pt-1 text-sm font-semibold">Baton<button className="btn-ghost md:hidden" aria-label="Close navigation" onClick={onClose}>✕</button></div>
 
       <div className="flex flex-col gap-0.5">
         {onSearch && (

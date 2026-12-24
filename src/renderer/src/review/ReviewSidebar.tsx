@@ -3,6 +3,7 @@ import type { SidebarFile, ReviewMode } from './review-guide-view'
 
 /** The left column: the summary entry, the walkthrough steps with their checkboxes, and the changed files. */
 export function ReviewSidebar({
+  showReviewNav, setShowReviewNav,
   noteCount,
   hasSummary,
   onOpenSummary,
@@ -20,6 +21,7 @@ export function ReviewSidebar({
   viewedFiles,
   onScrollToFile
 }: {
+  showReviewNav: boolean; setShowReviewNav: (v: boolean) => void
   noteCount: number
   hasSummary: boolean
   onOpenSummary: () => void
@@ -39,7 +41,8 @@ export function ReviewSidebar({
   onScrollToFile: (path: string) => void
 }) {
   return (
-        <aside className="flex w-80 shrink-0 flex-col overflow-y-auto border-r border-neutral-200 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900">
+        <aside id="review-navigation" className={`${showReviewNav ? 'flex' : 'hidden'} z-10 w-full shrink-0 flex-col overflow-y-auto border-r border-neutral-200 bg-white p-3 dark:border-neutral-800 dark:bg-neutral-900 max-md:absolute max-md:inset-0 md:flex md:w-80`}>
+          <button className="btn mb-3 md:hidden" onClick={() => setShowReviewNav(false)}>Back to review</button>
           {hasSummary && (
             <button
               type="button"

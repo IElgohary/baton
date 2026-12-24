@@ -11,7 +11,7 @@ export function BoardWorktrees({ boardId, act }: { boardId: number; act: Act }) 
   const [purged, setPurged] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const load = () => act(call('listWorktrees', boardId)).then((v) => v && setList(v))
-  useEffect(() => { load() }, [boardId]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load() }, [boardId])
 
   /** Remove one worktree: a card's, an epic's, or a folder nothing uses. */
   const remove = async (w: BoardWorktree) => {

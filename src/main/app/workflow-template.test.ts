@@ -23,6 +23,8 @@ test('createWorkflowFromTemplate adds every stage with its routes, after the boa
 
   const def = api.createWorkflowFromTemplate(boardId, 'default', 'Default 2', null).workflow
   const [, build, defReview] = db.getBoard(boardId).columns.filter((c) => c.workflow_id === def.id).sort((a, b) => a.position - b.position)
+  expect(build.build_role).toBe('build')
+  expect(defReview.review_role).toBe('review')
   expect(defReview.trigger).toMatchObject({ onSuccess: done.id, onFailure: build.id })
 })
 
@@ -39,6 +41,7 @@ test('createWorkflowFromTemplate never picks a model: every stage uses the harne
     }
   }
   const review = db.getBoard(boardId).columns.find((c) => c.name === 'Review' && c.trigger?.runners)!
+  expect(review.review_role).toBe('pr-review')
   expect(review.trigger).toMatchObject({ permission: 'read' })
   expect(review.trigger!.runners).toHaveLength(4)
 })
@@ -51,8 +54,9 @@ test('createWorkflowFromTemplate starts the AGENTS.md card in Ad-hoc with the ch
 
   const { workflow, agentsMdTask } = api.createWorkflowFromTemplate(boardId, 'qa', 'QA', { harness: 'fake', model: ' big-model ' })
   const task = db.getTask(agentsMdTask!)
-  expect(task).toMatchObject({ column_id: adhoc.id, harness: 'fake', model: 'big-model', title: 'Add the QA workflow\'s guidance to AGENTS.md' })
+  expect(task).toMatchObject({ column_id: adhoc.id, harness: 'fake', model: 'big-model', title: 'Set up the QA workflow: test runner and AGENTS.md' })
   expect(task.description).toContain('## QA browser testing')
+  expect(task.description).toContain('Discuss it with me first')
   expect(task.description).toContain(`"${workflow.name}" workflow`)
   expect(onEnter).toEqual([agentsMdTask])
 

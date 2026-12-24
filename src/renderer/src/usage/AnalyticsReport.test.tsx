@@ -5,7 +5,7 @@ import { emptyAnalyticsRollup, type AnalyticsResult } from '../../../shared/usag
 import { ALL_PROJECTS_PATH } from './analytics-navigation'
 import { EMPTY_ANALYTICS_FILTERS } from './analytics-query'
 import { AnalyticsReport } from './AnalyticsReport'
-import { boardPath, boards, chatPath, group, limitsSnapshot, rollup, result, ticketPath } from './analytics.fixtures'
+import { boardPath, boards, chatPath, limitsSnapshot, rollup, result, ticketPath } from './analytics.fixtures'
 
 function renderReport(overrides: Partial<React.ComponentProps<typeof AnalyticsReport>> = {}) {
   return renderToStaticMarkup(createElement(AnalyticsReport, {
@@ -163,4 +163,38 @@ it('shows the aggregate graph and card usage together on the all-projects view',
   expect(html).toContain('Usage by card')
   expect(html).toContain('Fix login')
   expect(html).toContain('More usage details')
+})
+it('labels harness filter options and usage groups from the harness list, keeps unknown and raw fallbacks, and updates on rename', () => {
+  const harnesses = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: false },
+    { id: 'claude-1a2b3c4d', name: 'Work', bin: 'claude', path: '/bin/claude', version: '1.0.0', loggedIn: true, authDetail: '', models: [], added: true }
+  ]
+  const base = result('global')
+  const sampleHarnessGroup = base.groups.find((g) => g.groupBy === 'harness')!
+  const customResult: AnalyticsResult = {
+    ...base,
+    groups: [
+      ...base.groups.filter((g) => g.groupBy !== 'harness'),
+      { ...sampleHarnessGroup, key: 'claude' },
+      { ...sampleHarnessGroup, key: 'claude-1a2b3c4d' },
+      { ...sampleHarnessGroup, key: 'claude-removed1' },
+      { ...sampleHarnessGroup, key: 'unknown' }
+    ]
+  }
+
+  const initial = renderReport({ harnesses, result: customResult })
+  expect(initial).toContain('<option value="claude">Claude Code</option>')
+  expect(initial).toContain('<option value="claude-1a2b3c4d">Work</option>')
+  expect(initial).toContain('<option value="claude-removed1">claude-removed1</option>')
+  expect(initial).toContain('>Work<')
+  expect(initial).toContain('>claude-removed1<')
+  expect(initial).toContain('>Unknown harness<')
+
+  const renamed = renderReport({
+    harnesses: harnesses.map((h) => (h.id === 'claude-1a2b3c4d' ? { ...h, name: 'Company' } : h)),
+    result: customResult
+  })
+  expect(renamed).toContain('<option value="claude-1a2b3c4d">Company</option>')
+  expect(renamed).toContain('>Company<')
+  expect(renamed).not.toContain('>Work<')
 })

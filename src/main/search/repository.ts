@@ -378,7 +378,9 @@ export function createSearchRepository(conn: Connection) {
 
       results.sort((a, b) => b.score - a.score || b.sortId - a.sortId)
       return results.slice(0, limit).map((r) => r.item)
-    }
+    },
+
+
   }
 }
 

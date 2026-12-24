@@ -113,3 +113,15 @@ export interface PrDetails {
   reviews: PrDetailsReview[]
   inlineComments: PrInlineComment[]
 }
+export type EvidencePart<T> = { available: true; value: T } | { available: false; reason: string }
+export interface PrReviewEvidence {
+  requestedNumber: number
+  source: 'GitHub'
+  identity: EvidencePart<{ number: number; url?: string }>
+  metadata: { title: EvidencePart<string>; description: EvidencePart<string>; headRefName: EvidencePart<string>; baseRefName: EvidencePart<string>; headRefOid?: string }
+  changedFiles: EvidencePart<string[]>
+  diff: EvidencePart<string>
+  diffTruncated: boolean
+  checks: EvidencePart<Array<{ name?: string; status?: string; state?: string; conclusion?: string | null; url?: string }>>
+  revision: { status: 'verified' | 'changed' | 'unverified'; headRefOid?: string; observedHeadRefOid?: string; reason?: string }
+}

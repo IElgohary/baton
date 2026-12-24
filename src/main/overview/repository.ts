@@ -1,3 +1,4 @@
+import { isTaskDone } from '../../shared/epics/epicStatus'
 import type { Breakdown, Epic } from '../../shared/epics/types'
 import type { OverviewEpicItem, OverviewItem, OverviewResponse, OverviewTaskItem, InboxItem } from '../../shared/overview/types'
 import type { Run } from '../../shared/execution/types'
@@ -54,7 +55,7 @@ export function createOverviewRepository(conn: Connection, deps: { getBoard: (bo
   const epicProgress = (epicId: number, data: BoardData) => {
     const doneColumnIds = new Set(data.columns.filter((c) => c.is_done === 1).map((c) => c.id))
     const tasks = data.tasks.filter((t) => t.epic_id === epicId)
-    return { total: tasks.length, done: tasks.filter((t) => doneColumnIds.has(t.column_id)).length }
+    return { total: tasks.length, done: tasks.filter((t) => isTaskDone(t, doneColumnIds)).length }
   }
 
   const NO_BREAKDOWN: Breakdown = { running: false, events: [], error: null, question: null }

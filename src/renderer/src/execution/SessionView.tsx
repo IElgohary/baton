@@ -1,3 +1,5 @@
+import { modelLabel } from '../../../shared/harnesses/effort'
+import type { HarnessInfo } from '../../../shared/harnesses/types'
 import { useEffect, useRef, useState } from 'react'
 import type { AnalyticsRollup } from '../../../shared/usage/analytics'
 import type { Column } from '../../../shared/board/types'
@@ -9,8 +11,8 @@ import { formatGroupedMoney, formatTokens } from '../usage/format'
 import { Transcript } from './Transcript'
 
 /** One session. Its transcript is fetched the first time it's expanded, then streamed events are appended. */
-export function SessionView({ run, column, cwd, open, focused = false, focusNonce = 0, act, usage }: {
-  usage?: AnalyticsRollup; run: Run; column?: Column; cwd: string | null; open: boolean; focused?: boolean; focusNonce?: number; act: Act
+export function SessionView({ run, column, harnesses = [], cwd, open, focused = false, focusNonce = 0, act, usage }: {
+  usage?: AnalyticsRollup; run: Run; column?: Column; harnesses?: readonly HarnessInfo[]; cwd: string | null; open: boolean; focused?: boolean; focusNonce?: number; act: Act
 }) {
   const live = run.ended_at === null
   const [shown, setShown] = useState(open)
@@ -36,9 +38,9 @@ export function SessionView({ run, column, cwd, open, focused = false, focusNonc
       <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm">
         <b>{column?.name ?? 'Deleted column'}</b>
         {run.runner_label && <span data-runner-label className="truncate text-xs font-medium text-indigo-700 dark:text-indigo-300">{run.runner_label}</span>}
-        <span className="truncate text-xs text-neutral-500">{run.harness} · {run.model || 'default model'}</span>
+        <span className="truncate text-xs text-neutral-500">{harnesses.find((h) => h.id === run.harness)?.name ?? run.harness} · {modelLabel(run.model, run.effort)}</span>
         <span className="flex-1" />
-        {live ? <Pill tone="running" label="Live" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
+        {live ? <Pill tone="running" label="Live" /> : run.outcome === 'inconclusive' ? <Pill tone="attention" label="Inconclusive" /> : run.ok ? <Pill tone="success" label="Done" /> : <Pill tone="danger" label="Failed" />}
         <span className="text-xs text-neutral-500">{run.started_at} UTC</span>
       </summary>
       <div className="border-t border-neutral-200 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-800 dark:text-neutral-300">

@@ -1,3 +1,4 @@
+import { isEffort } from '../../shared/harnesses/effort'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { normalizeGuidePath } from '../../shared/review/reviewGuide'
@@ -85,22 +86,23 @@ export function createReviewApi(d: ReviewApiDeps) {
     },
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
-      const opts = { ignoreWhitespace, maxChars: 1_000_000 }
+      const opts = { ignoreWhitespace, maxChars: Infinity }
       const t = d.db.getTask(id)
       const { board } = d.db.getBoard(t.board_id)
       if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)
       let diff: string
+      const from = t.epic_base_sha ?? t.merge_base
       if (t.worktree_path && existsSync(t.worktree_path)) {
         // The card's recorded baseline is the worktree as prepared for it (base plus blocker context). Diffing from a
         // recomputed merge-base would let blocker branches or newer base commits leak into the card's own Changes.
-        diff = await d.git.diff(t.worktree_path, board.base_branch, t.merge_base ? { ...opts, from: t.merge_base } : opts)
+        diff = await d.git.diff(t.worktree_path, board.base_branch, from ? { ...opts, from } : opts)
       } else if (!t.branch) {
         return '(no branch yet)'
       } else {
-        // After a local merge base...branch is empty: diff from the recorded baseline instead (legacy cards without
+        // Once the branch is merged, base...branch is empty: diff from the recorded baseline instead (legacy cards without
         // one keep the old moving-merge-base fallback).
-        diff = t.merge_base
-          ? await d.git.diffRange(board.repo_path, t.merge_base, t.branch, opts)
+        diff = from
+          ? await d.git.diffRange(board.repo_path, from, t.branch, opts)
           : await d.git.diffBranch(board.repo_path, board.base_branch, t.branch, opts)
       }
       return diff
@@ -114,7 +116,7 @@ export const reviewArgs: { [K in keyof ReviewApi]: Check[] } = {
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],
   getPrDetails: [id],
-  startReviewGuide: [id, id, shape({ harness: str, model: str })],
+  startReviewGuide: [id, id, shape({ harness: str, model: str, effort: opt(isEffort) })],
   addPrCommentDraft: [
     id,
     (v) =>

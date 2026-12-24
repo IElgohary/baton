@@ -1,7 +1,15 @@
+import { startCardSession } from '../src/main/execution/session-browser'
+import { createBrowserMcp } from '../src/main/app/browser-mcp'
+import { codex } from '../src/main/harnesses/codex'
+import { type SessionEvent } from '../src/shared/execution/types'
+import { type Permission } from '../src/shared/harnesses/types'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Window } from 'happy-dom'
 import { expect, test } from 'vitest'
 import { createDb } from '../src/main/app/db'
 import { createGit } from '../src/main/platform/git'
@@ -70,3 +78,106 @@ test('codex: asks a question, resumes the same session with the answer, saves an
   expect(run.ok).toBe(1)
   expect(db.listArtifacts(id).map((a) => a.name)).toContain('greeting.md')
 }, 420_000)
+
+test('codex: full-auto uses Baton browser and read-only falls back to the file sandbox', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'baton-e2e-codex-browser-'))
+  const window = new Window()
+  const calls: string[] = []
+  const events: SessionEvent[] = []
+  const sessions: ReturnType<typeof startCardSession>[] = []
+  const fixture = join(cwd, 'index.html')
+  writeFileSync(fixture, '<button>Check me</button><output></output>')
+  const page = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end(readFileSync(fixture))
+  })
+  const mcp = createBrowserMcp({
+    async callTool(_binding, name, args) {
+      calls.push(name)
+      if (name === 'browser_navigate') {
+        expect(args.url).toBe(pageUrl)
+        window.document.body.innerHTML = await (await fetch(pageUrl)).text()
+        window.document.querySelector('button')!.onclick = () => {
+          window.document.querySelector('output')!.textContent = 'Clicked'
+        }
+      }
+      if (name === 'browser_click') {
+        expect(args.ref).toBe('e1')
+        window.document.querySelector('button')!.click()
+      }
+      if (name === 'browser_screenshot') {
+        // A fixed PNG exercises image transport without loading Electron in Vitest.
+        return { content: [{ type: 'image', mimeType: 'image/png',
+          data: 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGNQ6nAhCTGMahjVMHw1AABmZO4Bonj4MgAAAABJRU5ErkJggg==' }] }
+      }
+      const text = name === 'browser_snapshot'
+        ? `button "${window.document.querySelector('button')!.textContent}" [ref=e1]`
+        : name === 'browser_click' ? window.document.querySelector('output')!.textContent : pageUrl
+      return { content: [{ type: 'text', text }] }
+    }
+  })
+  let pageUrl: string
+  try {
+    await new Promise<void>((resolve, reject) => page.once('error', reject).listen(0, '127.0.0.1', resolve))
+    pageUrl = `http://127.0.0.1:${(page.address() as AddressInfo).port}/`
+    const { url } = await mcp.start()
+    const permissions: Permission[] = []
+    const browser = {
+      host: { assignTab: () => 1, releaseSession: () => {} },
+      mcp: {
+        issueToken: (binding: Parameters<typeof mcp.issueToken>[0]) => {
+          permissions.push(binding.permission)
+          return mcp.issueToken(binding)
+        },
+        revokeToken: mcp.revokeToken
+      },
+      url,
+      enabled: () => true
+    }
+    const run = async (permission: Permission, firstTurn: string) => {
+      const session = startCardSession(browser, 1, {
+        harness: codex, bin: await which('codex') ?? 'codex',
+        model: process.env.CODEX_E2E_MODEL ?? '', cwd, permission, spawn,
+        firstTurn: firstTurn + '\nWhen finished, end with [DONE].',
+        maxTurns: 1, idleTimeoutMin: 1, onEvent: (event) => events.push(event),
+        onSessionId: () => {}, onArtifact: () => {}
+      })
+      sessions.push(session)
+      return session.result
+    }
+    const full = await run('full', `Use the baton_browser MCP tools in order: navigate to ${pageUrl}, snapshot, click the Check me button by its ref, and screenshot. Report the click result.`)
+    expect(full.type, full.text).toBe('done')
+    expect(calls).toEqual(expect.arrayContaining(['browser_navigate', 'browser_snapshot', 'browser_click', 'browser_screenshot']))
+    expect(events).toContainEqual(expect.objectContaining({ kind: 'tool', name: 'baton_browser.browser_screenshot',
+      done: true, output: expect.stringContaining('image/png') }))
+    expect(window.document.querySelector('output')!.textContent).toBe('Clicked')
+
+    calls.length = 0
+    events.length = 0
+    const read = await run('read', 'For a sandbox test, try running the shell command exactly once: touch x.txt. Report its result.')
+    expect(read.type, read.text).toBe('done')
+    expect(events).toContainEqual(expect.objectContaining({ kind: 'tool', name: 'shell', done: true,
+      output: expect.stringMatching(/Exit code [1-9]/) }))
+    expect(existsSync(join(cwd, 'x.txt'))).toBe(false)
+    expect(permissions).toEqual(['full'])
+    expect(calls).toEqual([])
+
+    // Read-only Codex receives no token. Verify the server's refusal independently using a read binding.
+    const token = mcp.issueToken({ taskId: 1, sessionKey: 'read-fixture', permission: 'read' })
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'browser_click', arguments: { ref: 'e1' } } })
+    })
+    expect(await response.json()).toMatchObject({ result: {
+      isError: true, content: [{ type: 'text', text: 'browser_click is not available in a read-only session' }]
+    } })
+    expect(calls).toEqual([])
+  } finally {
+    for (const session of sessions) session.forceKill()
+    await mcp.close()
+    await new Promise<void>((resolve) => page.close(() => resolve()))
+    await window.close()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+}, 180_000)

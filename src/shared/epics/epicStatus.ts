@@ -17,15 +17,19 @@ export function isEpicStatus(v: unknown): v is EpicStatus {
 }
 
 function isUnstartedTask(task: Task, firstColumnId: number): boolean {
+  if (task.uses_epic_context && task.blocked && !task.branch) return true // the combined card only waits for the others
   return (
     task.column_id === firstColumnId &&
     task.status === 'idle' &&
     task.branch === null &&
-    task.merged_at === null &&
     task.pr_url === null &&
-    task.published_at === null &&
     task.finished_at === null
   )
+}
+
+/** The one definition of a done card: it sits in a done column and its finish didn't fail. */
+export function isTaskDone(task: Pick<Task, 'column_id' | 'finish_error'>, doneColumnIds: ReadonlySet<number>): boolean {
+  return doneColumnIds.has(task.column_id) && !task.finish_error
 }
 
 function deriveFromPrecomputed(
@@ -37,7 +41,7 @@ function deriveFromPrecomputed(
     return 'created'
   }
 
-  if (epicTasks.every((task) => doneColumnIds.has(task.column_id))) {
+  if (epicTasks.every((task) => isTaskDone(task, doneColumnIds))) {
     return 'done'
   }
 

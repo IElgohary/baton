@@ -8,6 +8,7 @@ import type {
   LimitWindow,
   SharedLimitRecord
 } from '../../../shared/usage/limits'
+import type { HarnessInfo } from '../../../shared/harnesses/types'
 
 /* ---------------------------------------------------------------------------------------------------------
  * Grouping
@@ -262,15 +263,8 @@ export function limitsView(snapshot: LimitsSnapshot | null): LimitsView {
   }
 }
 
-const HARNESS_NAMES: Record<string, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  antigravity: 'Antigravity',
-  pi: 'pi'
-}
-
-export function harnessName(id: string): string {
-  return HARNESS_NAMES[id] ?? id
+export function harnessName(id: string, harnesses: readonly HarnessInfo[]): string {
+  return harnesses.find((h) => h.id === id)?.name ?? id
 }
 
 /** The limits shown on one harness card, split into the two subscription windows users care about. */

@@ -14,7 +14,8 @@ export interface Artifact {
 /** One entry of a session transcript, normalized across harnesses. */
 export type SessionEvent =
   | { kind: 'user'; text: string; attachments?: Attachment[] } // a turn the app sent
-  | { kind: 'text'; text: string } // assistant text (streamed in chunks)
+  | { kind: 'text'; text: string; messageId?: string } // assistant text (streamed in chunks)
+  | { kind: 'message_end'; messageId: string; text: string } // complete text of one assistant message
   | { kind: 'thinking'; text: string } // assistant reasoning, when the harness streams it
   | { kind: 'tool'; id: string; name: string; input?: unknown; output?: string; done: boolean }
   | { kind: 'info'; text: string } // app notes, harness stderr
@@ -35,6 +36,7 @@ export interface Run {
   started_at: string
   ended_at: string | null
   ok: number | null
+  outcome?: 'done' | 'failed' | 'inconclusive' | null
   summary: string | null
   /** Set while the session is paused waiting for the user's answer. */
   question: string | null
@@ -48,11 +50,15 @@ export interface Run {
   runner_index: number | null
   /** Human label shown in the card's activity list. */
   runner_label: string | null
+  /** Reasoning effort this run used. '' means the harness default. */
+  effort?: string
+  /** Captured when the session starts; survives later stage renames. */
+  build_role?: 'build' | null
 }
 
 export type FanoutStatus = 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
 
-export type FanoutOutcome = 'done' | 'failed'
+export type FanoutOutcome = 'done' | 'failed' | 'inconclusive'
 
 /** One fan-out execution: several read-only runners on the same card and worktree, with a single route decision. */
 export interface FanoutGroup {
@@ -68,4 +74,22 @@ export interface FanoutGroup {
   routed_at: string | null
   created_at: string
   finished_at: string | null
+}
+
+
+export interface BrowserTabState {
+  id: number
+  url: string
+  title: string | null
+  loading: boolean
+  canGoBack: boolean
+  canGoForward: boolean
+  lastActive: boolean
+  heldBy: string | null
+  agentActive: boolean
+}
+
+
+export interface BrowserState {
+  tabs: BrowserTabState[]
 }

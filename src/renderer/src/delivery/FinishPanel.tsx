@@ -3,9 +3,9 @@ import type { Board, Task } from '../../../shared/board/types'
 import type { TaskVerification } from '../../../shared/verification/types'
 import { call, type Act } from '../app/api'
 import { verificationGate } from '../verification/status'
-import { canFinishAgain, finishButtonLabel } from './finish-rules'
+import { canFinishAgain } from './finish-rules'
 
-/** Finishing: deliver per the board (merge / PR / publish / notify), remove the worktree, move to Done. */
+/** Finishing: commit leftover work to the branch, remove the worktree, move to Done. */
 export function FinishPanel({ task, board, busy, act, verification }: {
   task: Task; board: Board; busy: boolean; act: Act; verification?: TaskVerification | null
 }) {
@@ -17,22 +17,20 @@ export function FinishPanel({ task, board, busy, act, verification }: {
       This step is environment-blocked. Resume it from the card header; finishing cannot bypass the paused step.
     </div>
   )
-  if (!task.branch) return null // never ran: nothing to finish
+  if (!task.branch || (task.uses_epic_context && !task.merge_base)) return null
   return (
     <div className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold">Finish</span>
-        {task.merged_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ merged into {board.base_branch}</span>}
         {task.pr_url && (
           <button className="text-xs text-purple-700 underline dark:text-purple-300" onClick={() => act(call('openPr', task.id))}>{task.pr_url}</button>
         )}
-        {task.published_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ pushed to origin/{task.branch}</span>}
         {task.finished_at && <span className="text-xs text-purple-700 dark:text-purple-300">✓ finished</span>}
         <div className="flex-1" />
-        {canFinishAgain(board, task) && (
+        {canFinishAgain(task) && (
           <button className="btn-primary" disabled={busy || working || !gate.allowed}
             title={gate.allowed ? undefined : gate.blockedReason ?? undefined} onClick={finish}>
-            {working ? 'Finishing…' : finishButtonLabel(board, task)}
+            {working ? 'Finishing…' : '✓ Finish'}
           </button>
         )}
       </div>

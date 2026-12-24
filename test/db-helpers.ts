@@ -1,7 +1,6 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'vitest'
 import { type AnalyticsRollup } from '../src/shared/usage/analytics'
 import { buildTicketChatAttribution, emptyTokenCounts, type TokenCounts, type UsageObservation } from '../src/shared/usage/observations'
 import type { VerificationCheck } from '../src/shared/verification/types'

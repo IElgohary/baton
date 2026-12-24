@@ -1,7 +1,7 @@
 import { type TicketChatTrigger } from '../../shared/usage/observations'
 import { canonicalTrigger, validateTriggerShape } from '../../shared/board/columns'
 import type { DraftTask, Epic } from '../../shared/epics/types'
-import type { Attention, BoardData, BoardSummary, Column, FinishMode, SharedColumnRole, Task, TaskStatus, Trigger, Workflow } from '../../shared/board/types'
+import type { Attention, BoardData, BoardSummary, Column, SharedColumnRole, Task, TaskStatus, Trigger, Workflow } from '../../shared/board/types'
 import type { BoardScriptConfig, BoardVerificationConfig, ColumnScript, ColumnVerification, TaskBlocker } from '../../shared/verification/types'
 import { defaultWorkflow } from '../../shared/board/workflows'
 import type { Connection, Row } from '../platform/db/connection'
@@ -17,6 +17,7 @@ import { draftBlockers } from './draft-blockers'
 /** One stage of a workflow created in one go: its agent (routes resolved by createWorkflowWithStages) or none. */
 export interface WorkflowStageSpec {
   name: string
+  role?: 'review' | 'pr-review' | 'build'
   trigger: Omit<Trigger, 'onSuccess' | 'onFailure'> | null
   onSuccess: number | 'done' | null
   onFailure: number | 'done' | null
@@ -104,12 +105,13 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
    * or a chosen workflow's entry stage, in order, with their dependencies. Returns their ids. The caller owns the epic
    * and runs this inside its transaction.
    */
-  function insertDraftTasks(boardId: number, epicId: number, draft: DraftTask[], workflowId?: number | null): number[] {
+  function insertDraftTasks(boardId: number, epicId: number, draft: DraftTask[], workflowId?: number | null, start = true): number[] {
     const chosen = workflowId ?? null
     if (chosen !== null) assertWorkflowOnBoard(mustWorkflow(chosen), boardId)
     // The first column with neither an agent nor verification (Backlog): a leading ⚡/verification column
     // (Ad-hoc) would start them all at once. A chosen workflow starts in its entry stage instead.
-    const first = chosen !== null
+    // Without `start` every task is parked there; its workflow is only remembered.
+    const first = chosen !== null && start
       ? workflowEntry(chosen).id
       : get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND script_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
         boardId)?.id ?? columnIds(boardId)[0]
@@ -118,13 +120,28 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     const owner = workflowForNewTask(chosen ?? undefined,
       { workflow_id: firstColumn?.workflow_id == null ? null : Number(firstColumn.workflow_id) },
       getDefaultWorkflow(boardId)?.id ?? null)
+    const onBoard = new Set<unknown>(all<{ id: number }>('SELECT id FROM workflows WHERE board_id = ?', boardId).map((w) => w.id))
+    const invalid = draft.filter((t) => t.workflow !== undefined && !onBoard.has(t.workflow))
+    if (invalid.length) throw new Error(`These tasks have a workflow this board doesn't have: ${invalid.map((t) => `"${t.title}"`).join(', ')}`)
+    const existing = new Map(all<{ number: number; id: number }>('SELECT number, id FROM tasks WHERE epic_id = ?', epicId)
+      .map((card) => [card.number, card.id]))
+    const existingBlockers = draft.map((task) => [...new Set(task.blockedByCards)].map((number) => {
+      const id = existing.get(number)
+      if (id === undefined) throw new Error(`Blocker #${number} is no longer in this epic`)
+      return id
+    }))
     const firstNumber = draft.length ? takeNumber(boardId) : 0
-    const ids = draft.map((t, i) => Number(run(
+    const ids = draft.map((t, i) => {
+      const own = t.workflow === undefined ? null : Number(t.workflow)
+      const column = own === null || !start ? first : workflowEntry(own).id
+      return Number(run(
       'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      boardId, epicId, first, taskIds(first).length, t.title, t.description,
-      draftBlockers(t.blockedBy, i).length ? 1 : 0, owner, firstNumber + i).lastInsertRowid))
+      boardId, epicId, column, taskIds(column).length, t.title, t.description,
+      draftBlockers(t.blockedBy, i).length || existingBlockers[i].length ? 1 : 0, own ?? owner, firstNumber + i).lastInsertRowid)
+    })
     if (draft.length > 0) run('UPDATE boards SET next_task_number = ? WHERE id = ?', firstNumber + draft.length, boardId)
     draft.forEach((t, i) => {
+      for (const id of existingBlockers[i]) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], id)
       for (const b of draftBlockers(t.blockedBy, i)) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], ids[b])
     })
     return ids
@@ -189,6 +206,18 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
   }
 
   clearDanglingRoutes() // DBs from builds that left them behind
+  function archiveDoneIds(columnId: number): number[] {
+    return tx(() => {
+      const col = get<{ is_done: number }>('SELECT is_done FROM columns WHERE id = ?', columnId)
+      if (!col?.is_done) throw new Error('Only a done column can be archived')
+      const ids = all<{ id: number }>(`UPDATE tasks SET archived_at = datetime('now'), attention = NULL
+        WHERE column_id = ? AND archived_at IS NULL AND status NOT IN ('queued', 'running', 'waiting', 'blocked')
+        RETURNING id`, columnId).map((row) => row.id)
+      renumber('tasks', taskIds(columnId))
+      return ids
+    })
+  }
+
   return {
     getScriptConfig,
     setScriptConfig,
@@ -204,13 +233,14 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
       (SELECT count(*) FROM tasks t WHERE t.board_id = b.id AND t.attention = 'question' AND t.archived_at IS NULL) +
       (SELECT count(*) FROM epics e WHERE e.board_id = b.id AND e.attention = 'question') AS questions
       FROM boards b ORDER BY b.id`).map((r) => toBoard(r) as BoardSummary),
-    createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string, finishMode: FinishMode = 'merge'): number {
+    createBoard(name: string, repoPath: string, baseBranch: string, defaultHarness: string): number {
       return tx(() => {
-        const id = Number(run('INSERT INTO boards (name, repo_path, base_branch, finish_mode) VALUES (?, ?, ?, ?)',
-          name, repoPath, baseBranch, finishMode).lastInsertRowid)
+        // finish_mode is no longer read; 'notify' keeps an older Baton opening this database from merging or pushing.
+        const id = Number(run("INSERT INTO boards (name, repo_path, base_branch, finish_mode) VALUES (?, ?, ?, 'notify')",
+          name, repoPath, baseBranch).lastInsertRowid)
         const cols = defaultColumns(defaultHarness)
-        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role) VALUES (?, ?, ?, ?, ?, ?)',
-          id, c.name, i, c.is_done ?? 0, c.finish_on_enter ?? 0, c.shared_role ?? null).lastInsertRowid))
+        const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role, review_role, build_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null, c.review_role ?? null, c.build_role ?? null).lastInsertRowid))
         // One default workflow owns every non-shared stage; its entry is Plan (or the first exclusive column).
         const entry = ids[defaultEntryIndex(cols)]
         const workflowId = Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)',
@@ -228,7 +258,6 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     },
     renameBoard: (id: number, name: string) => void run('UPDATE boards SET name = ? WHERE id = ?', name, id),
     updateBoardBase: (id: number, branch: string) => void run('UPDATE boards SET base_branch = ? WHERE id = ?', branch, id),
-    setFinishMode: (id: number, mode: FinishMode) => void run('UPDATE boards SET finish_mode = ? WHERE id = ?', mode, id),
     getVerificationConfig(boardId: number): BoardVerificationConfig {
       const config = getScriptConfig(boardId)
       return { verification_required: config.scripts_required, verification_checks: config.scripts }
@@ -295,7 +324,9 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
         }
         stages.forEach((st, i) => {
           const trigger = st.trigger ? canonicalTrigger(validateTriggerShape({ ...st.trigger, onSuccess: route(st.onSuccess), onFailure: route(st.onFailure) })) : null
-          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, trigger_json = ? WHERE id = ?', id, trigger && JSON.stringify(trigger), ids[i])
+          const buildRole = st.role === 'build' ? 'build' : null
+          run('UPDATE columns SET workflow_id = ?, shared_role = NULL, review_role = ?, build_role = ?, trigger_json = ? WHERE id = ?',
+            id, st.role === 'build' ? null : st.role ?? null, buildRole, trigger && JSON.stringify(trigger), ids[i])
         })
         return mustWorkflow(id)
       })
@@ -348,12 +379,12 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
         const ids = columnIds(source.board_id)
         const index = ids.indexOf(id)
         const script = source.script ?? source.verify
-        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
+        const newId = Number(run(`INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, trigger_json, verify_json, script_json, workflow_id, shared_role, review_role, build_role)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, source.board_id, `${source.name} copy`, ids.length, source.is_done, source.finish_on_enter,
           source.trigger ? JSON.stringify(source.trigger) : null,
           script ? JSON.stringify({ onSuccess: script.onSuccess, onFailure: script.onFailure }) : null,
           script ? JSON.stringify(script) : null,
-          source.workflow_id ?? null, null).lastInsertRowid)
+          source.workflow_id ?? null, null, source.review_role ?? null, source.build_role ?? null).lastInsertRowid)
         ids.splice(index + 1, 0, newId)
         renumber('columns', ids)
         return newId
@@ -361,7 +392,7 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     },
     updateColumn(id: number, patch: {
       name?: string; is_done?: number; finish_on_enter?: number; trigger?: Trigger | null
-      script?: ColumnScript | null; verify?: ColumnVerification | null
+      script?: ColumnScript | null; verify?: ColumnVerification | null; review_role?: Column['review_role']; build_role?: Column['build_role']
     }) {
       const raw = get<Row>('SELECT * FROM columns WHERE id = ?', id)
       if (!raw) throw new Error(`Column ${id} not found`)
@@ -387,6 +418,8 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
         checkRoute(script.onFailure, 'Script')
       }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
+      if (patch.review_role !== undefined) run('UPDATE columns SET review_role = ? WHERE id = ?', patch.review_role, id)
+      if (patch.build_role !== undefined) run('UPDATE columns SET build_role = ? WHERE id = ?', patch.build_role, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
       if (patch.finish_on_enter !== undefined) run('UPDATE columns SET finish_on_enter = ? WHERE id = ?', patch.finish_on_enter ? 1 : 0, id)
       if (patch.trigger !== undefined)
@@ -398,11 +431,10 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
       }
     },
     deleteColumn(id: number) {
-      if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
-      const shared = get<Row>('SELECT shared_role FROM columns WHERE id = ?', id)
-      if (shared?.shared_role) throw new Error('Backlog and Done are shared by every workflow and cannot be deleted')
       tx(() => {
         const col = get<Row>('SELECT * FROM columns WHERE id = ?', id)
+        if (get('SELECT 1 FROM tasks WHERE column_id = ?', id)) throw new Error('Move or delete the tasks in this column first (archived ones too)')
+        if (col?.shared_role) throw new Error('Backlog and Done are shared by every workflow and cannot be deleted')
         run('DELETE FROM columns WHERE id = ?', id)
         if (col) {
           const boardId = Number(col.board_id)
@@ -411,8 +443,11 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
           if (workflow && Number(workflow.entry_column_id) === id) {
             const next = get<Row>('SELECT id FROM columns WHERE workflow_id = ? ORDER BY position, id LIMIT 1', Number(col.workflow_id))
             if (next) run('UPDATE workflows SET entry_column_id = ? WHERE id = ?', Number(next.id), Number(col.workflow_id))
-            else if (!get('SELECT 1 FROM tasks WHERE workflow_id = ?', Number(col.workflow_id))) run('DELETE FROM workflows WHERE id = ?', Number(col.workflow_id))
-            else throw new Error('Move this workflow\'s cards out before deleting its last column')
+            else {
+              // Cards in other columns keep their placement and history. Cancel auto-start for the deleted workflow.
+              run('UPDATE tasks SET workflow_id = NULL, auto_start = 0 WHERE workflow_id = ?', Number(workflow.id))
+              run('DELETE FROM workflows WHERE id = ?', Number(workflow.id))
+            }
           }
         }
         clearDanglingRoutes() // other columns may route to the deleted one
@@ -430,25 +465,59 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
 
     // tasks
     getTask: mustTask,
-    createTask(boardId: number, columnId: number, title: string, description = '', workflowId?: number | null): number {
+    /** The card adding a workflow's AGENTS.md section; the workflow's new cards wait for it. */
+    setGuidance: (workflowId: number, taskId: number) => void run('UPDATE workflows SET guidance_task_id = ? WHERE id = ?', taskId, workflowId),
+    isGuidance: (taskId: number) => Boolean(get('SELECT 1 FROM workflows WHERE guidance_task_id = ?', taskId)),
+    /** Make a card that hasn't run yet wait for (and branch off) its workflow's AGENTS.md card, once that one started. */
+    waitForGuidance(taskId: number) {
+      run(`INSERT OR IGNORE INTO task_deps (task_id, blocked_by_id)
+        SELECT t.id, g.id FROM tasks t JOIN workflows w ON w.id = t.workflow_id JOIN tasks g ON g.id = w.guidance_task_id
+        WHERE t.id = ? AND t.id != g.id AND t.uses_epic_context = 0 AND g.status NOT IN ('idle', 'failed')
+          AND NOT EXISTS (SELECT 1 FROM runs WHERE task_id = t.id)
+          AND NOT EXISTS (SELECT 1 FROM task_deps WHERE task_id = g.id)`, taskId)
+    },
+    /** Guidance is a help, not a requirement: when its card fails, stop holding up the cards that wait for it. */
+    releaseFailedGuidance(): { title: string; waiting: number }[] {
+      const failed = all<{ id: number; title: string; waiting: number }>(`SELECT g.id, g.title, count(*) AS waiting FROM tasks g
+        JOIN task_deps d ON d.blocked_by_id = g.id
+        WHERE g.status = 'failed' AND g.id IN (SELECT guidance_task_id FROM workflows) GROUP BY g.id`)
+      for (const g of failed) run('DELETE FROM task_deps WHERE blocked_by_id = ?', g.id)
+      return failed
+    },
+    createTask(
+      boardId: number, columnId: number, title: string, description = '', workflowId?: number | null, epicContextId?: number,
+      blockerIds: number[] = []
+    ): number {
       const column = get<Row>('SELECT * FROM columns WHERE id = ?', columnId)
       if (!column || Number(column.board_id) !== boardId) throw new Error('Column is not on this board')
+      if (epicContextId !== undefined && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', epicContextId)?.board_id !== boardId) {
+        throw new Error('Epic is not on this board')
+      }
       const owner = workflowForNewTask(workflowId,
         { workflow_id: column.workflow_id == null ? null : Number(column.workflow_id) },
         getDefaultWorkflow(boardId)?.id ?? null)
       if (owner !== null) assertWorkflowOnBoard(mustWorkflow(owner), boardId)
       return tx(() => {
         const number = takeNumber(boardId)
-        return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          boardId, columnId, taskIds(columnId).length, title, description, owner, number).lastInsertRowid)
+        const id = Number(run(`INSERT INTO tasks (
+          board_id, column_id, position, title, description, workflow_id, number, epic_id, uses_epic_context
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        boardId, columnId, taskIds(columnId).length, title, description, owner, number, epicContextId ?? null,
+        Number(epicContextId !== undefined)).lastInsertRowid)
+        for (const blocker of new Set(blockerIds)) {
+          if (blocker === id || mustTask(blocker).board_id !== boardId) throw new Error('Invalid blocker for this card')
+          run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', id, blocker)
+        }
+        return id
       })
     },
-    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; branch?: string }) {
+    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
       if (patch.title !== undefined) run('UPDATE tasks SET title = ? WHERE id = ?', patch.title, id)
       if (patch.description !== undefined) run('UPDATE tasks SET description = ? WHERE id = ?', patch.description, id)
       if (patch.branch !== undefined) run('UPDATE tasks SET branch = ? WHERE id = ?', patch.branch, id)
       if (patch.harness !== undefined) run('UPDATE tasks SET harness = ? WHERE id = ?', patch.harness, id)
       if (patch.model !== undefined) run('UPDATE tasks SET model = ? WHERE id = ?', patch.model, id)
+      if (patch.effort !== undefined) run('UPDATE tasks SET effort = ? WHERE id = ?', patch.effort || null, id)
       if (patch.epic_id !== undefined) {
         if (patch.epic_id !== null && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', patch.epic_id)?.board_id !== mustTask(id).board_id)
           throw new Error('Epic is not on this board')
@@ -505,8 +574,8 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     },
     setTaskState(id: number, patch: {
       branch?: string; worktree_path?: string | null
-      merged_at?: string | null; merge_base?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
-      published_at?: string | null; finished_at?: string | null
+      merge_base?: string | null; epic_base_sha?: string | null; pr_url?: string | null; pr_number?: number | null; finish_error?: string | null
+      finished_at?: string | null
       auto_start?: number; attention?: Attention | null; failure_bounces?: number; blocker?: TaskBlocker | null
     }) {
       for (const [k, v] of Object.entries(patch)) {
@@ -560,15 +629,10 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
 
     /** Archive a done column's cards (not ones with a session queued, running or waiting). Returns how many. */
     archiveDone(columnId: number): number {
-      return tx(() => {
-        const col = get<{ is_done: number }>('SELECT is_done FROM columns WHERE id = ?', columnId)
-        if (!col?.is_done) throw new Error('Only a done column can be archived')
-        const n = Number(run(`UPDATE tasks SET archived_at = datetime('now'), attention = NULL
-          WHERE column_id = ? AND archived_at IS NULL AND status NOT IN ('queued', 'running', 'waiting', 'blocked')`, columnId).changes)
-        renumber('tasks', taskIds(columnId))
-        return n
-      })
+      return archiveDoneIds(columnId).length
     },
+
+    archiveDoneIds,
 
     // queue: tasks with status 'queued', first in first out
     /** Queue work and preserve its usage attribution alongside attachment and correction state. */

@@ -35,8 +35,6 @@ function makeTask(overrides: Partial<Task> & Pick<Task, 'id' | 'column_id'>): Ta
     worktree_path: null,
     pr_url: null,
     pr_number: null,
-    merged_at: null,
-    published_at: null,
     finished_at: null,
     archived_at: null,
     artifacts: 0,
@@ -169,11 +167,16 @@ describe('deriveEpicStatus', () => {
     expect(deriveEpicStatus(1, columns, tasks)).toBe('in_progress')
   })
 
-  test('returns "in_progress" when any task has merged_at, pr_url, published_at, or finished_at set', () => {
+  test('a combined card waiting for parked cards leaves the epic ready', () => {
+    const parked = makeTask({ id: 1, column_id: colBacklog.id, epic_id: 1 })
+    const combined = makeTask({ id: 2, column_id: colBacklog.id, epic_id: 1, uses_epic_context: true, status: 'queued', blocked: true })
+    expect(deriveEpicStatus(1, columns, [parked, combined])).toBe('ready')
+    expect(deriveEpicStatus(1, columns, [parked, { ...combined, blocked: false, status: 'running' }])).toBe('in_progress')
+  })
+
+  test('returns "in_progress" when any task has pr_url or finished_at set', () => {
     const fields: Array<Partial<Task>> = [
-      { merged_at: '2026-01-02T00:00:00Z' },
       { pr_url: 'https://github.com/org/repo/pull/1' },
-      { published_at: '2026-01-02T00:00:00Z' },
       { finished_at: '2026-01-02T00:00:00Z' },
     ]
     for (const field of fields) {

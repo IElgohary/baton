@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { CHANGES_DIFF_LAYOUT_KEY, parseDiffLayout, readDiffLayout, writeDiffLayout, type DiffLayout } from './diff-layout'
+import { CHANGES_DIFF_LAYOUT_KEY, parseDiffLayout, readDiffLayout, writeDiffLayout } from './diff-layout'
 
 describe('Changes diff layout storage', () => {
   afterEach(() => vi.unstubAllGlobals())

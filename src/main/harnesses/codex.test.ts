@@ -51,9 +51,40 @@ test('after the thread exists, turns go straight out; startup resumes with the s
   const fresh = JSON.parse(codex.parser({ model: 'gpt-y', permission: 'read' }).startup![2])
   expect(fresh).toMatchObject({ method: 'thread/start', params: { approvalPolicy: 'never', sandbox: 'read-only', model: 'gpt-y' } })
   expect(fresh.params.threadId).toBeUndefined() // start, not resume
-  // fail closed: an unknown permission gets the read-only sandbox and no MCP/plugins
+  // An unknown permission gets the read-only sandbox and adds no MCP servers.
   const ro = JSON.parse(codex.parser({ model: '', permission: 'bogus' as never }).startup![2])
   expect(ro.params).toMatchObject({ approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: {} } })
+})
+
+test.each([undefined, THREAD])('browser thread settings with resume id %s', (resume) => {
+  const token = 'fixture-secret-token'
+  const url = 'http://127.0.0.1:1234/mcp'
+  expect(codex.browser).toEqual({ full: true, read: false })
+
+  for (const permission of ['full', 'read', 'unknown'] as const) {
+    for (const browser of [undefined, { url, scratchDir: '/tmp/x' }]) {
+      const opts: SessionOpts = { model: '', permission: permission as SessionOpts['permission'], resume, browser }
+      const { startup } = codex.parser(opts)
+      const full = permission === 'full'
+      expect(JSON.parse(startup![2])).toEqual({
+        id: 'thread',
+        method: resume ? 'thread/resume' : 'thread/start',
+        params: {
+          ...(resume ? { threadId: resume } : {}),
+          approvalPolicy: full ? 'on-request' : 'never',
+          sandbox: full ? 'danger-full-access' : 'read-only',
+          ...(!full ? { config: {
+            mcp_servers: {},
+            features: { apps: false, plugins: false, computer_use: false, browser_use: false }
+          } } : browser ? { config: {
+            mcp_servers: { baton_browser: { url, bearer_token_env_var: 'BATON_BROWSER_TOKEN', default_tools_approval_mode: 'approve' } }
+          } } : {})
+        }
+      })
+      expect(codex.sessionArgs(opts)).toEqual(['app-server'])
+      expect(startup!.join('\n')).not.toContain(token)
+    }
+  }
 })
 
 test('full access: command and file approvals (e.g. Codex flagging `rm -f` as dangerous) are accepted, other requests declined', () => {
@@ -315,4 +346,121 @@ test('limits: no answer from the app-server fails the refresh; a missing model c
   expect(report.unavailable).toEqual(expect.arrayContaining([
     { kind: 'context_window', reason: 'malformed', detail: expect.stringContaining('no context windows') }
   ]))
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Effort: sent on turn/start only; the thread startup and the sandbox are the same with or without it
+ * ------------------------------------------------------------------------------------------------------ */
+
+const sent = (lines: string[]) => lines.map((l) => JSON.parse(l))
+const SESSIONS: Array<[string, SessionOpts]> = [
+  ['new, read-only', { model: 'gpt-x', permission: 'read' }],
+  ['new, full-auto', { model: 'gpt-x', permission: 'full' }],
+  ['resumed, read-only', { model: 'gpt-x', permission: 'read', resume: THREAD }],
+  ['resumed, full-auto', { model: 'gpt-x', permission: 'full', resume: THREAD }]
+]
+
+test.each(SESSIONS)('effort on a %s session: startup is unchanged; turns carry effort, queued or direct', (_name, o) => {
+  const plain = codex.parser(o)
+  const tuned = codex.parser({ ...o, effort: 'high' })
+  expect(tuned.startup).toEqual(plain.startup)
+
+  // queued until the thread exists: the first turn goes out with the thread reply
+  expect(tuned.turn!('first')).toEqual([])
+  const queued = tuned.line(JSON.stringify({ id: 'thread', result: { thread: { id: THREAD } } })).filter((e) => e.kind === 'reply')
+  expect(queued).toHaveLength(1)
+  const first = JSON.parse((queued[0] as { line: string }).line)
+  expect(first).toEqual({ id: 'turn-1', method: 'turn/start', params: { threadId: THREAD, input: [{ type: 'text', text: 'first' }], effort: 'high' } })
+
+  // direct: once the thread exists, later turns go straight out with the same effort
+  expect(sent(tuned.turn!('second'))).toEqual([{ id: 'turn-2', method: 'turn/start', params: { threadId: THREAD, input: [{ type: 'text', text: 'second' }], effort: 'high' } }])
+})
+
+test.each(SESSIONS)('no effort on a %s session: turn messages are exactly today’s', (_name, o) => {
+  for (const effort of [undefined, '']) {
+    const p = codex.parser({ ...o, effort })
+    p.turn!('first')
+    p.line(JSON.stringify({ id: 'thread', result: { thread: { id: THREAD } } }))
+    const [direct] = sent(p.turn!('second'))
+    expect(direct).toEqual({ id: 'turn-2', method: 'turn/start', params: { threadId: THREAD, input: [{ type: 'text', text: 'second' }] } })
+    expect(direct.params).not.toHaveProperty('effort')
+  }
+})
+
+test('effort never touches the read-only sandbox or the full-auto approval policy', () => {
+  for (const permission of ['read', 'full'] as const) {
+    const plain = codex.parser({ model: 'm', permission })
+    const tuned = codex.parser({ model: 'm', permission, effort: 'max' })
+    expect(tuned.startup).toEqual(plain.startup)
+    const thread = JSON.parse(tuned.startup![2])
+    expect(thread.params).not.toHaveProperty('effort')
+    expect(thread.params).toMatchObject(permission === 'full'
+      ? { approvalPolicy: 'on-request', sandbox: 'danger-full-access' }
+      : { approvalPolicy: 'never', sandbox: 'read-only', config: { mcp_servers: {} } })
+  }
+})
+
+test('effort levels: the static list, and the CLI’s own list from the captured catalog', async () => {
+  expect(codex.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  const catalog = readFileSync(join(__dirname, '../../../test/fixtures/limits/codex-debug-models.json'), 'utf8')
+  const p = await codex.probe(async (args) => args[0] === 'debug'
+    ? { code: 0, stdout: catalog, stderr: '' }
+    : args[0] === 'login' ? { code: 0, stdout: 'Logged in using ChatGPT\n', stderr: '' }
+    : { code: 0, stdout: 'codex-cli 0.179.0\n', stderr: '' })
+  expect(p.models).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra'])
+  expect(p.modelEfforts).toEqual({
+    'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'gpt-6.2-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+  })
+  expect(p.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+})
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Probe: per-model levels from `codex debug models`
+ * ------------------------------------------------------------------------------------------------------ */
+
+const probeWith = (catalog: unknown) => codex.probe(async (args) => args[0] === 'debug'
+  ? { code: 0, stdout: typeof catalog === 'string' ? catalog : JSON.stringify(catalog), stderr: '' }
+  : args[0] === 'login' ? { code: 0, stdout: 'Logged in\n', stderr: '' }
+  : { code: 0, stdout: 'codex-cli 0.179.0\n', stderr: '' })
+
+test('probe: per-model levels, a union ordered lowest to highest, hidden models left out', async () => {
+  const p = await probeWith({ models: [
+    { slug: 'gpt-a', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'ultra' }] },
+    { slug: 'gpt-b', visibility: 'list', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'low' }] },
+    { slug: 'hidden', visibility: 'hide', supported_reasoning_levels: [{ effort: 'minimal' }] }
+  ] })
+  expect(p).toMatchObject({ models: ['gpt-a', 'gpt-b'] })
+  expect(p.modelEfforts).toEqual({ 'gpt-a': ['low', 'high', 'ultra'], 'gpt-b': ['medium', 'low'] })
+  expect(p.efforts).toEqual(['low', 'medium', 'high', 'ultra']) // hidden 'minimal' is not in the union
+})
+
+test('probe: unknown levels sort after the known ones, in the order the CLI gave them', async () => {
+  const p = await probeWith({ models: [
+    { slug: 'a', visibility: 'list', supported_reasoning_levels: [{ effort: 'persistent' }, { effort: 'max' }, { effort: 'none' }] }
+  ] })
+  expect(p.efforts).toEqual(['none', 'max', 'persistent'])
+})
+
+test('probe: a model that lists no levels gets [] (no effort setting); one without the field is left out', async () => {
+  const p = await probeWith({ models: [
+    { slug: 'no-levels', visibility: 'list', supported_reasoning_levels: [] },
+    { slug: 'old-field', visibility: 'list' }
+  ] })
+  expect(p.models).toEqual(['no-levels', 'old-field'])
+  expect(p.modelEfforts).toEqual({ 'no-levels': [] }) // old-field: no claim, so the static list applies to it
+  expect(p.efforts).toBeUndefined() // nothing reported: the adapter's static list applies
+})
+
+test('probe: an older CLI without per-model levels reports models only; a failing catalog reports neither', async () => {
+  const older = await probeWith({ models: [{ slug: 'a', visibility: 'list' }] })
+  expect(older.models).toEqual(['a'])
+  expect(older).not.toHaveProperty('efforts')
+  expect(older).not.toHaveProperty('modelEfforts')
+  const failing = await codex.probe(async (args) => args[0] === 'debug'
+    ? { code: 1, stdout: '', stderr: "error: unknown command 'debug'" }
+    : { code: 0, stdout: 'ok\n', stderr: '' })
+  expect(failing).toMatchObject({ models: [], loggedIn: true })
+  expect(failing).not.toHaveProperty('efforts')
+  expect(failing).not.toHaveProperty('modelEfforts')
 })

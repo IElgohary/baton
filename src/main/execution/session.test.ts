@@ -372,3 +372,200 @@ test('throwing onSessionId and onArtifact callbacks do not crash the session', a
   expect(err).toHaveBeenCalled()
   err.mockRestore()
 })
+
+test('the chosen effort reaches both sessionArgs and the parser; an unset effort is undefined in both', async () => {
+  const seen: Array<{ step: 'args' | 'parser'; effort: string | undefined }> = []
+  const h: Harness = {
+    id: 'effort', name: 'Effort', bin: 'node', loginArgs: [], efforts: ['low', 'high'],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: (o) => (seen.push({ step: 'args', effort: o.effort }), ['-e', `process.stdin.once('data', () => console.log('ok [DONE]'))`]),
+    encodeTurn: (t) => t,
+    parser: (o) => (seen.push({ step: 'parser', effort: o.effort }), { line: (l) => [{ kind: 'turn_end', ok: true, response: l }] })
+  }
+  const run = (effort?: string) => startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: 'm', effort, permission: 'read',
+    firstTurn: 'go', maxTurns: 1, idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {} }).result
+  await run('high')
+  await run(undefined)
+  // the parser is built first, then the process arguments; both see the same effort
+  expect(seen).toEqual([
+    { step: 'parser', effort: 'high' }, { step: 'args', effort: 'high' },
+    { step: 'parser', effort: undefined }, { step: 'args', effort: undefined }
+  ])
+})
+
+test.each([true, false])('interrupted turns retain streamed artifacts only for history (%s)', async (keepArtifactHistory) => {
+  const saved: { name: string; content: string }[] = []
+  let receivedClosingTag = false
+  const h: Harness = {
+    id: 'interrupted', name: 'Interrupted', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `process.stdin.once('data', () => { console.log('<artifact name="epic.md">draft</arti'); console.log('fact>'); setInterval(() => {}, 1000) })`],
+    encodeTurn: (t) => t,
+    parser: () => ({ line: (text) => [{ kind: 'text', text }] })
+  }
+  const session = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'go', maxTurns: 1,
+    idleTimeoutMin: 1, spawn, keepArtifactHistory,
+    onEvent: (event) => { if (event.kind === 'text' && event.text === 'fact>') receivedClosingTag = true },
+    onSessionId: () => {}, onArtifact: (a) => saved.push(a) })
+  await waitUntil(() => receivedClosingTag)
+  expect(saved).toEqual([])
+  session.kill('stopped')
+  expect(await session.result).toEqual({ type: 'failed', text: 'stopped' })
+  expect(saved).toEqual(keepArtifactHistory ? [{ name: 'epic.md', content: 'draft' }] : [])
+})
+
+test.each([true, false])('terminal replies after Stop save artifacts only for history (%s)', async (keepArtifactHistory) => {
+  const saved: string[] = []
+  let ready = false
+  const harness: Harness = {
+    id: 'late', name: 'Late reply', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `
+      process.stdin.once('data', () => {
+        process.on('SIGTERM', () => {
+          process.stdout.write('final <artifact name="epic.md">final only</artifact> [DONE]', () => process.exit(0))
+        })
+        console.log('<artifact name="epic.md">streamed</artifact>')
+        setInterval(() => {}, 1000)
+      })
+    `],
+    encodeTurn: (text) => text,
+    parser: () => ({
+      line: (line) => line.startsWith('final ')
+        ? [{ kind: 'turn_end', ok: true, response: line }]
+        : [{ kind: 'text', text: line }]
+    })
+  }
+  const onDone = vi.fn(() => null)
+  const session = startSession({ harness, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read',
+    firstTurn: 'go', maxTurns: 2, idleTimeoutMin: 1, spawn, keepArtifactHistory, onDone,
+    onEvent: (event) => { if (event.kind === 'text') ready = true },
+    onSessionId: () => {}, onArtifact: (a) => saved.push(a.content) })
+  await waitUntil(() => ready)
+  session.kill('stopped')
+  expect(await session.result).toEqual({ type: 'failed', text: 'stopped' })
+  expect(saved).toEqual(keepArtifactHistory ? ['streamed', 'final only'] : [])
+  expect(onDone).not.toHaveBeenCalled()
+})
+
+test.each([['full', true, 'accept'], ['full', false, 'decline'], ['full', null, 'cancel'], ['read', true, 'blocked']] as const)(
+  'Computer Use replies over the live Codex connection (%s, allow=%s)',
+  async (permission, allow, action) => {
+    const calls: string[] = []
+    const harness: Harness = {
+      ...codex,
+      sessionArgs: () => ['-e', `
+        const id = 'computer:1'
+        require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+          const msg = JSON.parse(line)
+          if (msg.id === 'thread') console.log(JSON.stringify({ id: 'thread', result: { thread: { id: 't' } } }))
+          if (msg.method === 'turn/start') console.log(JSON.stringify({
+            id, method: 'mcpServer/elicitation/request',
+            params: { threadId: 't', serverName: 'cua_repl', mode: 'form',
+              message: 'Allow Computer Use to use "Brave Browser"?',
+              _meta: { connector_id: 'computer-use', codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'] }
+            }
+          }))
+          if (msg.id === id) {
+            const result = msg.result
+            if (result?.action === 'accept' && result._meta?.persist !== 'session') process.exit(1)
+            console.log(JSON.stringify({ method: 'item/completed', params: {
+              item: { type: 'agentMessage', text: (result?.action ?? 'blocked') + ' [DONE]' }
+            } }))
+            console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed' } } }))
+          }
+        })
+      `]
+    }
+    const session = startSession({
+      harness, bin: process.execPath, cwd: process.cwd(), model: '', permission, firstTurn: 'go', maxTurns: 1,
+      idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {},
+      approve: async ({ message }) => {
+        calls.push(message)
+        if (allow === null) throw new Error('Dialog unavailable')
+        return allow
+      }
+    })
+    expect(await session.result).toEqual({ type: 'done', text: action })
+    expect(calls).toEqual(permission === 'full' ? ['Allow Computer Use to use "Brave Browser"?'] : [])
+  }
+)
+import { claude } from '../harnesses/claude'
+import { antigravity } from '../harnesses/antigravity'
+import { pi } from '../harnesses/pi'
+test('markerOf accepts terminal outcomes and keeps inconclusive explanation on both sides', () => {
+  expect(markerOf('Ready\n[DONE]')).toEqual({ type: 'done', text: 'Ready' })
+  expect(markerOf('Broken\n[FAILED] reason')).toEqual({ type: 'failed', text: 'Broken\nreason' })
+  expect(markerOf('Choose one\n[QUESTION]\nWhich?')).toEqual({ type: 'question', text: 'Which?' })
+  expect(markerOf('Before\n[INCONCLUSIVE] missing access\nneeded for verdict')).toEqual({ type: 'inconclusive', text: 'Before\nmissing access\nneeded for verdict' })
+  expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[FAILED] actual defect')).toEqual({ type: 'failed', text: 'The [INCONCLUSIVE] marker is mentioned.\nactual defect' })
+  expect(markerOf('The [INCONCLUSIVE] marker is mentioned.\n[QUESTION]\nNeed a choice?')).toEqual({ type: 'question', text: 'Need a choice?' })
+  expect(markerOf('Quoted: "[DONE]"')).toBeNull()
+  expect(markerOf('Use [FAILED] to report a problem.')).toBeNull()
+  for (const ending of ["It's complete.", 'The test "works".', 'Here is the report']) {
+    expect(markerOf(`${ending} [DONE]`)).toEqual({ type: 'done', text: ending })
+  }
+  expect(markerOf('Documentation mentions [INCONCLUSIVE] as a possible marker.')).toBeNull()
+  expect(markerOf('Checking.\n[INCONCLUSIVE] CI logs are missing.\n[FAILED] is reserved for confirmed defects.'))
+    .toEqual({ type: 'inconclusive', text: 'Checking.\nCI logs are missing.\n[FAILED] is reserved for confirmed defects.' })
+  expect(markerOf('No explanation yet.\n[INCONCLUSIVE]')).toEqual({ type: 'inconclusive', text: '' })
+  expect(markerOf('No marker here.')).toBeNull()
+  for (const glued of ['All tests pass.[DONE]', 'All tests pass. *[DONE]*', 'All tests pass. **[DONE]**\n']) {
+    expect(markerOf(glued)).toEqual({ type: 'done', text: 'All tests pass.' })
+  }
+  expect(markerOf('_[FAILED]_ writes are dropped')).toEqual({ type: 'failed', text: 'writes are dropped' })
+  // A closing [DONE] never turns a reported gap or defect into a pass.
+  expect(markerOf('[INCONCLUSIVE] CI logs are missing.\n[DONE]')).toEqual({ type: 'inconclusive', text: 'CI logs are missing.\n[DONE]' })
+  expect(markerOf('[FAILED] Writes are dropped.\n[DONE]')?.type).toBe('failed')
+})
+
+test('bare inconclusive retries stop at maxTurns with a clear failure', async () => {
+  const h: Harness = {
+    id: 'bare', name: 'Bare', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: () => ['-e', `const rl=require('node:readline').createInterface({input:process.stdin}); rl.on('line',()=>console.log('[INCONCLUSIVE]'))`],
+    encodeTurn: (t) => t,
+    parser: () => ({ line: (l) => [{ kind: 'turn_end', ok: true, response: l }] })
+  }
+  const sent: string[] = []
+  const s = startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission: 'read', firstTurn: 'review', maxTurns: 2,
+    idleTimeoutMin: 1, spawn, onEvent: (e) => { if (e.kind === 'user') sent.push(e.text) }, onSessionId: () => {}, onArtifact: () => {} })
+  const outcome = await s.result
+  expect(sent).toHaveLength(2)
+  expect(outcome).toEqual({ type: 'failed', text: 'Missing-evidence explanation was not provided within the 2-turn limit.' })
+})
+
+test('prepends the effective harness permission note before the first turn, including on resume', async () => {
+  const turns: string[] = []
+  const opts: unknown[] = []
+  const h: Harness = {
+    id: 'notice', name: 'Notice', bin: 'node', loginArgs: [],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: (o) => { opts.push(o); return ['-e', `process.stdin.once('data', () => console.log('[DONE]'))`] },
+    encodeTurn: (t) => { turns.push(t); return t },
+    promptNote: (permission) => permission === 'full' ? '' : 'READ ONLY NOTICE',
+    parser: () => ({ line: () => [{ kind: 'turn_end', ok: true, response: '[DONE]' }] })
+  }
+  const start = (permission: 'read' | 'full', resume?: string) => startSession({
+    harness: h, bin: process.execPath, cwd: process.cwd(), model: '', permission,
+    firstTurn: 'Saved column instructions', resume, maxTurns: 1, idleTimeoutMin: 1, spawn,
+    onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {}
+  })
+  await start('read', 'existing-session').result
+  await start('full').result
+  expect(turns).toEqual(['READ ONLY NOTICE\n\nSaved column instructions', 'Saved column instructions'])
+  expect(opts).toEqual([
+    { model: '', permission: 'read', resume: 'existing-session', addDirs: undefined },
+    { model: '', permission: 'full', resume: undefined, addDirs: undefined }
+  ])
+})
+
+test('harness permission notes describe read-only tools and are absent for full access', () => {
+  expect(codex.promptNote?.('read')).toMatch(/file writes.*network access.*shell commands.*only read.*required action/i)
+  expect(claude.promptNote?.('read')).toMatch(/file writes.*no command or network tool.*required action/i)
+  expect(antigravity.promptNote?.('read')).toMatch(/file writes and shell commands are blocked.*list_dir.*find_by_name.*grep_search.*blocked.*read_file.*navigate from known files.*no network restriction.*required action/i)
+  expect(pi.promptNote?.('read')).toMatch(/file writes.*no shell or network tool.*required action/i)
+  for (const harness of [codex, claude, antigravity, pi]) expect(harness.promptNote?.('full')).toBe('')
+})
+
+import { markerOf } from '../../shared/execution/protocol'

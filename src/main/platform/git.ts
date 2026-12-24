@@ -55,6 +55,10 @@ export function createGit(exec: Exec) {
     if (r.code === 0 || !/tell me who you are|empty ident/i.test(r.stderr)) return r
     return git(cwd, '-c', 'user.name=Baton', '-c', 'user.email=baton@localhost', ...args)
   }
+  const remoteUrl = async (repo: string): Promise<string | null> => {
+    const result = await git(repo, 'remote', 'get-url', 'origin')
+    return result.code === 0 && result.stdout.trim() ? result.stdout.trim() : null
+  }
 
   // One fetch per repo at a time: cards started together would otherwise race on the ref lock
   // ("cannot lock ref 'refs/remotes/origin/main'") and all but one fail.
@@ -149,6 +153,7 @@ export function createGit(exec: Exec) {
   }
 
   return {
+    remoteUrl,
     /** Top-level dir of the repo containing `dir`, or null if it isn't a git repo. */
     async root(dir: string): Promise<string | null> {
       const r = await git(dir, 'rev-parse', '--show-toplevel')
@@ -252,12 +257,6 @@ export function createGit(exec: Exec) {
         throw new Error(`Branch "${name}" doesn't exist in ${repo}`)
       }
     },
-    hasRemote: async (repo: string, remote = 'origin') => (await git(repo, 'remote', 'get-url', remote)).code === 0,
-    /** False only when origin answered and lacks the branch (exit 2); a network/auth failure is left to the push. */
-    remoteHasBranch: async (repo: string, branch: string) =>
-      // Full ref: a bare name is tail-matched, so `main` would also match refs/heads/team/main.
-      (await git(repo, 'ls-remote', '--exit-code', '--heads', 'origin', `refs/heads/${branch}`)).code !== 2,
-    mergeBase: async (repo: string, a: string, b: string) => (await git(repo, 'merge-base', a, b)).stdout.trim(),
     /**
      * `git diff from to`. `from` must be an immutable baseline and an ancestor of `to`: without that it is not the
      * card's own starting point, so the range fails closed instead of showing unrelated work.
@@ -267,41 +266,13 @@ export function createGit(exec: Exec) {
       await baselineCommit(repo, from, to)
       return capDiff((await git(repo, 'diff', ...flags, from, to)).stdout, opts?.maxChars)
     },
-    /**
-     * True if `branch` holds work that none of `excludes` (base, blocker branches) contain: a regular commit, or a merge
-     * whose result differs from git's automatic merge (a conflict resolution). Clean merges of blockers don't count.
-     */
-    async hasOwnCommits(repo: string, branch: string, excludes: string[]): Promise<boolean> {
-      if ((await git(repo, 'rev-parse', '--verify', '--quiet', `${branch}^{commit}`)).code !== 0) throw new Error(`Branch "${branch}" not found`)
-      const r = await git(repo, 'rev-list', '--parents', '--ignore-missing', branch, '--not', ...excludes) // a missing exclude just isn't excluded
-      if (r.code !== 0) throw new Error(`git rev-list failed: ${(r.stderr || r.stdout).trim()}`)
-      for (const line of r.stdout.trim().split('\n').filter(Boolean)) {
-        const [sha, ...parents] = line.split(' ')
-        if (parents.length < 2) return true
-        const diff = await git(repo, 'show', '--remerge-diff', '--format=', sha)
-        if (diff.code !== 0 || diff.stdout.trim()) return true // can't tell: deliver it rather than drop it
-      }
-      return false
-    },
     /** Is `a` already contained in `b`? */
     isAncestor: async (repo: string, a: string, b: string) => (await git(repo, 'merge-base', '--is-ancestor', a, b)).code === 0,
-    async push(repo: string, branch: string): Promise<void> {
-      const r = await git(repo, 'push', '-u', 'origin', `${branch}:${branch}`)
-      if (r.code !== 0) throw new Error(`git push failed: ${(r.stderr || r.stdout).trim()}`)
-    },
-    /**
-     * Merge `branch` into `base` in the user's main checkout. Refuses unless that checkout is on `base` and clean,
-     * so we never touch work in progress; a conflicting merge is aborted.
-     */
-    async mergeIntoBase(repo: string, base: string, branch: string, message: string): Promise<void> {
-      const head = (await git(repo, 'symbolic-ref', '--short', 'HEAD')).stdout.trim()
-      if (head !== base) throw new Error(`Your main checkout (${repo}) is on "${head || 'a detached HEAD'}", not "${base}". Switch it to ${base} and try again.`)
-      const dirty = (await git(repo, 'status', '--porcelain', '--untracked-files=no')).stdout.trim()
-      if (dirty) throw new Error(`Your main checkout (${repo}) has uncommitted changes. Commit or stash them and try again.`)
-      const r = await withIdentity(repo, 'merge', '--no-ff', '-m', message, branch)
-      if (r.code === 0) return
-      await git(repo, 'merge', '--abort')
-      throw new Error(`Merging ${branch} into ${base} failed${/CONFLICT/.test(r.stdout) ? ' with conflicts' : ''}; nothing was changed.\n${(r.stdout + r.stderr).trim().slice(0, 600)}`)
+    /** Return the commits that aren't already reachable from another input commit. */
+    async independentCommits(repo: string, commits: string[]): Promise<Set<string>> {
+      const r = await git(repo, 'merge-base', '--independent', ...commits)
+      if (r.code !== 0) throw new Error(`Could not identify independent epic commits: ${(r.stderr || r.stdout).trim()}`)
+      return new Set(r.stdout.trim().split('\n'))
     },
     removeWorktree,
     /** Fetch a PR's head ref into local `branch` without checking it out in the main repo. */

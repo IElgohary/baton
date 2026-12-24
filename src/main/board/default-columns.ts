@@ -9,6 +9,8 @@ export interface DefaultColumn {
   trigger?: Trigger
   failBack?: true
   shared_role?: SharedColumnRole
+  review_role?: 'review' | 'pr-review'
+  build_role?: 'build'
 }
 
 /** Default columns for a new board. Triggers use `harness` (the first registered one). Each ⚡ column sends successes to the next
@@ -19,8 +21,8 @@ export function defaultColumns(harness: string): DefaultColumn[] {
   return [
     { name: 'Backlog', shared_role: 'backlog' },
     { name: 'Plan', trigger: t('read', STOCK_PLAN_PROMPT) },
-    { name: 'Build', trigger: t('full', STOCK_BUILD_PROMPT) },
-    { name: 'Review', failBack: true, trigger: t('read', STOCK_REVIEW_PROMPT) },
+    { name: 'Build', build_role: 'build', trigger: t('full', STOCK_BUILD_PROMPT) },
+    { name: 'Review', failBack: true, review_role: 'review', trigger: t('read', STOCK_REVIEW_PROMPT) },
     // Done is where cards finish: reaching it finishes them.
     { name: 'Done', is_done: 1, finish_on_enter: 1, shared_role: 'done' },
     // Where verify cards and one-off tasks wait. Last on purpose: auto-start moves cards to the next ⚡ column to

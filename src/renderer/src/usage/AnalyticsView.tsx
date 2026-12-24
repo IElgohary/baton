@@ -1,3 +1,4 @@
+import { type HarnessInfo } from '../../../shared/harnesses/types'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PricingSnapshot } from '../../../shared/usage/types'
 import type { AnalyticsQuery, AnalyticsResult } from '../../../shared/usage/analytics'
@@ -24,6 +25,7 @@ import { AnalyticsReport } from './AnalyticsReport'
 
 export interface AnalyticsViewProps {
   boards: BoardSummary[]
+  harnesses?: readonly HarnessInfo[]
   act?: Act
   initialPath?: AnalyticsPath
   initialFilters?: Partial<AnalyticsFilters>
@@ -34,6 +36,7 @@ export interface AnalyticsViewProps {
 
 export function AnalyticsView({
   boards,
+  harnesses = [],
   act,
   initialPath = ALL_PROJECTS_PATH,
   initialFilters,
@@ -148,6 +151,7 @@ export function AnalyticsView({
   return (
     <AnalyticsReport
       boards={boards}
+      harnesses={harnesses}
       pricing={pricing}
       pricingRefreshing={pricingRefreshing}
       onRefreshPricing={() => refreshPricing()}

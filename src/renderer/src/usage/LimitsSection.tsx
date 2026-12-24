@@ -1,3 +1,4 @@
+import { type HarnessInfo } from '../../../shared/harnesses/types'
 import type { ReactNode } from 'react'
 import type { LimitsSnapshot, LimitScope, LimitStatus } from '../../../shared/usage/limits'
 import {
@@ -135,7 +136,7 @@ function LimitWindow({ title, rows, emptyLabel }: { title: string; rows: TimeLim
 }
 
 /** A harness's own card: both subscription windows live together, never in separate global lists. */
-function HarnessLimitCard({ card }: { card: HarnessLimitsCard }) {
+function HarnessLimitCard({ card, harnesses }: { card: HarnessLimitsCard; harnesses: readonly HarnessInfo[] }) {
   const { harness } = card
   const emptyLabel = harness.status === 'unavailable' ? 'Unavailable' : 'Not reported'
   const unavailable = harness.unavailable.filter((item) =>
@@ -144,8 +145,7 @@ function HarnessLimitCard({ card }: { card: HarnessLimitsCard }) {
     <li data-harness={harness.harnessId} className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <p className="font-semibold">{harnessName(harness.harnessId)}</p>
-          <p className="text-xs text-neutral-500">{harness.harnessId}</p>
+          <p className="font-semibold">{harnessName(harness.harnessId, harnesses)}</p>
         </div>
         <StatusBadge status={harness.status} />
       </div>
@@ -179,6 +179,7 @@ function HarnessLimitCard({ card }: { card: HarnessLimitsCard }) {
 
 export interface LimitsSectionProps {
   snapshot: LimitsSnapshot | null
+  harnesses?: readonly HarnessInfo[]
   /** A read/refresh is in flight; the last snapshot stays visible. */
   loading?: boolean
   refreshing?: boolean
@@ -189,7 +190,7 @@ export interface LimitsSectionProps {
   model?: string
 }
 
-export function LimitsSection({ snapshot, loading = false, refreshing = false, error = null, onRefresh, harness = '', model = '' }: LimitsSectionProps) {
+export function LimitsSection({ snapshot, harnesses = [], loading = false, refreshing = false, error = null, onRefresh, harness = '', model = '' }: LimitsSectionProps) {
   const cards = harnessLimitCards(snapshot, model).filter((card) => !harness || card.harness.harnessId === harness)
   return (
     <section aria-label="Provider limits" className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-800">
@@ -217,7 +218,7 @@ export function LimitsSection({ snapshot, loading = false, refreshing = false, e
           <p className="mb-2 text-xs text-neutral-500">Each card shows the harness's 5-hour and weekly subscription limits together.</p>
           {cards.length === 0
             ? <p className="text-sm text-neutral-500">No harnesses registered.</p>
-            : <ul className="grid gap-3 lg:grid-cols-2">{cards.map((card) => <HarnessLimitCard key={card.harness.harnessId} card={card} />)}</ul>}
+            : <ul className="grid gap-3 lg:grid-cols-2">{cards.map((card) => <HarnessLimitCard key={card.harness.harnessId} card={card} harnesses={harnesses} />)}</ul>}
         </div>
       )}
     </section>

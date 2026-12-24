@@ -55,8 +55,8 @@ export function promptVariables(i: PromptInput): Record<string, string> {
 }
 
 /** The rules a fresh session needs: merge notes, the harness's own note, and the question protocol. */
-export function rulesText(notes: string[], harnessNote: string | undefined): string {
-  return (notes.length ? `\n\n${notes.join('\n')}` : '') + (harnessNote ?? '') + protocol({ questions: true })
+export function rulesText(notes: string[], harnessNote: string | undefined, inconclusive = false, prReview = false): string {
+  return (notes.length ? `\n\n${notes.join('\n')}` : '') + (harnessNote ?? '') + protocol({ questions: true, inconclusive, prReview })
 }
 
 /**

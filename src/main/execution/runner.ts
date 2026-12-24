@@ -1,3 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { type SessionSpec } from './session'
+import { type SessionBrowser } from './session-browser'
+import { renderEpicBackground, renderEpicContext } from './epicContext'
+import { isReviewStage } from './review-context'
+import { type PrReviewEvidence } from '../../shared/review/types'
+import { type Column, type Task } from '../../shared/board/types'
 import type { TicketChatTrigger } from '../../shared/usage/observations'
 import type { NotifyKind } from '../../shared/settings/types'
 import type { PushEvent } from '../../shared/app/types'
@@ -25,10 +33,12 @@ import { createScriptStep } from './script-step'
  * What the runner reads and writes. The epic and PR-draft methods are ports: execution may not import the epics or
  * review domains, and app/db.ts passes the real repositories.
  */
-export type Db = Pick<ExecutionRepository, 'cancelFanoutGroup' | 'closeOpenRuns' | 'appendEvent' | 'listRuns' | 'getFanoutGroup' | 'lastRun' | 'createRun' | 'reopenRun' | 'setRunQuestion' | 'setRunSession' | 'listArtifacts' | 'sentAttachmentIds' | 'lastSummary' | 'saveArtifact' | 'pendingRun' | 'finishRun' | 'listFanoutRuns' | 'createFanoutGroup' | 'setFanoutGroup' | 'getRun' | 'finalizeFanoutGroup'> &
-  Pick<BoardRepository, 'getTask' | 'setStatus' | 'setTaskState' | 'getColumn' | 'enqueue' | 'readyToAdvance' | 'workflowEntryColumn' | 'nextTriggerColumn' | 'moveTask' | 'queued' | 'isBlocked' | 'getBoard' | 'cancelQueued'> &
+export type Db = Pick<ExecutionRepository, 'lastHeadSha' | 'setRunEffort' | 'cancelFanoutGroup' | 'closeOpenRuns' | 'appendEvent' | 'listRuns' | 'getFanoutGroup' | 'lastRun' | 'createRun' | 'reopenRun' | 'setRunQuestion' | 'setRunSession' | 'listArtifacts' | 'sentAttachmentIds' | 'lastSummary' | 'saveArtifact' | 'pendingRun' | 'finishRun' | 'listFanoutRuns' | 'createFanoutGroup' | 'setFanoutGroup' | 'getRun' | 'finalizeFanoutGroup'> &
+  Pick<BoardRepository, 'isGuidance' | 'waitForGuidance' | 'releaseFailedGuidance' | 'updateTask' | 'getTask' | 'setStatus' | 'setTaskState' | 'getColumn' | 'enqueue' | 'readyToAdvance' | 'workflowEntryColumn' | 'nextTriggerColumn' | 'moveTask' | 'queued' | 'isBlocked' | 'getBoard' | 'cancelQueued'> &
   Pick<VerificationRepository, 'getVerificationOutput' | 'listTaskVerificationEvidence'> &
   Pick<UsageRepository, 'allocateUsageAttempt' | 'recordUsageObservation'> & Pick<SettingsRepository, 'getSettings'> & {
+    getEpicDesign(id: number): { content: string } | null
+    listEpicArtifacts(id: number): { name: string; content: string }[]
     getEpic: (id: number) => Epic | undefined
     setPrCommentDrafts: (taskId: number, drafts: PrCommentDraft[] | null) => void
   }
@@ -36,10 +46,12 @@ export type Db = Pick<ExecutionRepository, 'cancelFanoutGroup' | 'closeOpenRuns'
 export interface RunnerDeps {
   db: Db
   harnesses: Harness[]
+  browser?: SessionBrowser
   /** Runs the board's trusted scripts for script columns, preflights, and on demand. */
   verifier?: Pick<Verifier, 'run' | 'cancel'> & Partial<Pick<Verifier, 'runPreflight' | 'runRegular' | 'runScripts' | 'runAllScripts' | 'runScript'>>
-  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'isAncestor' | 'logOneline' | 'diffStat'>
+  git: Pick<Git, 'ensureWorktree' | 'branchTaken' | 'diff' | 'merge' | 'abortMerge' | 'isDirty' | 'commitAll' | 'headSha' | 'branchSha' | 'independentCommits' | 'hasRef' | 'isAncestor' | 'logOneline' | 'diffStat'> & Partial<Pick<Git, 'remoteUrl'>>
   spawn: Spawn
+  approve?: (taskTitle: string, ...args: Parameters<NonNullable<SessionSpec['approve']>>) => Promise<boolean>
   /** Absolute path of a harness binary, or null if not installed. */
   resolveBin: (harnessId: string) => string | null
   worktreeRoot: string
@@ -48,10 +60,14 @@ export interface RunnerDeps {
   push: (e: PushEvent) => void
   /** Desktop notification (e.g. the agent asked a question). */
   notify?: (kind: NotifyKind, title: string, body: string) => void
-  /** A card entered a column with a finish action (merge / PR). */
+  /** A card entered a done column: finish it. */
   onFinishColumn?: (taskId: number) => void
+  /** True while a card's finish is running: its dependents wait for the outcome. */
+  isFinishing?: (taskId: number) => boolean
   /** Hard cap on how long `waitForIdle` waits for a killed session to actually exit. */
   stopWaitMs?: number
+  /** Read-only GitHub evidence collector. Optional for isolated runner tests. */
+  collectPrReviewEvidence?: (repoPath: string, number: number) => Promise<PrReviewEvidence>
 }
 
 /**
@@ -59,6 +75,12 @@ export interface RunnerDeps {
  * wrappers over modules that are built after the ones holding them, so no module imports a sibling's values.
  */
 export interface Core {
+  epicContextFor(task: Task, prompts: string[]): string
+  epicDocuments(id: number): { name: string; content: string }[]
+  stageOf(id: number): Column | undefined
+  createBlockerSnapshot(task: Task): string | undefined
+  removeBlockerSnapshot(path: string | undefined): void
+  cardFilesDir(id: number, prompts: string[]): string
   d: RunnerDeps
   registry: ActiveRegistry
   changed: () => void
@@ -76,7 +98,53 @@ export function createRunner(d: RunnerDeps) {
   const registry = createActiveRegistry(d.stopWaitMs ?? 15_000)
   const changed = () => d.push({ type: 'changed' })
 
+  /** Combined cards get the whole epic; every other epic card gets its background, minus what its prompts already show. */
+  /** What a ticket can read from its epic: the documents its sessions saved, and the latest design. */
+  function epicDocuments(epicId: number): { name: string; content: string }[] {
+    const design = d.db.getEpicDesign(epicId)
+    return [...(design ? [{ name: 'design.md', content: design.content }] : []), ...d.db.listEpicArtifacts(epicId)]
+  }
+
+  function epicContextFor(task: Task, prompts: string[]): string {
+    const epic = task.epic_id ? d.db.getEpic(task.epic_id) : undefined
+    if (!epic) return ''
+    return task.uses_epic_context ? renderEpicContext(d.db, epic, task)
+      : renderEpicBackground(d.db, epic, task, !prompts.every((p) => /{{\s*epic\.description\s*}}/.test(p)))
+  }
+
+  /** A column with its purpose worked out: a read-only step that sends failures back to a full-auto step is a Review. */
+  function stageOf(columnId: number): Column | undefined {
+    const col = d.db.getColumn(columnId)
+    if (!col || isReviewStage(col) || col.trigger?.permission !== 'read' || col.trigger.onFailure == null) return col
+    return d.db.getColumn(col.trigger.onFailure)?.trigger?.permission === 'full' ? { ...col, review_role: 'review' } : col
+  }
+
+  // Sessions delete their own copies when they end; anything here was left behind by a crash or a forced quit.
+  const handoffRoot = join(d.worktreeRoot, '.handoffs')
+  removeBlockerSnapshot(handoffRoot)
+
+  function createBlockerSnapshot(task: Task) {
+    if (!task.blocked_by.length) return undefined
+    mkdirSync(handoffRoot, { recursive: true, mode: 0o700 })
+    return mkdtempSync(join(handoffRoot, `card-${task.id}-`))
+  }
+
+  function removeBlockerSnapshot(path: string | undefined) {
+    if (!path) return
+    try { rmSync(path, { recursive: true, force: true }) }
+    catch (error) { console.error('Could not remove blocker snapshot', error) }
+  }
+
+  /** Where `{{card.files}}` points: the card's own folder, created only for prompts that use it, deleted with the card. */
+  function cardFilesDir(taskId: number, prompts: string[]): string {
+    const dir = d.attachments?.dirForTask(taskId)
+    if (!dir || !prompts.some((p) => /{{\s*card\.files\s*}}/.test(p))) return ''
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
   const core: Core = {
+    epicContextFor, epicDocuments, stageOf, createBlockerSnapshot, removeBlockerSnapshot, cardFilesDir,
     d,
     registry,
     changed,
@@ -84,7 +152,7 @@ export function createRunner(d: RunnerDeps) {
     enter: (taskId, resume, correction, origin) => control.enter(taskId, resume, correction, origin),
     kill: (taskId, reason, route, updateStatus) => control.kill(taskId, reason, route, updateStatus)
   }
-  const checkout = createCheckout({ db: d.db, git: d.git, worktreeRoot: d.worktreeRoot, isActive: (id) => registry.has(id) })
+  const checkout = createCheckout({ registry, handoffRoot, collectPrReviewEvidence: d.collectPrReviewEvidence, db: d.db, git: d.git, worktreeRoot: d.worktreeRoot, isActive: (id) => registry.has(id) })
   const scripts = createScriptStep(core, checkout)
   const agent = createAgentStep(core, { checkout, scripts })
   const fanout = createFanout(core, { checkout, startSingle: (q) => agent.startSingle(q) })

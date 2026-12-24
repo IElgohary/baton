@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { STOCK_REVIEW_PROMPT, workflowTemplate } from '../../../shared/board/workflowTemplates'
 import { STOCK_BUILD_PROMPT } from '../../../shared/board/workflowTemplates'
 import type { SessionEvent } from '../../../shared/execution/types'
 import type { Trigger } from '../../../shared/board/types'
@@ -33,6 +35,8 @@ CREATE TABLE IF NOT EXISTS task_deps (
   blocked_by_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   PRIMARY KEY (task_id, blocked_by_id));
 `
+
+
 /**
  * Schema upgrades, applied in order. `PRAGMA user_version` records how many have run; each runs once, in a
  * transaction. Append new steps — never edit or reorder old ones. Steps use addColumn (add-if-missing) because
@@ -44,6 +48,37 @@ type Step = (h: {
   all: (sql: string, ...p: (string | number | null)[]) => Row[]
   run: (sql: string, ...p: (string | number | null)[]) => void
 }) => void
+
+/** SHA-256 of the Review PR and QA prompts shipped before migration 44 → their template, stage and runner. */
+const OLD_TEMPLATE_PROMPTS: Record<string, [template: string, stage: string, runner: number]> = {
+  dc1a6890029bc3bf0fa09060222cecf9c7d9530bcfb25b17817e1c7194a855c1: ['pr-review', 'review', 0],
+  d6a85a5fa78e4b67ebce452218d2a48f81ab7fed222e136d5ced12bc0fcac614: ['pr-review', 'review', 1],
+  '5e9d5f09c9c833cfcea75ebba47ade5665e55d6db66a1db9c80a0887c6b025a9': ['pr-review', 'review', 2],
+  e68da4e0a5a287fd92505885b019ae6e7967f820697f77615a879ad3ed288d86: ['pr-review', 'review', 3],
+  '1de89378978213171c3279c1547fc46a88a51ec98224d44e09ce86414c5876bd': ['pr-review', 'draft', 0],
+  '62af61e3b8dfb5987b53a60dfe7e1f35ebb80aec95baeef66198d34b50915d53': ['qa', 'write', 0],
+  a7a0e0395a9ce15802197762357d0b4e36098a63c75d5fb021da5801870b6fdb: ['qa', 'run', 0]
+}
+
+// Customized stock Review prompts retain the distinctive opening and artifact instructions.
+const backfillCustomReviewRoles: Step = ({ all, run }) => {
+  for (const row of all('SELECT id, name, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+    if (row.review_role === 'review' || row.review_role === 'pr-review') continue
+    let trigger: Trigger
+    try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+    if (typeof trigger.prompt !== 'string') continue
+    const prompt = trigger.prompt
+    const stockReview = prompt.includes('Review these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed.') &&
+      prompt.includes('findings as an artifact named review.md')
+    const savedReview = row.name === 'Review' && trigger.permission === 'read' &&
+      trigger.onFailure != null && !trigger.runners?.length
+    const prReview = trigger.runners?.some((runner) => runner.prompt.includes('The card names a pull request.'))
+      || (prompt.includes('{{artifact.correctness_review.md}}') && prompt.includes('{{artifact.conventions_review.md}}'))
+    if (prReview) run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+    else if (stockReview || savedReview) run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+  }
+}
+
 const STEPS: Step[] = [
   // 1: columns added during early development
   ({ exec, addColumn }) => {
@@ -574,6 +609,162 @@ const STEPS: Step[] = [
           runId, Number(r.board_id), Number(r.task_id), content)
       }
     }
+  },
+  // Epic context cards are ordinary tasks with an opt-in for the expanded agent prompt.
+  ({ addColumn }) => { addColumn('tasks', 'uses_epic_context', 'INTEGER NOT NULL DEFAULT 0') },
+  ({ addColumn }) => { addColumn('tasks', 'epic_base_sha', 'TEXT') },
+  // 35: a review may finish without enough evidence for a verdict.
+  ({ addColumn }) => { addColumn('runs', 'outcome', 'TEXT') },
+  // 36: reserve the Review role column. Saved prompts stay verbatim; stock text is refreshed at delivery.
+  ({ addColumn }) => { addColumn('columns', 'review_role', 'TEXT') },
+  // 37: persist Review purpose independently of the mutable stage name.
+  ({ addColumn, all, run }) => {
+    addColumn('columns', 'review_role', 'TEXT')
+    for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      if (row.review_role) continue
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (typeof trigger.prompt !== 'string') continue
+      // Compatibility for stock workflows saved before stage roles existed; never infer from the display name.
+      if (trigger.prompt === STOCK_REVIEW_PROMPT || trigger.prompt === PREVIOUS_STOCK_REVIEW_PROMPT || trigger.prompt === LEGACY_STOCK_REVIEW_PROMPT) {
+        run("UPDATE columns SET review_role = 'review' WHERE id = ?", Number(row.id))
+      } else if (trigger.prompt.includes('The card names a pull request.') &&
+        (trigger.runners?.length ?? 0) > 1 && trigger.runners?.every((r) => r.prompt.includes('The card names a pull request.'))) {
+        run("UPDATE columns SET review_role = 'pr-review' WHERE id = ?", Number(row.id))
+      }
+    }
+  },
+  // 38: recognize customized stock Review prompts without rewriting them.
+  backfillCustomReviewRoles,
+  // 39: persist Build purpose, reconciling the branch that used 36 for Build.
+  (step) => {
+    const { addColumn, all, run } = step
+    if (!addColumn('columns', 'build_role', 'TEXT')) {
+      // The Build branch already applied this migration at 36 and skipped the Review backfill.
+      backfillCustomReviewRoles(step)
+    }
+    if (!addColumn('runs', 'build_role', 'TEXT')) return
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (trigger.prompt === STOCK_BUILD_PROMPT || trigger.prompt === VERIFICATION_STOCK_BUILD_PROMPT || trigger.prompt === LEGACY_STOCK_BUILD_PROMPT)
+        run("UPDATE columns SET build_role = 'build' WHERE id = ?", Number(row.id))
+    }
+    run("UPDATE runs SET build_role = 'build' WHERE column_id IN (SELECT id FROM columns WHERE build_role = 'build')")
+  },
+  // 40: databases from the handoff branches used versions 33–37 before upstream's epic context landed.
+  ({ addColumn }) => {
+    addColumn('tasks', 'uses_epic_context', 'INTEGER NOT NULL DEFAULT 0')
+    addColumn('tasks', 'epic_base_sha', 'TEXT')
+  },
+  // 41: recognize customized Build stages on boards that predate explicit stage settings.
+  (step) => {
+    const { all, run } = step
+    backfillCustomReviewRoles(step)
+    const columns = all('SELECT id, name, review_role, build_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')
+      .flatMap((row) => {
+        try { return [{ row, trigger: JSON.parse(String(row.trigger_json)) as Trigger }] }
+        catch { return [] }
+      })
+    const correctionTargets = new Set(columns.filter(({ row }) => row.review_role === 'review').map(({ trigger }) => trigger.onFailure))
+    for (const { row, trigger } of columns) {
+      if (row.review_role || trigger.permission !== 'full' || row.build_role) continue
+      if (row.name !== 'Build' && !correctionTargets.has(Number(row.id))) continue
+      run("UPDATE columns SET build_role = 'build' WHERE id = ?", Number(row.id))
+      run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
+    }
+  },
+  // 42: every full-auto step supplies Build evidence now, whatever its name; include the work it already did.
+  ({ all, run }) => {
+    for (const row of all('SELECT id, trigger_json FROM columns WHERE trigger_json IS NOT NULL AND review_role IS NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (trigger.permission === 'full') run("UPDATE runs SET build_role = 'build' WHERE column_id = ? AND fanout_group_id IS NULL", Number(row.id))
+    }
+  },
+  // 43: notify only. Finishing no longer merges, pushes or opens PRs, so work delivered that way counts as finished,
+  // and so do Done cards whose delivery failed (their branch is kept). Verification failures still need the user.
+  ({ run }) => {
+    const inDone = 'column_id IN (SELECT id FROM columns WHERE is_done = 1)'
+    run("UPDATE boards SET finish_mode = 'notify'")
+    run(`UPDATE tasks SET finished_at = COALESCE(merged_at, published_at, datetime('now')) WHERE finished_at IS NULL
+      AND (merged_at IS NOT NULL OR published_at IS NOT NULL OR (pr_url IS NOT NULL AND pr_number IS NULL AND ${inDone}))`)
+    run(`UPDATE tasks SET finish_error = NULL, finished_at = COALESCE(finished_at, datetime('now'))
+      WHERE finish_error IS NOT NULL AND finish_error NOT LIKE 'Required verification%' AND branch IS NOT NULL
+      AND NOT (uses_epic_context = 1 AND merge_base IS NULL) AND ${inDone}`)
+  },
+  // 44: a workflow remembers its AGENTS.md card, and unedited Review PR / QA prompts get their fixed text. The old
+  // texts are recognized by hash. A review with a failure route keeps its prompt: it still sends defects there.
+  ({ addColumn, all, run }) => {
+    addColumn('workflows', 'guidance_task_id', 'INTEGER REFERENCES tasks(id) ON DELETE SET NULL')
+    const fixed = (p: string) => {
+      const [id, stage, runner] = OLD_TEMPLATE_PROMPTS[createHash('sha256').update(p).digest('hex')] ?? []
+      return workflowTemplate(id ?? '')?.stages.find((s) => s.key === stage)?.agent?.runners[runner!]?.prompt ?? p
+    }
+    for (const row of all('SELECT id, review_role, trigger_json FROM columns WHERE trigger_json IS NOT NULL')) {
+      let trigger: Trigger
+      try { trigger = JSON.parse(String(row.trigger_json)) as Trigger } catch { continue }
+      if (typeof trigger.prompt !== 'string' || (row.review_role === 'pr-review' && trigger.onFailure)) continue
+      const next = { ...trigger, prompt: fixed(trigger.prompt), ...(trigger.runners ? { runners: trigger.runners.map((r) => ({ ...r, prompt: fixed(r.prompt) })) } : {}) }
+      if (JSON.stringify(next) !== JSON.stringify(trigger)) run('UPDATE columns SET trigger_json = ? WHERE id = ?', JSON.stringify(next), Number(row.id))
+    }
+  },
+  // epic sessions: persist epic conversations and their artifacts
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK (mode IN ('chat','brainstorm','breakdown')), harness_id TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT (datetime('now')), ended_at TEXT);
+    CREATE TABLE IF NOT EXISTS epic_session_events (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES epic_sessions(id) ON DELETE CASCADE, event TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS epic_session_artifacts (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES epic_sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE INDEX IF NOT EXISTS epic_sessions_epic ON epic_sessions(epic_id, id);
+    CREATE INDEX IF NOT EXISTS epic_session_events_session ON epic_session_events(session_id, id);`),
+  // epic artifacts: remember how far the epic artifact history has consumed the durable transcript.
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_session_artifact_checkpoints (
+    session_id INTEGER PRIMARY KEY REFERENCES epic_sessions(id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL DEFAULT 0
+  )`),
+  // epic design: append-only versioned technical design documents for epics
+  ({ exec }) => exec(`CREATE TABLE IF NOT EXISTS epic_design_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('user','agent')),
+    change_note TEXT NOT NULL DEFAULT '',
+    session_id INTEGER REFERENCES epic_sessions(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (epic_id, version)
+  )`),
+  // added Claude Code harnesses: each is tied to its own config directory
+  ({ exec }) => {
+    exec(`CREATE TABLE IF NOT EXISTS added_harnesses (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`)
+  },
+  // 49: card browser tabs, restored on first use of the card's browser
+  ({ exec }) => exec(`
+    CREATE TABLE IF NOT EXISTS browser_tabs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      url TEXT NOT NULL,
+      title TEXT,
+      last_active_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS browser_tabs_task ON browser_tabs(task_id, position);
+  `),
+  // 50: documents an epic's chat sessions saved besides epic.md, tasks.json and design.md (an audit, research notes…)
+  ({ exec }) => exec(`
+    CREATE TABLE IF NOT EXISTS epic_artifacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, epic_id INTEGER NOT NULL REFERENCES epics(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (epic_id, name));
+  `),
+  // 51: reasoning effort. Columns keep theirs inside the trigger JSON; cards and runs get a column each.
+  // NULL on a card means inherit; '' on a run means the harness default.
+  ({ addColumn }) => {
+    addColumn('tasks', 'effort', 'TEXT')
+    addColumn('runs', 'effort', "TEXT NOT NULL DEFAULT ''")
   }
 ]
 
@@ -585,6 +776,26 @@ export const LEGACY_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.descrip
 
 /** The verification-era stock Build prompt (still recognized and upgraded by the script migration). */
 export const VERIFICATION_STOCK_BUILD_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nPlan (artifact plan.md, may be empty):\n{{artifact.plan.md}}\n\nNotes from the previous step:\n{{prev.summary}}\n\nLatest non-passing verification checks (empty when the last checks passed):\n{{verification.output}}\n\nFindings from the last review (artifact review.md, empty before the first review):\n{{artifact.review.md}}\n\nImplement the task in this repository. If there are review findings, fix them. Commit your changes with a clear message, then summarize what you changed.'
+
+/** Exact stock Review prompt before the evidence variable. */
+export const LEGACY_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.\n\n{{diff}}'
+
+/** Exact evidence-era stock Review prompt shipped immediately before the evidence handoff wording update. */
+export const PREVIOUS_STOCK_REVIEW_PROMPT = 'Task: {{task.title}}\n\n{{task.description}}\n\nReview these changes (branch {{branch}} vs {{base}}). Read the surrounding code as needed. ' +
+  'Verification evidence (Baton-recorded Script results and agent-reported Build summaries/artifacts; check their provenance and freshness):\n{{review.evidence}}\n\n' +
+  'Save a structured step-by-step review guide as an artifact named review-guide.json with shape: ' +
+  '{"summary":"...","steps":[{"id":"step-1","title":"...","description":"...","files":["path/to/file"],"hunks":[{"file":"path/to/file","startLine":1,"endLine":50}],"comments":[{"id":"c1","author":"agent","file":"path/to/file","line":10,"severity":"info|warning|issue","body":"..."}]}]}. ' +
+  'Also save your findings as an artifact named review.md: bugs, risks and missing pieces, concisely (or "No issues found."). ' +
+  'If anything must be fixed before merging, end with [FAILED] and a one-line summary, and the task goes back to Build. ' +
+  'Do not fail over style nits or optional suggestions. ' +
+  'You cannot run commands in this session. Do not try to run tests, servers or browsers. Judge whether checks ran from evidence: ' +
+  'script output, run reports or artifacts in the diff, and the summary of the previous step. Never fail a card only because you could not run something yourself.\n\n{{diff}}'
 
 /**
  * Brings the database to the current schema version. A new file gets SCHEMA, then every step in order; `user_version`

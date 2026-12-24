@@ -1,3 +1,4 @@
+import { browserArgs } from './browser-api'
 import type { Api } from './api'
 import { mergeUnique } from './merge'
 import type { Check } from '../platform/ipc-checks'
@@ -27,6 +28,7 @@ import { workflowTemplateArgs } from './workflow-template'
  * (Deeper checks — triggers, settings, branch names — live in the methods themselves.)
  */
 export const ARGS: { [K in keyof Api]: Check[] } = mergeUnique(
+  browserArgs,
   usageArgs,
   createBoardArgs({ columnScript: columnScriptArg, columnVerification: columnVerificationArg }),
   verificationArgs,

@@ -1,3 +1,4 @@
+import { triggerSummary } from './trigger-summary'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
@@ -56,40 +57,19 @@ test('moveLocal skips archived cards like the main process does', () => {
   }
 })
 
-test('BoardSettings renders finish mode options with exact labels and mode-neutral tooltips', () => {
+test('the header only summarizes the board settings; finishing has no mode to pick', () => {
   const data: BoardData = {
-    board: {
-      id: 1,
-      name: 'Test Board',
-      repo_path: '/repo/path',
-      base_branch: 'main',
-      finish_mode: 'publish',
-      verification_required: 0,
-      verification_checks: []
-    },
-    columns: [],
-    tasks: [],
-    epics: [],
-    workflows: []
+    board: { id: 1, name: 'Test Board', repo_path: '/repo/path', base_branch: 'main', verification_required: 0, verification_checks: [] },
+    columns: [], tasks: [], epics: [], workflows: []
   }
   const act = vi.fn().mockResolvedValue([])
   const html = renderToStaticMarkup(createElement(BoardSettings, { data, act, onClose: () => {} }))
-
-  // Mode-neutral tooltips
-  expect(html).toContain('title="Branch tasks start from (and merge or target PRs into)"')
-  expect(html).toContain('title="What happens when a task enters a finish column"')
-
-  // Finish options and labels
-  expect(html).toContain('<option value="pr">pull request (stacked for epics)</option>')
-  expect(html).toContain('<option value="merge">local merge</option>')
-  expect(html).toContain('<option value="publish" selected="">publish branch</option>')
-  expect(html).toContain('<option value="notify">notify only</option>')
+  expect(html).toContain('title="Branch tasks start from"')
+  expect(html).not.toContain('When a card is finished')
   expect(html).toContain('Delete board')
 
-  // The header only summarizes the settings: no dropdowns, no delete button
   const header = renderToStaticMarkup(createElement(BoardHeader, { data, act }))
   expect(header).toContain('<code>main</code>')
-  expect(header).toContain('publish branch')
   expect(header).not.toContain('<select')
   expect(header).not.toContain('Delete board')
 })
@@ -101,7 +81,6 @@ test('the board settings has a Worktrees view next to the board settings', () =>
       name: 'Test Board',
       repo_path: '/repo/path',
       base_branch: 'main',
-      finish_mode: 'merge',
       verification_required: 0,
       verification_checks: []
     },
@@ -147,11 +126,9 @@ test('CardView renders finish status badges appropriately', () => {
     blocked: false,
     resolved: false,
     auto_start: 0,
-    merged_at: null,
     merge_base: null,
     pr_url: null,
     pr_number: null,
-    published_at: null,
     finished_at: null,
     finish_error: null,
     archived_at: null,
@@ -166,7 +143,7 @@ test('CardView renders finish status badges appropriately', () => {
 
   // No badges rendered initially; the card number is its own neutral pill in the status line
   const noBadgesHtml = renderToStaticMarkup(createElement(CardView, { task: baseTask, meta }))
-  for (const label of ['Merged', 'PR', 'Published', 'Finished']) expect(noBadgesHtml).not.toContain(label)
+  for (const label of ['PR', 'Finished']) expect(noBadgesHtml).not.toContain(label)
   expect(noBadgesHtml).toContain('#12')
   expect(noBadgesHtml).toContain('Task title')
   const named = renderToStaticMarkup(createElement(CardView, { task: baseTask, meta: new Map([[1, { boardName: 'alpha' }]]) }))
@@ -174,14 +151,8 @@ test('CardView renders finish status badges appropriately', () => {
   expect(named).toContain('title="alpha #12"')
 
   // Each badge rendered when field is set
-  const mergedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, merged_at: '2026-01-01' }, meta }))
-  expect(mergedHtml).toContain('Merged')
-
   const prHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, pr_url: 'https://github.com/pr/1' }, meta }))
   expect(prHtml).toContain('PR')
-
-  const publishedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, published_at: '2026-01-01' }, meta }))
-  expect(publishedHtml).toContain('Published')
 
   const finishedHtml = renderToStaticMarkup(createElement(CardView, { task: { ...baseTask, finished_at: '2026-01-01' }, meta }))
   expect(finishedHtml).toContain('Finished')
@@ -340,7 +311,6 @@ const verificationBoard = (patch: Partial<BoardData['board']> = {}): BoardData =
     name: 'Test Board',
     repo_path: '/repo/path',
     base_branch: 'main',
-    finish_mode: 'merge',
     verification_required: 0,
     verification_checks: [],
     ...patch
@@ -540,6 +510,18 @@ test('ColumnDialog edits an ordered read-only runner list and canonicalizes one 
   expect(triggerFromRunners(base, runners)).toMatchObject({ harness: 'h', model: 'logic', prompt: 'review logic', runners })
 })
 
+test('triggerFromRunners carries the first runner\'s effort and clears a stale top-level one', () => {
+  const base = { harness: 'h', model: '', prompt: 'p', permission: 'read' as const, onSuccess: null, onFailure: null, effort: 'max' }
+  const first = { harness: 'h', model: 'logic', prompt: 'review logic', effort: 'low' }
+  const second = { harness: 'h', model: 'x', prompt: 'review x' }
+  expect(triggerFromRunners(base, [first])).toMatchObject({ harness: 'h', effort: 'low' })
+  expect(triggerFromRunners(base, [first, second])).toMatchObject({ harness: 'h', effort: 'low', runners: [first, second] })
+  const stale = triggerFromRunners(base, [second, first])
+  expect(stale).not.toHaveProperty('effort')
+  expect(stale.runners?.[1]).toEqual(first)
+  expect(triggerFromRunners(base, [second])).not.toHaveProperty('effort')
+})
+
 test('ColumnDialog blocks adding runners in a full-auto column', () => {
   const db = createDb(':memory:')
   const board = db.createBoard('b', '/r', 'main', 'h')
@@ -559,8 +541,8 @@ test('ColumnDialog blocks adding runners in a full-auto column', () => {
 const cardTask: Task = {
   id: 7, board_id: 1, number: 7, epic_id: null, column_id: 1, position: 0, title: 'Verification card', description: '',
   branch: 'baton/7-verification', worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [],
-  blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null, pr_number: null,
-  published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
+  blocked: false, resolved: false, auto_start: 0, merge_base: null, pr_url: null, pr_number: null,
+  finished_at: null, finish_error: null, archived_at: null, attention: null,
   harness: null, model: null, failure_bounces: 0, blocker: null, pr_comment_drafts: null, attachment_count: 0
 }
 
@@ -646,9 +628,9 @@ test('CardView is unchanged when the board has no verification or no snapshot is
 
   // Existing badges still render alongside verification.
   const withFinish = renderToStaticMarkup(createElement(CardView, {
-    task: { ...cardTask, merged_at: 't' }, meta, verification: cardSnapshot()
+    task: { ...cardTask, finished_at: 't' }, meta, verification: cardSnapshot()
   }))
-  expect(withFinish).toContain('Merged')
+  expect(withFinish).toContain('Finished')
   expect(withFinish).toContain('>Passed<')
 })
 
@@ -676,7 +658,7 @@ test('a blocked card shows the failing check, evidence, suggested action and Res
 test('board settings expose a display-only suggested action for preflight checks', () => {
   const data: BoardData = {
     board: {
-      id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge', verification_required: 1,
+      id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 1,
       verification_checks: [{ id: 'docker', name: 'Docker', cmd: 'docker', args: ['info'], cwd: '', env: {}, required: true, preflight: true, suggestedAction: 'Start Docker.', timeoutSeconds: 60 }]
     },
     columns: [], tasks: [], epics: []
@@ -785,4 +767,12 @@ test('touch drag starts on movement (not a hold) and draggable surfaces keep ver
   expect(html).toContain('touch-pan-y select-none [-webkit-touch-callout:none]')
   expect(html).toContain('group cursor-grab touch-pan-y select-none')
   expect(html).toContain('Mobile card')
+})
+
+test('a column summary shows its effort only when it is not the default', () => {
+  const agent = { harness: 'claude', model: 'opus', permission: 'read' as const, prompt: 'go', onSuccess: null, onFailure: null }
+  const names = [{ id: 'claude', name: 'Claude Code' }]
+  expect(triggerSummary({ ...agent, effort: 'high' }, names)).toBe('Claude Code · opus · high effort · read-only')
+  expect(triggerSummary({ ...agent, effort: '' }, names)).toBe('Claude Code · opus · read-only')
+  expect(triggerSummary({ ...agent, model: '', permission: 'full' }, [])).toBe('claude · default model · full-auto')
 })

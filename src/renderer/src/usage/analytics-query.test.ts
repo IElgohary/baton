@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { validateAnalyticsQuery } from '../../../shared/usage/analytics'
-import { ALL_PROJECTS_PATH, type AnalyticsPath } from './analytics-navigation'
+import { ALL_PROJECTS_PATH } from './analytics-navigation'
 import { analyticsFacets, analyticsFilterError, analyticsRequest, buildAnalyticsQuery, EMPTY_ANALYTICS_FILTERS } from './analytics-query'
 import { boardPath, chatPath, result, ticketPath } from './analytics.fixtures'
 

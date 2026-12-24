@@ -167,7 +167,7 @@ export function createScriptStep(core: Core, checkout: Checkout): ScriptStep {
     d.db.setTaskState(taskId, { branch, worktree_path: worktree })
     await prepareCorrection(worktree)
     const events: SessionEvent[] = []
-    const { notes, conflicted } = await checkout.mergeBlockers(task.blocked_by, worktree, true, (event) => events.push(event))
+    const { notes, conflicted } = await checkout.mergeBlockers(task.uses_epic_context ? [] : task.blocked_by, worktree, true, (event) => events.push(event))
     if (preflight.cancelled) {
       abandonPreflight(taskId, preflight)
       return { status: 'stopped' }
@@ -229,7 +229,7 @@ export function createScriptStep(core: Core, checkout: Checkout): ScriptStep {
 
       const fresh = d.db.getTask(taskId)
       // A deterministic step cannot ask an agent to resolve conflicts, so a conflicting blocker merge is aborted.
-      await checkout.mergeBlockers(fresh.blocked_by, worktree, false, () => {})
+      await checkout.mergeBlockers(fresh.uses_epic_context ? [] : fresh.blocked_by, worktree, false, () => {})
       if (a.cancelled) return finishVerification(taskId, a, { runs: [], error: a.reason ?? 'Script column cancelled' })
 
       const script = columnScript(col)

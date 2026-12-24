@@ -11,7 +11,7 @@ const board = (id = 1, name = 'alpha'): Board => ({
   name,
   repo_path: `/${name}`,
   base_branch: 'main',
-  finish_mode: 'merge', verification_required: 0, verification_checks: []
+  verification_required: 0, verification_checks: []
 })
 
 const column = (o: Partial<Column> = {}): Column => ({

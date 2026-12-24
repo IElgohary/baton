@@ -1,3 +1,6 @@
+import type { Settings } from '../../../shared/settings/types'
+import { useEffect } from 'react'
+import { EffortSelect } from './EffortSelect'
 import { useState } from 'react'
 import type { Column, Workflow } from '../../../shared/board/types'
 import type { HarnessInfo } from '../../../shared/harnesses/types'
@@ -23,9 +26,14 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
   const [updateAgents, setUpdateAgents] = useState(true)
   const [harness, setHarness] = useState(() => (harnesses.find((h) => h.loggedIn) ?? harnesses[0])?.id ?? '')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [saving, setSaving] = useState(false)
   const picked = harnesses.find((h) => h.id === harness)
   const adhoc = columns.find(isVerifyColumn)
+  const sessions = Math.max(1, ...(template?.stages ?? []).map((s) => s.agent?.runners.length ?? 1))
+  const [settings, setSettings] = useState<Settings | null>(null)
+  useEffect(() => { void act(call('getSettings')).then((s) => s && setSettings(s)) }, [])
+  const raise = settings !== null && sessions > settings.maxConcurrency
 
   function pick(t: WorkflowTemplate | null) {
     setTemplate(t)
@@ -38,8 +46,9 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
     if (!workflowName || saving) return
     setSaving(true)
     try {
+      if (raise && !(await act(call('saveSettings', { ...settings, maxConcurrency: sessions }).then(() => true)))) return
       const created = template
-        ? await act(call('createWorkflowFromTemplate', boardId, template.id, workflowName, updateAgents && harness ? { harness, model: model.trim() } : null))
+        ? await act(call('createWorkflowFromTemplate', boardId, template.id, workflowName, updateAgents && harness ? { harness, model: model.trim(), effort } : null))
         : await act(call('createWorkflow', boardId, workflowName, { name: entry.trim() || workflowName }))
       if (created) onClose()
     } finally {
@@ -69,9 +78,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           <p className="text-xs text-neutral-500">
             <b>Stages:</b> {template.stages.map((s) => s.name).join(' → ')}{template.stages.at(-1)?.agent?.onSuccess === 'done' ? ' → Done' : ''}
             <br /><b>Cards:</b> {template.cards}
-            {Math.max(...template.stages.map((s) => s.agent?.runners.length ?? 0)) > 1 && (
-              <><br /><b>Needs</b> {Math.max(...template.stages.map((s) => s.agent?.runners.length ?? 0))} parallel sessions: raise the concurrency limit in Settings if it is lower.</>
-            )}
+            {raise && <><br /><b>Needs</b> {sessions} sessions at once; your limit is {settings.maxConcurrency}. Adding it raises the limit for all boards.</>}
           </p>
         )}
         <label className="block"><span className="label">Workflow name</span>
@@ -86,18 +93,18 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           <fieldset className="space-y-2 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={updateAgents} onChange={(e) => setUpdateAgents(e.target.checked)} />
-              Add this workflow&apos;s guidance to the repository&apos;s AGENTS.md
+              {template.setup ? 'Set up this workflow in the repository: agree the tooling with an agent, then add its guidance to AGENTS.md' : "Add this workflow's guidance to the repository's AGENTS.md"}
             </label>
             {updateAgents && (
               <>
                 <p className="text-xs text-neutral-500">
-                  An agent adapts the section below to this repository (real commands, paths and conventions) and commits it,
+                  {template.setup ? 'The agent first asks you which tools, dependencies and settings to use, builds what you agree, and ' : 'An agent '}adapts the section below to this repository (real commands, paths and conventions) and commits it,
                   as a card {adhoc ? <>that starts in <b>{adhoc.name}</b></> : <>in <b>Backlog</b> (the board has no Ad-hoc column)</>}.
-                  Review and finish it like any card.
+                  {adhoc && <>This workflow&apos;s new cards wait for it and start with the guidance. </>}Review and finish it like any card.
                 </p>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-3 gap-2">
                   <label className="block"><span className="label">Agent</span>
-                    <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel('') }}>
+                    <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel(''); setEffort('') }}>
                       {harnesses.map((h) => <option key={h.id} value={h.id}>{h.name}{h.loggedIn ? '' : ' (not signed in)'}</option>)}
                     </select>
                   </label>
@@ -105,6 +112,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
                     <input className="input" list="agents-md-models" placeholder="Harness default" value={model} onChange={(e) => setModel(e.target.value)} />
                     <datalist id="agents-md-models">{picked?.models.map((m) => <option key={m} value={m} />)}</datalist>
                   </label>
+                  <EffortSelect harness={picked} model={model.trim()} value={effort} onChange={setEffort} />
                 </div>
                 <details className="text-xs">
                   <summary className="cursor-pointer text-neutral-500">Preview the AGENTS.md section</summary>
@@ -115,7 +123,7 @@ export function AddWorkflowDialog({ boardId, act, onClose, harnesses = [], workf
           </fieldset>
         )}
         <div className="flex gap-2">
-          <button type="submit" className="btn" disabled={!name.trim() || saving || (Boolean(template) && updateAgents && !harness)}>{saving ? 'Adding…' : 'Add workflow'}</button>
+          <button type="submit" className="btn" disabled={!name.trim() || saving || (Boolean(template) && updateAgents && !harness)}>{saving ? 'Adding…' : raise ? `Raise to ${sessions} and add` : 'Add workflow'}</button>
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
         </div>
       </form>

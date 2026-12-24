@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ALL_PROJECTS_PATH, analyticsNavReducer, type AnalyticsPath } from './analytics-navigation'
+import { ALL_PROJECTS_PATH, analyticsNavReducer } from './analytics-navigation'
 import { boardPath, ticketPath, chatPath } from './analytics.fixtures'
 
 describe('analytics navigation', () => {

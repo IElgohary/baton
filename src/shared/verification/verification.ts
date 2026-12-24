@@ -1,4 +1,4 @@
-import type { BoardScript, ColumnScript, TaskVerificationOverride, VerificationCheck, VerificationCheckEvaluation, VerificationEvidence, VerificationOutcome, VerificationOverride, VerificationRun } from './types'
+import type { BoardScript, ColumnScript, TaskVerificationOverride, VerificationCheck, VerificationCheckEvaluation, VerificationEvidence, VerificationOverride, VerificationRun } from './types'
 
 
 export interface VerificationEvaluationInput {

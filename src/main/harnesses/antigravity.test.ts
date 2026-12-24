@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { antigravity } from './antigravity'
@@ -42,11 +43,80 @@ test('sessionArgs: stream mode, read-only via deny settings, resume, model', () 
   const ro = antigravity.sessionArgs({ model: '', permission: 'read' })
   expect(ro.slice(0, 5)).toEqual(['--print=', '--input-format', 'stream-json', '--output-format', 'stream-json'])
   const settings = JSON.parse(ro[ro.indexOf('--settings') + 1])
-  expect(settings.permissions.deny).toEqual(expect.arrayContaining(['command(*)', 'write_file(*)']))
+  expect(settings).toEqual({ permissions: { allow: [], deny: ['command(*)', 'write_file(*)', 'mcp(*)'] } })
   expect(ro).not.toContain('--dangerously-skip-permissions')
   const full = antigravity.sessionArgs({ model: 'm', permission: 'full', resume: 'abc' })
   expect(full).toEqual(expect.arrayContaining(['--model', 'm', '--conversation', 'abc', '--dangerously-skip-permissions']))
   expect(full).not.toContain('--settings')
+  expect(full).not.toContain('--no-server')
+})
+
+/** A session's scratch directory, as startCardSession creates it. */
+function scratch(): string {
+  return mkdtempSync(join(tmpdir(), 'baton-agy-test-'))
+}
+
+test('browser: the harness declares full-auto only, because read-only cannot allow baton_browser alone', () => {
+  expect(antigravity.browser).toEqual({ full: true, read: false })
+})
+
+test('full-auto with a browser: the MCP server comes from a 0600 config in the scratch dir, not argv', () => {
+  const dir = scratch()
+  try {
+    const url = 'http://127.0.0.1:1234/mcp'
+    const token = 'browser-token-sentinel'
+    const args = antigravity.sessionArgs({ model: '', permission: 'full', browser: { url, scratchDir: dir }, addDirs: ['/repo'] },
+      { BATON_BROWSER_TOKEN: token, BATON_BROWSER_URL: url })
+    expect(args.slice(5)).toEqual(['--add-dir', '/repo', '--dangerously-skip-permissions', '--add-dir', dir, '--no-server'])
+    expect(args).not.toContain('--settings')
+    expect(JSON.stringify(args)).not.toContain(token)
+    const config = join(dir, '.agents', 'mcp_config.json')
+    expect(statSync(config).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({
+      mcpServers: { baton_browser: { url, headers: { Authorization: `Bearer ${token}` } } }
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('full-auto with a browser fails closed without the token in the environment', () => {
+  const dir = scratch()
+  try {
+    const browser = { url: 'http://127.0.0.1:1234/mcp', scratchDir: dir }
+    expect(() => antigravity.sessionArgs({ model: '', permission: 'full', browser }, {})).toThrow(/BATON_BROWSER_TOKEN/)
+    expect(existsSync(join(dir, '.agents'))).toBe(false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('read-only with a browser: no browser args, no config written, same args as without one', () => {
+  const dir = scratch()
+  try {
+    const browser = { url: 'http://127.0.0.1:1234/mcp', scratchDir: dir }
+    const env = { BATON_BROWSER_TOKEN: 'browser-token-sentinel' }
+    const withBrowser = antigravity.sessionArgs({ model: '', permission: 'read', browser }, env)
+    expect(withBrowser).toEqual(antigravity.sessionArgs({ model: '', permission: 'read' }))
+    expect(withBrowser).not.toContain('--no-server')
+    expect(existsSync(join(dir, '.agents'))).toBe(false)
+    const settings = JSON.parse(withBrowser[withBrowser.indexOf('--settings') + 1])
+    expect(settings.permissions.deny).toEqual(expect.arrayContaining(['command(*)', 'write_file(*)', 'mcp(*)']))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a bogus permission with a browser still gets read-only settings and no browser', () => {
+  const dir = scratch()
+  try {
+    const args = antigravity.sessionArgs({ model: '', permission: 'bogus' as never, browser: { url: 'http://127.0.0.1:1/mcp', scratchDir: dir } },
+      { BATON_BROWSER_TOKEN: 'browser-token-sentinel' })
+    expect(args).toEqual(antigravity.sessionArgs({ model: '', permission: 'read' }))
+    expect(existsSync(join(dir, '.agents'))).toBe(false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('encodeTurn is a stream-json user message', () => {
@@ -215,4 +285,31 @@ test('limits: API-key sign-in has no account quota, and older output with no gro
 test('sessionArgs forwards --add-dir for attachments', () => {
   const args = antigravity.sessionArgs({ model: '', permission: 'read', addDirs: ['/tmp/att-1', '/tmp/att-2'] })
   expect(args).toEqual(expect.arrayContaining(['--add-dir', '/tmp/att-1', '--add-dir', '/tmp/att-2']))
+})
+
+test('effort: --effort follows --model and reaches read-only and full sessions, new and resumed', () => {
+  for (const o of [
+    { model: 'm', permission: 'read' as const },
+    { model: 'm', permission: 'full' as const },
+    { model: 'm', permission: 'read' as const, resume: 'abc' },
+    { model: 'm', permission: 'full' as const, resume: 'abc' }
+  ]) {
+    const plain = antigravity.sessionArgs(o)
+    const tuned = antigravity.sessionArgs({ ...o, effort: 'xhigh' })
+    expect(tuned.slice(tuned.indexOf('--model'), tuned.indexOf('--model') + 4)).toEqual(['--model', 'm', '--effort', 'xhigh'])
+    const i = tuned.indexOf('--effort')
+    expect([...tuned.slice(0, i), ...tuned.slice(i + 2)]).toEqual(plain)
+  }
+})
+
+test('effort: no level (absent or empty) leaves the arguments unchanged', () => {
+  const plain = antigravity.sessionArgs({ model: 'm', permission: 'read' })
+  expect(plain).not.toContain('--effort')
+  expect(antigravity.sessionArgs({ model: 'm', permission: 'read', effort: '' })).toEqual(plain)
+  expect(antigravity.sessionArgs({ model: 'm', permission: 'read', effort: undefined })).toEqual(plain)
+})
+
+test('effort levels come from `agy --help` (none|low|medium|high|xhigh|max); no per-model list or note', () => {
+  expect(antigravity.efforts).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+  expect(antigravity.effortNote).toBeUndefined()
 })

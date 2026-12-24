@@ -1,3 +1,4 @@
+import { type HarnessAttachment } from '../harnesses'
 import type { AgentRunnerConfig, Column, Task } from '../../shared/board/types'
 import type { Marker } from '../../shared/execution/protocol'
 import type { TaskBlocker } from '../../shared/verification/types'
@@ -26,6 +27,8 @@ export interface AgentActive extends BaseActive {
   killReason: string | null
   /** False after Stop: set the status but keep the card in its column. */
   move: boolean
+  /** This session just combined its epic's branches. */
+  combined?: boolean
 }
 
 export interface VerificationActive extends BaseActive {
@@ -54,9 +57,17 @@ export interface FanoutContext {
   notes: string[]
   epicTitle: string
   epicDescription: string
+  epicContext: string
+  epicAttachments: HarnessAttachment[]
+  addDirs?: string[]
+  filesDir: string
   artifacts: { name: string; content: string }[]
   diff: string
   prevSummary: string
+  blockerReferences: string
+  blockerDirs: string[]
+  reviewEvidence: string
+  scriptOutput: string
   maxTurns: number
   idleTimeoutMin: number
 }
@@ -64,6 +75,8 @@ export interface FanoutContext {
 export interface FanoutChild {
   index: number
   config: AgentRunnerConfig
+  /** The effort this runner sends and records ('' = harness default or no effort setting). */
+  effort: string
   label: string
   runId: number
   /** A process is running (or about to start) and holds a concurrency slot. */

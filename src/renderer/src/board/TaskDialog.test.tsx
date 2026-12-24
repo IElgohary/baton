@@ -1,21 +1,20 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act as reactAct } from 'react'
+import { framePoint, normalizeBrowserUrl } from '../execution/BrowserTab'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ArtifactView } from '../execution/ArtifactView'
 import { FinishPanel } from '../delivery/FinishPanel'
-import { finishButtonLabel } from '../delivery/finish-rules'
 import { ChangesTab } from '../review/ChangesTab'
-import { buildChangesEntries } from '../review/changes'
-import { shouldLoadPrDetails } from './task-panel'
 import { TaskDialog } from './TaskDialog'
-import { ensureLanguageLoaded } from '../review/highlight'
-import type { DiffLayout } from '../review/diff-layout'
-import type { AddPrCommentInput, PrCommentDraft, PrDetails, PrInlineComment } from '../../../shared/review/types'
-import type { Artifact, Run } from '../../../shared/execution/types'
+import type { AddPrCommentInput, PrCommentDraft, PrDetails } from '../../../shared/review/types'
+import type { Artifact, BrowserState, Run } from '../../../shared/execution/types'
 import type { Attachment } from '../../../shared/attachments/types'
 import type { Board, Column, Task } from '../../../shared/board/types'
-import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationOverride, VerificationRun } from '../../../shared/verification/types'
-import { clickDom, flushDom, mountDom, typeInto } from '../ui/testDom'
+import type { PushEvent } from '../../../shared/app/types'
+import type { HarnessInfo } from '../../../shared/harnesses/types'
+import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationRun } from '../../../shared/verification/types'
+import { clickDom, flushDom, mountDom, type MountedDom, typeInto } from '../ui/testDom'
 
 describe('TaskDialog Copy path button', () => {
   const dummyBoard: Board = {
@@ -23,12 +22,12 @@ describe('TaskDialog Copy path button', () => {
     name: 'Test Board',
     repo_path: '/path/to/repo',
     base_branch: 'main',
-    finish_mode: 'merge',
     verification_required: 0,
     verification_checks: [],
   }
 
   const dummyColumn: Column = {
+
     id: 2,
     board_id: 1,
     name: 'In Progress',
@@ -40,12 +39,7 @@ describe('TaskDialog Copy path button', () => {
   }
 
   const taskWithPath: Task = {
-    pr_number: null,
-    harness: null,
-    model: null,
-    failure_bounces: 0,
-    blocker: null,
-    pr_comment_drafts: null,
+    pr_number: null, harness: null, model: null, blocker: null, pr_comment_drafts: null, failure_bounces: 0,
     id: 10,
     board_id: 1,
     number: 10,
@@ -62,17 +56,15 @@ describe('TaskDialog Copy path button', () => {
     blocked: false,
     resolved: false,
     auto_start: 0,
-    merged_at: null,
     merge_base: null,
     pr_url: null,
-    published_at: null,
     finished_at: null,
     finish_error: null,
     archived_at: null,
     attention: null,
   }
 
-  const dummyAct = () => Promise.resolve(undefined)
+  const dummyAct = <T,>(p: Promise<T>) => p
 
   it('renders Open worktree and Copy path when worktree_path is non-null across all finish modes', () => {
     for (const mode of ['merge', 'pr', 'publish', 'notify'] as const) {
@@ -81,7 +73,7 @@ describe('TaskDialog Copy path button', () => {
           task={taskWithPath}
           tasks={[taskWithPath]}
           columns={[dummyColumn]}
-          board={{ ...dummyBoard, finish_mode: mode }}
+          board={dummyBoard}
           epics={[]}
           artifacts={[]}
           runs={[]}
@@ -121,8 +113,8 @@ describe('TaskDialog Copy path button', () => {
 
   it("shows the card's own agent, falling back to the column's", () => {
     const harnesses = [
-      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', models: ['opus'] },
-      { id: 'pi', name: 'pi', bin: 'pi', path: null, version: null, loggedIn: false, authDetail: '', models: [] },
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', added: false, loggedIn: true, authDetail: '', models: ['opus'] },
+      { id: 'pi', name: 'pi', bin: 'pi', path: null, version: null, added: false, loggedIn: false, authDetail: '', models: [] },
     ]
     const column = { ...dummyColumn, trigger: { harness: 'claude', model: 'sonnet', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null } }
     const render = (task: Task) => renderToStaticMarkup(
@@ -194,21 +186,15 @@ describe('TaskDialog Copy path button', () => {
   })
 })
 
-
 describe('TaskDialog side panel', () => {
-  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
   const build: Column = { id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0,
     trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null }
   const base: Task = {
-    pr_number: null,
-    harness: null,
-    model: null,
-    failure_bounces: 0,
-    blocker: null,
-    pr_comment_drafts: null,
+    pr_number: null, harness: null, model: null, blocker: null, pr_comment_drafts: null, failure_bounces: 0,
     id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'Panel task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
-    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+    merge_base: null, pr_url: null, finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   /** The header (title, status, primary action), before the tabs. */
   const header = (task: Partial<Task>, runs: Run[] = []) => render(task, runs).split('role="tablist"')[0]
@@ -218,19 +204,278 @@ describe('TaskDialog side panel', () => {
     <TaskDialog task={{ ...base, ...task }} tasks={[base]} columns={[build]} board={board} epics={[]} runs={runs} act={(p) => p} onClose={() => {}} />)
   const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, fanout_group_id: null, runner_index: null, runner_label: null, ...o } as Run)
 
+  describe('Browser tab', () => {
+    const dialog = () => (
+      <TaskDialog task={{ ...base, branch: null }} tasks={[base]} columns={[build]} board={board}
+        epics={[]} act={(p) => p} onClose={() => {}} />
+    )
+    let previousApi: Window['api']
+    let mounted: Awaited<ReturnType<typeof mountDom>> | undefined
+    let state: BrowserState
+    const listeners = new Set<(event: PushEvent) => void>()
+    const invoke = vi.fn(async (name: string, ..._args: unknown[]) => name === 'getBrowserState' ? state : undefined)
+    const bridge = {
+      attach: vi.fn(async () => {}),
+      setBounds: vi.fn(async () => {}),
+      detach: vi.fn(async () => {})
+    }
+    const on = (listener: (event: PushEvent) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    }
+    const pushBrowser = () => reactAct(async () => {
+      for (const listener of listeners) listener({ type: 'browser', taskId: base.id })
+    })
+    async function open() {
+      const result = await mountDom(dialog())
+      mounted = result
+      const button = [...result.container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === 'Browser')!
+      await clickDom(button)
+      return result.container
+    }
+
+    beforeEach(() => {
+      previousApi = window.api
+      vi.clearAllMocks()
+      const selected = { id: 7, url: 'https://example.com/', title: 'Example', lastActive: true,
+        loading: false, agentActive: true, heldBy: 'session', canGoBack: true, canGoForward: false }
+      state = { tabs: [selected, { ...selected, id: 8, title: null, url: 'about:blank',
+        lastActive: false, agentActive: false, heldBy: null }] }
+      window.api = { browserView: bridge, invoke, on }
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 20, 400, 300))
+    })
+
+    afterEach(async () => {
+      await mounted?.unmount()
+      mounted = undefined
+      window.api = previousApi
+      vi.restoreAllMocks()
+    })
+
+    it('renders the tabs, navigation controls and agent activity from card state', async () => {
+      const container = await open()
+      const strip = container.querySelector('[aria-label="Browser tabs"]')!
+      expect(strip.textContent).toContain('Example')
+      expect(strip.textContent).toContain('about:blank')
+      expect(strip.querySelector('[aria-selected="true"] [aria-label="Agent active"]')).toBeTruthy()
+      expect(container.querySelector('[role="status"]')?.textContent).toContain('Agent is using the browser')
+      expect(container.querySelector<HTMLInputElement>('[aria-label="Address"]')?.value).toBe('https://example.com/')
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="Back"]')?.disabled).toBe(false)
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="Forward"]')?.disabled).toBe(true)
+      expect(bridge.attach).toHaveBeenCalledWith(7, { x: 10, y: 20, width: 400, height: 300 })
+
+      await clickDom(strip.querySelector('[aria-selected="false"]')!)
+      expect(invoke).toHaveBeenCalledWith('browserSelectTab', 8)
+      state = { tabs: state.tabs.map((tab) => ({ ...tab, lastActive: tab.id === 8, agentActive: false })) }
+      await pushBrowser()
+      expect(bridge.detach).toHaveBeenCalledWith(7)
+      expect(bridge.attach).toHaveBeenLastCalledWith(8, { x: 10, y: 20, width: 400, height: 300 })
+      expect(container.textContent).not.toContain('Agent is using the browser')
+      await clickDom([...container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === 'Overview')!)
+      expect(bridge.detach).toHaveBeenLastCalledWith(8)
+    })
+
+    it.each([
+      ['localhost:3000', 'http://localhost:3000'],
+      ['example.com', 'https://example.com'],
+      ['file:///tmp/example', 'file:///tmp/example']
+    ])('submits %s using the normalised address', async (typed, url) => {
+      const container = await open()
+      const address = container.querySelector<HTMLInputElement>('[aria-label="Address"]')!
+      await typeInto(address, typed)
+      await reactAct(async () => {
+        // The DOM fixture does not implement Enter's default form submission.
+        address.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(invoke).toHaveBeenCalledWith('browserNavigate', 7, url)
+    })
+
+    it('offers to create a tab when the card has none', async () => {
+      state = { tabs: [] }
+      const container = await open()
+      await clickDom([...container.querySelectorAll('button')].find((button) => button.textContent === 'New tab')!)
+      expect(invoke).toHaveBeenCalledWith('browserNewTab', base.id)
+      expect(bridge.attach).not.toHaveBeenCalled()
+    })
+
+    it('detaches the page while a modal is open and when the card closes', async () => {
+      await open()
+      const overlay = document.createElement('div')
+      overlay.setAttribute('aria-modal', 'true')
+      vi.spyOn(overlay, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 800, 600)] as unknown as DOMRectList)
+      try {
+        document.body.appendChild(overlay)
+        await vi.waitFor(() => expect(bridge.detach).toHaveBeenCalledWith(7))
+        overlay.remove()
+        await vi.waitFor(() => expect(bridge.attach).toHaveBeenCalledTimes(2))
+        await mounted!.unmount()
+        mounted = undefined
+        expect(bridge.detach).toHaveBeenCalledTimes(2)
+      } finally {
+        overlay.remove()
+      }
+    })
+
+    it('streams frames, maps taps/touch-scrolls/typing, and isolates tabs in the remote view', async () => {
+      expect(framePoint({ left: 10, top: 20, width: 0, height: 300 }, { width: 800, height: 600 }, 50, 50)).toBeNull()
+      expect(framePoint({ left: 10, top: 20, width: 400, height: 300 }, { width: 800, height: 600 }, 210, 170))
+        .toEqual({ x: 400, y: 300 })
+
+      class FakeEventSource {
+        static latest: FakeEventSource | undefined
+        onopen: (() => void) | null = null
+        onmessage: ((e: { data: string }) => void) | null = null
+        onerror: (() => void) | null = null
+        closed = false
+        constructor(public url: string) { FakeEventSource.latest = this }
+        close() { this.closed = true }
+      }
+      const prevEventSource = globalThis.EventSource
+      globalThis.EventSource = FakeEventSource as unknown as typeof EventSource
+      try {
+        window.api = { invoke, on }
+        const container = await open()
+        const panel = container.querySelector('[aria-label="Browser"][role="tabpanel"]')!
+        expect(panel.querySelector('[aria-label="Address"]')).not.toBeNull()
+        expect(panel.textContent).not.toContain('only available in the Baton desktop app')
+        expect(panel.textContent).toContain('Connecting to the live page…')
+        expect(FakeEventSource.latest?.url).toBe(`/browser/${base.id}/stream`)
+
+        await reactAct(async () => {
+          FakeEventSource.latest!.onmessage?.({ data: JSON.stringify({ tabId: 7, width: 800, height: 600, jpeg: 'AAAA' }) })
+        })
+        const img = panel.querySelector<HTMLImageElement>('img[alt="Live page"]')!
+        expect(img).not.toBeNull()
+
+        // Tap maps (210, 170) inside rect (10, 20, 400, 300) onto (400, 300) in the 800x600 frame.
+        await reactAct(async () => {
+          img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 170, detail: 1 }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserClick', 7, 400, 300)
+
+        // Touch drag anchors to pointerdown (400, 300), pans in 2D, and suppresses the drag-end click.
+        invoke.mockClear()
+        await reactAct(async () => {
+          img.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          img.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 190, clientY: 120, pointerType: 'touch' }))
+          img.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 190, clientY: 120, detail: 1 }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, 40, 100)
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+
+        // High-rate touch moves while a scroll RPC is in flight coalesce into one follow-up browserScroll call.
+        invoke.mockClear()
+        let releaseFirstScroll!: () => void
+        invoke.mockImplementationOnce(() => new Promise<undefined>((resolve) => { releaseFirstScroll = () => resolve(undefined) }))
+        const stage = panel.querySelector<HTMLElement>('[data-testid="remote-stage"]')!
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 150, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 130, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 110, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 90, pointerType: 'touch' }))
+        })
+        expect(invoke.mock.calls.filter((c) => c[0] === 'browserScroll')).toEqual([
+          ['browserScroll', 7, 400, 300, 0, 40]
+        ])
+        await reactAct(async () => { releaseFirstScroll() })
+        await vi.waitFor(() => {
+          expect(invoke.mock.calls.filter((c) => c[0] === 'browserScroll')).toEqual([
+            ['browserScroll', 7, 400, 300, 0, 40],
+            ['browserScroll', 7, 400, 300, 0, 120]
+          ])
+        })
+
+        // Dragging in the empty panel space below the image scrolls the page center; tapping empty space does not click.
+        invoke.mockClear()
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 420, pointerType: 'touch' }))
+          stage.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 420, detail: 1 }))
+        })
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 420, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 390, pointerType: 'touch' }))
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, 0, 60)
+
+        // Flicking starts momentum after pointerup; touching down stops momentum without clicking a link.
+        invoke.mockClear()
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 200, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 210, clientY: 120, pointerType: 'touch' }))
+          stage.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 210, clientY: 120, pointerType: 'touch' }))
+        })
+        await vi.waitFor(() => {
+          expect(invoke.mock.calls.filter((c) => c[0] === 'browserScroll').length).toBeGreaterThan(1)
+        })
+        await reactAct(async () => {
+          stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 210, clientY: 170, pointerType: 'touch' }))
+          stage.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 210, clientY: 170, detail: 1 }))
+        })
+        expect(invoke).not.toHaveBeenCalledWith('browserClick', expect.anything(), expect.anything(), expect.anything())
+
+        // Wheel deltas above 10_000 are clamped before reaching IPC validation.
+        invoke.mockClear()
+        await reactAct(async () => {
+          const wheel = Object.assign(
+            new WheelEvent('wheel', { bubbles: true, deltaX: -25_000, deltaY: 25_000 }),
+            { clientX: 210, clientY: 170 }
+          )
+          img.dispatchEvent(wheel)
+        })
+        expect(invoke).toHaveBeenCalledWith('browserScroll', 7, 400, 300, -10_000, 10_000)
+
+        // Hidden input forwards typed text, Enter keydown, and Android-IME sentinel-deletion Backspace.
+        const input = panel.querySelector<HTMLInputElement>('[aria-label="Type into the page"]')!
+        await reactAct(async () => {
+          input.value = '\u200Bhi'
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }))
+          input.value = ''
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await vi.waitFor(() => {
+          expect(invoke).toHaveBeenCalledWith('browserType', 7, 'hi')
+          expect(invoke).toHaveBeenCalledWith('browserKey', 7, 'Enter')
+          expect(invoke).toHaveBeenCalledWith('browserKey', 7, 'Backspace')
+        })
+
+        // Switching to Tab 8 hides Tab 7's stale frame and blocks input until Tab 8's frame arrives.
+        invoke.mockClear()
+        state = { tabs: state.tabs.map((tab) => ({ ...tab, lastActive: tab.id === 8 })) }
+        await pushBrowser()
+        expect(panel.querySelector('img[alt="Live page"]')).toBeNull()
+        expect(panel.textContent).toContain('Connecting to the live page…')
+        await reactAct(async () => {
+          input.value = '\u200Bx'
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        expect(invoke).not.toHaveBeenCalledWith('browserType', expect.anything(), expect.anything())
+
+        await reactAct(async () => {
+          FakeEventSource.latest!.onmessage?.({ data: JSON.stringify({ tabId: 8, width: 800, height: 600, jpeg: 'BBBB' }) })
+        })
+        expect(panel.querySelector('img[alt="Live page"]')).not.toBeNull()
+      } finally {
+        globalThis.EventSource = prevEventSource
+      }
+    })
+  })
+
   it('shows the buttons that matter: finish or run again when idle, stop when running', () => {
     const idle = header({})
-    expect(idle).toContain('⇡ Open PR')
+    expect(idle).toContain('✓ Finish<')
     expect(idle).toContain('↻ Run Build again')
     expect(idle).not.toContain('■ Stop')
     const running = header({ status: 'running' })
     expect(running).toContain('■ Stop')
     expect(running).toContain('Working in Build…')
-    expect(running).not.toContain('⇡ Open PR')
+    expect(running).not.toContain('✓ Finish<')
     const waiting = [run({ question: 'Which color?' })]
     expect(header({ status: 'waiting' }, waiting)).toContain('Waiting for your answer below')
     expect(header({ status: 'waiting' }, waiting)).not.toContain('Which color?') // the question sits by the composer
-    expect(header({ pr_url: 'https://x/pull/1', finished_at: 't' })).toContain('⇡ Update PR') // a PR can take new commits
   })
 
   it('makes Resume primary for a blocked card and suppresses generic run again/finish actions', () => {
@@ -248,16 +493,12 @@ describe('TaskDialog side panel', () => {
     expect(html).toContain('>Resume<')
     expect(html).toContain('Resume reruns preflight')
     expect(html).not.toContain('↻ Run Build again')
-    expect(html).not.toContain('⇡ Open PR')
+    expect(html).not.toContain('✓ Finish<')
   })
 
-  it('does not offer finishing a card again once it is merged, published or finished', () => {
-    for (const mode of ['merge', 'publish', 'notify'] as const) {
-      for (const done of [{ merged_at: 't' }, { published_at: 't' }, { finished_at: 't' }]) {
-        const html = renderToStaticMarkup(<TaskDialog task={{ ...base, ...done, worktree_path: null }} tasks={[base]} columns={[build]} board={{ ...board, finish_mode: mode }} epics={[]} act={(p) => p} onClose={() => {}} />)
-        expect(html).not.toContain(finishButtonLabel({ ...board, finish_mode: mode }, base))
-      }
-    }
+  it('does not offer finishing a finished card again', () => {
+    const html = renderToStaticMarkup(<TaskDialog task={{ ...base, finished_at: 't', worktree_path: null }} tasks={[base]} columns={[build]} board={board} epics={[]} act={(p) => p} onClose={() => {}} />)
+    expect(html).not.toContain('✓ Finish<')
   })
 
   it('shows its board-local number in the header and edits the branch only before one exists', () => {
@@ -305,7 +546,6 @@ describe('TaskDialog side panel', () => {
     expect(running).toContain('Steer session')
     expect(running).toContain('>Steer<')
     expect(footer({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Ask a follow-up, request draft comments')
-    expect(header({ pr_number: 7, pr_url: 'https://x/pull/7' } as Partial<Task>)).not.toContain('⇡ Update PR') // a review card's headline isn't pushing
     expect(header({ pr_number: 7 } as Partial<Task>)).toContain('Generate review guide') // also after "Start session"
     expect(header({ pr_number: 7 } as Partial<Task>, [run({ ended_at: 't', ok: 1 })])).toContain('Generate review guide')
     expect(header({})).not.toContain('review guide') // only PR cards
@@ -330,183 +570,12 @@ describe('TaskDialog side panel', () => {
   })
 })
 
-describe('TaskDialog Changes tab', () => {
-  const board: Board = {
-    verification_required: 0,
-    verification_checks: [], id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
-  const column: Column = {
-    verify: null, id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
-  const task: Task = {
-    number: 1,
-    pr_number: null,
-    harness: null,
-    model: null,
-    failure_bounces: 0,
-    blocker: null,
-    pr_comment_drafts: null,
-    id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Changes task', description: 'd', branch: 'baton/10-x',
-    worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
-    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
-  }
-  const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
-index 1111111..2222222 100644
---- a/src/app.ts
-+++ b/src/app.ts
-@@ -1,3 +1,4 @@
- const a = 1
--const b = 2
-+const b = 3
-+const c = 4
- export { a, b }
-diff --git a/README.md b/README.md
-new file mode 100644
-index 0000000..3333333
---- /dev/null
-+++ b/README.md
-@@ -0,0 +1,2 @@
-+# Baton
-+Run it.`
-
-  it('shows PR Description and Conversation sections for PR-linked cards only', () => {
-    const renderTask = (overrides: Partial<Task>) => renderToStaticMarkup(
-      <TaskDialog
-        task={{ ...task, ...overrides }}
-        tasks={[task]}
-        columns={[column]}
-        board={board}
-        epics={[]}
-        act={(p) => p}
-        onClose={() => {}}
-      />
-    )
-
-    const prHtml = renderTask({ pr_number: 42, pr_url: 'https://github.com/o/r/pull/42' })
-    expect(prHtml).toContain('>Description</summary>')
-    expect(prHtml).toContain('>Conversation</summary>')
-
-    const plainHtml = renderTask({})
-    expect(plainHtml).not.toContain('>Description</summary>')
-    expect(plainHtml).not.toContain('>Conversation</summary>')
-    expect(plainHtml).toContain('>Description</span>') // the card's own editable description stays
-  })
-
-  it('fetches PR details only when the Changes tab is open on a PR-linked card', () => {
-    expect(shouldLoadPrDetails('changes', 42)).toBe(true)
-    expect(shouldLoadPrDetails('changes', null)).toBe(false)
-    expect(shouldLoadPrDetails('overview', 42)).toBe(false)
-    expect(shouldLoadPrDetails('activity', 42)).toBe(false)
-  })
-
-  it('keeps FinishPanel and the parsed diff in the TaskDialog Changes tab', () => {
-    const html = renderToStaticMarkup(
-      <TaskDialog
-        task={task}
-        tasks={[task]}
-        columns={[column]}
-        board={board}
-        epics={[]}
-        initialDiff={sampleDiff}
-        initialDiffLayout="unified"
-        act={(p) => p}
-        onClose={() => {}}
-      />
-    )
-    expect(html).toContain('Finish')
-    expect(html.match(/>Finish</g)).toHaveLength(1)
-    expect(html).toContain('src/app.ts')
-    expect(html).toContain('Viewed')
-    expect(html).toContain('Unified')
-    expect(html).toContain('Split')
-  })
-
-  it('anchors GitHub review comments passed to the Changes diff', () => {
-    const inlineComment: PrInlineComment = {
-      id: 9001,
-      path: 'src/app.ts',
-      line: 3,
-      original_line: 3,
-      side: 'RIGHT',
-      author: 'octocat',
-      body: 'This line needs a guard.',
-      html_url: 'https://github.com/o/r/pull/42#discussion_r9001'
-    }
-    const html = renderToStaticMarkup(
-      <ChangesTab
-        task={{ ...task, pr_number: 42 }}
-        board={board}
-        busy={false}
-        act={(p) => p}
-        diff={{ status: 'loaded', rawDiff: sampleDiff }}
-        layout="unified"
-        onLayoutChange={() => {}}
-        viewedFiles={new Set()}
-        onToggleViewed={() => {}}
-        onRetry={() => {}}
-        prInlineComments={[inlineComment]}
-      />
-    )
-
-    expect(html).toContain('data-comment-id="9001"')
-    expect(html).toContain('data-diff-anchor="line"')
-    expect(html).toContain('data-line="3"')
-    expect(html).toContain('data-side="RIGHT"')
-    expect(html).toContain('@octocat')
-    expect(html).toContain('This line needs a guard.')
-  })
-
-  it('renders loaded PR inline comments and non-discarded inline drafts with their actions in the TaskDialog diff', () => {
-    const details: PrDetails = {
-      title: 'PR',
-      body: '',
-      comments: [],
-      reviews: [],
-      inlineComments: [
-        {
-          id: 9002,
-          path: 'src/app.ts',
-          line: 2,
-          original_line: 2,
-          side: 'LEFT',
-          author: 'reviewer',
-          body: 'Why remove this?'
-        }
-      ]
-    }
-    const drafts: PrCommentDraft[] = [
-      { id: 'approved-1', kind: 'inline', path: 'src/app.ts', line: 3, side: 'RIGHT', body: 'Keep this short.', status: 'approved' },
-      { id: 'discarded-1', kind: 'inline', path: 'src/app.ts', line: 3, side: 'RIGHT', body: 'Never mind.', status: 'discarded' }
-    ]
-    const html = renderToStaticMarkup(
-      <TaskDialog
-        task={{ ...task, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', pr_comment_drafts: drafts }}
-        tasks={[task]}
-        columns={[column]}
-        board={board}
-        epics={[]}
-        initialDiff={sampleDiff}
-        initialDiffLayout="unified"
-        initialPrDetails={{ status: 'loaded', details }}
-        act={(p) => p}
-        onClose={() => {}}
-      />
-    )
-
-    expect(html).toContain('data-comment-id="9002"')
-    expect(html).toContain('Why remove this?')
-    expect(html).toContain('data-draft-id="approved-1"')
-    expect(html).toContain('data-draft-status="approved"')
-    expect(html).toContain('Keep this short.')
-    for (const action of ['Edit', 'Post', 'Discard']) expect(html).toContain(`>${action}<`)
-    expect(html).not.toContain('data-draft-id="discarded-1"')
-  })
-})
-
 describe('TaskDialog verification', () => {
   const check: VerificationCheck = {
     id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test', '--run'], cwd: 'src', env: {}, required: true, timeoutSeconds: 60
   }
   const board: Board = {
-    id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'merge',
+    id: 1, name: 'B', repo_path: '/r', base_branch: 'main',
     verification_required: 1, verification_checks: [check]
   }
   const build: Column = {
@@ -514,17 +583,11 @@ describe('TaskDialog verification', () => {
     trigger: { harness: 'claude', model: '', permission: 'full', prompt: 'go', onSuccess: null, onFailure: null }, verify: null
   }
   const task: Task = {
-    number: 1,
-    pr_number: null,
-    harness: null,
-    model: null,
-    failure_bounces: 0,
-    blocker: null,
-    pr_comment_drafts: null,
+    pr_number: null, harness: null, model: null, blocker: null, pr_comment_drafts: null, failure_bounces: 0, number: 10,
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Verified task', description: '',
     branch: 'baton/10-verified', worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [],
-    blocked: false, resolved: false, auto_start: 0, merged_at: null, merge_base: null, pr_url: null,
-    published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+    blocked: false, resolved: false, auto_start: 0, merge_base: null, pr_url: null,
+    finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   const run = (patch: Partial<VerificationRun> = {}): VerificationRun => ({
     id: 1, board_id: 1, task_id: 10, check_id: 'unit', commit_sha: 'sha-a', cmd: 'npm', args: ['test', '--run'], cwd: '/wt/10/src',
@@ -570,11 +633,11 @@ describe('TaskDialog verification', () => {
 
   it('allows a manual finish with current passing checks or a current override, but not with a stale override', () => {
     const passing = renderToStaticMarkup(<FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot()} />)
-    expect(passing).toContain('⇡ Merge into main')
+    expect(passing).toContain('✓ Finish<')
     expect(passing).not.toMatch(/<button class="btn-primary" disabled=""/)
     expect(passing).not.toContain('Required verification has not passed')
 
-    const failed = { check, run: run({ outcome: 'failed', exit_code: 1 }), outcome: 'failed' as const, stale: false, override: override as unknown as VerificationOverride, override_applies: true }
+    const failed = { check, run: run({ outcome: 'failed', exit_code: 1 }), outcome: 'failed' as const, stale: false, override: { ...override, board_id: 1, check_id: check.id }, override_applies: true }
     const overridden = renderToStaticMarkup(
       <FinishPanel task={task} board={board} busy={false} act={act} verification={snapshot({ checks: [failed], override, override_applies: true })} />
     )
@@ -599,21 +662,14 @@ describe('TaskDialog verification', () => {
 })
 
 describe('TaskDialog inline PR comment composer and go-to-file navigation', () => {
-  const board: Board = {
-    verification_required: 0,
-    verification_checks: [], id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr' }
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
   const column: Column = {
-    verify: null, id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
+    verify: null,  id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger: null }
   const task: Task = {
-    number: 1,
-    harness: null,
-    model: null,
-    failure_bounces: 0,
-    blocker: null,
-    pr_comment_drafts: null,
+    harness: null, model: null, blocker: null, pr_comment_drafts: null, failure_bounces: 0, number: 10,
     id: 10, board_id: 1, epic_id: null, column_id: 2, position: 0, title: 'Inline PR task', description: 'd', branch: 'baton/10-x',
     worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
-    merged_at: null, merge_base: null, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42', published_at: null,
+    merge_base: null, pr_number: 42, pr_url: 'https://github.com/o/r/pull/42',
     finished_at: null, finish_error: null, archived_at: null, attention: null
   }
   const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
@@ -877,7 +933,7 @@ index 1111111..2222222 100644
 
     const onOpenReviewGuide = vi.fn()
     const harnesses = [
-      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', models: [] }
+      { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', added: false, loggedIn: true, authDetail: '', models: [] }
     ]
 
     mounted = await mountDom(
@@ -906,7 +962,7 @@ index 1111111..2222222 100644
     await flushDom()
     await flushDom()
 
-    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '' })
+    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '', effort: '' })
 
     const openBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Review Guide')
     expect(openBtn).toBeDefined()
@@ -914,5 +970,210 @@ index 1111111..2222222 100644
 
     await clickDom(openBtn!)
     expect(onOpenReviewGuide).toHaveBeenCalledWith('review-guide.json')
+  })
+})
+
+describe('card agent effort', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
+  const harnesses: HarnessInfo[] = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', added: false, loggedIn: true, authDetail: '',
+      models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { opus: ['low', 'max'] } },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', added: false, loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
+    { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: null, version: null, added: false, loggedIn: false, authDetail: '', models: [],
+      efforts: [], effortNote: 'Antigravity has no effort flag.' }
+  ]
+  const build = (trigger: Column['trigger']): Column => ({ id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger, verify: null })
+  const columnAgent = { harness: 'claude', model: 'opus', effort: 'high', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const card: Task = {
+    pr_number: null, harness: null, model: null, blocker: null, pr_comment_drafts: null, failure_bounces: 0,
+    id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'Effort task', description: 'd', branch: 'baton/10-x',
+    worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merge_base: null, pr_url: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+  }
+  const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, fanout_group_id: null, runner_index: null, runner_label: null, ...o } as Run)
+  const cardProps = (task: Partial<Task>, column: Column) => ({
+    task: { ...card, ...task }, tasks: [card], columns: [column], board, epics: [], harnesses, act: <T,>(p: Promise<T>) => p, onClose: () => {}
+  })
+  const html = (task: Partial<Task>, column = build(columnAgent), runs: Run[] = []) =>
+    renderToStaticMarkup(<TaskDialog {...cardProps(task, column)} runs={runs} />)
+
+  it('labels the default by who supplies it: the column, or the card\'s own agent', () => {
+    expect(html({})).toContain('>Column default</option>')
+    expect(html({ harness: 'claude' })).toContain('>Column default</option>') // the column's own agent: its effort carries over
+    expect(html({ harness: 'codex' })).toContain('>Harness default</option>')
+  })
+
+  it('shows the column\'s effort in the Column default agent text', () => {
+    expect(html({})).toContain('Column default (Claude Code · opus · high effort)')
+  })
+
+  it('narrows the levels to the column\'s model when the card uses the column\'s agent', () => {
+    const page = html({ harness: 'claude', model: null })
+    expect(page).toContain('<option value="max">max</option>')
+    expect(page).not.toContain('<option value="medium">medium</option>')
+  })
+
+  it('explains why a card with no agent of its own, in a column without one, has no effort', () => {
+    expect(html({}, build(null))).toContain('Choose an agent to set the effort.')
+  })
+
+  it('shows the harness reason for an agent without effort levels', () => {
+    expect(html({ harness: 'antigravity' })).toContain('Antigravity has no effort flag.')
+  })
+
+  it('shows the effort used in the run details, and only the model when there is none', () => {
+    expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus', effort: 'high' })])).toContain('Claude Code · opus · high effort')
+    expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus' })])).toContain('Claude Code · opus</span>')
+  })
+
+  describe('saving on the card', () => {
+    let mounted: MountedDom | null = null
+    let invoke: ReturnType<typeof vi.fn>
+    beforeEach(() => {
+      invoke = vi.fn(async () => [])
+      window.api = { invoke, on: () => () => {} } as unknown as typeof window.api
+    })
+    afterEach(async () => {
+      await mounted?.unmount()
+      mounted = null
+    })
+    const mountCard = async (task: Partial<Task>, column = build(columnAgent)) => {
+      mounted = await mountDom(<TaskDialog {...cardProps(task, column)} />)
+      return mounted.container
+    }
+    const labelled = (c: HTMLElement, text: string) => [...c.querySelectorAll('label')].find((l) => l.querySelector('span')?.textContent === text)!
+    const effortSelect = (c: HTMLElement) => c.querySelector<HTMLSelectElement>(`select[id="${labelled(c, 'Effort').htmlFor}"]`)!
+    const agentSelect = (c: HTMLElement) => labelled(c, 'Agent').querySelector('select')!
+    const modelInput = (c: HTMLElement) => c.querySelector<HTMLInputElement>('input[list^="task-models-"]')!
+    const choose = async (select: HTMLSelectElement, value: string) => {
+      select.value = value
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await flushDom()
+    }
+
+    it('saves a chosen level at once', async () => {
+      const c = await mountCard({ harness: 'codex', model: null, effort: null })
+      await choose(effortSelect(c)!, 'high')
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { effort: 'high' })
+    })
+
+    it('saves null when the default is chosen', async () => {
+      const c = await mountCard({ harness: 'codex', effort: 'low' })
+      await choose(effortSelect(c)!, '')
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { effort: null })
+    })
+
+    it('clears the effort with the agent, and keeps the model cleared too', async () => {
+      const c = await mountCard({ harness: 'claude', model: 'haiku', effort: 'low' })
+      await choose(agentSelect(c), 'codex')
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { harness: 'codex', model: null, effort: null })
+    })
+
+    it('keeps the effort when only the model changes', async () => {
+      const c = await mountCard({ harness: 'claude', model: 'opus', effort: 'max' })
+      await typeInto(modelInput(c), 'haiku')
+      modelInput(c).dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+      await flushDom()
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { model: 'haiku' })
+      expect(invoke.mock.calls.some((args) => args[0] === 'updateTask' && !!args[2] && 'effort' in (args[2] as object))).toBe(false)
+    })
+
+    it('disables the dropdown in a card with no agent, unless a level is already saved', async () => {
+      const bare = build(null)
+      const c = await mountCard({ harness: null, model: null, effort: null }, bare)
+      expect(effortSelect(c).disabled).toBe(true)
+      await mounted!.unmount()
+      mounted = null
+      const saved = await mountCard({ harness: null, model: null, effort: 'high' }, bare)
+      expect(effortSelect(saved).disabled).toBe(false)
+    })
+  })
+})
+
+describe('review guide effort', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
+  const harnesses: HarnessInfo[] = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', added: false, loggedIn: true, authDetail: '', models: ['opus'], efforts: ['low', 'high'] },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', added: false, loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
+  ]
+  const column = (trigger: Column['trigger']): Column => ({ id: 2, board_id: 1, name: 'Review', position: 1, is_done: 0, finish_on_enter: 0, trigger, verify: null })
+  const columnAgent = { harness: 'claude', model: 'opus', effort: 'high', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const prCard: Task = {
+    harness: null, model: null, blocker: null, pr_comment_drafts: null, failure_bounces: 0,
+    id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'PR card', description: 'd', branch: 'baton/10-x',
+    worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merge_base: null, pr_url: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
+    pr_number: 42,
+  }
+
+  let mounted: MountedDom | null = null
+  let invoke: ReturnType<typeof vi.fn>
+  afterEach(async () => {
+    await mounted?.unmount()
+    mounted = null
+  })
+
+  /** Mount a PR card whose column runs `trigger`; `task` overrides the card's own agent. */
+  const mountCard = async (task: Partial<Task>, trigger: Column['trigger'] = columnAgent) => {
+    invoke = vi.fn(async (channel: string) => {
+      if (channel === 'getPrDetails') return { title: 'PR', body: '', comments: [], reviews: [], inlineComments: [] }
+      if (channel === 'startReviewGuide') return { taskId: 10, artifactName: 'review-guide.json' }
+      if (channel === 'getChanges') return ''
+      return []
+    })
+    window.api = { invoke, on: () => () => {} } as unknown as typeof window.api
+    mounted = await mountDom(
+      <TaskDialog task={{ ...prCard, ...task }} tasks={[prCard]} columns={[column(trigger)]} board={board} epics={[]} harnesses={harnesses}
+        act={(p) => p} onClose={() => {}} />
+    )
+    await flushDom()
+    return mounted.container
+  }
+
+  /** Press the guide button at the given starting point: the card header, or the Changes tab. */
+  const generateFrom = async (c: HTMLElement, where: 'header' | 'changes') => {
+    if (where === 'changes') {
+      await clickDom([...c.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.startsWith('Changes'))!)
+      await flushDom()
+    }
+    const label = where === 'header' ? '🧭 Generate review guide' : 'Generate review guide'
+    await clickDom([...c.querySelectorAll('button')].find((b) => b.textContent === label)!)
+    await flushDom()
+    await flushDom()
+  }
+  const sentGuideArgs = () => invoke.mock.calls.find((call) => call[0] === 'startReviewGuide')?.[3]
+
+  it.each(['header', 'changes'] as const)('%s: sends the card\'s own effort over the column\'s', async (where) => {
+    const c = await mountCard({ harness: 'claude', model: 'opus', effort: 'low' })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toEqual({ harness: 'claude', model: 'opus', effort: 'low' })
+  })
+
+  it.each(['header', 'changes'] as const)('%s: inherits the column\'s effort on the same harness', async (where) => {
+    const c = await mountCard({ harness: null, model: null, effort: null })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toMatchObject({ harness: 'claude', effort: 'high' })
+  })
+
+  it.each(['header', 'changes'] as const)('%s: sends no effort when the card uses another harness', async (where) => {
+    const c = await mountCard({ harness: 'codex', model: null, effort: null })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toMatchObject({ harness: 'codex', effort: '' })
+  })
+})
+
+
+describe('normalizeBrowserUrl', () => {
+  it.each([
+    ['  localhost:3000/path  ', 'http://localhost:3000/path'],
+    ['preview.localhost:4200', 'http://preview.localhost:4200'],
+    ['127.0.0.1:8080', 'http://127.0.0.1:8080'],
+    ['[::1]:8080', 'http://[::1]:8080'],
+    ['example.com:8080/a', 'https://example.com:8080/a'],
+    ['https://example.com', 'https://example.com'],
+    ['about:blank', 'about:blank'],
+    ['javascript:void(0)', 'javascript:void(0)']
+  ])('normalises %s', (address, expected) => {
+    expect(normalizeBrowserUrl(address)).toBe(expected)
   })
 })

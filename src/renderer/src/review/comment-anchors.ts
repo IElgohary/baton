@@ -1,5 +1,5 @@
-import { anchorComments, matchesDiffFile, type DiffHunk, type DiffLine, type ParsedFileDiff } from '../../../shared/review/diff'
-import { normalizeGuidePath, type ReviewGuideComment } from '../../../shared/review/reviewGuide'
+import { matchesDiffFile, type DiffHunk, type DiffLine, type ParsedFileDiff } from '../../../shared/review/diff'
+import { normalizeGuidePath } from '../../../shared/review/reviewGuide'
 import type { PrCommentDraft, PrCommentDraftSide, PrInlineComment } from '../../../shared/review/types'
 import type { DiffViewerEntry, DiffLineTarget, InlineDraftTarget } from './diff-types'
 import { draftSide } from './prDiffLocation'

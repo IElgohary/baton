@@ -16,7 +16,7 @@ export function ReviewStepFooter({
   onMarkReviewedAndFinish: () => void
 }) {
   return (
-                  <footer className="flex items-center justify-between rounded-lg border border-neutral-200 bg-white px-4 py-3 dark:border-neutral-800 dark:bg-neutral-900">
+                  <footer className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-200 bg-white px-4 py-3 dark:border-neutral-800 dark:bg-neutral-900">
                     <button
                       type="button"
                       className="btn"
