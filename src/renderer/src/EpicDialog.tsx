@@ -6,6 +6,7 @@ import { defaultWorkflow, orderedWorkflows } from '../../shared/workflows'
 import { call, onPush, type Act } from './api'
 import { AnswerBox } from './AnswerBox'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
+import { EffortSelect } from './EffortSelect'
 import { Markdown } from './Markdown'
 import { EpicArtifacts } from './EpicArtifacts'
 import { Modal } from './Modal'
@@ -31,6 +32,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   const [color, setColor] = useState(epic.color)
   const [harness, setHarness] = useState(harnesses[0]?.id ?? '')
   const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
   const [bd, setBd] = useState<Breakdown>({ running: false, events: [], error: null, question: null })
   const [sessions, setSessions] = useState<EpicSessionSummary[]>([])
   const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null)
@@ -414,7 +416,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
   }
   async function breakDown() {
     if (dirty) await save() // the agent reads the saved description
-    if (await act(call('startBreakdown', epic.id, harness, model).then(() => true))) setTab('chat')
+    if (await act(call('startBreakdown', epic.id, harness, model, effort).then(() => true))) setTab('chat')
   }
   async function sendChat() {
     const message = chatMessage.trim()
@@ -422,7 +424,7 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
     setSendingChat(true)
     try {
       if (dirty && !(await save())) return
-      if (await act(call('sendEpicChat', epic.id, harness, model, message).then(() => true))) { setChatMessage(''); setTab('chat') }
+      if (await act(call('sendEpicChat', epic.id, harness, model, message, effort).then(() => true))) { setChatMessage(''); setTab('chat') }
     } finally {
       setSendingChat(false)
     }
@@ -546,10 +548,10 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
       <div role="tabpanel" hidden={tab !== 'chat'} className="flex flex-col gap-4">
         <section className="rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
           <h2 className="mb-2 text-sm font-semibold">Epic chat</h2>
-          <div className="flex flex-wrap items-end gap-3">
+          <div className="flex flex-wrap items-start gap-3">
             <label className="flex-1">
               <span className="label">Harness</span>
-              <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel('') }}>
+              <select className="input" value={harness} onChange={(e) => { setHarness(e.target.value); setModel(''); setEffort('') }}>
                 {harnesses.map((x) => <option key={x.id} value={x.id}>{x.name}{x.path ? '' : ' (not installed)'}</option>)}
               </select>
             </label>
@@ -558,9 +560,12 @@ export function EpicDialog({ epic, columns, tasks = [], workflows = [], harnesse
               <input className="input" list="epic-models" placeholder="Harness default" value={model} onChange={(e) => setModel(e.target.value)} />
               <datalist id="epic-models">{h?.models.map((m) => <option key={m} value={m} />)}</datalist>
             </label>
-            {bd.running
-              ? <button className="btn" onClick={() => act(call('stopBreakdown', epic.id))}>■ Stop</button>
-              : <button className="btn" disabled={!description.trim() || !!bd.question || sendingChat} onClick={breakDown}>Break down</button>}
+            <EffortSelect className="w-40" harness={h} model={model} value={effort} onChange={setEffort} />
+            <div className="mt-5 flex gap-3">
+              {bd.running
+                ? <button className="btn" onClick={() => act(call('stopBreakdown', epic.id))}>■ Stop</button>
+                : <button className="btn" disabled={!description.trim() || !!bd.question || sendingChat} onClick={breakDown}>Break down</button>}
+            </div>
           </div>
           {bd.error && <div className="mt-2 rounded bg-red-50 p-2 text-sm whitespace-pre-wrap text-red-700 dark:bg-red-950 dark:text-red-300">{bd.error}</div>}
           {bd.question && (

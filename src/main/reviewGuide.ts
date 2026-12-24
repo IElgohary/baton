@@ -3,8 +3,9 @@ import { parseReviewGuide } from '../shared/reviewGuide'
 import type { PushEvent, SessionEvent } from '../shared/types'
 import type { Db } from './db'
 import type { Git } from './git'
-import type { Harness } from './harnesses/types'
+import { supportedEffort, type Harness } from './harnesses/types'
 import { buildPrReviewAttribution } from '../shared/analytics'
+import { modelLabel } from '../shared/effort'
 import type { PrContext, Prs } from './prs'
 import type { Marker, Spawn } from './session'
 import { startCardSession, type SessionBrowser } from './session-browser'
@@ -80,6 +81,8 @@ export interface ReviewGuideDeps {
 export interface ReviewGuideOptions {
   harness: string
   model: string
+  /** Effort level; ignored (stored as '') when the harness has no effort setting. */
+  effort?: string
 }
 
 /**
@@ -96,6 +99,7 @@ export function createReviewGuides(d: ReviewGuideDeps) {
       if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI not found`)
+      const effort = supportedEffort(harness, opts.effort)
 
       const pr = await d.prs.getPrContext(boardId, prNumber)
       const task = pr.task
@@ -112,17 +116,17 @@ export function createReviewGuides(d: ReviewGuideDeps) {
         const context = pr.context ?? await d.prs.prContext(boardId, prNumber) // an existing card has none: fetch it
         await d.git.checkoutRef(board.repo_path, await d.git.fetchPrRef(board.repo_path, prNumber), dir)
         if (stopped) throw new Error(stopped)
-        runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model })
+        runId = d.db.createRun({ task_id: task.id, column_id: task.column_id, harness: harness.id, model: opts.model, effort })
         const record = (event: SessionEvent) => {
           if (d.db.appendEvent(runId, event)) d.push({ type: 'session', runId, taskId: task.id, event })
         }
-        record({ kind: 'info', text: `Started ${harness.name} review guide · ${opts.model || 'default model'} · read-only · PR #${prNumber} head` })
+        record({ kind: 'info', text: `Started ${harness.name} review guide · ${modelLabel(opts.model, effort)} · read-only · PR #${prNumber} head` })
 
         let guide: string | null = null
         let problem = 'it was not saved'
         const settings = d.db.getSettings()
         const session = startCardSession(d.browser, task.id, {
-          harness, bin, cwd: dir, model: opts.model, permission: 'read',
+          harness, bin, cwd: dir, model: opts.model, effort: effort || undefined, permission: 'read',
           firstTurn: reviewGuidePrompt(context),
           maxTurns: settings.maxTurns,
           idleTimeoutMin: settings.idleTimeoutMin,

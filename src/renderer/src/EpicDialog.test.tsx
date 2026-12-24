@@ -2,11 +2,11 @@
 import { act } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DESIGN_DOC_TEMPLATE, type Breakdown, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionSummary, type PushEvent, type Task } from '../../shared/types'
+import { DESIGN_DOC_TEMPLATE, type Breakdown, type DraftTask, type Epic, type EpicDesignVersion, type EpicDesignVersionMeta, type EpicSessionSummary, type HarnessInfo, type PushEvent, type Task } from '../../shared/types'
 import type { Act } from './api'
 import { EpicDialog } from './EpicDialog'
 import { Markdown } from './Markdown'
-import { flushDom, mountDom, typeInto } from './testDom'
+import { clickDom, flushDom, mountDom, typeInto } from './testDom'
 
 const baseEpic: Epic = {
   id: 7,
@@ -200,6 +200,83 @@ describe('EpicDialog proposed tasks scrolling', () => {
     await typeInto(ta, 'Updated task details')
     await flushDom()
     expect(scrollSpy).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('EpicDialog effort', () => {
+  const harnesses: HarnessInfo[] = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', added: false,
+      models: ['opus', 'haiku'], efforts: ['low', 'high'], modelEfforts: { opus: ['low', 'max'] } },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', added: false,
+      models: [], efforts: ['minimal', 'low'] },
+  ]
+  const epic: Epic = { ...baseEpic, description: 'Goals and constraints' }
+
+  const mountEpic = async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === 'getBreakdown') return { running: false, events: [], error: null, question: null } satisfies Breakdown
+      if (channel === 'listEpicAttachments') return []
+      return undefined
+    })
+    window.api = { invoke, on: () => () => {} }
+    mounted = await mountDom(<EpicDialog epic={epic} columns={[]} harnesses={harnesses} act={passAct} onClose={() => {}} />)
+    await flushDom()
+    return { c: mounted.container, invoke }
+  }
+  const fieldSelect = (c: HTMLElement, name: string) =>
+    [...c.querySelectorAll('label')].find((l) => l.querySelector(':scope > span')?.textContent === name)!.querySelector('select')!
+  const effortSelect = (c: HTMLElement) => {
+    const label = [...c.querySelectorAll('label')].find((l) => l.querySelector('span')?.textContent === 'Effort')!
+    return c.querySelector<HTMLSelectElement>(`select[id="${label.htmlFor}"]`)!
+  }
+  const modelInput = (c: HTMLElement) => c.querySelector<HTMLInputElement>('input[list="epic-models"]')!
+  const button = (c: HTMLElement, text: string) => [...c.querySelectorAll('button')].find((b) => b.textContent === text)!
+  const choose = async (select: HTMLSelectElement, value: string) => {
+    await clickDom(select)
+    select.value = value
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await flushDom()
+  }
+
+  it('shows a labelled Effort dropdown that defaults to the harness default', async () => {
+    const { c } = await mountEpic()
+    expect(effortSelect(c).value).toBe('')
+    expect([...effortSelect(c).options].map((o) => o.textContent)).toEqual(['Harness default', 'low', 'high'])
+  })
+
+  it('sends no effort with Break down by default, and the chosen level once picked', async () => {
+    const { c, invoke } = await mountEpic()
+    await clickDom(button(c, 'Break down'))
+    expect(invoke).toHaveBeenLastCalledWith('startBreakdown', 7, 'claude', '', '')
+    await choose(effortSelect(c), 'low')
+    await clickDom(button(c, 'Break down'))
+    expect(invoke).toHaveBeenLastCalledWith('startBreakdown', 7, 'claude', '', 'low')
+  })
+
+  it('sends the chosen level with an epic chat message too', async () => {
+    const { c, invoke } = await mountEpic()
+    await choose(effortSelect(c), 'high')
+    await typeInto(c.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message to the epic agent"]')!, 'Hello')
+    await clickDom(button(c, 'Start epic chat'))
+    expect(invoke).toHaveBeenCalledWith('sendEpicChat', 7, 'claude', '', 'Hello', 'high')
+  })
+
+  it('keeps the level when the model changes', async () => {
+    const { c, invoke } = await mountEpic()
+    await choose(effortSelect(c), 'low')
+    await typeInto(modelInput(c), 'haiku')
+    expect(effortSelect(c).value).toBe('low')
+    await clickDom(button(c, 'Break down'))
+    expect(invoke).toHaveBeenLastCalledWith('startBreakdown', 7, 'claude', 'haiku', 'low')
+  })
+
+  it('resets the level when the harness changes', async () => {
+    const { c, invoke } = await mountEpic()
+    await choose(effortSelect(c), 'low')
+    await choose(fieldSelect(c, 'Harness'), 'codex')
+    expect(effortSelect(c).value).toBe('')
+    await clickDom(button(c, 'Break down'))
+    expect(invoke).toHaveBeenLastCalledWith('startBreakdown', 7, 'codex', '', '')
   })
 })
 

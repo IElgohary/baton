@@ -1,5 +1,6 @@
 import type { Api } from './api'
 import { validateAnalyticsQuery } from '../shared/analytics'
+import { isEffort } from '../shared/effort'
 import { BROWSER_KEYS } from '../shared/browser-view'
 
 /**
@@ -55,9 +56,9 @@ const analyticsQuery: Check = (v) => {
 }
 const attachmentUpload = shape({ name: str, mimeType: str, dataBase64: base64Str })
 const attachmentIds = opt(arrayOf(id, 50))
-const runnerConfig = shape({ harness: str, model: str, prompt: str })
+const runnerConfig = shape({ harness: str, model: str, prompt: str, effort: opt(isEffort) })
 const triggerArg: Check = (v) => nullable(obj)(v) && (v === null || shape({
-  harness: str, model: str, prompt: str, permission: oneOf('read', 'full'),
+  harness: str, model: str, prompt: str, effort: opt(isEffort), permission: oneOf('read', 'full'),
   onSuccess: nullable(index), onFailure: nullable(index), runners: opt(arrayOf(runnerConfig, 16))
 })(v))
 
@@ -163,7 +164,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   deleteBoard: [id],
   // workflows
   createWorkflow: [id, str, shape({ name: str })],
-  createWorkflowFromTemplate: [id, queryStr, str, nullable(shape({ harness: queryStr, model: queryStr }))],
+  createWorkflowFromTemplate: [id, queryStr, str, nullable(shape({ harness: queryStr, model: queryStr, effort: opt(isEffort) }))],
   updateWorkflow: [id, patch({ name: str, entry_column_id: id })],
   deleteWorkflow: [id],
   // columns
@@ -180,7 +181,7 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   moveColumn: [id, index],
   // tasks
   createTask: [id, createTaskArgs, opt(str), opt((v) => str(v) || nullable(id)(v)), opt(nullable(id))],
-  updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), branch: str })],
+  updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), effort: nullable(isEffort), branch: str })],
   setBlockers: [id, arrayOf(id)],
   deleteTask: [id],
   moveTask: [id, id, index, opt(nullable(id))],
@@ -232,9 +233,9 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   getBreakdown: [id],
   listEpicSessions: [id],
   getEpicSession: [id],
-  startBreakdown: [id, str, str],
-  startBrainstorm: [id, str, str],
-  sendEpicChat: [id, str, str, str],
+  startBreakdown: [id, str, str, opt(isEffort)],
+  startBrainstorm: [id, str, str, opt(isEffort)],
+  sendEpicChat: [id, str, str, str, opt(isEffort)],
   answerBreakdown: [id, str, attachmentIds],
   listEpicArtifacts: [id],
   saveEpicArtifact: [id, str, str],
@@ -262,8 +263,8 @@ export const ARGS: { [K in keyof Api]: Check[] } = {
   listPrs: [id, opt(patch({ includeClosed: bool }))],
   getPrContext: [id, id],
   getPrDetails: [id],
-  openPrSession: [id, id, str, str],
-  startReviewGuide: [id, id, shape({ harness: str, model: str })],
+  openPrSession: [id, id, str, str, opt(isEffort)],
+  startReviewGuide: [id, id, shape({ harness: str, model: str, effort: opt(isEffort) })],
   addPrCommentDraft: [
     id,
     (v) =>

@@ -32,6 +32,7 @@ import type {
   BrowserState,
   PushEvent,
   Column,
+  HarnessInfo,
   PrCommentDraft,
   PrDetails,
   PrInlineComment,
@@ -42,7 +43,7 @@ import type {
   VerificationCheck,
   VerificationRun
 } from '../../shared/types'
-import { clickDom, flushDom, mountDom, typeInto } from './testDom'
+import { clickDom, flushDom, mountDom, type MountedDom, typeInto } from './testDom'
 
 describe('FinishPanel', () => {
   const dummyBoard: Board = {
@@ -1436,7 +1437,7 @@ index 1111111..2222222 100644
     await flushDom()
     await flushDom()
 
-    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '' })
+    expect(window.api.invoke).toHaveBeenCalledWith('startReviewGuide', board.id, task.pr_number, { harness: 'claude', model: '', effort: '' })
 
     const openBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Review Guide')
     expect(openBtn).toBeDefined()
@@ -1444,6 +1445,193 @@ index 1111111..2222222 100644
 
     await clickDom(openBtn!)
     expect(onOpenReviewGuide).toHaveBeenCalledWith('review-guide.json')
+  })
+})
+
+describe('card agent effort', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
+  const harnesses: HarnessInfo[] = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '',
+      models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { opus: ['low', 'max'] } },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
+    { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: null, version: null, loggedIn: false, authDetail: '', models: [],
+      efforts: [], effortNote: 'Antigravity has no effort flag.' }
+  ]
+  const build = (trigger: Column['trigger']): Column => ({ id: 2, board_id: 1, name: 'Build', position: 1, is_done: 0, finish_on_enter: 0, trigger, verify: null })
+  const columnAgent = { harness: 'claude', model: 'opus', effort: 'high', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const card: Task = {
+    id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'Effort task', description: 'd', branch: 'baton/10-x',
+    worktree_path: null, status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null
+  }
+  const run = (o: Partial<Run>): Run => ({ id: 1, task_id: 10, column_id: 2, harness: 'claude', model: '', started_at: 't', ended_at: null, ok: null, summary: null, session_id: null, question: null, fanout_group_id: null, runner_index: null, runner_label: null, ...o } as Run)
+  const cardProps = (task: Partial<Task>, column: Column) => ({
+    task: { ...card, ...task }, tasks: [card], columns: [column], board, epics: [], harnesses, act: (p: Promise<unknown>) => p, onClose: () => {}
+  })
+  const html = (task: Partial<Task>, column = build(columnAgent), runs: Run[] = []) =>
+    renderToStaticMarkup(<TaskDialog {...cardProps(task, column)} runs={runs} />)
+
+  it('labels the default by who supplies it: the column, or the card\'s own agent', () => {
+    expect(html({})).toContain('>Column default</option>')
+    expect(html({ harness: 'claude' })).toContain('>Column default</option>') // the column's own agent: its effort carries over
+    expect(html({ harness: 'codex' })).toContain('>Harness default</option>')
+  })
+
+  it('shows the column\'s effort in the Column default agent text', () => {
+    expect(html({})).toContain('Column default (Claude Code · opus · high effort)')
+  })
+
+  it('narrows the levels to the column\'s model when the card uses the column\'s agent', () => {
+    const page = html({ harness: 'claude', model: null })
+    expect(page).toContain('<option value="max">max</option>')
+    expect(page).not.toContain('<option value="medium">medium</option>')
+  })
+
+  it('explains why a card with no agent of its own, in a column without one, has no effort', () => {
+    expect(html({}, build(null))).toContain('Choose an agent to set the effort.')
+  })
+
+  it('shows the harness reason for an agent without effort levels', () => {
+    expect(html({ harness: 'antigravity' })).toContain('Antigravity has no effort flag.')
+  })
+
+  it('shows the effort used in the run details, and only the model when there is none', () => {
+    expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus', effort: 'high' })])).toContain('Claude Code · opus · high effort')
+    expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus' })])).toContain('Claude Code · opus</span>')
+  })
+
+  describe('saving on the card', () => {
+    let mounted: MountedDom | null = null
+    let invoke: ReturnType<typeof vi.fn>
+    beforeEach(() => {
+      invoke = vi.fn(async () => [])
+      window.api = { invoke, on: () => () => {} } as unknown as typeof window.api
+    })
+    afterEach(async () => {
+      await mounted?.unmount()
+      mounted = null
+    })
+    const mountCard = async (task: Partial<Task>, column = build(columnAgent)) => {
+      mounted = await mountDom(<TaskDialog {...cardProps(task, column)} />)
+      return mounted.container
+    }
+    const labelled = (c: HTMLElement, text: string) => [...c.querySelectorAll('label')].find((l) => l.querySelector('span')?.textContent === text)!
+    const effortSelect = (c: HTMLElement) => c.querySelector<HTMLSelectElement>(`select[id="${labelled(c, 'Effort').htmlFor}"]`)!
+    const agentSelect = (c: HTMLElement) => labelled(c, 'Agent').querySelector('select')!
+    const modelInput = (c: HTMLElement) => c.querySelector<HTMLInputElement>('input[list^="task-models-"]')!
+    const choose = async (select: HTMLSelectElement, value: string) => {
+      select.value = value
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+      await flushDom()
+    }
+
+    it('saves a chosen level at once', async () => {
+      const c = await mountCard({ harness: 'codex', model: null, effort: null })
+      await choose(effortSelect(c)!, 'high')
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { effort: 'high' })
+    })
+
+    it('saves null when the default is chosen', async () => {
+      const c = await mountCard({ harness: 'codex', effort: 'low' })
+      await choose(effortSelect(c)!, '')
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { effort: null })
+    })
+
+    it('clears the effort with the agent, and keeps the model cleared too', async () => {
+      const c = await mountCard({ harness: 'claude', model: 'haiku', effort: 'low' })
+      await choose(agentSelect(c), 'codex')
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { harness: 'codex', model: null, effort: null })
+    })
+
+    it('keeps the effort when only the model changes', async () => {
+      const c = await mountCard({ harness: 'claude', model: 'opus', effort: 'max' })
+      await typeInto(modelInput(c), 'haiku')
+      modelInput(c).dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+      await flushDom()
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { model: 'haiku' })
+      expect(invoke.mock.calls.some((args) => args[0] === 'updateTask' && !!args[2] && 'effort' in (args[2] as object))).toBe(false)
+    })
+
+    it('disables the dropdown in a card with no agent, unless a level is already saved', async () => {
+      const bare = build(null)
+      const c = await mountCard({ harness: null, model: null, effort: null }, bare)
+      expect(effortSelect(c).disabled).toBe(true)
+      await mounted!.unmount()
+      mounted = null
+      const saved = await mountCard({ harness: null, model: null, effort: 'high' }, bare)
+      expect(effortSelect(saved).disabled).toBe(false)
+    })
+  })
+})
+
+describe('review guide effort', () => {
+  const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', finish_mode: 'pr', verification_required: 0, verification_checks: [] }
+  const harnesses: HarnessInfo[] = [
+    { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', models: ['opus'], efforts: ['low', 'high'] },
+    { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
+  ]
+  const column = (trigger: Column['trigger']): Column => ({ id: 2, board_id: 1, name: 'Review', position: 1, is_done: 0, finish_on_enter: 0, trigger, verify: null })
+  const columnAgent = { harness: 'claude', model: 'opus', effort: 'high', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  const prCard: Task = {
+    id: 10, board_id: 1, number: 10, epic_id: null, column_id: 2, position: 0, title: 'PR card', description: 'd', branch: 'baton/10-x',
+    worktree_path: '/wt/10', status: 'idle', artifacts: 0, blocked_by: [], blocked: false, resolved: false, auto_start: 0,
+    merged_at: null, merge_base: null, pr_url: null, published_at: null, finished_at: null, finish_error: null, archived_at: null, attention: null,
+    pr_number: 42,
+  }
+
+  let mounted: MountedDom | null = null
+  let invoke: ReturnType<typeof vi.fn>
+  afterEach(async () => {
+    await mounted?.unmount()
+    mounted = null
+  })
+
+  /** Mount a PR card whose column runs `trigger`; `task` overrides the card's own agent. */
+  const mountCard = async (task: Partial<Task>, trigger: Column['trigger'] = columnAgent) => {
+    invoke = vi.fn(async (channel: string) => {
+      if (channel === 'getPrDetails') return { title: 'PR', body: '', comments: [], reviews: [], inlineComments: [] }
+      if (channel === 'startReviewGuide') return { taskId: 10, artifactName: 'review-guide.json' }
+      if (channel === 'getChanges') return ''
+      return []
+    })
+    window.api = { invoke, on: () => () => {} } as unknown as typeof window.api
+    mounted = await mountDom(
+      <TaskDialog task={{ ...prCard, ...task }} tasks={[prCard]} columns={[column(trigger)]} board={board} epics={[]} harnesses={harnesses}
+        act={(p) => p} onClose={() => {}} />
+    )
+    await flushDom()
+    return mounted.container
+  }
+
+  /** Press the guide button at the given starting point: the card header, or the Changes tab. */
+  const generateFrom = async (c: HTMLElement, where: 'header' | 'changes') => {
+    if (where === 'changes') {
+      await clickDom([...c.querySelectorAll('[role="tab"]')].find((t) => t.textContent?.startsWith('Changes'))!)
+      await flushDom()
+    }
+    const label = where === 'header' ? '🧭 Generate review guide' : 'Generate review guide'
+    await clickDom([...c.querySelectorAll('button')].find((b) => b.textContent === label)!)
+    await flushDom()
+    await flushDom()
+  }
+  const sentGuideArgs = () => invoke.mock.calls.find((call) => call[0] === 'startReviewGuide')?.[3]
+
+  it.each(['header', 'changes'] as const)('%s: sends the card\'s own effort over the column\'s', async (where) => {
+    const c = await mountCard({ harness: 'claude', model: 'opus', effort: 'low' })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toEqual({ harness: 'claude', model: 'opus', effort: 'low' })
+  })
+
+  it.each(['header', 'changes'] as const)('%s: inherits the column\'s effort on the same harness', async (where) => {
+    const c = await mountCard({ harness: null, model: null, effort: null })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toMatchObject({ harness: 'claude', effort: 'high' })
+  })
+
+  it.each(['header', 'changes'] as const)('%s: sends no effort when the card uses another harness', async (where) => {
+    const c = await mountCard({ harness: 'codex', model: null, effort: null })
+    await generateFrom(c, where)
+    expect(sentGuideArgs()).toMatchObject({ harness: 'codex', effort: '' })
   })
 })
 

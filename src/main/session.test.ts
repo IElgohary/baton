@@ -452,6 +452,26 @@ test('throwing onSessionId and onArtifact callbacks do not crash the session', a
   err.mockRestore()
 })
 
+test('the chosen effort reaches both sessionArgs and the parser; an unset effort is undefined in both', async () => {
+  const seen: Array<{ step: 'args' | 'parser'; effort: string | undefined }> = []
+  const h: Harness = {
+    id: 'effort', name: 'Effort', bin: 'node', loginArgs: [], efforts: ['low', 'high'],
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: (o) => (seen.push({ step: 'args', effort: o.effort }), ['-e', `process.stdin.once('data', () => console.log('ok [DONE]'))`]),
+    encodeTurn: (t) => t,
+    parser: (o) => (seen.push({ step: 'parser', effort: o.effort }), { line: (l) => [{ kind: 'turn_end', ok: true, response: l }] })
+  }
+  const run = (effort?: string) => startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: 'm', effort, permission: 'read',
+    firstTurn: 'go', maxTurns: 1, idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {} }).result
+  await run('high')
+  await run(undefined)
+  // the parser is built first, then the process arguments; both see the same effort
+  expect(seen).toEqual([
+    { step: 'parser', effort: 'high' }, { step: 'args', effort: 'high' },
+    { step: 'parser', effort: undefined }, { step: 'args', effort: undefined }
+  ])
+})
+
 test.each([true, false])('interrupted turns retain streamed artifacts only for history (%s)', async (keepArtifactHistory) => {
   const saved: { name: string; content: string }[] = []
   let receivedClosingTag = false

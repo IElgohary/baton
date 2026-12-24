@@ -7,8 +7,9 @@ import type { PushEvent } from '../shared/types'
 import { createDb } from './db'
 import type { PrContext } from './prs'
 import { createReviewGuides, REVIEW_ARTIFACT, reviewGuidePrompt } from './reviewGuide'
-import { fake } from '../../test/fake-harness'
+import { fake, recordingFake } from '../../test/fake-harness'
 import { browserHarness, fakeBrowser } from '../../test/fake-browser'
+import type { Harness } from './harnesses/types'
 import type { SessionBrowser } from './session-browser'
 
 const sampleContext: PrContext = {
@@ -44,7 +45,7 @@ describe('reviewGuidePrompt', () => {
 })
 
 /** A PR card that already has a session (as after "Start session"), plus fakes for gh and git. */
-function setup(reused = true, browser?: SessionBrowser, beforeCheckout?: () => Promise<void>) {
+function setup(reused = true, browser?: SessionBrowser, beforeCheckout?: () => Promise<void>, harness: Harness = fake) {
   const db = createDb(':memory:')
   db.saveSettings({ maxConcurrency: 3, idleTimeoutMin: 1, maxTurns: 3, binPaths: {} })
   const boardId = db.createBoard('b', '/repo', 'main', 'fake')
@@ -71,7 +72,7 @@ function setup(reused = true, browser?: SessionBrowser, beforeCheckout?: () => P
       prContext: vi.fn(async () => { calls.push('context'); return sampleContext })
     },
     browser,
-    harnesses: [browser ? browserHarness : fake],
+    harnesses: [browser ? browserHarness : harness],
     resolveBin: () => process.execPath,
     spawn,
     push: (e) => events.push(e),
@@ -180,3 +181,35 @@ describe('createReviewGuides', () => {
     await until(() => db.listRuns(id)[0]?.ended_at != null)
   })
 })
+
+describe('review guide effort', () => {
+  test('the effort reaches the harness, is stored on the run and shows in the start line', async () => {
+    const rec = recordingFake()
+    const { db, id, guides } = setup(true, undefined, undefined, rec.harness)
+    await guides.start(1, 42, { harness: 'fake', model: 'guide', effort: 'high' })
+    await until(() => db.listRuns(id)[0]?.ended_at != null)
+    expect(rec.seen[0]).toMatchObject({ effort: 'high' })
+    expect(db.listRuns(id)[0]).toMatchObject({ effort: 'high' })
+    expect(JSON.stringify(db.runEvents(db.listRuns(id)[0].id))).toContain('guide · high effort')
+  })
+
+  test('without an effort the run stores none, the harness gets none and the start line is unchanged', async () => {
+    const rec = recordingFake()
+    const { db, id, guides } = setup(true, undefined, undefined, rec.harness)
+    await guides.start(1, 42, { harness: 'fake', model: 'guide' })
+    await until(() => db.listRuns(id)[0]?.ended_at != null)
+    expect(rec.seen[0].effort).toBeUndefined()
+    expect(db.listRuns(id)[0].effort).toBe('')
+    expect(JSON.stringify(db.runEvents(db.listRuns(id)[0].id))).not.toContain('effort')
+  })
+
+  test('a harness without effort levels gets no effort and the run stores none', async () => {
+    const rec = recordingFake({ efforts: undefined })
+    const { db, id, guides } = setup(true, undefined, undefined, rec.harness)
+    await guides.start(1, 42, { harness: 'fake', model: 'guide', effort: 'high' })
+    await until(() => db.listRuns(id)[0]?.ended_at != null)
+    expect(rec.seen[0].effort).toBeUndefined()
+    expect(db.listRuns(id)[0].effort).toBe('')
+  })
+})
+

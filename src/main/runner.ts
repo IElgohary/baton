@@ -10,12 +10,13 @@ import { STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
 import { bounded, collectReviewEvidence } from '../shared/reviewEvidence'
 import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
 import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
+import { effectiveEffort, modelLabel } from '../shared/effort'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatEpicDocsSection, formatUserTurn, type Attachments } from './attachments'
 import { LEGACY_STOCK_REVIEW_PROMPT, PREVIOUS_STOCK_REVIEW_PROMPT, type Db } from './db'
 import { renderEpicBackground, renderEpicContext, REVIEW_SCOPE_CHECK, SCOPE_CHECK } from './epicContext'
 import type { Git } from './git'
-import type { Harness, HarnessAttachment } from './harnesses/types'
+import { supportedEffort, type Harness, type HarnessAttachment } from './harnesses/types'
 import { CONTINUE_PROMPT, protocol, type Marker, type SessionSpec, type Spawn } from './session'
 import { startCardSession, type SessionBrowser } from './session-browser'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
@@ -293,6 +294,8 @@ interface FanoutContext {
 interface FanoutChild {
   index: number
   config: AgentRunnerConfig
+  /** The effort this runner sends and records ('' = harness default or no effort setting). */
+  effort: string
   label: string
   runId: number
   /** A process is running (or about to start) and holds a concurrency slot. */
@@ -718,6 +721,12 @@ export function createRunner(d: RunnerDeps) {
       const trigger = col.trigger && !fresh && !combining
         ? { ...col.trigger, harness: harnessId, model: task.model ?? (harnessId === col.trigger.harness ? col.trigger.model : '') }
         : { harness: harnessId, model: task.model ?? (harnessId === last?.harness ? last.model : harnessId === col.trigger?.harness ? col.trigger.model : ''), permission: 'full' as const, prompt: task.description, onSuccess: null, onFailure: null }
+      // Effort follows the model rules, but is read here and never from `trigger` (the spread above carries the column's).
+      const wantedEffort = col.trigger && !fresh && !combining
+        ? effectiveEffort(task, col.trigger, harnessId)
+        : task.effort || (harnessId === last?.harness ? last.effort ?? '' : harnessId === col.trigger?.harness ? col.trigger.effort ?? '' : '')
+      const knownHarness = d.harnesses.find((h) => h.id === harnessId)
+      const effort = knownHarness ? supportedEffort(knownHarness, wantedEffort) : ''
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
@@ -809,11 +818,11 @@ export function createRunner(d: RunnerDeps) {
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
-      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
+      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: !combining && (Boolean(col.trigger) || fresh), updateStatus: true, move: !combining && Boolean(col.trigger) && !fresh, detached: false }
       active.set(taskId, a)
-      if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
+      if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null); d.db.setRunEffort(runId, effort) }
       // New work isn't finished yet; auto-start has done its job once a session runs. The card's diff baseline
       // (`merge_base`) is deliberately kept: it is the immutable point its own changes are measured from.
       d.db.setTaskState(taskId, { finished_at: null, finish_error: null, auto_start: 0 })
@@ -995,9 +1004,9 @@ export function createRunner(d: RunnerDeps) {
 
       if (resumingCorrection) record({ kind: 'info', text: `Resumed builder session from run #${builder!.id}` })
       else if (correctionStart) record({ kind: 'info', text: `Started a fresh builder: ${correctionReason}` })
-      record({ kind: 'info', text: `${reuse || resumingCorrection ? 'Resumed' : 'Started'} ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
+      record({ kind: 'info', text: `${reuse || resumingCorrection ? 'Resumed' : 'Started'} ${harness.name} session · ${modelLabel(trigger.model, effort)} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const session = startCardSession(d.browser, taskId, {
-        harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
+        harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission, effort: effort || undefined,
         resume: reuse?.session_id ?? (resumingCorrection ? builder!.session_id ?? undefined : undefined),
         addDirs,
         firstTurn,
@@ -1072,13 +1081,13 @@ export function createRunner(d: RunnerDeps) {
       // The failed resume belongs to the same step: record it without routing the card or counting a bounce.
       d.db.finishRun(resumeActive.runId, false, resumeSummary, identity ?? undefined)
       // One fresh builder, never a resume, so it cannot trigger this fallback again. Its own failure routes normally.
-      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
+      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       a = { kind: 'agent', detached: false, stop: null, forceStop: null, runId: freshRunId, columnId: col.id, killReason: null, route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger) }
       active.set(taskId, a)
       record({ kind: 'info', text: `${resumeSummary}. Started a fresh builder instead.` })
-      record({ kind: 'info', text: `Started ${harness.name} session · ${trigger.model || 'default model'} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
+      record({ kind: 'info', text: `Started ${harness.name} session · ${modelLabel(trigger.model, effort)} · ${trigger.permission === 'read' ? 'read-only' : 'full-auto'} · ${worktree}` })
       const fallbackSession = startCardSession(d.browser, taskId, {
-        harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
+        harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission, effort: effort || undefined,
         firstTurn: blockerReferences ? `${fallbackTurn}\n\n${blockerReferences}` : fallbackTurn,
         addDirs,
         firstTurnAttachments,
@@ -1132,8 +1141,8 @@ export function createRunner(d: RunnerDeps) {
   }
 
 
-  const fanoutLabel = (index: number, harness: string, model: string) =>
-    `Runner ${index + 1} — ${harness} · ${model || 'default model'}`
+  const fanoutLabel = (index: number, harness: string, model: string, effort: string) =>
+    `Runner ${index + 1} — ${harness} · ${modelLabel(model, effort)}`
 
   const recordFanout = (taskId: number, child: FanoutChild, event: SessionEvent) => {
     if (!child.runId) return
@@ -1181,7 +1190,10 @@ export function createRunner(d: RunnerDeps) {
       const effective = resuming
         ? Array.from({ length: pendingGroup!.expected_count }, (_, i) => {
           const saved = groupRuns.find((r) => r.runner_index === i)
-          return configs[i] ?? { harness: saved?.harness ?? trigger.harness, model: saved?.model ?? trigger.model, prompt: trigger.prompt }
+          return configs[i] ?? {
+            harness: saved?.harness ?? trigger.harness, model: saved?.model ?? trigger.model,
+            effort: saved?.effort ?? trigger.effort, prompt: trigger.prompt
+          }
         })
         : configs
       const groupId = resuming
@@ -1189,8 +1201,10 @@ export function createRunner(d: RunnerDeps) {
         : d.db.createFanoutGroup({ task_id: taskId, column_id: col.id, expected_count: effective.length })
       const children: FanoutChild[] = effective.map((config, index) => {
         const harness = d.harnesses.find((h) => h.id === config.harness)
+        // Each runner sends its own effort; a card's effort never applies here (matching models).
+        const effort = harness ? supportedEffort(harness, config.effort) : ''
         return {
-          index, config, label: fanoutLabel(index, harness?.name ?? config.harness, config.model),
+          index, config, effort, label: fanoutLabel(index, harness?.name ?? config.harness, config.model, effort),
           runId: 0, live: true, terminal: false, question: false, stop: null, forceStop: null, killReason: null
         }
       })
@@ -1222,7 +1236,7 @@ export function createRunner(d: RunnerDeps) {
       } else {
         for (const child of children) {
           child.runId = d.db.createRun({
-            task_id: taskId, column_id: col.id, harness: child.config.harness, model: child.config.model,
+            task_id: taskId, column_id: col.id, harness: child.config.harness, model: child.config.model, effort: child.effort,
             fanout_group_id: groupId, runner_index: child.index, runner_label: child.label
           })
         }
@@ -1346,6 +1360,8 @@ export function createRunner(d: RunnerDeps) {
       if (!harness) throw new Error(`Unknown harness "${child.config.harness}"`)
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI (${harness.bin}) not found. Check Settings.`)
+      // Effort applies when this process starts or resumes; a reused run records the level it continues with.
+      d.db.setRunEffort(child.runId, child.effort)
 
       const basePrompt = render(reviewPrompt(ctx.column, child.config.prompt), {
         'task.title': ctx.task.title,
@@ -1384,10 +1400,10 @@ export function createRunner(d: RunnerDeps) {
 
       recordFanout(taskId, child, {
         kind: 'info',
-        text: `${resuming ? 'Resumed' : 'Started'} ${harness.name} session · ${child.config.model || 'default model'} · read-only · ${ctx.worktree}`
+        text: `${resuming ? 'Resumed' : 'Started'} ${harness.name} session · ${modelLabel(child.config.model, child.effort)} · read-only · ${ctx.worktree}`
       })
       const session = startCardSession(d.browser, taskId, {
-        harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read',
+        harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read', effort: child.effort || undefined,
         resume: reuse?.session_id ?? undefined,
         addDirs: [...new Set([...(ctx.addDirs ?? []), ...ctx.blockerDirs])],
         firstTurnAttachments: ctx.epicAttachments,

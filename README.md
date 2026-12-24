@@ -14,7 +14,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 ## Features
 
-- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. A read-only column can run several reviewers in parallel on the same card.
+- **Configurable columns.** Add, rename, reorder and delete columns. Any column can run an agent when a card enters it, read-only or full-auto, and send the card onward on success or failure. Each column picks a model and an effort level (the reasoning depth, such as low or high) for its agent, and a card can override both with its own. A read-only column can run several reviewers in parallel on the same card.
 - **Parallel reviewers.** A read-only column can define multiple runners (harness, model, prompt) that share the card's worktree and start together. The card moves on only after every runner finishes: all done → on-success, any failure → on-failure with all reviewers' labelled notes in `{{prev.summary}}`, and a question pauses the card. In a PR review, bugs are the result rather than a failure, and one reviewer without enough evidence doesn't hold up the others. Full-auto columns run exactly one agent.
 - **Workflow templates.** **+ Add workflow** starts a lane blank or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Templates use the board's agent with its default model, and can add the AGENTS.md section their prompts rely on: pick an agent and model, and a card adapts the section to your repository and commits it. The workflow's new cards wait for that card and start with its guidance; if it fails, they start without it. For **QA**, that card also checks whether the repository can run isolated browser tests; if not, the agent discusses the options with you (test library, database, locales, new dependencies) and builds what you agree.
 - **Multiple workflows per board.** Keep a Feature lane (Plan → Build → Review → Done), a Quick-fix lane (Build → Verify → Done), a Docs lane, and more on one board. A workflow is a name plus an entry column; every stage except the shared **Backlog** and **Done** belongs to exactly one lane. Pick a workflow when creating a card or approving an epic breakdown (the agent can suggest a different one per task, e.g. QA for browser tests), or drag a Backlog card onto a lane's entry stage to put it there. The header can show all lanes or filter to one, and existing boards start with a single Default workflow, so nothing changes until you add another.
@@ -55,7 +55,7 @@ Baton is a desktop app for running local coding agents through a workflow you de
 
 <img src="docs/media/epic-breakdown.png" alt="Epic dialog with an agent-proposed task list and dependencies">
 
-**Columns are configurable.** Pick a harness, model, permissions and prompt for each column, and choose where a card goes on success or failure.
+**Columns are configurable.** Pick a harness, model, effort level, permissions and prompt for each column, and choose where a card goes on success or failure. A card's own agent, model and effort override its column's; the effort list shows only the levels the chosen agent supports.
 
 <img src="docs/media/column-trigger.png" alt="Column settings: harness, model, read-only or full-auto, prompt template, success and failure routing">
 
@@ -197,6 +197,8 @@ coverage per harness.
 ### Adding a harness
 
 A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts) or [`codex.test.ts`](src/main/harnesses/codex.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness; [`codex.ts`](src/main/harnesses/codex.ts) shows a JSON-RPC one where a turn needs state from an earlier reply. Settings, the column dialog and the runner all pick it up from the registry. A harness can also implement the optional `limits` capability to report per-model or account allowances (and to say which limit kinds it cannot report); see [`src/shared/limits.ts`](src/shared/limits.ts) and `createLimits` in [`src/main/limits.ts`](src/main/limits.ts).
+
+For reasoning effort, pass `SessionOpts.effort` to the CLI when it is set (send nothing when it is empty, so the default stays the CLI's own) and declare the levels the CLI accepts in `efforts`, lowest to highest. A harness with no such setting sets `effortNote` instead, explaining why. If the CLI reports levels per model, have `probe` return them in `modelEfforts`, keyed by the ids in `models`; a probe may also take an optional `rpc` runner for catalogs that need one. See "Harnesses" in [`ARCHITECTURE.md`](ARCHITECTURE.md) for the fields and how the four built-in CLIs receive the level.
 
 ## License
 

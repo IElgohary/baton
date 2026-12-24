@@ -736,7 +736,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(50)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(51)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -2548,7 +2548,79 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(50)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(51)
+  upgraded.close()
+})
+
+test('effort on columns (one and several runners), cards and runs survives reopening a file database', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-effort-')), 'db.sqlite')
+  const db1 = createDb(file)
+  const boardId = db1.createBoard('b', '/repo', 'main', 'fake')
+  const single = db1.addColumn(boardId, 'Single')
+  const fanout = db1.addColumn(boardId, 'Fanout')
+  const base = { permission: 'read' as const, onSuccess: null, onFailure: null }
+  db1.updateColumn(single, { trigger: { ...base, harness: 'fake', model: 'opus', prompt: 'p', effort: 'high' } })
+  db1.updateColumn(fanout, { trigger: { ...base, harness: 'fake', model: '', prompt: 'p', effort: 'max', runners: [
+    { harness: 'fake', model: 'a', prompt: 'one', effort: 'low' }, { harness: 'fake', model: 'b', prompt: 'two' }] } })
+  const task = db1.createTask(boardId, db1.getBoard(boardId).columns[0].id, 'card')
+  db1.updateTask(task, { effort: 'xhigh' })
+  const run = db1.createRun({ task_id: task, column_id: single, harness: 'fake', model: 'opus', effort: 'high' })
+  db1.close()
+
+  const db2 = createDb(file)
+  const cols = db2.getBoard(boardId).columns
+  expect(cols.find((c) => c.id === single)?.trigger).toMatchObject({ harness: 'fake', effort: 'high' })
+  expect(cols.find((c) => c.id === fanout)?.trigger).toMatchObject({ harness: 'fake', effort: 'low', runners: [
+    { harness: 'fake', model: 'a', prompt: 'one', effort: 'low' }, { harness: 'fake', model: 'b', prompt: 'two' }] })
+  expect(db2.getTask(task).effort).toBe('xhigh')
+  expect(db2.listRuns(task)[0]).toMatchObject({ id: run, effort: 'high' })
+  db2.close()
+})
+
+test('card effort stores an empty string as null, runs default to empty, and setRunEffort updates a run', () => {
+  const { db, id, cols } = setup()
+  const task = db.createTask(id, cols[0].id, 't')
+  expect(db.getTask(task).effort).toBeNull()
+  db.updateTask(task, { effort: 'low' })
+  expect(db.getTask(task).effort).toBe('low')
+  db.updateTask(task, { effort: '' })
+  expect(db.getTask(task).effort).toBeNull()
+  db.updateTask(task, { effort: 'high' })
+  db.updateTask(task, { title: 'renamed' })
+  expect(db.getTask(task).effort).toBe('high') // a patch without effort leaves it alone
+
+  const run = db.createRun({ task_id: task, column_id: cols[0].id, harness: 'fake', model: '' })
+  expect(db.listRuns(task)[0].effort).toBe('')
+  db.setRunEffort(run, 'low')
+  expect(db.listRuns(task)[0].effort).toBe('low')
+})
+
+test('migrating from PRAGMA user_version = 32 adds nullable card effort and run effort defaulting to empty', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-effort-mig-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('legacy', '/repo', 'main', 'fake')
+  const [backlog, build] = db.getBoard(board).columns
+  const plain = { harness: 'fake', model: 'opus', prompt: 'p', permission: 'read' as const, onSuccess: null, onFailure: null }
+  db.updateColumn(build.id, { trigger: plain })
+  const task = db.createTask(board, backlog.id, 'existing card')
+  const run = db.createRun({ task_id: task, column_id: backlog.id, harness: 'fake', model: 'opus' })
+  const triggerBefore = db.getColumn(build.id)?.trigger
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE tasks DROP COLUMN effort; ALTER TABLE runs DROP COLUMN effort; PRAGMA user_version = 32;')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getTask(task)).toMatchObject({ title: 'existing card', effort: null })
+  expect(db.listRuns(task)[0]).toMatchObject({ id: run, model: 'opus', effort: '' })
+  expect(db.getColumn(build.id)?.trigger).toEqual(triggerBefore)
+  db.updateTask(task, { effort: 'low' })
+  expect(db.getTask(task).effort).toBe('low')
+  db.close()
+
+  const upgraded = new DatabaseSync(file)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(51)
   upgraded.close()
 })
 
@@ -2640,7 +2712,7 @@ test('epic session migration preserves existing epics and is idempotent', () => 
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 50 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 51 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
@@ -2775,4 +2847,25 @@ test('epic artifacts are saved per epic and name, and go away with the epic', ()
   expect(db.listEpicArtifacts(other)).toEqual([])
   db.deleteEpic(epic)
   expect(db.listEpicArtifacts(epic)).toEqual([])
+})
+
+test('a database the effort branch already opened (effort at version 33) still gets every later migration', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'baton-effort-branch-')), 'db.sqlite')
+  let db = createDb(file)
+  const board = db.createBoard('preview', '/repo', 'main', 'fake')
+  const task = db.createTask(board, db.getBoard(board).columns[0].id, 'card')
+  db.updateTask(task, { effort: 'high' })
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE tasks DROP COLUMN uses_epic_context; ALTER TABLE tasks DROP COLUMN epic_base_sha; PRAGMA user_version = 33;')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getTask(task).effort).toBe('high')
+  db.close()
+  const upgraded = new DatabaseSync(file)
+  expect(upgraded.prepare('SELECT effort, uses_epic_context, epic_base_sha FROM tasks').get()).toEqual({ effort: 'high', uses_epic_context: 0, epic_base_sha: null })
+  expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 51 })
+  upgraded.close()
 })

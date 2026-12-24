@@ -1,4 +1,4 @@
-import type { Harness, ParsedEvent } from '../src/main/harnesses/types'
+import type { Harness, ParsedEvent, SessionOpts } from '../src/main/harnesses/types'
 
 // Test-only: a scriptable session harness (run with `node -e`). Not imported by the app.
 
@@ -162,6 +162,7 @@ process.stdin.on('end', () => process.exit(0))
 
 export const fake: Harness = {
   id: 'fake', name: 'Fake', bin: 'node', loginArgs: [],
+  efforts: ['low', 'high'],
   probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
   sessionArgs: ({ model, resume }) => ['-e', FAKE, model, resume ?? ''],
   encodeTurn: (text) => JSON.stringify({ text }),
@@ -198,6 +199,12 @@ export const fake: Harness = {
   })
 }
 
+/** The fake harness (with `overrides`), recording the options of every session it starts: what reaches the CLI. */
+export function recordingFake(overrides: Partial<Harness> = {}) {
+  const seen: SessionOpts[] = []
+  const harness: Harness = { ...fake, ...overrides, sessionArgs: (o) => { seen.push(o); return fake.sessionArgs(o) } }
+  return { seen, harness }
+}
 
 // Claude's CLI wire format, for the real Electron app in browser QA. All state is under its temporary data folder.
 export function fakeClaude(node: string, root: string): string {

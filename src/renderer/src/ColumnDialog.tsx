@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerification, HarnessInfo, Task, Trigger } from '../../shared/types'
 import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
 import { call, type Act } from './api'
+import { EffortSelect } from './EffortSelect'
 import { Modal } from './Modal'
 import { useMobileLayout } from './useMobileLayout'
 
@@ -81,6 +82,7 @@ export function triggerFromRunners(base: Trigger, runners: AgentRunnerConfig[]):
     harness: first.harness,
     model: first.model,
     prompt: first.prompt,
+    effort: first.effort,
     runners: runners.length > 1 ? runners : undefined
   })
 }
@@ -303,7 +305,7 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
                     <div className="flex gap-3">
                       <label className="flex-1">
                         <span className="label">Harness</span>
-                        <select className="input" value={r.harness} onChange={(e) => setRunner(i, { harness: e.target.value, model: '' })}>
+                        <select className="input" value={r.harness} onChange={(e) => setRunner(i, { harness: e.target.value, model: '', effort: undefined })}>
                           {harnesses.map((h) => (
                             <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>
                           ))}
@@ -317,6 +319,8 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
                           {harness?.models.map((m) => <option key={m} value={m} />)}
                         </datalist>
                       </label>
+                      <EffortSelect className="w-40" harness={harness} model={r.model} value={r.effort ?? ''}
+                        onChange={(effort) => setRunner(i, { effort: effort || undefined })} />
                     </div>
                     <label>
                       <span className="label">Prompt</span>

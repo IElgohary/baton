@@ -11,7 +11,7 @@ import { normalizeCharge, normalizeTokenCounts } from '../../shared/analytics'
 
 import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits'
 import { numberFrom, unavailable } from './limits-util'
-import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent, type RunRpc } from './types'
 
 const READ_TOOLS = ['read', 'grep', 'find', 'ls']
 const READ_ONLY_ARGS = ['--tools', READ_TOOLS.join(','), '--no-mcp', '--no-approve']
@@ -34,6 +34,65 @@ const DIALOGS = new Set(['select', 'confirm', 'input', 'editor'])
 
 /** One isolated, session-less RPC process for the model catalog. */
 const RPC_LINES = [JSON.stringify({ id: 'models', type: 'get_available_models' })]
+const CATALOG_ARGS = ['--mode', 'rpc', '--no-session']
+
+/** Thinking levels in order, lowest to highest: `--thinking` accepts these (`pi --help`, pi 1.8.0). */
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * The levels a catalog model offers, as pi itself computes them (pi-ai `getSupportedThinkingLevels`): a model
+ * that is not a reasoning model offers only `off`, which is no real choice, so it gets `[]`. A `null` in
+ * `thinkingLevelMap` hides a level; `xhigh` and `max` are offered only when the map gives them a value.
+ */
+function thinkingEfforts(model: any): string[] {
+  if (!model?.reasoning) return []
+  const map: Record<string, unknown> = model.thinkingLevelMap && typeof model.thinkingLevelMap === 'object' ? model.thinkingLevelMap : {}
+  return THINKING_LEVELS.filter((level) => {
+    const mapped = map[level]
+    if (mapped === null) return false
+    if (level === 'xhigh' || level === 'max') return mapped !== undefined
+    return true
+  })
+}
+
+/** The provider and `provider/id` name (the id `pi --list-models` prints); null when either part is missing. */
+function catalogId(model: any): { provider: string; name: string } | null {
+  const provider = typeof model?.provider === 'string' && model.provider.trim() !== '' ? model.provider.trim() : null
+  const id = typeof model?.id === 'string' && model.id.trim() !== '' ? model.id.trim() : null
+  return provider === null || id === null ? null : { provider, name: `${provider}/${id}` }
+}
+
+/** The `get_available_models` response in an RPC stdout, or null when there is none. */
+function catalogResponse(stdout: string): any | null {
+  for (const line of stdout.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const message = JSON.parse(line)
+      if (message?.id === 'models' && message.type === 'response') return message
+    } catch { /* a log line or an extension request */ }
+  }
+  return null
+}
+
+/**
+ * Per-model levels from the catalog RPC. Best effort: any failure leaves them out, and the rest of the probe
+ * (version, sign-in, models) stands without them.
+ */
+async function catalogEfforts(rpc: RunRpc | undefined): Promise<Record<string, string[]> | undefined> {
+  if (!rpc) return undefined
+  try {
+    const response = catalogResponse((await rpc(CATALOG_ARGS, RPC_LINES, { timeoutMs: 15_000 })).stdout)
+    if (response?.success !== true || !Array.isArray(response.data?.models)) return undefined
+    const modelEfforts: Record<string, string[]> = {}
+    for (const model of response.data.models) {
+      const key = catalogId(model)
+      if (key !== null) modelEfforts[key.name] = thinkingEfforts(model)
+    }
+    return Object.keys(modelEfforts).length > 0 ? modelEfforts : undefined
+  } catch {
+    return undefined
+  }
+}
 
 type Content = { type: string; text?: string }
 type AssistantUsage = {
@@ -74,9 +133,11 @@ export const pi: Harness = {
   bin: 'pi',
   browser: { full: true, read: true },
   loginArgs: [], // interactive pi; sign in with /login
+  // `pi --help` (1.8.0): `--thinking <level>`. Per-model levels come from the catalog RPC in `probe`.
+  efforts: THINKING_LEVELS,
 
-  async probe(run) {
-    const [v, m] = await Promise.all([run(['--version']), run(['--list-models'])])
+  async probe(run, rpc) {
+    const [v, m, modelEfforts] = await Promise.all([run(['--version']), run(['--list-models']), catalogEfforts(rpc)])
     // `pi --list-models` prints a table: "provider  model  context …"; models are addressed as provider/model.
     const models = m.stdout.split('\n').slice(1).map((l) => l.trim().split(/\s+/)).filter((c) => c.length >= 2 && c[0]).map((c) => `${c[0]}/${c[1]}`)
     const loggedIn = m.code === 0 && models.length > 0
@@ -84,20 +145,14 @@ export const pi: Harness = {
       version: v.code === 0 ? v.stdout.trim() : null,
       loggedIn,
       detail: loggedIn ? `${models.length} models` : (m.stderr || m.stdout).trim().slice(0, 300) || 'No models available: sign in with /login in pi',
-      models
+      models,
+      ...(modelEfforts ? { modelEfforts } : {})
     }
   },
 
   async limits(_run, rpc): Promise<LimitReport> {
-    const exchange = await rpc(['--mode', 'rpc', '--no-session'], RPC_LINES, { timeoutMs: 15_000 })
-    let response: any = null
-    for (const line of exchange.stdout.split('\n')) {
-      if (!line.trim()) continue
-      try {
-        const message = JSON.parse(line)
-        if (message?.id === 'models' && message.type === 'response') { response = message; break }
-      } catch { /* a log line or an extension request */ }
-    }
+    const exchange = await rpc(CATALOG_ARGS, RPC_LINES, { timeoutMs: 15_000 })
+    const response = catalogResponse(exchange.stdout)
     if (response === null) {
       throw new Error(`pi did not answer get_available_models: ${(exchange.stderr || 'no output').trim().slice(0, 200)}`)
     }
@@ -107,11 +162,10 @@ export const pi: Harness = {
 
     const models: any[] = Array.isArray(response.data?.models) ? response.data.models : []
     const records = models.flatMap((model): ContextWindowLimitReading[] => {
-      const provider = typeof model?.provider === 'string' && model.provider.trim() !== '' ? model.provider.trim() : null
-      const id = typeof model?.id === 'string' && model.id.trim() !== '' ? model.id.trim() : null
+      const found = catalogId(model)
       const maxTokens = numberFrom(model?.contextWindow)
-      if (provider === null || id === null || maxTokens === null || maxTokens <= 0) return []
-      const name = `${provider}/${id}`
+      if (found === null || maxTokens === null || maxTokens <= 0) return []
+      const { provider, name } = found
       return [{ schemaVersion: 1, kind: 'context_window', provider, model: name, scope: { kind: 'model', id: name }, maxTokens, usedTokens: null }]
     })
     if (records.length === 0) throw new Error('pi reported no models with a context window')
@@ -130,10 +184,11 @@ export const pi: Harness = {
     }
   },
 
-  sessionArgs({ model, permission, resume, browser }) {
+  sessionArgs({ model, permission, resume, browser, effort }) {
     return [
       '--mode', 'rpc',
       ...(model ? ['--model', model] : []),
+      ...(effort ? ['--thinking', effort] : []),
       ...(resume ? ['--session', resume] : []),
       // Fail closed: anything but an explicit 'full' gets the read-only tool set. pi never asks before tool calls.
       ...(permission === 'full' ? [] : browser ? READ_BROWSER_ARGS : READ_ONLY_ARGS),

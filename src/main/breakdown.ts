@@ -1,11 +1,12 @@
 import { EPIC_TASKS_ARTIFACT as DRAFT_ARTIFACT, type Breakdown, type DraftTask, type NotifyKind, type PushEvent } from '../shared/types'
 import { join } from 'node:path'
 import { buildEpicSessionAttribution } from '../shared/analytics'
+import { modelLabel } from '../shared/effort'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import { renderEpicContext, SELF_CONTAINED_CARDS } from './epicContext'
 import type { Git } from './git'
-import type { Harness, HarnessAttachment } from './harnesses/types'
+import { supportedEffort, type Harness, type HarnessAttachment } from './harnesses/types'
 import { protocol, startSession, type Marker, type Spawn } from './session'
 
 export interface BreakdownDeps {
@@ -166,6 +167,8 @@ interface EpicSession extends Breakdown {
   sessionId: string | null
   harnessId: string
   model: string
+  /** Effort the session runs with ('' = harness default). Kept so a resumed turn sends the same level. */
+  effort: string
   /** The prompt sent on the first turn (before the harness note and protocol), reused when no session id exists. */
   promptBase: string
   /** Attachments present when the session started. */
@@ -305,7 +308,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     let session: ReturnType<typeof startSession>
     try {
       session = startSession({
-        harness, bin, cwd: s.cwd, model: s.model, permission: 'read',
+        harness, bin, cwd: s.cwd, model: s.model, effort: s.effort || undefined, permission: 'read',
         resume,
         addDirs: d.attachments?.readDirs(null, epicId),
         firstTurn,
@@ -458,7 +461,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     }).catch((e) => fail(epicId, s, e))
   }
 
-  function start(epicId: number, harnessId: string, model: string, mode: Mode, message?: string) {
+  function start(epicId: number, harnessId: string, model: string, mode: Mode, effort?: string, message?: string) {
     const previous = state.get(epicId)
     if (previous?.running) throw new Error('A session is already running for this epic')
     if (previous?.question) throw new Error('The agent is waiting for an answer: answer or discard its question first')
@@ -481,7 +484,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     const s: EpicSession = {
       dbSessionId: d.db.createEpicSession(epicId, mode, harness.id, model),
       running: true, events: previousChat ? [...previousChat.events] : [], error: null, question: null, mode,
-      sessionId: previousChat?.harnessId === harnessId && previousChat.model === model ? previousChat.sessionId : null, harnessId: harness.id, model,
+      sessionId: previousChat?.harnessId === harnessId && previousChat.model === model ? previousChat.sessionId : null, harnessId: harness.id, model, effort: supportedEffort(harness, effort),
       promptBase, epicAttachments,
       qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, designArtifact: null, stopped: null,
       chatHistory: previousChat ? [...previousChat.chatHistory] : [], descriptionAtStart: epic.description,
@@ -506,7 +509,7 @@ export function createBreakdowns(d: BreakdownDeps) {
   function recordStarted(epicId: number, s: EpicSession, harness: Harness, base: string) {
     const event: Breakdown['events'][number] = {
       kind: 'info',
-      text: `Started ${harness.name} ${modeLabel(s.mode).toLowerCase()} session · ${s.model || 'default model'} · read-only · ${base} · ${s.cwd}`
+      text: `Started ${harness.name} ${modeLabel(s.mode).toLowerCase()} session · ${modelLabel(s.model, s.effort)} · read-only · ${base} · ${s.cwd}`
     }
     s.events.push(event)
     d.db.addEpicSessionEvent(s.dbSessionId, event)
@@ -521,18 +524,18 @@ export function createBreakdowns(d: BreakdownDeps) {
         : { running: false, events: [], error: null, question: null }
     },
 
-    start(epicId: number, harnessId: string, model: string) {
-      start(epicId, harnessId, model, 'breakdown')
+    start(epicId: number, harnessId: string, model: string, effort?: string) {
+      start(epicId, harnessId, model, 'breakdown', effort)
     },
 
     /** An interactive session that interviews the user, then saves the epic spec as epic.md. */
-    startBrainstorm(epicId: number, harnessId: string, model: string) {
-      start(epicId, harnessId, model, 'brainstorm')
+    startBrainstorm(epicId: number, harnessId: string, model: string, effort?: string) {
+      start(epicId, harnessId, model, 'brainstorm', effort)
     },
-    chat(epicId: number, harnessId: string, model: string, text: string) {
+    chat(epicId: number, harnessId: string, model: string, text: string, effort?: string) {
       const message = text.trim()
       if (!message) throw new Error('Write a message first')
-      start(epicId, harnessId, model, 'chat', message)
+      start(epicId, harnessId, model, 'chat', effort, message)
     },
 
     /** Send the user's answer to a session paused on [QUESTION], resuming the same harness session when possible. */
