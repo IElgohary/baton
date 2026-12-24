@@ -157,4 +157,3 @@ export const limitsSnapshot: LimitsSnapshot = {
 export const boardPath: AnalyticsPath = { scope: 'board', boardId: 8, ticketId: null, ticketTitle: null }
 export const ticketPath: AnalyticsPath = { scope: 'ticket', boardId: 8, ticketId: 12, ticketTitle: 'Fix login' }
 export const chatPath: AnalyticsPath = { scope: 'chat', boardId: 8, ticketId: 12, ticketTitle: 'Fix login' }
-

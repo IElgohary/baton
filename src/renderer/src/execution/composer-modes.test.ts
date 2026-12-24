@@ -22,4 +22,3 @@ describe('composerCall', () => {
     expect(composerModes(null, false).map(composerCall)).toEqual(['newTaskSession'])
   })
 })
-

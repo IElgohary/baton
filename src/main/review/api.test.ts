@@ -279,4 +279,3 @@ test('getPrDetails refuses an unlinked card through the service without creating
   expect(db.getBoard(boardId).tasks).toHaveLength(countBefore)
   expect(db.getTask(taskId).title).toBe('Regular card')
 })
-

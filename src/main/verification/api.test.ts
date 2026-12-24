@@ -256,4 +256,3 @@ test('updateBoardScripts accepts legacy field names but stores one canonical scr
   expect(db.getVerificationConfig(boardId)).toEqual({ verification_required: 1, verification_checks: scripts })
   expect(db.getBoard(boardId).board).toMatchObject({ scripts_required: 1, scripts })
 })
-

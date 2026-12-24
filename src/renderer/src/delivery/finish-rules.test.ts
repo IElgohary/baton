@@ -20,4 +20,3 @@ describe('finishButtonLabel', () => {
     expect(finishButtonLabel({ finish_mode: 'notify', base_branch: 'main' }, { pr_url: null })).toBe('✓ Finish')
   })
 })
-

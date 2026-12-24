@@ -81,4 +81,3 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(() => api.createWorkflowFromTemplate(boardId, 'pr-review', 'Review PR', null)).toThrow(/4 parallel sessions/)
   expect(count()).toBe(before)
 })
-
