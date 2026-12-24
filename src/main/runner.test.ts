@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
@@ -704,12 +704,59 @@ ${'d'.repeat(75_000)}DIFF TAIL`, truncated: false })
   await until(() => db.getTask(id).status === 'succeeded')
   const text = userTurns(db, id)[0]
   for (const part of ['Head branch: feature-branch', 'Base branch: target-branch', 'CI: SUCCESS',
-    diffStart, 'Head revision: verified (pr-revision)', 'GitHub diff was truncated by the collector', 'Description truncated']) {
+    diffStart, 'Head revision: verified (pr-revision)', 'Full diff saved to', 'Description truncated']) {
     expect(text).toContain(part)
   }
   expect(text).not.toContain('DESCRIPTION TAIL')
   expect(text).not.toContain('DIFF TAIL')
   expect(text.length).toBeLessThan(45_000)
+})
+
+const bigPrEvidence = (number: number, extra: Partial<PrReviewEvidence> = {}): PrReviewEvidence => ({
+  ...passingPrEvidence(number), diff: { available: true, value: `${'d'.repeat(30_000)}DIFF TAIL` }, ...extra
+})
+/** The diff file a review turn points its reader at. */
+const diffFile = (turn: string) => turn.match(/Full diff saved to (.+\.diff)$/m)?.[1] ?? ''
+
+test('a PR diff too long for the prompt is saved to a file every reviewer can read', async () => {
+  const addDirs: string[][] = []
+  const harness: Harness = { ...fake, sessionArgs: (options) => { addDirs.push(options.addDirs ?? []); return fake.sessionArgs(options) } }
+  const { db, boardId, review, runner, trigger } = setup({ harnesses: [harness], collectPrReviewEvidence: async (_repo, number) => bigPrEvidence(number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: fanoutTrigger([{ model: 'echo', prompt: 'First' }, { model: 'echo', prompt: 'Second' }]) })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turns = db.listRuns(id).map((run) => firstUserTurn(db, run.id))
+  expect(turns).toHaveLength(2)
+  for (const turn of turns) {
+    expect(turn).not.toContain('DIFF TAIL')
+    expect(readFileSync(diffFile(turn), 'utf8')).toBe(`${'d'.repeat(30_000)}DIFF TAIL`)
+  }
+  expect(addDirs).toHaveLength(2)
+  for (const dirs of addDirs) expect(dirs).toContain(dirname(diffFile(turns[0])))
+})
+
+test('a single PR reviewer can read the diff file, and is told when even the file is incomplete', async () => {
+  const addDirs: string[][] = []
+  const harness: Harness = { ...fake, sessionArgs: (options) => { addDirs.push(options.addDirs ?? []); return fake.sessionArgs(options) } }
+  const { db, boardId, review, runner, trigger } = setup({ harnesses: [harness], collectPrReviewEvidence: async (_repo, number) => bigPrEvidence(number, { diffTruncated: true }) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review it') })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const turn = userTurns(db, id)[0]
+  expect(turn).toContain('the file holds only the start of the diff')
+  expect(addDirs[0]).toContain(dirname(diffFile(turn)))
+})
+
+test('a PR diff that fits in the prompt writes no file', async () => {
+  const { db, boardId, review, runner, trigger, root } = setup({ collectPrReviewEvidence: async (_repo, number) => passingPrEvidence(number) })
+  db.updateColumn(review.id, { review_role: 'pr-review', trigger: trigger('echo', 'Review it') })
+  const id = db.createTask(boardId, review.id, 'PR #37')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(userTurns(db, id)[0]).not.toContain('Full diff saved to')
+  expect(existsSync(join(root, '.handoffs'))).toBe(false)
 })
 
 test('a resumed Review gets one fresh evidence snapshot appended to its answer turn', async () => {
