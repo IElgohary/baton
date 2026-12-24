@@ -1,7 +1,7 @@
 /**
- * Bounds and syntax for board scripts. The main process's argument checks (app/api.ts, app/ipc-args.ts) and the board
- * editor (Board.tsx) both enforce these, so they share one definition of each value. Each caller keeps its own
- * checks and error messages.
+ * Bounds and syntax for board scripts. The main process's argument checks (verification/api.ts and
+ * verification/script-config.ts) and the board editor (Board.tsx) both enforce these, so they share one definition of
+ * each value. Each caller keeps its own checks and error messages.
  */
 
 /** Most scripts on a board; also the most args one script may have. */

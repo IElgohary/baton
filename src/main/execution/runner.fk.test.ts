@@ -16,7 +16,7 @@ import { createRunner, type RunnerDeps } from './runner'
  * Trigger (confirmed, pre-fix): `api.deleteTask`/`api.deleteBoard` kill the session
  * (`runner.forget`) and then call `finisher.cleanup(id, { waitForStop: true })`,
  * but swallow cleanup's "still running" refusal with `.catch(() => {})` and delete
- * the row anyway (src/main/app/api.ts). Deleting the task cascades runs (and, through
+ * the row anyway (src/main/app/delete.ts). Deleting the task cascades runs (and, through
  * `runs`, run_events). The session keeps streaming; the next parsed stdout line
  * calls `record` → `appendEvent` against the now-missing run, and because `record`
  * runs inside the stdout `'data'` handler the throw becomes an uncaught
