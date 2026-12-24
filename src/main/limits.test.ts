@@ -3,7 +3,7 @@ import type {
   ContextWindowLimitReading,
   LimitReport,
   QuotaLimitReading
-} from '../shared/limits'
+} from '../shared/usage/limits'
 import { createLimits, DEFAULT_LIMIT_STALE_AFTER_MS } from './limits'
 import type { Harness } from './harnesses/types'
 

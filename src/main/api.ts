@@ -3,13 +3,21 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path
 import { existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { normalizeGuidePath } from '../shared/reviewGuide'
-import type { AnalyticsQuery } from '../shared/analytics'
-import { MAX_SUGGESTED_ACTION } from '../shared/blockers'
-import { NOTIFY_KINDS, type AddPrCommentInput, type Attachment, type AttachmentScope, type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type Column, type ColumnScript, type ColumnVerification, type DraftTask, type FinishMode, type HarnessInfo, type OverviewResponse, type PrCommentDraft, type RemoteAccess, type SearchOptions, type Settings, type SubmitPrReviewInput, type TaskVerification, type TaskVerificationOverride, type Trigger, type UploadAttachmentInput, type VerificationCheck, type Workflow } from '../shared/types'
-import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/columns'
-import { isPreflightCheck, resolveScriptSelection } from '../shared/verification'
-import { agentsMdTaskDescription, workflowTemplate } from '../shared/workflowTemplates'
+import { normalizeGuidePath } from '../shared/review/reviewGuide'
+import type { AnalyticsQuery } from '../shared/usage/analytics'
+import { ENV_NAME, FORBIDDEN_GIT_ENV, MAX_CHECK_ID, MAX_CHECK_NAME, MAX_COMMAND, MAX_ENV_ENTRIES, MAX_ENV_KEY, MAX_ENV_VALUE, MAX_SUGGESTED_ACTION, MAX_VERIFICATION_CHECKS, MAX_VERIFICATION_TIMEOUT_SECONDS } from '../shared/verification/script-rules'
+import { NOTIFY_KINDS, type RemoteAccess, type Settings } from '../shared/settings/types'
+import { type AddPrCommentInput, type PrCommentDraft, type SubmitPrReviewInput } from '../shared/review/types'
+import { type Attachment, type AttachmentScope, type UploadAttachmentInput } from '../shared/attachments/types'
+import { type BoardScript, type BoardScriptConfig, type BoardVerificationConfig, type ColumnScript, type ColumnVerification, type TaskVerification, type TaskVerificationOverride, type VerificationCheck } from '../shared/verification/types'
+import { type Column, type FinishMode, type Trigger, type Workflow } from '../shared/board/types'
+import { type DraftTask } from '../shared/epics/types'
+import { type HarnessInfo } from '../shared/harnesses/types'
+import { type OverviewResponse } from '../shared/overview/types'
+import { type SearchOptions } from '../shared/search/types'
+import { ADHOC_PROMPT, canonicalTrigger, isVerifyColumn, validateTriggerShape } from '../shared/board/columns'
+import { isPreflightCheck, resolveScriptSelection } from '../shared/verification/verification'
+import { agentsMdTaskDescription, workflowTemplate } from '../shared/board/workflowTemplates'
 import type { AttachmentTarget, Attachments } from './attachments'
 import { compactDraft, type Breakdowns } from './breakdown'
 import type { Finisher } from './finish'
@@ -63,16 +71,7 @@ export const VERIFY_DESCRIPTION = `Every task in this epic is done, and this wor
 3. Ask the user to check the app by hand ([QUESTION]), listing what to look at.
 4. Once they confirm, list the epic's pull requests in the order they should be merged. Do not merge them.`
 
-const MAX_VERIFICATION_CHECKS = 100
 const MAX_OVERRIDE_REASON = 10_000
-const MAX_CHECK_ID = 200
-const MAX_CHECK_NAME = 500
-const MAX_COMMAND = 4096
-const MAX_ENV_KEY = 200
-const MAX_ENV_VALUE = 10_000
-const MAX_TIMEOUT_SECONDS = 3600
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
-const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
 const CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'preflight', 'suggestedAction', 'timeoutSeconds'] as const
 const REQUIRED_CHECK_FIELDS = ['id', 'name', 'cmd', 'args', 'cwd', 'env', 'required', 'timeoutSeconds'] as const
 
@@ -132,13 +131,13 @@ const inside = (root: string, target: string) => {
 function validVerificationEnv(env: unknown, checkId: string): Record<string, string> {
   if (!isRecord(env)) throw new Error(`Invalid env for verification check "${checkId}"`)
   const entries = Object.entries(env)
-  if (entries.length > 100) throw new Error(`Too many env overrides for verification check "${checkId}"`)
+  if (entries.length > MAX_ENV_ENTRIES) throw new Error(`Too many env overrides for verification check "${checkId}"`)
   const normalized: Record<string, string> = {}
   for (const [key, value] of entries) {
     if (key.length > MAX_ENV_KEY || !ENV_NAME.test(key)) {
       throw new Error(`Invalid environment variable name "${key}" for verification check "${checkId}"`)
     }
-    if (GIT_MOUNT_OVERRIDES.has(key.toUpperCase())) {
+    if (FORBIDDEN_GIT_ENV.has(key.toUpperCase())) {
       throw new Error(`Verification check "${checkId}" may not override ${key.toUpperCase()}`)
     }
     if (typeof value !== 'string' || value.length > MAX_ENV_VALUE || hasNullByte(value)) {
@@ -180,8 +179,8 @@ function validVerificationCheck(check: unknown, repoPath: string, ids: Set<strin
     }
   }
   if (!Number.isInteger(check.timeoutSeconds) || (check.timeoutSeconds as number) < 1
-    || (check.timeoutSeconds as number) > MAX_TIMEOUT_SECONDS) {
-    throw new Error(`Verification check "${id}" timeoutSeconds must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}`)
+    || (check.timeoutSeconds as number) > MAX_VERIFICATION_TIMEOUT_SECONDS) {
+    throw new Error(`Verification check "${id}" timeoutSeconds must be an integer from 1 to ${MAX_VERIFICATION_TIMEOUT_SECONDS}`)
   }
   return {
     id,
@@ -411,7 +410,7 @@ export function createApi(d: ApiDeps) {
     updatePrCommentDraft(
       taskId: number,
       draftId: string,
-      patch: { body?: string; status?: import('../shared/types').PrCommentDraftStatus }
+      patch: { body?: string; status?: import('../shared/review/types').PrCommentDraftStatus }
     ) {
       return d.db.updatePrCommentDraft(taskId, draftId, patch)
     },

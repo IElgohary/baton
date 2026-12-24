@@ -3,17 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDb } from './db'
+import { buildPrSeedPrompt, createPrs, MAX_DIFF_CHARS, type GhRunner } from './prs'
 import {
   applyPrCommentDraftPatch,
-  buildPrSeedPrompt,
-  createPrs,
-  MAX_DIFF_CHARS,
   parsePrCommentDrafts,
   PR_COMMENTS_ARTIFACT,
-  transitionPrCommentDraft,
-  type GhRunner
-} from './prs'
-import type { Task } from '../shared/types'
+  transitionPrCommentDraft
+} from '../shared/review/comment-drafts'
+import type { Task } from '../shared/board/types'
 import type { ExecResult } from './harnesses/types'
 
 function fakeGh(handler: (args: string[], cwd: string) => ExecResult) {

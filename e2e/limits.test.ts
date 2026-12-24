@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { harnesses } from '../src/main/harnesses'
+import { harnesses } from '../src/main/harnesses/index'
 import { createLimits } from '../src/main/limits'
 import { exec, runRpc, which } from '../src/main/proc'
 

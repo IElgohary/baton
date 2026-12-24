@@ -11,7 +11,7 @@ import {
   type LimitStatus,
   type LimitUnavailable,
   type SharedLimitRecord
-} from '../shared/limits'
+} from '../shared/usage/limits'
 import type { ExecResult, Harness } from './harnesses/types'
 import { runRpc as runRpcProcess } from './proc'
 

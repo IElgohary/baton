@@ -1,5 +1,7 @@
-import { EPIC_STATUS_LABELS, deriveEpicStatuses } from '../shared/epicStatus'
-import type { EpicStatus, NotifyKind, PushEvent } from '../shared/types'
+import { EPIC_STATUS_LABELS, deriveEpicStatuses } from '../shared/epics/epicStatus'
+import type { EpicStatus } from '../shared/epics/types'
+import type { NotifyKind } from '../shared/settings/types'
+import type { PushEvent } from '../shared/app/types'
 import type { Db } from './db'
 
 export interface EpicWatchDeps {

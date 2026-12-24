@@ -4,17 +4,22 @@ import {
   buildPrReviewAttribution,
   buildTicketChatAttribution,
   type TicketChatTrigger
-} from '../shared/analytics'
-import type { AgentRunnerConfig, Board, Column, NotifyKind, PushEvent, Run, SessionEvent, Task, TaskBlocker, VerificationRun } from '../shared/types'
-import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/blockers'
-import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/columns'
-import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification'
+} from '../shared/usage/analytics'
+import type { AgentRunnerConfig, Board, Column, Task } from '../shared/board/types'
+import type { NotifyKind } from '../shared/settings/types'
+import type { PushEvent } from '../shared/app/types'
+import type { Run, SessionEvent } from '../shared/execution/types'
+import type { TaskBlocker, VerificationRun } from '../shared/verification/types'
+import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../shared/verification/blockers'
+import { isFanout, runnerConfigs, validateTriggerShape } from '../shared/board/columns'
+import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../shared/verification/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from './attachments'
 import type { Db } from './db'
 import type { Git } from './git'
 import type { Harness, HarnessAttachment } from './harnesses/types'
-import { protocol, startSession, type Marker, type Spawn } from './session'
-import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from './prs'
+import { startSession, type Spawn } from './session'
+import { protocol, type Marker } from '../shared/execution/protocol'
+import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from '../shared/review/comment-drafts'
 import type { Verifier } from './verify'
 
 export interface RunnerDeps {
