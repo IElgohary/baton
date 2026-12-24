@@ -1,5 +1,5 @@
 import type { Api } from '../../main/api'
-import type { PushEvent } from '../../shared/types'
+import type { PushEvent } from '../../shared/app/types'
 
 declare global {
   interface Window {

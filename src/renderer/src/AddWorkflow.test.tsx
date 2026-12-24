@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest'
-import type { BoardData, HarnessInfo } from '../../shared/types'
+import type { BoardData } from '../../shared/board/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
 import { BoardHeader, freeWorkflowName } from './Board'
 import { clickDom, mountDom, typeInto } from './testDom'
 

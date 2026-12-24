@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
-import type { NotifyKind, PushEvent } from '../shared/types'
+import type { NotifyKind } from '../shared/settings/types'
+import type { PushEvent } from '../shared/app/types'
 import { createDb, type Db } from './db'
 import { createEpicWatcher } from './epic-watch'
 

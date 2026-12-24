@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Board, HarnessInfo, PrCheckStatus, PrReviewDecision, PrState, PrSummary, Task } from '../../shared/types'
+import type { Board, Task } from '../../shared/board/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
+import type { PrCheckStatus, PrReviewDecision, PrState, PrSummary } from '../../shared/review/types'
 import { call } from './api'
 import { TONE, type Tone } from './status'
 import { Pill } from './StatusBadge'

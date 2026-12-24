@@ -1,16 +1,10 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import type {
-  Board,
-  Column,
-  Epic,
-  OverviewEpicItem,
-  OverviewResponse,
-  OverviewTaskItem,
-  Run,
-  Task
-} from '../../shared/types'
+import type { Board, Column, Task } from '../../shared/board/types'
+import type { Epic } from '../../shared/epics/types'
+import type { OverviewEpicItem, OverviewResponse, OverviewTaskItem } from '../../shared/overview/types'
+import type { Run } from '../../shared/execution/types'
 import { Overview, overviewAction } from './Overview'
 
 const board = (id = 1, name = 'alpha'): Board => ({

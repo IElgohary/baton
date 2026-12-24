@@ -1,4 +1,4 @@
-import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/workflowTemplates'
+import { STOCK_BUILD_PROMPT, STOCK_PLAN_PROMPT, STOCK_REVIEW_PROMPT } from '../shared/board/workflowTemplates'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ANALYTICS_ACTIVITY_KINDS,
@@ -37,15 +37,23 @@ import {
   type TokenCounts,
   type UsageObservation,
   type UsageSemantics
-} from '../shared/analytics'
-import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/pricing'
-import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/columns'
-import type { Breakdown, OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, Artifact, Attachment, AttachmentScope, Attention, InboxItem, Board, BoardData, BoardScript, BoardScriptConfig, BoardSummary, BoardVerificationConfig, Column, ColumnScript, ColumnVerification, DraftTask, Epic, EpicSearchResult, FanoutGroup, FanoutOutcome, FanoutStatus, FinishMode, PrCommentDraft, PrCommentDraftStatus, Run, SearchOptions, SearchResult, SearchSubHit, SessionEvent, Settings, SharedColumnRole, Task, TaskBlocker, TaskSearchResult, TaskStatus, TaskVerificationOverride, TaskVerificationOverrideInput, Trigger, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput, Workflow } from '../shared/types'
-import { defaultWorkflow } from '../shared/workflows'
-import { deriveEpicStatus } from '../shared/epicStatus'
-import { applyPrCommentDraftPatch } from './prs'
-import { MARK_START, buildRunSearchText, formatFtsSnippet, highlightTerms, makeHighlightedExcerpt, parseSearchQuery, toFtsPhrase, toLikeContains } from './search'
-import { blockerSummary } from '../shared/blockers'
+} from '../shared/usage/analytics'
+import { priceUsage, type PricingCoverage, type PricingCatalog } from '../shared/usage/pricing'
+import { ADHOC_PROMPT, canonicalTrigger, validateTriggerShape } from '../shared/board/columns'
+import type { Breakdown, DraftTask, Epic } from '../shared/epics/types'
+import type { OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, InboxItem } from '../shared/overview/types'
+import type { Artifact, FanoutGroup, FanoutOutcome, FanoutStatus, Run, SessionEvent } from '../shared/execution/types'
+import type { Attachment, AttachmentScope } from '../shared/attachments/types'
+import type { Attention, Board, BoardData, BoardSummary, Column, FinishMode, SharedColumnRole, Task, TaskStatus, Trigger, Workflow } from '../shared/board/types'
+import type { BoardScript, BoardScriptConfig, BoardVerificationConfig, ColumnScript, ColumnVerification, TaskBlocker, TaskVerificationOverride, TaskVerificationOverrideInput, VerificationCheck, VerificationEvidence, VerificationOutcome, VerificationOutput, VerificationOutputInput, VerificationOverride, VerificationOverrideInput, VerificationRun, VerificationRunInput } from '../shared/verification/types'
+import type { EpicSearchResult, SearchOptions, SearchResult, SearchSubHit, TaskSearchResult } from '../shared/search/types'
+import type { PrCommentDraft, PrCommentDraftStatus } from '../shared/review/types'
+import type { Settings } from '../shared/settings/types'
+import { defaultWorkflow } from '../shared/board/workflows'
+import { deriveEpicStatus } from '../shared/epics/epicStatus'
+import { applyPrCommentDraftPatch } from '../shared/review/comment-drafts'
+import { MARK_START, buildRunSearchText, formatFtsSnippet, highlightTerms, makeHighlightedExcerpt, parseSearchQuery, toFtsPhrase, toLikeContains } from '../shared/search/text'
+import { blockerSummary } from '../shared/verification/blockers'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);

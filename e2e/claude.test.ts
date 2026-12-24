@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { createDb } from '../src/main/db'
 import { createGit } from '../src/main/git'
-import { harnesses } from '../src/main/harnesses'
+import { harnesses } from '../src/main/harnesses/index'
 import { exec, which } from '../src/main/proc'
 import { createRunner } from '../src/main/runner'
 

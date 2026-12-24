@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test } from 'vitest'
-import type { Artifact } from '../../shared/types'
+import type { Artifact } from '../../shared/execution/types'
 import { ArtifactView } from './TaskDialog'
 
 const artifact = (name: string, content: string): Artifact => ({

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Attachment } from '../../shared/types'
+import type { Attachment } from '../../shared/attachments/types'
 import { call, type Act } from './api'
 import { AttachmentList, pastedFiles, uploadFiles, useFileDrop } from './Attachments'
 import { Markdown } from './Markdown'

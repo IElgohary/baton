@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
-import { emptyAnalyticsRollup } from '../../shared/analytics'
+import { emptyAnalyticsRollup } from '../../shared/usage/analytics'
 import { UsageAtGlance } from './UsageAtGlance'
 
 test('shows token counts and clearly separates actual and estimated costs', () => {

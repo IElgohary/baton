@@ -1,10 +1,10 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { SEED_PRICING_CATALOG, validatePricingCatalog, type PricingCatalog, type RateCard } from '../shared/pricing'
+import { SEED_PRICING_CATALOG, validatePricingCatalog, type PricingCatalog, type RateCard } from '../shared/usage/pricing'
+import type { PricingSnapshot } from '../shared/usage/types'
 
 const SOURCE = 'https://models.dev/api.json'
 const PROVIDERS = ['openai', 'anthropic', 'google', 'openrouter'] as const
 const MAX_AGE = 24 * 60 * 60 * 1000
-export interface PricingSnapshot { catalog: PricingCatalog; checkedAt: string | null; error: string | null }
 
 type Stored = { catalog: PricingCatalog; checkedAt: string }
 

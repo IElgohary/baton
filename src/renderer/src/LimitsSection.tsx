@@ -8,7 +8,7 @@ import type {
   LimitUnit,
   LimitWindow,
   SharedLimitRecord
-} from '../../shared/limits'
+} from '../../shared/usage/limits'
 
 /* ---------------------------------------------------------------------------------------------------------
  * Formatting

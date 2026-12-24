@@ -1,4 +1,4 @@
-import type { AnalyticsRollup } from '../../shared/analytics'
+import type { AnalyticsRollup } from '../../shared/usage/analytics'
 import { formatMoney, formatTokens } from './UsageAnalytics'
 
 /** Show recorded amounts by source without adding estimates and reported charges together. */

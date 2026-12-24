@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { countComments, findReviewGuideArtifacts, normalizeGuidePath, parseReviewGuide } from './reviewGuide'
-import type { Artifact } from './types'
+import type { Artifact } from '../execution/types'
 
 const FORGOT_PIN_GUIDE = JSON.stringify({
   summary: 'Implements the **Forgot PIN** recovery flow from the lock screen through OTP verification and PIN reset.',

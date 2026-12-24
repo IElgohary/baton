@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AnalyticsRollup, ActivityAttribution } from '../src/shared/analytics'
+import type { AnalyticsRollup, ActivityAttribution } from '../src/shared/usage/analytics'
 import { createDb } from '../src/main/db'
 import type { Harness } from '../src/main/harnesses/types'
 import { startSession } from '../src/main/session'
