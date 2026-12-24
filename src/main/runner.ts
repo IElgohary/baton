@@ -980,7 +980,7 @@ export function createRunner(d: RunnerDeps) {
       const dependent = d.db.getTask(taskId)
       blockerDir = createBlockerSnapshot(dependent)
       const blockerReferences = blockerDir ? renderBlockerReferences(d.db, dependent, blockerDir) : ''
-      const addDirs = [...new Set([...attachmentDirs, ...(blockerDir ? [blockerDir] : [])])]
+      const addDirs = [...new Set([...attachmentDirs, ...(reviewSnapshot?.dirs ?? []), ...(blockerDir ? [blockerDir] : [])])]
       if (blockerReferences) firstTurn += `\n\n${blockerReferences}`
       if (reviewEvidence && !firstTurn.includes(reviewEvidence)) firstTurn += `\n\n## Runtime review evidence\n\n${reviewEvidence}`
       const firstTurnAttachments: HarnessAttachment[] =
@@ -1282,7 +1282,7 @@ export function createRunner(d: RunnerDeps) {
         worktree, branch, notes, epicTitle: epic?.title ?? '', epicDescription: epic?.description ?? '',
         epicContext: [epicContextFor(task, effective.map((c) => c.prompt)), scopeCheck(col, task)].filter(Boolean).join('\n\n'),
         epicAttachments: task.uses_epic_context && epic ? (d.attachments?.resolveEpic(epic.id) ?? []) : [],
-        addDirs: task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) : undefined,
+        addDirs: [...(reviewSnapshot?.dirs ?? []), ...(task.uses_epic_context && epic ? d.attachments?.readDirs(task.id, epic.id) ?? [] : [])],
         filesDir: cardFilesDir(taskId, effective.map((c) => c.prompt)),
         artifacts: artifacts.map((x) => ({ name: x.name, content: x.content })),
         diff, prevSummary, blockerReferences, blockerDirs: blockerDir ? [blockerDir] : [],
@@ -1350,7 +1350,7 @@ export function createRunner(d: RunnerDeps) {
         if (a.cancelled) throw new Error(a.killReason ?? 'Review cancelled')
         blockerDir = createBlockerSnapshot(task)
         ctx = {
-          ...ctx, task, diff: review?.diff ?? ctx.diff, reviewEvidence: review?.text ?? ctx.reviewEvidence,
+          ...ctx, task, addDirs: [...(ctx.addDirs ?? []), ...(review?.dirs ?? [])], diff: review?.diff ?? ctx.diff, reviewEvidence: review?.text ?? ctx.reviewEvidence,
           blockerReferences: blockerDir ? renderBlockerReferences(d.db, task, blockerDir) : '',
           blockerDirs: blockerDir ? [blockerDir] : []
         }
@@ -1906,10 +1906,11 @@ export function createRunner(d: RunnerDeps) {
     return [collectReviewEvidence({ scripts, evidence, currentSha, isDirty, buildRuns, buildArtifacts }), ...gaps].join('\n\n')
   }
 
-  async function collectReviewSnapshot(taskId: number, task: Task, column: Column, worktree: string, board: Board, baseline: string | null): Promise<{ text: string; diff: string }> {
+  async function collectReviewSnapshot(taskId: number, task: Task, column: Column, worktree: string, board: Board, baseline: string | null): Promise<{ text: string; diff: string; dirs: string[] }> {
     const activeRun = active.get(taskId)
     if (activeRun && ('cancelled' in activeRun && activeRun.cancelled || 'killReason' in activeRun && activeRun.killReason)) throw new Error('Review evidence collection cancelled')
     const sections: string[] = []
+    const dirs: string[] = []
     let reviewDiff = ''
     const refs = column.review_role === 'pr-review' || task.pr_number != null || task.pr_url ? prReferences(task) : []
     const invalidRefs = refs.filter((r) => r.reason)
@@ -1951,6 +1952,15 @@ export function createRunner(d: RunnerDeps) {
           } else {
             if (evidence.diff.available) reviewDiff = boundReviewText(evidence.diff.value, 18_000, 'GitHub diff')
             sections.push(`## GitHub PR evidence\n${renderPrEvidence(evidence)}`)
+            if (evidence.diff.available && reviewDiff !== evidence.diff.value) {
+              mkdirSync(handoffRoot, { recursive: true, mode: 0o700 })
+              const dir = mkdtempSync(join(handoffRoot, `review-${taskId}-`))
+              const file = join(dir, 'changes.diff')
+              writeFileSync(file, evidence.diff.value, { mode: 0o600 })
+              dirs.push(dir)
+              sections.push(`Read the saved patch before judging. Full diff saved to ${file}`)
+              if (evidence.diffTruncated) sections.push('The collector reached its limit; the file holds only the start of the diff.')
+            }
           }
         }
       } catch (error) {
@@ -1997,7 +2007,7 @@ export function createRunner(d: RunnerDeps) {
         sections.push(`## Local checkout evidence\nUnavailable: local evidence retrieval failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    return finishReviewSnapshot(sections, reviewDiff)
+    return { ...finishReviewSnapshot(sections, reviewDiff), dirs }
   }
 
   function finishReviewSnapshot(sections: string[], diff: string): { text: string; diff: string } {

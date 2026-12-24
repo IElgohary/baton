@@ -8,6 +8,7 @@ import {
   buildPrSeedPrompt,
   createPrs,
   MAX_DIFF_CHARS,
+  MAX_EVIDENCE_DIFF_CHARS,
   parsePrCommentDrafts,
   PR_COMMENTS_ARTIFACT,
   transitionPrCommentDraft,
@@ -100,17 +101,26 @@ describe('createPrs', () => {
   it('uses the bounded diff runner and marks successful streaming output truncated', async () => {
     const response = { number: 10, title: 'T', body: '', url: 'url', headRefName: 'f', baseRefName: 'm', files: [], statusCheckRollup: [] }
     const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({}) : ok(response))
-    const result = await createPrs({ gh, ghDiff: async () => ({ code: 0, stdout: 'x'.repeat(MAX_DIFF_CHARS), stderr: '', truncated: true }) }).collectReviewEvidence('/repo', 10)
+    const result = await createPrs({ gh, ghDiff: async () => ({ code: 0, stdout: 'x'.repeat(MAX_EVIDENCE_DIFF_CHARS), stderr: '', truncated: true }) }).collectReviewEvidence('/repo', 10)
     expect(result.diffTruncated).toBe(true)
-    expect(result.diff.available && result.diff.value).toContain('diff truncated: showing first 50000 characters')
+    expect(result.diff.available && result.diff.value).toContain('diff truncated: showing first 1000000 characters')
   })
 
   it('bounds the diff and identifies it as truncated', async () => {
     const response = { number: 5, title: 'T', body: '', url: 'url', headRefName: 'f', baseRefName: 'm', headRefOid: 'sha', files: [], statusCheckRollup: [] }
-    const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({ headRefOid: 'sha' }) : args[1] === 'diff' ? ok('x'.repeat(MAX_DIFF_CHARS + 5)) : ok(response))
+    const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({ headRefOid: 'sha' }) : args[1] === 'diff' ? ok('x'.repeat(MAX_EVIDENCE_DIFF_CHARS + 5)) : ok(response))
     const result = await createPrs({ gh }).collectReviewEvidence('/repo', 5)
     expect(result.diffTruncated).toBe(true)
-    expect(result.diff.available && result.diff.value).toContain(`showing first ${MAX_DIFF_CHARS}`)
+    expect(result.diff.available && result.diff.value).toContain(`showing first ${MAX_EVIDENCE_DIFF_CHARS}`)
+  })
+
+  it('keeps the whole diff as evidence past the prompt-sized context limit', async () => {
+    const response = { number: 5, title: 'T', body: '', url: 'url', headRefName: 'f', baseRefName: 'm', headRefOid: 'sha', files: [], statusCheckRollup: [] }
+    const diff = `${'x'.repeat(MAX_DIFF_CHARS)}TAIL`
+    const { gh } = fakeGh((args) => args.includes('headRefOid') ? ok({ headRefOid: 'sha' }) : args[1] === 'diff' ? ok(diff) : ok(response))
+    const result = await createPrs({ gh }).collectReviewEvidence('/repo', 5)
+    expect(result.diffTruncated).toBe(false)
+    expect(result.diff).toEqual({ available: true, value: diff })
   })
 
   it('passes --state open by default and the expected --json fields with repoPath as cwd', async () => {
