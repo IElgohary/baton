@@ -1,4 +1,4 @@
-import { boundedDetail, type LimitKind, type LimitUnavailable, type LimitUnavailableReason, type LimitWindow } from '../../shared/limits'
+import { boundedDetail, type LimitKind, type LimitUnavailable, type LimitUnavailableReason, type LimitWindow } from '../../shared/usage/limits'
 
 /**
  * Small, provider-agnostic helpers shared by the limit adapters. Nothing here knows about a specific

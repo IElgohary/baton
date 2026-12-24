@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
-import type { Attachment, SessionEvent } from '../../shared/types'
+import type { Attachment } from '../../shared/attachments/types'
+import type { SessionEvent } from '../../shared/execution/types'
 import { AttachmentList } from './Attachments'
 import { Markdown } from './Markdown'
 

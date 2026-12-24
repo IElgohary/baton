@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { HarnessInfo, NotifyKind, RemoteAccess, Settings as SettingsT } from '../../shared/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
+import type { NotifyKind, RemoteAccess, Settings as SettingsT } from '../../shared/settings/types'
 import { call, type Act } from './api'
 import type { Tone } from './status'
 import { Pill } from './StatusBadge'

@@ -7,7 +7,7 @@ import {
   type AnalyticsResult,
   type AnalyticsRollup,
   type TokenCategory
-} from '../../shared/analytics'
+} from '../../shared/usage/analytics'
 import { EMPTY_USAGE_FILTERS, UsageSummary, usageQuery } from './UsageAnalytics'
 
 const coverageFor = (
