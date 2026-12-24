@@ -1,10 +1,11 @@
-import type { Attention, BoardData, Epic, EpicStatus, Task } from '../../shared/types'
+import type { Attention, BoardData, Task } from '../../shared/board/types'
+import type { Epic, EpicStatus } from '../../shared/epics/types'
 import {
   EPIC_STATUSES,
   EPIC_STATUS_LABELS,
   deriveEpicStatuses,
   isEpicStatus,
-} from '../../shared/epicStatus'
+} from '../../shared/epics/epicStatus'
 import { type StorageLike, toggleEpicStatus } from './epicStatusFilter'
 
 export const COLLAPSED_EPIC_SUBSECTIONS_KEY = 'collapsedEpicSubsections'

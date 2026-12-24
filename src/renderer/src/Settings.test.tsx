@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
-import type { HarnessInfo } from '../../shared/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
 import { HarnessCard, harnessState, NOTIFY_LABELS } from './Settings'
 
 const h = (o: Partial<HarnessInfo> = {}): HarnessInfo => ({

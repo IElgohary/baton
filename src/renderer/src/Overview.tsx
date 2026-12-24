@@ -1,12 +1,6 @@
 import { useState, type ReactNode } from 'react'
-import type {
-  HarnessInfo,
-  OverviewEpicItem,
-  OverviewItem,
-  OverviewResponse,
-  OverviewSection,
-  OverviewTaskItem
-} from '../../shared/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
+import type { OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem } from '../../shared/overview/types'
 import { AnswerBox } from './AnswerBox'
 import { call, type Act } from './api'
 import { ATTENTION, TONE, type Tone } from './status'

@@ -1,11 +1,12 @@
-import type { BoardData, Epic, EpicStatus } from '../../shared/types'
+import type { BoardData } from '../../shared/board/types'
+import type { Epic, EpicStatus } from '../../shared/epics/types'
 import {
   DEFAULT_EPIC_STATUSES,
   EPIC_STATUSES,
   EPIC_STATUS_LABELS,
   deriveEpicStatuses,
   isEpicStatus,
-} from '../../shared/epicStatus'
+} from '../../shared/epics/epicStatus'
 
 export const EPIC_STATUS_FILTER_KEY = 'epicStatusFilter'
 

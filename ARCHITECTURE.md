@@ -3,25 +3,25 @@
 Baton is an Electron app: a React renderer for the board, and a Node main process that owns the database, git and the agent processes. The renderer calls the main process over IPC.
 
 ```
-src/shared/types.ts                 types shared by both sides
-src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
-src/shared/workflows.ts             pure lane helpers shared by the main process and renderer
+src/shared/<domain>/types.ts      types shared by both sides, one file per domain
+src/shared/usage/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
+src/shared/board/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
-src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
-src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
-src/main/db.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
-src/main/search.ts                  conversation folding, query parsing, and snippet highlighting for FTS5 search
-src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
-src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
-src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
-src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
-src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
-src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
-src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
-src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
-src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
-src/main/security.ts                isAppUrl(): what counts as the app's own page
+src/main/app/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
+src/main/app/ipc-args.ts                argument checks for every API method, run before it on each IPC call
+src/main/platform/db/index.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
+src/shared/search/text.ts            conversation folding, query parsing, and snippet highlighting for FTS5 search
+src/main/execution/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
+src/main/execution/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
+src/main/epics/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
+src/main/review/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
+src/main/epics/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
+src/main/delivery/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
+src/main/platform/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
+src/main/platform/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
+src/main/usage/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
+src/shared/usage/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
+src/main/platform/security.ts                isAppUrl(): what counts as the app's own page
 src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
 src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
@@ -34,7 +34,7 @@ e2e/                                tests against the real agent CLIs (Claude Co
 
 ## Data model
 
-SQLite in the app's data folder. `db.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
+SQLite in the app's data folder. `platform/db/index.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
 
 | Table | Holds |
 |---|---|
@@ -68,7 +68,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 ## Runner
 
-`runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `db.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
+`execution/runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `platform/db/index.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**
@@ -127,7 +127,7 @@ The workflows migration creates one `Default` workflow per existing board, marks
 
 ## Verify cards
 
-Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
+Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/board/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
 
 ## Review guides
 
@@ -210,7 +210,7 @@ The read-only permission must be **enforced by the harness**, not just requested
 
 ## Usage observations
 
-`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
+`src/shared/usage/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
 persistence live in `src/main`, and renderer surfacing is a later step. One `UsageObservation` records token
 counts (input, output, cache read, cache write, reasoning), provider and requested/resolved model identity, an
 optional reported charge, the billing basis (subscription / metered / unknown), and the activity it belongs to.
@@ -299,9 +299,9 @@ foreign keys to tasks/runs, so history survives archiving, deletion or a removed
 
 ## Pricing and cost coverage
 
-`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+`src/shared/usage/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
 observation timestamp and an optional reported charge, and returns a result without reading the database or
-mutating its inputs. `db.ts` applies it when building analytics rollups; the renderer only formats the returned
+mutating its inputs. `platform/db/index.ts` applies it when building analytics rollups; the renderer only formats the returned
 coverage and estimates.
 
 **Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,
@@ -311,7 +311,7 @@ new card and sets the old card's `effectiveTo`; historical cards are never edite
 rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
 overlapping windows for the same provider/model.
 
-The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/pricingCatalog.ts` refreshes flat text-token
+The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/usage/pricingCatalog.ts` refreshes flat text-token
 rates from the public Models.dev API for OpenAI, Anthropic, Google and OpenRouter when Analytics opens (at most
 once per day) or on explicit refresh. Requests contain no usage data or credentials. The last valid catalog and
 its refresh timestamp are saved under the application's user-data directory and remain available offline. A failed
@@ -322,7 +322,7 @@ tiered entries stop being applied. Models with unsupported tiered prices remain 
 current rates from the same catalog used by database rollups. Refreshes never rewrite the recorded usage or a
 harness-reported charge.
 
-**Actual API billing.** `src/main/providerBilling.ts` checks the process environment at startup for
+**Actual API billing.** `src/main/usage/providerBilling.ts` checks the process environment at startup for
 `OPENAI_ADMIN_KEY`, `ANTHROPIC_ADMIN_API_KEY` (or `ANTHROPIC_ADMIN_KEY`) and `OPENROUTER_API_KEY` and exposes
 only availability flags to the renderer. It also checks whether pi's local auth file exists; it reads a literal
 OpenRouter API key from that file only during an explicit refresh, without executing credential commands or reading
@@ -391,13 +391,13 @@ activity.
 
 ### Limits
 
-`src/shared/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
+`src/shared/usage/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
 
 A missing field is `null`, never `0` and never "unlimited". A provider that reports only a percentage gets `unit: 'percent'` with an implicit cap of 100; its absolute allowance stays unknown. A kind the source does not expose is listed in `LimitReport.unavailable` with a reason (`unsupported`, `inaccessible`, `unauthenticated`, `unsupported_version`, `malformed`), and a wholly unusable source fails the refresh with a short, credential-free error.
 
 Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
 
-`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
+`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/app/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
 
 | Harness | Source | Scope | Refresh |
 |---|---|---|---|
@@ -410,6 +410,6 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.
-- Every IPC call's arguments are checked against `ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `api.ts`.
+- Every IPC call's arguments are checked against `app/ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `app/api.ts`.
 - All processes are started with `execFile` / `spawn` and argument arrays, never a shell string.
 - Only one app instance can use a given data folder.

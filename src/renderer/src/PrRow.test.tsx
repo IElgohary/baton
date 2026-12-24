@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
-import type { PrSummary, Task } from '../../shared/types'
+import type { PrSummary } from '../../shared/review/types'
+import type { Task } from '../../shared/board/types'
 import { filterPrs, PrRow } from './PrsView'
 
 const pr = (o: Partial<PrSummary> = {}): PrSummary => ({

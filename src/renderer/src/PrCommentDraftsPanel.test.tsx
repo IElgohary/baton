@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type { PrCommentDraft } from '../../shared/types'
+import type { PrCommentDraft } from '../../shared/review/types'
 import { PrCommentDraftsPanel } from './PrCommentDraftsPanel'
 import { clickDom, mountDom } from './testDom'
 

@@ -1,14 +1,7 @@
 import { describe, expect, test, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type {
-  Board,
-  TaskVerification,
-  TaskVerificationOverride,
-  VerificationCheck,
-  VerificationCheckEvaluation,
-  VerificationOutcome,
-  VerificationRun
-} from '../../shared/types'
+import type { Board } from '../../shared/board/types'
+import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationCheckEvaluation, VerificationOutcome, VerificationRun } from '../../shared/verification/types'
 import {
   loadVerificationOutput,
   recordTaskVerificationOverride,

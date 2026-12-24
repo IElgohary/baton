@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
-import type { BoardSummary, OverviewResponse } from '../../shared/types'
+import type { BoardSummary } from '../../shared/board/types'
+import type { OverviewResponse } from '../../shared/overview/types'
 import { TONE } from './status'
 
 export type View = 'overview' | 'board' | 'prs' | 'analytics' | 'settings'
