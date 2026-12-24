@@ -11,7 +11,7 @@ import {
   safeFilename
 } from './attachments'
 import { MAX_ATTACHMENT_BYTES } from '../../shared/attachments/attachments'
-import { createDb } from '../platform/db'
+import { createDb } from '../app/db'
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64')
 const PDF_MIN = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF')

@@ -2,7 +2,6 @@ import { join } from 'node:path'
 import { parseReviewGuide } from '../../shared/review/reviewGuide'
 import type { PushEvent } from '../../shared/app/types'
 import type { SessionEvent } from '../../shared/execution/types'
-import type { Db } from '../platform/db'
 import type { Git } from '../platform/git'
 import type { Harness } from '../harnesses'
 import { buildPrReviewAttribution } from '../../shared/usage/analytics'
@@ -10,6 +9,13 @@ import type { PrContext, Prs } from './prs'
 import { startSession } from '../execution'
 import type { Spawn } from '../platform/proc'
 import type { Marker } from '../../shared/execution/protocol'
+import type { BoardRepository } from '../board'
+import type { ExecutionRepository } from '../execution'
+import type { SettingsRepository } from '../settings'
+import type { UsageRepository } from '../usage'
+
+type Db = Pick<BoardRepository, 'getBoard' | 'setTaskState'> & Pick<ExecutionRepository, 'createRun' | 'appendEvent' | 'setRunSession' | 'saveArtifact' | 'finishRun'> &
+  Pick<SettingsRepository, 'getSettings'> & Pick<UsageRepository, 'allocateUsageAttempt' | 'recordUsageObservation'>
 
 export const REVIEW_ARTIFACT = 'review-guide.json'
 

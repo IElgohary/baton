@@ -7,7 +7,7 @@ import type { NotifyKind } from '../../shared/settings/types'
 import type { PushEvent } from '../../shared/app/types'
 import { createAttachments } from '../attachments/attachments'
 import { brainstormPrompt, compactDraft, createBreakdowns, parseDraft } from './breakdown'
-import { createDb } from '../platform/db'
+import { createDb } from '../app/db'
 import { fake } from '../../../test/fake-harness'
 import type { HarnessAttachment } from '../harnesses/types'
 

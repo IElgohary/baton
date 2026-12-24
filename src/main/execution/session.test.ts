@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import type { UsageObservation } from '../../shared/usage/analytics'
 import { buildTicketChatAttribution } from '../../shared/usage/analytics'
-import { createDb } from '../platform/db'
+import { createDb } from '../app/db'
 import { codex } from '../harnesses/codex'
 import type { Harness, ParsedEvent } from '../harnesses/types'
 import { startSession } from './session'
@@ -21,7 +21,6 @@ test("a harness's env reaches the session process", async () => {
     idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {} })
   expect(await s.result).toEqual({ type: 'done', text: 'yes' })
 })
-
 
 /** A tiny harness that emits scripted usage lines and then a turn end. */
 function usageHarness(script: string): Harness {

@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import type { NotifyKind } from '../../shared/settings/types'
 import type { PushEvent } from '../../shared/app/types'
-import { createDb, type Db } from '../platform/db'
+import { createDb, type Db } from '../app/db'
 import { createEpicWatcher } from './epic-watch'
 
 const flushMicrotasks = () => new Promise<void>((r) => queueMicrotask(r))

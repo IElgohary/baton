@@ -5,13 +5,13 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import { fake } from '../../../test/fake-harness'
-import { createDb } from '../platform/db'
+import { createDb } from '../app/db'
 import { createRunner, type RunnerDeps } from './runner'
 
 /**
  * Regression test for the PRs-screen crash
  * "Uncaught Exception: Error: FOREIGN KEY constraint failed" from appendEvent
- * (`INSERT INTO run_events (run_id, event) VALUES (?, ?)`, src/main/platform/db/index.ts:515).
+ * (`INSERT INTO run_events (run_id, event) VALUES (?, ?)`, src/main/execution/repository.ts:107).
  *
  * Trigger (confirmed, pre-fix): `api.deleteTask`/`api.deleteBoard` kill the session
  * (`runner.forget`) and then call `finisher.cleanup(id, { waitForStop: true })`,

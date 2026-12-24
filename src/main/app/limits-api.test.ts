@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 import type { QuotaLimitReading } from '../../shared/usage/limits'
 import type { Harness } from '../harnesses/types'
 import { createApi } from './api'
-import { createDb } from '../platform/db'
+import { createDb } from './db'
 import { createLimits } from '../usage/limits'
 import { fake } from '../../../test/fake-harness'
 

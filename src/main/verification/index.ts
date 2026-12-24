@@ -1,2 +1,5 @@
 export { createVerifier, evaluateTaskVerification } from './verify'
 export type { Verifier } from './verify'
+export { createVerificationRepository } from './repository'
+export type { VerificationRepository } from './repository'
+export type { VerifyDb } from './verify'

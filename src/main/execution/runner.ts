@@ -14,7 +14,6 @@ import { blockerKey, evidenceExcerpt, suggestedBlockerAction } from '../../share
 import { isFanout, runnerConfigs, validateTriggerShape } from '../../shared/board/columns'
 import { columnScript, formatScriptOutput, preflightScripts, regularScripts, resolveScriptSelection } from '../../shared/verification/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn, type Attachments } from '../attachments'
-import type { Db } from '../platform/db'
 import type { Git } from '../platform/git'
 import type { Harness, HarnessAttachment } from '../harnesses'
 import { startSession } from './session'
@@ -22,6 +21,25 @@ import type { Spawn } from '../platform/proc'
 import { protocol, type Marker } from '../../shared/execution/protocol'
 import { PR_COMMENTS_ARTIFACT, PR_RULES_REMINDER, parsePrCommentDrafts } from '../../shared/review/comment-drafts'
 import type { Verifier } from '../verification'
+import type { ExecutionRepository } from './repository'
+import type { BoardRepository } from '../board'
+import type { VerificationRepository } from '../verification'
+import type { UsageRepository } from '../usage'
+import type { SettingsRepository } from '../settings'
+import type { Epic } from '../../shared/epics/types'
+import type { PrCommentDraft } from '../../shared/review/types'
+
+/**
+ * What the runner reads and writes. The epic and PR-draft methods are ports: execution may not import the epics or
+ * review domains, and app/db.ts passes the real repositories.
+ */
+type Db = Pick<ExecutionRepository, 'cancelFanoutGroup' | 'closeOpenRuns' | 'appendEvent' | 'listRuns' | 'getFanoutGroup' | 'lastRun' | 'createRun' | 'reopenRun' | 'setRunQuestion' | 'setRunSession' | 'listArtifacts' | 'sentAttachmentIds' | 'lastSummary' | 'saveArtifact' | 'pendingRun' | 'finishRun' | 'listFanoutRuns' | 'createFanoutGroup' | 'setFanoutGroup' | 'getRun' | 'finalizeFanoutGroup'> &
+  Pick<BoardRepository, 'getTask' | 'setStatus' | 'setTaskState' | 'getColumn' | 'enqueue' | 'readyToAdvance' | 'workflowEntryColumn' | 'nextTriggerColumn' | 'moveTask' | 'queued' | 'isBlocked' | 'getBoard' | 'cancelQueued'> &
+  Pick<VerificationRepository, 'getVerificationOutput' | 'listTaskVerificationEvidence'> &
+  Pick<UsageRepository, 'allocateUsageAttempt' | 'recordUsageObservation'> & Pick<SettingsRepository, 'getSettings'> & {
+    getEpic: (id: number) => Epic | undefined
+    setPrCommentDrafts: (taskId: number, drafts: PrCommentDraft[] | null) => void
+  }
 
 export interface RunnerDeps {
   db: Db
@@ -147,7 +165,7 @@ interface FanoutActive extends BaseActive {
 type Active = AgentActive | VerificationActive | PreflightActive | FanoutActive
 
 export function createRunner(d: RunnerDeps) {
-  type Queued = ReturnType<Db['queued']>[number] // the queue is the tasks table (status 'queued')
+  type Queued = ReturnType<BoardRepository['queued']>[number] // the queue is the tasks table (status 'queued')
   const active = new Map<number, Active>() // taskId → session
   const idleWaiters = new Map<number, Set<(idle: boolean) => void>>() // taskId → waiters for its session to exit
 
@@ -839,7 +857,6 @@ export function createRunner(d: RunnerDeps) {
       await finish(taskId, a, { type: 'failed', text: msg })
     }
   }
-
 
   const fanoutLabel = (index: number, harness: string, model: string) =>
     `Runner ${index + 1} — ${harness} · ${model || 'default model'}`

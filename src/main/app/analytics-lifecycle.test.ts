@@ -19,7 +19,7 @@ import {
   withReplacement
 } from '../../../test/analytics-lifecycle-support'
 import { fake } from '../../../test/fake-harness'
-import { createDb } from '../platform/db'
+import { createDb } from './db'
 import { antigravity } from '../harnesses/antigravity'
 import { claude } from '../harnesses/claude'
 import { codex } from '../harnesses/codex'

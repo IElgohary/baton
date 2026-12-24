@@ -9,7 +9,9 @@ src/shared/board/workflows.ts             pure lane helpers shared by the main p
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
 src/main/app/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
 src/main/app/ipc-args.ts                argument checks for every API method, run before it on each IPC call
-src/main/platform/db/index.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
+src/main/platform/db/connection.ts                  openConnection(path): SQLite (node:sqlite) with all/get/run and re-entrant tx
+src/main/platform/db/migrations.ts                  schema and the numbered upgrade steps (PRAGMA user_version)
+src/main/app/db.ts                                  createDb(path): opens and migrates the database, composes the domain repositories
 src/shared/search/text.ts            conversation folding, query parsing, and snippet highlighting for FTS5 search
 src/main/execution/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
 src/main/execution/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
@@ -34,7 +36,7 @@ e2e/                                tests against the real agent CLIs (Claude Co
 
 ## Data model
 
-SQLite in the app's data folder. `platform/db/index.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
+SQLite in the app's data folder. `platform/db/migrations.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
 
 | Table | Holds |
 |---|---|
@@ -68,7 +70,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 ## Runner
 
-`execution/runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `platform/db/index.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
+`execution/runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `board/rows.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**
@@ -301,7 +303,7 @@ foreign keys to tasks/runs, so history survives archiving, deletion or a removed
 
 `src/shared/usage/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
 observation timestamp and an optional reported charge, and returns a result without reading the database or
-mutating its inputs. `platform/db/index.ts` applies it when building analytics rollups; the renderer only formats the returned
+mutating its inputs. `usage/rollup.ts` applies it when building analytics rollups; the renderer only formats the returned
 coverage and estimates.
 
 **Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,

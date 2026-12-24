@@ -2,7 +2,10 @@ import { EPIC_STATUS_LABELS, deriveEpicStatuses } from '../../shared/epics/epicS
 import type { EpicStatus } from '../../shared/epics/types'
 import type { NotifyKind } from '../../shared/settings/types'
 import type { PushEvent } from '../../shared/app/types'
-import type { Db } from '../platform/db'
+import type { EpicsRepository } from './repository'
+import type { BoardRepository } from '../board'
+
+type Db = Pick<BoardRepository, 'listBoards' | 'getBoard'> & Pick<EpicsRepository, 'setEpicState'>
 
 export interface EpicWatchDeps {
   db: Db

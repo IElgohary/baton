@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
 import { fake } from '../../../test/fake-harness'
 import { createApi } from './api'
-import { createDb } from '../platform/db'
+import { createDb } from './db'
 import { createRunner, type RunnerDeps } from '../execution/runner'
 
 /**
@@ -15,7 +15,7 @@ import { createRunner, type RunnerDeps } from '../execution/runner'
  *
  * The crash was "Uncaught Exception: Error: FOREIGN KEY constraint failed" from
  * `db.appendEvent` (`INSERT INTO run_events (run_id, event) VALUES (?, ?)`,
- * src/main/platform/db/index.ts): a session killed by `api.deleteTask` / `api.deleteBoard`
+ * src/main/execution/repository.ts): a session killed by `api.deleteTask` / `api.deleteBoard`
  * kept streaming, and the next parsed stdout line wrote an event for a run row
  * that the cascade delete had already removed.
  *

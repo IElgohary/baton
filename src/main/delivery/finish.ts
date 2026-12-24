@@ -5,10 +5,16 @@ import type { Board, BoardWorktree, Task } from '../../shared/board/types'
 import type { PushEvent } from '../../shared/app/types'
 import type { TaskVerification } from '../../shared/verification/types'
 import { requiredChecksPass, requiredRegularChecks } from '../../shared/verification/verification'
-import type { Db } from '../platform/db'
 import type { Git } from '../platform/git'
 import type { ExecResult } from '../platform/proc'
 import { evaluateTaskVerification } from '../verification'
+import type { BoardRepository } from '../board'
+import type { EpicsRepository } from '../epics'
+import type { ExecutionRepository } from '../execution'
+import type { VerifyDb } from '../verification'
+
+type Db = Pick<BoardRepository, 'getTask' | 'getBoard' | 'moveTask' | 'listBoards' | 'setTaskState'> &
+  Pick<EpicsRepository, 'getEpic' | 'setEpicState'> & Pick<ExecutionRepository, 'lastSummary' | 'listArtifacts'> & VerifyDb
 
 export interface FinisherDeps {
   db: Db

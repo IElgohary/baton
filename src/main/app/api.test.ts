@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { createApi, type Api } from './api'
 import { createAttachments } from '../attachments/attachments'
-import { createDb } from '../platform/db'
+import { createDb } from './db'
 import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatAttribution } from '../../shared/usage/analytics'
 import type { VerificationCheck, VerificationRun } from '../../shared/verification/types'
 import { createPrs } from '../review/prs'
@@ -1005,7 +1005,6 @@ test('updateBoardVerification rejects malformed configs without changing the sto
   }
 })
 
-
 const apiVerificationCheck = (patch: Partial<VerificationCheck> = {}): VerificationCheck => ({
   id: 'unit', name: 'Unit tests', cmd: 'npm', args: ['test'], cwd: '', env: {}, required: true, timeoutSeconds: 30, ...patch
 })
@@ -1532,4 +1531,3 @@ test('createWorkflowFromTemplate refuses bad input without creating anything', (
   expect(() => api.createWorkflowFromTemplate(boardId, 'pr-review', 'Review PR', null)).toThrow(/4 parallel sessions/)
   expect(count()).toBe(before)
 })
-

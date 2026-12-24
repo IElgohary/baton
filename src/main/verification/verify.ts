@@ -6,9 +6,14 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Board, Task } from '../../shared/board/types'
 import type { BoardScript, TaskVerification, VerificationCheck, VerificationOutcome, VerificationRun } from '../../shared/verification/types'
 import { evaluateVerification, isPreflightCheck, preflightChecks, regularChecks, resolveScriptSelection, taskOverrideApplies } from '../../shared/verification/verification'
-import type { Db } from '../platform/db'
 import type { Git } from '../platform/git'
 import type { Spawn } from '../platform/proc'
+import type { VerificationRepository } from './repository'
+import type { BoardRepository } from '../board'
+
+/** What verification reads and writes: its own tables, and the card and board it checks. */
+export type VerifyDb = Pick<BoardRepository, 'getTask' | 'getBoard' | 'setTaskState'> & Pick<VerificationRepository, 'getLatestTaskVerificationOverride' | 'invalidateTaskVerificationOverride' | 'listTaskVerificationRuns' | 'listVerificationOverrides' | 'saveVerificationOutput' | 'saveVerificationRun' | 'getVerificationRun' | 'updateVerificationRun'>
+type Db = VerifyDb
 
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
 const DEFAULT_KILL_GRACE_MS = 2000

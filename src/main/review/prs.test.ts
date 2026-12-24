@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createDb } from '../platform/db'
+import { createDb } from '../app/db'
 import { buildPrSeedPrompt, createPrs, MAX_DIFF_CHARS, type GhRunner } from './prs'
 import {
   applyPrCommentDraftPatch,

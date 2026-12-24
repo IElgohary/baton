@@ -4,10 +4,12 @@ import { join } from 'node:path'
 import type { PrCheckStatus, PrComment, PrCommentDraft, PrDetails, PrDetailsComment, PrDetailsReview, PrInlineComment, PrReview, PrReviewDecision, PrReviewEvent, PrState, PrSummary, SubmitPrReviewInput, SubmitPrReviewResult } from '../../shared/review/types'
 import type { Task } from '../../shared/board/types'
 import { PR_RULES_REMINDER } from '../../shared/review/comment-drafts'
-import type { Db } from '../platform/db'
 import type { Git } from '../platform/git'
 import type { ExecResult } from '../platform/proc'
+import type { ReviewRepository } from './repository'
+import type { BoardRepository } from '../board'
 
+type Db = Pick<ReviewRepository, 'setPrCommentDrafts'> & Pick<BoardRepository, 'getBoard' | 'findTaskByPr' | 'findTaskByBranch' | 'setTaskState' | 'getTask' | 'createTask'>
 
 export type GhRunner = (args: string[], cwd: string) => Promise<ExecResult>
 
@@ -231,7 +233,6 @@ export interface PrContextResult {
   reused: boolean
 }
 
-
 /** Pure seed-prompt builder rendering PR title, description, changed files, diff, review comments, and CI status. */
 export function buildPrSeedPrompt(ctx: PrContext): string {
   const filesSection = ctx.files.length > 0 ? ctx.files.map((f) => `- ${f}`).join('\n') : '(none)'
@@ -271,7 +272,6 @@ export function buildPrSeedPrompt(ctx: PrContext): string {
     PR_RULES_REMINDER
   ].join('\n')
 }
-
 
 export function createPrs(d: {
   gh: GhRunner

@@ -3,8 +3,19 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writ
 import { basename, extname, join, resolve } from 'node:path'
 import { formatBytes, MAX_ATTACHMENT_BYTES } from '../../shared/attachments/attachments'
 import type { Attachment, AttachmentScope, UploadAttachmentInput } from '../../shared/attachments/types'
-import type { Db, StoredAttachment } from '../platform/db'
 import { detectMagicMime, type HarnessAttachment } from '../harnesses'
+import type { StoredAttachment, AttachmentsRepository } from './repository'
+import type { Epic } from '../../shared/epics/types'
+import type { Task } from '../../shared/board/types'
+
+/**
+ * What attachments reads and writes: its own table, plus the card and epic a file belongs to. Attachments may not import
+ * the board or epics domains, so those two reads are ports; app/db.ts passes the real repositories.
+ */
+type Db = Pick<AttachmentsRepository, 'addAttachment' | 'getAttachment' | 'listTaskAttachments' | 'listEpicAttachments' | 'listAttachmentsByIds' | 'promoteAttachments' | 'deleteAttachment' | 'deleteStagedAttachments' | 'toPublicAttachment'> & {
+  getTask: (id: number) => Task
+  getEpic: (id: number) => Epic | undefined
+}
 
 export { detectMagicMime }
 

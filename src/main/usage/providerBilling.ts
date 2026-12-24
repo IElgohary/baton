@@ -1,8 +1,10 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { Db } from '../platform/db'
 import type { BillingProvider, BillingRefreshResult, LocalBillingStatus, ProviderBillingReport } from '../../shared/usage/types'
+import type { UsageRepository } from './repository'
+
+type Db = Pick<UsageRepository, 'listUsageObservations' | 'saveVerifiedOpenRouterCharge'>
 
 const number = (v: unknown): number | null => {
   if (typeof v !== 'number' && (typeof v !== 'string' || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(v))) return null
@@ -79,7 +81,6 @@ export async function fetchOpenRouterGeneration(key: string, id: string, fetcher
   if (body?.data?.id !== id || amount === null) throw new Error('OpenRouter billing returned invalid generation data')
   return { amount, currency: 'USD' }
 }
-
 
 /** Credentials are checked in-process and never included in the returned status or stored by Baton. */
 export function createProviderBillingService(db: Db, environment: () => NodeJS.ProcessEnv = () => process.env, fetcher: typeof fetch = fetch, files: { exists: (path: string) => boolean; read: (path: string) => string } = {
