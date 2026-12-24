@@ -1,4 +1,4 @@
-import type { PrCommentDraft, PrCommentDraftSide } from '../../shared/types'
+import type { PrCommentDraft, PrCommentDraftSide } from '../../shared/review/types'
 
 /** A line in the Changes diff that a PR comment points at, used to jump from a draft to its code. */
 export interface PrDiffLocation {

@@ -22,22 +22,11 @@ import {
 } from './TaskDialog'
 import { ensureLanguageLoaded } from './highlight'
 import type { DiffLayout } from './DiffViewer'
-import type {
-  AddPrCommentInput,
-  Artifact,
-  Attachment,
-  Board,
-  Column,
-  PrCommentDraft,
-  PrDetails,
-  PrInlineComment,
-  Run,
-  Task,
-  TaskVerification,
-  TaskVerificationOverride,
-  VerificationCheck,
-  VerificationRun
-} from '../../shared/types'
+import type { AddPrCommentInput, PrCommentDraft, PrDetails, PrInlineComment } from '../../shared/review/types'
+import type { Artifact, Run } from '../../shared/execution/types'
+import type { Attachment } from '../../shared/attachments/types'
+import type { Board, Column, Task } from '../../shared/board/types'
+import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationRun } from '../../shared/verification/types'
 import { clickDom, flushDom, mountDom, typeInto } from './testDom'
 
 describe('finishButtonLabel', () => {

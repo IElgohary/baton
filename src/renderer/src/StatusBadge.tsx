@@ -1,4 +1,4 @@
-import type { Task } from '../../shared/types'
+import type { Task } from '../../shared/board/types'
 import { TASK_STATUS, TONE, type Tone } from './status'
 
 /** A small pill with a colored dot: the same look for every status in the app. */

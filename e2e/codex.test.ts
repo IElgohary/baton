@@ -3,11 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { createDb } from '../src/main/db'
-import { createGit } from '../src/main/git'
-import { harnesses } from '../src/main/harnesses'
-import { exec, which } from '../src/main/proc'
-import { createRunner } from '../src/main/runner'
+import { createDb } from '../src/main/app/db'
+import { createGit } from '../src/main/platform/git'
+import { harnesses } from '../src/main/harnesses/index'
+import { exec, which } from '../src/main/platform/proc'
+import { createRunner } from '../src/main/execution/runner'
 
 // Uses your Codex sign-in and its default model (or CODEX_E2E_MODEL). Costs a little model usage.
 test('codex: read-only Plan cannot write; full-auto Build writes; prev.summary flows between sessions', async () => {

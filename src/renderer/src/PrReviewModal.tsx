@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { PrCommentDraft, PrReviewEvent, SubmitPrReviewResult } from '../../shared/types'
+import type { PrCommentDraft, PrReviewEvent, SubmitPrReviewResult } from '../../shared/review/types'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 

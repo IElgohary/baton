@@ -1,8 +1,10 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
-import { createDb } from '../../main/db'
-import type { BoardData, BoardWorktree, Epic, Task, TaskVerification, VerificationCheck } from '../../shared/types'
+import { createDb } from '../../main/app/db'
+import type { BoardData, BoardWorktree, Task } from '../../shared/board/types'
+import type { Epic } from '../../shared/epics/types'
+import type { TaskVerification, VerificationCheck } from '../../shared/verification/types'
 import {
   addVerificationCheck, Board, BoardHeader, BoardSettings, CardView, columnDisplayOrder, loadCollapsed, MOUSE_SENSOR_OPTIONS, moveLocal, moveVerificationCheck,
   newVerificationCheck, removeVerificationCheck, updateVerificationCheck, verificationConfigError, verificationDraft, verificationSavePayload,

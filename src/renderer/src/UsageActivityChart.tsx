@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from 'react'
-import type { AnalyticsGroup } from '../../shared/analytics'
+import type { AnalyticsGroup } from '../../shared/usage/analytics'
 
 const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ec4899', '#0ea5e9', '#a855f7', '#f97316', '#14b8a6']
 const color = (index: number) => index < COLORS.length ? COLORS[index] : `hsl(${Math.round(index * 137.508) % 360} 65% 48%)`

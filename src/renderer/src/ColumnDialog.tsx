@@ -1,6 +1,8 @@
 import { useState } from 'react'
-import type { AgentRunnerConfig, BoardScript, Column, ColumnScript, ColumnVerification, HarnessInfo, Trigger } from '../../shared/types'
-import { canonicalTrigger, runnerConfigs } from '../../shared/columns'
+import type { AgentRunnerConfig, Column, Trigger } from '../../shared/board/types'
+import type { BoardScript, ColumnScript, ColumnVerification } from '../../shared/verification/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
+import { canonicalTrigger, runnerConfigs } from '../../shared/board/columns'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 
