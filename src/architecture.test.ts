@@ -7,7 +7,11 @@ import { describe, expect, it } from 'vitest'
  * Module boundaries, enforced by `npm test`:
  * 1. `src/shared` imports only other shared code: no packages (Node, Electron, React…) and nothing outside it.
  * 2. The runtime imports inside `src/shared` form no cycles. Type-only imports may cross domains and cycle.
- * 3. `src/renderer/src` imports nothing from `src/main`, except the `Api` type in `src/renderer/src/api.ts`.
+ * 3. `src/renderer/src` imports nothing from `src/main`, except the `Api` type in `src/renderer/src/app/api.ts`.
+ * 4. `src/renderer/src/ui` imports no domain folder, and from `app` only the API client `app/api.ts`.
+ * 5. Every other folder under `src/renderer/src` is a domain. A domain imports other domains and `ui`, and from `app`
+ *    only the API client `app/api.ts`.
+ * 6. The runtime imports inside `src/renderer/src` form no cycles. Rules 4 and 5 also apply to type-only imports.
  * Test files are exempt. Scanning uses only `node:fs` and `node:path`; it reads import and re-export statements
  * with regular expressions, so it is a guard against accidental imports, not a full TypeScript parser.
  */
@@ -92,18 +96,44 @@ function resolveSpecifier(fromFile: string, specifier: string, files: Set<string
   return base
 }
 
+const RENDERER = 'src/renderer/src/'
+
+/** The renderer folder a repo-relative file sits in (`ui`, `app`, a domain name), or null for root files and non-renderer paths. */
+function rendererFolder(file: string): string | null {
+  if (!file.startsWith(RENDERER)) return null
+  const rest = file.slice(RENDERER.length)
+  const slash = rest.indexOf('/')
+  return slash === -1 ? null : rest.slice(0, slash)
+}
+
+/** Why a renderer file may not import a target, or null when the import is allowed. */
+function rendererImportRule(file: string, target: string): string | null {
+  const from = rendererFolder(file)
+  const to = rendererFolder(target)
+  if (from === null || to === null || from === to) return null
+  if (to === 'app') {
+    if (stripExt(target) === `${RENDERER}app/api`) return null
+    return `${from} code may import from app only the API client (src/renderer/src/app/api.ts)`
+  }
+  if (from === 'ui') return `ui code may not import from ${to} (ui is domain-free); pass a callback instead`
+  return null
+}
+
 /** Every boundary violation in a set of files, keyed by repo-relative path with `/` separators. */
 export function findViolations(sources: Record<string, string>): string[] {
   const files = Object.keys(sources).filter((path) => !isTestFile(path)).sort()
   const known = new Set(files)
   const violations: string[] = []
-  const sharedGraph = new Map<string, { to: string; specifier: string; line: number }[]>()
+  type Graph = Map<string, { to: string; specifier: string; line: number }[]>
+  const sharedGraph: Graph = new Map()
+  const rendererGraph: Graph = new Map()
 
   for (const file of files) {
     const isShared = file.startsWith('src/shared/')
-    const isRenderer = file.startsWith('src/renderer/src/')
+    const isRenderer = file.startsWith(RENDERER)
     if (!isShared && !isRenderer) continue
     if (isShared) sharedGraph.set(file, [])
+    if (isRenderer) rendererGraph.set(file, [])
 
     for (const edge of scanImports(sources[file])) {
       const where = `${file}: imports "${edge.specifier}" (line ${edge.line})`
@@ -122,26 +152,32 @@ export function findViolations(sources: Record<string, string>): string[] {
         if (!edge.typeOnly) sharedGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
       }
 
-      if (isRenderer && target && stripExt(target).startsWith('src/main/')) {
+      if (isRenderer && target && (target === 'src/main' || target.startsWith('src/main/'))) {
         const apiTypeException =
-          file === 'src/renderer/src/api.ts' &&
+          file === 'src/renderer/src/app/api.ts' &&
           stripExt(target) === 'src/main/api' &&
           edge.typeOnly &&
           edge.names.length === 1 &&
           edge.names[0] === 'Api'
         if (!apiTypeException) {
-          violations.push(`${where}: renderer code may not import from src/main (only the Api type in src/renderer/src/api.ts may)`)
+          violations.push(`${where}: renderer code may not import from src/main (only the Api type in src/renderer/src/app/api.ts may)`)
         }
+      }
+
+      if (isRenderer && target) {
+        const rule = rendererImportRule(file, target)
+        if (rule) violations.push(`${where}: ${rule}`)
+        if (!edge.typeOnly) rendererGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
       }
     }
   }
 
-  violations.push(...findCycles(sharedGraph))
+  violations.push(...findCycles(sharedGraph, 'shared code'), ...findCycles(rendererGraph, 'renderer code'))
   return violations
 }
 
-/** Each runtime cycle in the shared graph, described as the files and imports that close it. */
-function findCycles(graph: Map<string, { to: string; specifier: string; line: number }[]>): string[] {
+/** Each runtime cycle in a graph of runtime imports, described as the files and imports that close it. */
+function findCycles(graph: Map<string, { to: string; specifier: string; line: number }[]>, label: string): string[] {
   const done = new Set<string>()
   const onPath: string[] = []
   const pathEdges: { to: string; specifier: string; line: number }[] = []
@@ -154,7 +190,7 @@ function findCycles(graph: Map<string, { to: string; specifier: string; line: nu
       if (at !== -1) {
         const hops = [...pathEdges.slice(at), edge]
         const chain = onPath.slice(at).map((file, i) => `${file} imports "${hops[i].specifier}" (line ${hops[i].line})`)
-        cycles.push(`import cycle in shared code: ${chain.join(' -> ')} -> back to ${edge.to}`)
+        cycles.push(`import cycle in ${label}: ${chain.join(' -> ')} -> back to ${edge.to}`)
       } else if (!done.has(edge.to) && graph.has(edge.to)) {
         pathEdges.push(edge)
         visit(edge.to)
@@ -272,22 +308,78 @@ describe('module boundary checker', () => {
       expect(out[1]).toContain('src/renderer/src/Other.tsx: imports "../../main/prs"')
     })
 
-    it('allows only the Api type in src/renderer/src/api.ts', () => {
+    it('allows only the Api type in src/renderer/src/app/api.ts', () => {
       expect(check({
-        'src/renderer/src/api.ts': "import type { Api } from '../../main/api'\nexport const call = (a: Api) => a",
+        'src/renderer/src/app/api.ts': "import type { Api } from '../../../main/api'\nexport const call = (a: Api) => a",
         'src/main/api.ts': 'export type Api = {}'
       })).toEqual([])
     })
 
-    it('rejects another name from main in api.ts, and the Api type from any other file', () => {
+    it('rejects another name from main in app/api.ts, and the Api type from any other file', () => {
       const out = check({
-        'src/renderer/src/api.ts': "import type { Api, Db } from '../../main/api'\nexport const call = (a: Api) => a",
-        'src/renderer/src/Settings.tsx': "import type { Api } from '../../main/api'\nexport const s = 1",
+        'src/renderer/src/app/api.ts': "import type { Api, Db } from '../../../main/api'\nexport const call = (a: Api) => a",
+        'src/renderer/src/settings/Settings.tsx': "import type { Api } from '../../../main/api'\nexport const s = 1",
         'src/main/api.ts': 'export type Api = {}'
       })
       expect(out).toHaveLength(2)
-      expect(out.join('\n')).toContain('src/renderer/src/api.ts: imports "../../main/api" (line 1): renderer code may not import from src/main')
-      expect(out.join('\n')).toContain('src/renderer/src/Settings.tsx: imports "../../main/api" (line 1)')
+      expect(out.join('\n')).toContain('src/renderer/src/app/api.ts: imports "../../../main/api" (line 1): renderer code may not import from src/main')
+      expect(out.join('\n')).toContain('src/renderer/src/settings/Settings.tsx: imports "../../../main/api" (line 1)')
+    })
+
+    it('rejects a bare import of main or main/index, which resolves to the main entry', () => {
+      const out = check({
+        'src/renderer/src/board/Board.tsx': "import { x } from '../../../main'\nexport const b = x",
+        'src/renderer/src/board/Other.tsx': "import type { Y } from '../../../main/index'\nexport type O = Y"
+      })
+      expect(out).toHaveLength(2)
+      expect(out[0]).toContain('src/renderer/src/board/Board.tsx: imports "../../../main" (line 1)')
+      expect(out[1]).toContain('src/renderer/src/board/Other.tsx: imports "../../../main/index" (line 1)')
+    })
+
+    it('keeps ui free of domains: rejects a domain or app import, type-only included', () => {
+      const out = check({
+        'src/renderer/src/ui/Pill.tsx': "import type { Tone } from '../board/status'\nexport const p = 1",
+        'src/renderer/src/ui/Markdown.tsx': "import { App } from '../app/App'\nexport const m = App",
+        'src/renderer/src/ui/Modal.tsx': "import { call } from '../app/api'\nimport { TONE } from './tones'\nexport const m = [call, TONE]"
+      })
+      expect(out).toHaveLength(2)
+      expect(out[0]).toContain('src/renderer/src/ui/Markdown.tsx: imports "../app/App" (line 1): ui code may import from app only the API client')
+      expect(out[1]).toContain('src/renderer/src/ui/Pill.tsx: imports "../board/status" (line 1): ui code may not import from board')
+    })
+
+    it('lets a domain import the API client but not app components', () => {
+      const out = check({
+        'src/renderer/src/board/Board.tsx': "import { Sidebar } from '../app/Sidebar'\nexport const b = Sidebar",
+        'src/renderer/src/review/PrsView.tsx': "import { call } from '../app/api'\nimport { Pill } from '../ui/Pill'\nexport const p = [call, Pill]",
+        'src/renderer/src/epics/EpicDialog.tsx': "import type { Act } from '../app/api'\nexport type E = Act"
+      })
+      expect(out).toHaveLength(1)
+      expect(out[0]).toContain('src/renderer/src/board/Board.tsx: imports "../app/Sidebar" (line 1)')
+      expect(out[0]).toContain('board code may import from app only the API client')
+    })
+
+    it('allows domains to import each other and ui, and rejects a renderer runtime cycle', () => {
+      expect(check({
+        'src/renderer/src/board/Board.tsx': "import { PrsView } from '../review/PrsView'\nexport const b = PrsView",
+        'src/renderer/src/review/PrsView.tsx': "import { Pill } from '../ui/Pill'\nexport const PrsView = Pill",
+        'src/renderer/src/ui/Pill.tsx': 'export const Pill = 1'
+      })).toEqual([])
+
+      const out = check({
+        'src/renderer/src/board/a.ts': "import { b } from './b'\nexport const a = () => b",
+        'src/renderer/src/board/b.ts': "import { a } from './a'\nexport const b = () => a"
+      })
+      expect(out).toHaveLength(1)
+      expect(out[0]).toContain('import cycle in renderer code')
+      expect(out[0]).toContain('src/renderer/src/board/a.ts imports "./b" (line 1)')
+      expect(out[0]).toContain('src/renderer/src/board/b.ts imports "./a" (line 1)')
+    })
+
+    it('allows a type-only cycle between renderer files', () => {
+      expect(check({
+        'src/renderer/src/board/a.ts': "import type { B } from './b'\nexport interface A { b: B }",
+        'src/renderer/src/board/b.ts': "import type { A } from './a'\nexport interface B { a: A }"
+      })).toEqual([])
     })
 
     it('exempts test files', () => {

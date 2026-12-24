@@ -24,8 +24,11 @@ src/shared/usage/limits.ts                normalized quota/allowance/context/rat
 src/main/security.ts                isAppUrl(): what counts as the app's own page
 src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
-src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
-src/renderer/src/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
+src/renderer/src/app/               App shell, Sidebar, and api.ts: the typed API client, the renderer's only route to main
+src/renderer/src/ui/                domain-free pieces (Modal, Markdown, Pill, tone styles); may not import a domain
+src/renderer/src/board/             board screen (dnd-kit), columns, cards, board settings, task dialog
+src/renderer/src/execution/ verification/ review/ epics/ usage/ overview/ search/ settings/ attachments/   one folder per domain
+src/renderer/src/usage/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
 test/                               fake harness and captured CLI output used by the tests
 e2e/                                tests against the real agent CLIs (Claude Code, pi, Antigravity)
 ```
@@ -368,7 +371,7 @@ per-category amounts, so one-token cache reads remain visible.
 
 ## Usage summaries
 
-`src/renderer/src/UsageAnalytics.tsx` is the shared renderer surface for usage. It owns the common filter shape
+`src/renderer/src/usage/UsageAnalytics.tsx` is the shared renderer surface for usage. It owns the common filter shape
 (UTC `startDate`/`endDate`, exact `harness`, exact `resolvedModel`), builds the IPC query with
 `groupBy: ['resolved_model']`, and renders `AnalyticsResult`/`AnalyticsRollup` values without recomputing them.
 The same module holds the token/currency formatters, model rows, pricing badges, and the pre-collection notice.
@@ -397,7 +400,7 @@ A missing field is `null`, never `0` and never "unlimited". A provider that repo
 
 Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
 
-`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
+`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/usage/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
 
 | Harness | Source | Scope | Refresh |
 |---|---|---|---|
