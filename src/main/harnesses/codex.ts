@@ -1,4 +1,4 @@
-import type { TokenCounts } from '../../shared/analytics'
+import type { TokenCounts } from '../../shared/usage/observations'
 
 import type {
   ContextWindowLimitReading,
@@ -6,7 +6,7 @@ import type {
   LimitReport,
   LimitUnavailable,
   QuotaLimitReading
-} from '../../shared/limits'
+} from '../../shared/usage/limits'
 import { PERCENT_CAP, isoFromEpochSeconds, numberFrom, unavailable, windowFromMinutes } from './limits-util'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage, usageTimestamp } from './usage'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'

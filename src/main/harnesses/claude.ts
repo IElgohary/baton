@@ -5,16 +5,9 @@ import {
   sumTokenCounts,
   usageTimestamp
 } from './usage'
-import {
-  TOKEN_CATEGORIES,
-  emptyTokenCounts,
-  normalizeCharge,
-  normalizeTokenCounts,
-  type Charge,
-  type TokenCounts
-} from '../../shared/analytics'
+import { TOKEN_CATEGORIES, emptyTokenCounts, normalizeCharge, normalizeTokenCounts, type Charge, type TokenCounts } from '../../shared/usage/observations'
 
-import type { LimitReport, QuotaLimitReading } from '../../shared/limits'
+import type { LimitReport, QuotaLimitReading } from '../../shared/usage/limits'
 import { PERCENT_CAP, resetFromText, slug, unavailable } from './limits-util'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, MAX_INLINE_PDF_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 

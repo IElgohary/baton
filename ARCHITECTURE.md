@@ -1,40 +1,117 @@
 # Architecture
 
-Baton is an Electron app: a React renderer for the board, and a Node main process that owns the database, git and the agent processes. The renderer calls the main process over IPC.
+Baton is an Electron app: a React renderer for the board, and a Node main process that owns the database, git and the agent processes. The renderer calls the main process over IPC. The code is organised by domain, and the rules in this file are enforced by `src/architecture.test.ts`, which runs in `npm test`.
 
-```
-src/shared/types.ts                 types shared by both sides
-src/shared/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
-src/shared/workflows.ts             pure lane helpers shared by the main process and renderer
-src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
-src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
-src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
-src/main/db.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
-src/main/search.ts                  conversation folding, query parsing, and snippet highlighting for FTS5 search
-src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
-src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
-src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
-src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
-src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
-src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
-src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
-src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
-src/shared/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
-src/main/security.ts                isAppUrl(): what counts as the app's own page
-src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
-src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
-src/renderer/src/                   App, Board (dnd-kit), dialogs, AnswerBox, Transcript, Settings
-src/renderer/src/UsageAnalytics.tsx shared usage filters and ticket/chat/analytics summary UI
-test/                               fake harness and captured CLI output used by the tests
-e2e/                                tests against the real agent CLIs (Claude Code, pi, Antigravity)
-```
+## Module map
+
+There are three source roots. Each domain has the same name in every root that holds code for it.
+
+| Path | What it holds |
+|---|---|
+| `src/shared/<domain>/` | Types and pure logic used by the main process, the renderer or both. Imports only other `shared` code. |
+| `src/main/index.ts` | Electron entry and composition root: builds every module from real dependencies, the IPC handlers and the window. |
+| `src/main/platform/` | Infrastructure with no product rules: SQLite connection and migrations (`db/`), git (`git.ts`), process execution (`proc.ts`), IPC argument checks (`ipc-checks.ts`), security helpers, crash log, terminal. |
+| `src/main/app/` | Composition shared by all domains: `api.ts` (the flat API the renderer may call), `ipc-args.ts` (the argument table), `db.ts` (opens the database and composes the repositories), operations that span domains (`delete.ts`, `merge.ts`, `open.ts`, `pr-session.ts`, `verify-card.ts`, `workflow-template.ts`), `push-policy.ts`, `remote.ts`. |
+| `src/main/harnesses/` | The agent CLI interface (`types.ts`), its registry (`index.ts`), one adapter per CLI, its API and its usage and limit probes. |
+| `src/main/<domain>/` | One folder per domain (see below). |
+| `src/preload/index.ts` | Electron preload: exposes `window.api.invoke` and `window.api.on`. |
+| `src/renderer/src/app/` | App shell (`App.tsx`, `Sidebar.tsx`) and `api.ts`, the typed API client: the renderer's only route to main. |
+| `src/renderer/src/ui/` | Domain-free components (Modal, Markdown, Pill, tones, test DOM helper). Imports no domain. |
+| `src/renderer/src/<domain>/` | One folder per domain, with the same names as in `main`. |
+| `test/`, `e2e/`, `qa/` | Shared test helpers (`test/fake-harness.ts`), tests against real agent CLIs (`e2e/`, costs money), and black-box browser QA (`qa/`). |
+
+### What each domain owns
+
+File names in this list are relative to the domain's folder (`src/main/<domain>/` unless a path says otherwise).
+
+Each domain has a `repository.ts` for its SQL (if it has tables), an `api.ts` with `create<Domain>Api` and `<domain>Args` (its methods and their argument checks), and an `index.ts` that is the only file other domains may import.
+
+| Domain | Owns |
+|---|---|
+| `board` | Boards, columns, workflows and tasks: create, edit, move, delete, status transitions, blockers and dependency cycles, workflow assignment, default columns, column modes and trigger routes. Pure rules live beside the repository: `task-status.ts`, `dependencies.ts`, `draft-blockers.ts`, `workflow-assignment.ts`, `default-columns.ts`, `column-modes.ts`, `routes.ts`, `rows.ts`. |
+| `execution` | Agent sessions and their queue: `runner.ts` (public methods and wiring), `queue.ts`, `active.ts`, `control.ts`, `agent-step.ts`, `fanout.ts`, `script-step.ts`, `checkout.ts`, `prompt.ts`, `routing.ts`, `session.ts` (one CLI session), `session-callbacks.ts`, and the run, event, artifact and fan-out repository. |
+| `verification` | Verification scripts, runs, evidence and overrides, and the evaluation used by the finish gate (`verify.ts`, `script-config.ts`). |
+| `attachments` | Files attached to tasks, epics and user turns. |
+| `epics` | Epic lifecycle, breakdown of an epic into draft tasks (`breakdown.ts`), and epic attention (`epic-watch.ts`). |
+| `review` | Pull requests: list and details, inline comment drafts (`prs.ts`), and review guides (`reviewGuide.ts`). |
+| `delivery` | Finishing a card: merge, PR, publish or notify, and worktree cleanup (`finish.ts`). |
+| `usage` | Usage observations, rollups, limits, the pricing catalog, and provider billing (`accounting.ts`, `rollup.ts`, `limits.ts`, `pricingCatalog.ts`, `providerBilling.ts`). |
+| `overview` | The cross-board Overview: cards and epics that need attention (`sections.ts`). |
+| `search` | Full-text search over tasks, epics, artifacts and conversations. |
+| `settings` | Application settings. |
+| `harnesses` | The harness interface, registry and adapters. It owns no tables. |
+
+The `shared` side has the same domain folders, with the types and pure logic that both sides use (for example `shared/board/columns.ts`, `shared/usage/observations.ts`, `shared/verification/script-rules.ts`). The renderer's `<domain>` folders hold its components and view logic.
+
+## Dependency rules
+
+`DOMAIN_IMPORTS` in `src/architecture.test.ts` is the authoritative table. Type-only imports follow the same rules as runtime imports.
+
+| Domain (`src/main`) | May import these domains (plus `platform` and `shared`) |
+|---|---|
+| `settings`, `board`, `harnesses`, `search` | none |
+| `attachments` | `harnesses` |
+| `usage` | `harnesses`, `settings` |
+| `verification` | `board` |
+| `execution` | `board`, `verification`, `attachments`, `harnesses`, `usage`, `settings` |
+| `epics` | `board`, `execution`, `attachments`, `harnesses`, `usage`, `settings` |
+| `review` | `board`, `execution`, `harnesses`, `usage`, `settings` |
+| `delivery` | `board`, `epics`, `verification`, `execution` |
+| `overview` | `board`, `epics`, `execution` |
+| `platform` | nothing from a domain, `app` or the entry |
+| `app` | any domain, through its `index.ts`; not the entry |
+
+The rules the test enforces:
+
+1. `shared` imports only `shared`. It imports no packages, such as Node, Electron or React.
+2. `renderer` imports nothing from `main`, except the `Api` type in `renderer/src/app/api.ts`.
+3. In `renderer`, `ui` imports no domain, and a domain imports from `app` only `app/api.ts`.
+4. A domain imports another domain only through that domain's `index.ts`. Domains never import `app` or `src/main/index.ts`.
+5. `platform` imports no domain, no `app` code and not the entry.
+6. The root of `src/main` holds only `index.ts`. Every folder under `src/main` is `platform`, `app`, `harnesses` or a listed domain. An unknown folder fails the test.
+7. Runtime import cycles are not allowed in any of `shared`, `main`, `preload` or `renderer`. Type-only cycles are allowed.
+8. Test files are exempt. The test has no exception list: `EXCEPTIONS` is empty, and a new exception needs a reason and must match a real violation.
+
+## Table ownership
+
+Only the owning domain writes a table. Other domains read it, or call the owner's repository.
+
+| Tables | Owner |
+|---|---|
+| `boards`, `workflows`, `columns`, `tasks`, `task_deps` | `board` |
+| `epics` | `epics` |
+| `runs`, `run_events`, `run_search`, `artifacts`, `fanout_groups` | `execution` |
+| `verification_runs`, `verification_outputs`, `verification_overrides`, `task_verification_overrides` | `verification` |
+| `attachments` | `attachments` |
+| `review_comments` | `review` |
+| `usage_observations`, `usage_token_counts`, `usage_charges`, `verified_usage_charges`, `usage_collection_state`, `usage_cumulative_checkpoints`, `usage_session_attempts` | `usage` |
+| `settings` | `settings` |
+| `search_fts` | Created and kept in step by triggers in `platform/db/migrations.ts`; `search` queries it. |
+
+The documented exceptions:
+
+- `review` writes one column of another domain's table: `tasks.pr_comment_drafts_json`, through `review/repository.ts`.
+- Deleting an epic clears `tasks.epic_id`. `board/repository.ts` (`clearEpic`) does this, inside the epic's transaction, so cards stay on the board.
+- Foreign keys cascade (`ON DELETE CASCADE` on 21 references). Deleting a board or task removes its runs, events and other dependent rows.
+- Read queries may join across domains (for example `board/rows.ts`, the `overview` and `search` repositories, and the `execution` repository). Writes are not allowed across domains.
+- Usage rows are not foreign keys to tasks or runs, so usage history survives archiving or deletion.
+- Migrations in `platform/db/migrations.ts` may touch any table, because they only upgrade the schema.
+
+## Where to add a feature
+
+- **A new IPC method.** Add it to the owning domain's `api.ts`, with its argument checks in the same file. Register it in `app/api.ts`, so `src/main/app/ipc-args.ts` picks it up. The renderer calls it through `call('<method>')` in `renderer/src/app/api.ts`. The method name is the IPC channel name.
+- **A business rule.** Write a pure function in the domain folder with a unit test that needs no SQLite. The repository calls it, and does only the SQL.
+- **A table or column.** Append a numbered migration step in `platform/db/migrations.ts`. Never edit an old step. Put the queries in the owning domain's `repository.ts`, and add a row to the table ownership table above.
+- **An operation that spans domains.** Put it in `app/`, as `delete.ts` and `merge.ts` already are, and inject the domains it needs.
+- **A new agent CLI.** Add an adapter to `harnesses/`, implementing `Harness`, and register it in `harnesses/index.ts`.
+- **A shared type.** Put it in `src/shared/<domain>/types.ts`. Put a domain's pure logic that both sides use next to it.
+- **A screen.** Put its components in `renderer/src/<domain>/`. A component that has no domain knowledge goes in `ui/`. Calls to main go through `renderer/src/app/api.ts` only.
 
 **Dependency injection.** Every main-process module is a factory that receives its dependencies (`createRunner({ db, harnesses, git, spawn, … })`). Only `index.ts` wires the real ones. Tests pass fakes: an in-memory database, a scriptable fake harness (`test/fake-harness.ts`, a small Node program driven over stdin) and real git in temporary repositories.
 
 ## Data model
 
-SQLite in the app's data folder. `db.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
+SQLite in the app's data folder. `platform/db/migrations.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
 
 | Table | Holds |
 |---|---|
@@ -55,7 +132,7 @@ SQLite in the app's data folder. `db.ts` creates the base schema and then applie
 
 ## Sessions
 
-A harness is driven as a **long-lived session**. Baton spawns the CLI once, writes user turns to its stdin and reads a JSON event stream from stdout. `session.ts` normalizes that stream into `SessionEvent`s (user turn, agent text, tool call with input and output, info, turn end, question, artifact).
+A harness is driven as a **long-lived session**. Baton spawns the CLI once, writes user turns to its stdin and reads a JSON event stream from stdout. `execution/session.ts` normalizes that stream into `SessionEvent`s (user turn, agent text, tool call with input and output, info, turn end, question, artifact).
 
 The first turn is the column's rendered prompt, plus the harness's permission note, plus a short **protocol**:
 
@@ -68,7 +145,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 ## Runner
 
-`runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `db.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
+`execution/active.ts` holds the active work (one entry per task: a session, a script column, a preflight, or a fan-out group). `execution/queue.ts` admits queued work in order and moves ready cards on. The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `src/main/board/rows.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**
@@ -127,11 +204,11 @@ The workflows migration creates one `Default` workflow per existing board, marks
 
 ## Verify cards
 
-Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`shared/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
+Approving a breakdown can add a **Verify: <epic>** card (`api.addVerifyTask`, also a button on the epic), blocked by every task in the epic. It waits in a ⚡ column named Verify or Ad-hoc (`src/shared/board/columns.ts`) and runs once the whole epic is done, in a worktree with all of the epic's branches merged. Its description asks the agent to build, test, fix, ask the user for a manual check, and list the PRs in merge order. Breakdown tasks themselves go to the first column *without* a trigger. New boards get an Ad-hoc column at the end (last, so auto-start from Backlog still goes to Plan). Without one, verify cards are refused, and the epic dialog offers to add it (`api.addAdhocColumn`) first.
 
 ## Review guides
 
-`reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time; deleting the card kills its guide.
+`review/reviewGuide.ts` writes a `review-guide.json` walkthrough for a PR card. It fetches the PR head into `refs/baton/pr/<n>` (not a branch, so it works while the card's worktree has the PR branch checked out), checks that out detached in `worktrees/<board>/guide-<card>`, and runs a read-only session there, recorded as a run on the card so it streams in Activity. A missing or invalid guide is asked for again in the same session. The card's worktree and session are never touched, and the checkout is removed afterwards. One guide per card at a time; deleting the card kills its guide.
 
 The PRs view's **Start session** (`api.openPrSession` → `runner.startAdhoc`) queues the new card's first session like any other, so it waits for a free concurrency slot and for a board teardown. It runs with the card's harness/model, full-auto, on the PR seed prompt (the card's description), in the PR worktree.
 
@@ -162,7 +239,7 @@ An environment block is a pause, not a failure:
 
 ## Finishing
 
-`finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
+`delivery/finish.ts` runs when a card enters a column with *finish on enter*, or from the card dialog.
 
 In `notify` mode, it performs no git actions: the worktree and uncommitted work are left untouched, completion is recorded (`finished_at`), and auto-finishes send a desktop notification. The card also offers **Finish & remove worktree**, which commits any leftover work to the branch and then deletes the folder. Once every (non-verify) task in an epic is finished, notify mode creates one **combined worktree** at `<worktreeRoot>/<board>/epic-<id>-combined` with all the epic's branches merged, for reviewing the whole epic; it is removed from the epic dialog or with the epic.
 
@@ -210,7 +287,7 @@ The read-only permission must be **enforced by the harness**, not just requested
 
 ## Usage observations
 
-`src/shared/analytics.ts` is the contract for usage data. It is pure types plus helpers; harness parsing and
+`src/shared/usage/observations.ts` is the contract for usage observations, and `src/shared/usage/analytics.ts` holds the analytics query and result shapes. Both are pure types plus helpers; harness parsing and
 persistence live in `src/main`, and renderer surfacing is a later step. One `UsageObservation` records token
 counts (input, output, cache read, cache write, reasoning), provider and requested/resolved model identity, an
 optional reported charge, the billing basis (subscription / metered / unknown), and the activity it belongs to.
@@ -299,9 +376,9 @@ foreign keys to tasks/runs, so history survives archiving, deletion or a removed
 
 ## Pricing and cost coverage
 
-`src/shared/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
+`src/shared/usage/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
 observation timestamp and an optional reported charge, and returns a result without reading the database or
-mutating its inputs. `db.ts` applies it when building analytics rollups; the renderer only formats the returned
+mutating its inputs. `src/main/usage/rollup.ts` applies it when building analytics rollups; the renderer only formats the returned
 coverage and estimates.
 
 **Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,
@@ -311,7 +388,7 @@ new card and sets the old card's `effectiveTo`; historical cards are never edite
 rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
 overlapping windows for the same provider/model.
 
-The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/pricingCatalog.ts` refreshes flat text-token
+The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/usage/pricingCatalog.ts` refreshes flat text-token
 rates from the public Models.dev API for OpenAI, Anthropic, Google and OpenRouter when Analytics opens (at most
 once per day) or on explicit refresh. Requests contain no usage data or credentials. The last valid catalog and
 its refresh timestamp are saved under the application's user-data directory and remain available offline. A failed
@@ -322,7 +399,7 @@ tiered entries stop being applied. Models with unsupported tiered prices remain 
 current rates from the same catalog used by database rollups. Refreshes never rewrite the recorded usage or a
 harness-reported charge.
 
-**Actual API billing.** `src/main/providerBilling.ts` checks the process environment at startup for
+**Actual API billing.** `src/main/usage/providerBilling.ts` checks the process environment at startup for
 `OPENAI_ADMIN_KEY`, `ANTHROPIC_ADMIN_API_KEY` (or `ANTHROPIC_ADMIN_KEY`) and `OPENROUTER_API_KEY` and exposes
 only availability flags to the renderer. It also checks whether pi's local auth file exists; it reads a literal
 OpenRouter API key from that file only during an explicit refresh, without executing credential commands or reading
@@ -368,10 +445,10 @@ per-category amounts, so one-token cache reads remain visible.
 
 ## Usage summaries
 
-`src/renderer/src/UsageAnalytics.tsx` is the shared renderer surface for usage. It owns the common filter shape
-(UTC `startDate`/`endDate`, exact `harness`, exact `resolvedModel`), builds the IPC query with
-`groupBy: ['resolved_model']`, and renders `AnalyticsResult`/`AnalyticsRollup` values without recomputing them.
-The same module holds the token/currency formatters, model rows, pricing badges, and the pre-collection notice.
+`src/renderer/src/usage/usage-query.ts` owns the common filter shape (UTC `startDate`/`endDate`, exact `harness`,
+exact `resolvedModel`) and builds the IPC query with `groupBy: ['resolved_model']`. `src/renderer/src/usage/format.ts` holds the
+token and money formatters. `src/renderer/src/usage/UsageAnalytics.tsx` renders `AnalyticsResult`/`AnalyticsRollup`
+values without recomputing them, along with model rows, pricing badges, and the pre-collection notice.
 
 - **Ticket usage** sits in the task dialog's Overview. It calls `getTicketAnalytics(taskId, query)`, so its
   totals include the ticket chat plus any PR-review usage attributed to that card.
@@ -391,13 +468,13 @@ activity.
 
 ### Limits
 
-`src/shared/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
+`src/shared/usage/limits.ts` defines the normalized contract: a reading has a kind (`quota`, `remaining_allowance`, `reset`, `context_window`, `api_rate`, `spend`), a real scope (`session` / `account` / `organization` / `project` / `model`), identity (provider, model), values with a unit (`tokens`, `requests`, `credits`, `percent`), and a reset instant. `createLimits` refreshes each harness independently, owns availability (`available` / `stale` / `unavailable`) and `checkedAt`, keeps the last good snapshot when a later refresh fails, ignores a late result that would roll data back, and only merges records whose provider/scope/model/window/unit prove they are the same limit.
 
 A missing field is `null`, never `0` and never "unlimited". A provider that reports only a percentage gets `unit: 'percent'` with an implicit cap of 100; its absolute allowance stays unknown. A kind the source does not expose is listed in `LimitReport.unavailable` with a reason (`unsupported`, `inaccessible`, `unauthenticated`, `unsupported_version`, `malformed`), and a wholly unusable source fails the refresh with a short, credential-free error.
 
 Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
 
-`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/LimitsSection.tsx` independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
+`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/app/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/usage/LimitsSection.tsx` (components only; the grouping lives in `usage/limit-rows.ts` and the labels and formatters in `usage/limit-format.ts`) independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
 
 | Harness | Source | Scope | Refresh |
 |---|---|---|---|
@@ -410,6 +487,6 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.
-- Every IPC call's arguments are checked against `ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `api.ts`.
+- Every IPC call's arguments are checked against the argument table in `src/main/app/ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in the methods themselves, in each domain's `api.ts`.
 - All processes are started with `execFile` / `spawn` and argument arrays, never a shell string.
 - Only one app instance can use a given data folder.

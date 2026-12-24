@@ -4,10 +4,11 @@
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AnalyticsRollup, ActivityAttribution } from '../src/shared/analytics'
-import { createDb } from '../src/main/db'
+import type { AnalyticsRollup } from '../src/shared/usage/analytics'
+import type { ActivityAttribution } from '../src/shared/usage/observations'
+import { createDb } from '../src/main/app/db'
 import type { Harness } from '../src/main/harnesses/types'
-import { startSession } from '../src/main/session'
+import { startSession } from '../src/main/execution/session'
 
 export const FIXTURE_DIR = join(__dirname, 'fixtures')
 

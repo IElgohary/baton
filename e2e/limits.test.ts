@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
-import { harnesses } from '../src/main/harnesses'
-import { createLimits } from '../src/main/limits'
-import { exec, runRpc, which } from '../src/main/proc'
+import { harnesses } from '../src/main/harnesses/index'
+import { createLimits } from '../src/main/usage/limits'
+import { exec, runRpc, which } from '../src/main/platform/proc'
 
 /**
  * Live limit discovery against every signed-in harness. Reads only: `/usage`, the account rate-limit

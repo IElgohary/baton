@@ -4,9 +4,9 @@ import {
   normalizeHarnessUsage,
   usageTimestamp
 } from './usage'
-import { normalizeCharge, normalizeTokenCounts } from '../../shared/analytics'
+import { normalizeCharge, normalizeTokenCounts } from '../../shared/usage/observations'
 
-import type { ContextWindowLimitReading, LimitReport } from '../../shared/limits'
+import type { ContextWindowLimitReading, LimitReport } from '../../shared/usage/limits'
 import { numberFrom, unavailable } from './limits-util'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 

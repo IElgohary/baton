@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import { claude } from './claude'
-import { deltaTokens, isDuplicateObservation, type UsageObservation } from '../../shared/analytics'
+import { deltaTokens, isDuplicateObservation, type UsageObservation } from '../../shared/usage/observations'
 import type { ParsedEvent } from './types'
 
 /** Feed a captured `claude -p --output-format stream-json` stdout through the parser. */
