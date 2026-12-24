@@ -822,7 +822,7 @@ export function createApi(d: ApiDeps) {
     purgeWorktrees: (boardId: number) => d.finisher.removeDone(boardId),
     /** The task's changes: GitHub's PR diff for PR cards, otherwise the worktree vs the board's base branch. */
     async getChanges(id: number, ignoreWhitespace = false): Promise<string> {
-      const opts = { ignoreWhitespace, maxChars: 1_000_000 }
+      const opts = { ignoreWhitespace, maxChars: Infinity }
       const t = d.db.getTask(id)
       const { board } = d.db.getBoard(t.board_id)
       if (t.pr_number != null) return d.prs.getPrDiff(board.repo_path, t.pr_number, opts.maxChars)

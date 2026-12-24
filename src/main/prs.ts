@@ -31,6 +31,7 @@ export const PR_COMMENTS_ARTIFACT = 'pr-comments.json'
 export type GhRunner = (args: string[], cwd: string) => Promise<ExecResult>
 
 export const MAX_DIFF_CHARS = 50_000
+export const MAX_EVIDENCE_DIFF_CHARS = 1_000_000
 
 const PR_LIST_FIELDS = [
   'number',
@@ -562,9 +563,9 @@ export function createPrs(d: {
       try {
         const r = d.ghDiff ? await d.ghDiff(['pr', 'diff', String(number)], repoPath) : { ...(await d.gh(['pr', 'diff', String(number)], repoPath)), truncated: false }
         if (r.code !== 0) throw mapGhError(r)
-        evidence.diffTruncated = r.truncated || r.stdout.length > MAX_DIFF_CHARS
+        evidence.diffTruncated = r.truncated || r.stdout.length > MAX_EVIDENCE_DIFF_CHARS
         evidence.diff = { available: true, value: evidence.diffTruncated
-          ? `${r.stdout.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_DIFF_CHARS} characters]`
+          ? `${r.stdout.slice(0, MAX_EVIDENCE_DIFF_CHARS)}\n\n... [diff truncated: showing first ${MAX_EVIDENCE_DIFF_CHARS} characters]`
           : r.stdout }
       } catch (err) {
         evidence.diff = unavailable(`Diff unavailable: ${err instanceof Error ? err.message : String(err)}`)
