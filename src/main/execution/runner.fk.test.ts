@@ -22,8 +22,8 @@ import { createRunner, type RunnerDeps } from './runner'
  * runs inside the stdout `'data'` handler the throw becomes an uncaught
  * main-process exception.
  *
- * A PR session always has a persisted run: `start` calls `db.createRun` before
- * defining `record`/emitting anything (src/main/execution/runner.ts), so the FK failure is
+ * A PR session always has a persisted run: `startSingle` (src/main/execution/agent-step.ts) calls `db.createRun`
+ * before defining `record`/emitting anything, so the FK failure is
  * necessarily "run was deleted", never "run never created".
  */
 

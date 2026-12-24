@@ -13,7 +13,9 @@ import { createAttachments } from '../attachments/attachments'
 import { createDb } from '../app/db'
 import { fake } from '../../../test/fake-harness'
 import type { HarnessAttachment } from '../harnesses/types'
-import { createRunner, render, slug, type RunnerDeps } from './runner'
+import { createRunner, type RunnerDeps } from './runner'
+import { render } from './prompt'
+import { slug } from './checkout'
 import { CONTINUE_PROMPT, extractArtifacts, markerOf } from '../../shared/execution/protocol'
 
 const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
