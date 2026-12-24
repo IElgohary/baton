@@ -1363,6 +1363,102 @@ const verifyColumn = (db: ReturnType<typeof createDb>, boardId: number, routes: 
   return id
 }
 
+test('deleting a fan-out wakes waitForIdle as soon as its children exit', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'hang', prompt: 'a' }, { model: 'hang', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  runner.forget(id)
+  const t0 = Date.now()
+  await expect(runner.waitForIdle(id, 3000)).resolves.toBe(true)
+  expect(Date.now() - t0).toBeLessThan(2000) // the children exit at once; waiting for the 3 s limit is the bug
+  expect(runner.activeCount()).toBe(0)
+})
+
+test('a fan-out that finishes normally wakes a waiter on its task', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => runner.isActive(id))
+  await expect(runner.waitForIdle(id, 3000)).resolves.toBe(true)
+  expect(db.getTask(id)).toMatchObject({ column_id: backlog.id, status: 'succeeded' })
+})
+
+test('an unclaimed fan-in (interrupted by recovery) wakes a waiter', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'slow', prompt: 'a' }, { model: 'slow', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  const groupId = db.listRuns(id)[0].fanout_group_id!
+  db.recover()
+  await expect(runner.waitForIdle(id, 3000)).resolves.toBe(true)
+  expect(db.getFanoutGroup(groupId)?.routed_at).toBeNull()
+})
+
+test('a preflight that throws wakes a waiter and fails the card', async () => {
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const { db, boardId, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { await gate; throw new Error('docker daemon unreachable') },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('echo', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'preflight-throws')
+  runner.onEnter(id)
+  await until(() => runner.isActive(id))
+  const idle = runner.waitForIdle(id, 3000)
+  release()
+  await expect(idle).resolves.toBe(true)
+  expect(db.getTask(id).status).toBe('failed')
+  expect(db.listRuns(id)).toEqual([])
+})
+
+test('a preflight that passes hands over to the agent without waking waiters', async () => {
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const { db, boardId, build, runner, trigger } = setup({
+    verifier: {
+      run: async () => [],
+      cancel: () => false,
+      runPreflight: async () => { await gate; return [verificationRun('passed', { check_id: 'docker' })] },
+      runRegular: async () => []
+    }
+  })
+  db.setVerificationConfig(boardId, { verification_required: 1, verification_checks: [preflightCheck()] })
+  db.updateColumn(build.id, { trigger: { ...trigger('hang', 'build'), permission: 'full' } })
+  const id = db.createTask(boardId, build.id, 'preflight-hands-over')
+  runner.onEnter(id)
+  await until(() => runner.isActive(id))
+  const idle = runner.waitForIdle(id, 500)
+  release()
+  await expect(idle).resolves.toBe(false) // the agent now holds the card: still busy
+  expect(runner.isActive(id)).toBe(true)
+  expect(db.listRuns(id)).toHaveLength(1)
+  runner.stop(id)
+  await until(() => !runner.isActive(id))
+})
+
+test('waitForIdle on a fan-out whose children ignore SIGTERM stays bounded until a forced kill', async () => {
+  const { db, boardId, backlog, plan, runner } = setup({ maxConcurrency: 3 })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([{ model: 'stubborn', prompt: 'a' }, { model: 'stubborn', prompt: 'b' }], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length === 2 && db.listRuns(id).every((r) => r.session_id))
+  runner.forget(id)
+  await expect(runner.waitForIdle(id, 100)).resolves.toBe(false) // still alive: bounded, not hung
+  runner.killAll({ force: true })
+  await expect(runner.waitForIdle(id, 3000)).resolves.toBe(true)
+  expect(runner.activeCount()).toBe(0)
+})
+
 test('Build -> Verify -> Review -> Done runs checks and keeps the built-in Review read-only', async () => {
   const calls: number[] = []
   const { db, boardId, build, review, runner, trigger } = setup({

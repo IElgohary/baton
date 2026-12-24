@@ -155,6 +155,13 @@ export function createRunner(d: RunnerDeps) {
     for (const resolve of waiters) resolve(true)
   }
 
+  /** Drop the task's entry and wake its waiters, unless a newer entry has replaced it. */
+  function removeActive(taskId: number, a: Active) {
+    if (active.get(taskId) !== a) return
+    active.delete(taskId)
+    releaseIdle(taskId)
+  }
+
   /** Resolve true once the task has no active session; false after `ms` (a harness that ignores SIGTERM cannot hang). */
   async function waitForIdle(taskId: number, ms = d.stopWaitMs ?? 15_000): Promise<boolean> {
     if (!active.has(taskId)) return true
@@ -535,7 +542,6 @@ export function createRunner(d: RunnerDeps) {
           pump()
           return
         }
-        active.delete(taskId) // the agent run below takes over the slot
         if (previousBlocker) d.db.setTaskState(taskId, { blocker: null }) // fresh preflight passed
         preflight = undefined
         prepared = { branch, worktree, notes, conflicted, events }
@@ -549,6 +555,7 @@ export function createRunner(d: RunnerDeps) {
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = { kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null, route: Boolean(col.trigger) || fresh, updateStatus: true, move: Boolean(col.trigger) && !fresh, detached: false }
+      // The agent run takes over the preflight's slot. Waiters stay asleep: the card is still busy.
       active.set(taskId, a)
       if (reuse) { d.db.reopenRun(runId); d.db.setRunQuestion(runId, null) }
       // New work isn't merged yet; auto-start has done its job once a session runs. The card's diff baseline
@@ -809,6 +816,7 @@ export function createRunner(d: RunnerDeps) {
         const pending = active.get(taskId)
         if (pending?.kind === 'preflight') {
           active.delete(taskId)
+          releaseIdle(taskId)
           if (pending.cancelled) cancelPreflight(taskId, pending)
           else if (pending.previousBlocker) {
             d.db.setStatus(taskId, 'blocked')
@@ -1157,7 +1165,7 @@ export function createRunner(d: RunnerDeps) {
       combined_summary: summary
     })
     if (!claimed) {
-      if (active.get(taskId) === a) active.delete(taskId)
+      removeActive(taskId, a)
       changed()
       pump()
       return
@@ -1167,13 +1175,13 @@ export function createRunner(d: RunnerDeps) {
 
   function maybeFinishCancelledFanout(taskId: number, a: FanoutActive) {
     if (!a.children.every((c) => c.terminal)) return
-    if (active.get(taskId) === a) active.delete(taskId)
+    removeActive(taskId, a)
     changed()
     pump()
   }
 
   function routeFanout(taskId: number, a: FanoutActive, ok: boolean, summary: string) {
-    if (active.get(taskId) === a) active.delete(taskId)
+    removeActive(taskId, a)
     try {
       if (!a.updateStatus) return
       const task = d.db.getTask(taskId)
