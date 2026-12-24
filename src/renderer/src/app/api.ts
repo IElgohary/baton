@@ -1,4 +1,4 @@
-import type { Api } from '../../../main/api'
+import type { Api } from '../../../main/app/api'
 import type { PushEvent } from '../../../shared/app/types'
 
 declare global {

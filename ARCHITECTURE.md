@@ -7,21 +7,23 @@ src/shared/<domain>/types.ts      types shared by both sides, one file per domai
 src/shared/usage/analytics.ts            usage observation & activity attribution contracts (pure; no persistence)
 src/shared/board/workflows.ts             pure lane helpers shared by the main process and renderer
 src/main/index.ts                   composition root: builds every module from real dependencies, IPC, window
-src/main/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
-src/main/ipc-args.ts                argument checks for every API method, run before it on each IPC call
-src/main/db.ts                      createDb(path): schema, versioned upgrades, queries (node:sqlite)
+src/main/app/api.ts                     createApi(deps): everything the renderer may call (each method = an IPC channel)
+src/main/app/ipc-args.ts                argument checks for every API method, run before it on each IPC call
+src/main/platform/db/connection.ts                  openConnection(path): SQLite (node:sqlite) with all/get/run and re-entrant tx
+src/main/platform/db/migrations.ts                  schema and the numbered upgrade steps (PRAGMA user_version)
+src/main/app/db.ts                                  createDb(path): opens and migrates the database, composes the domain repositories
 src/shared/search/text.ts            conversation folding, query parsing, and snippet highlighting for FTS5 search
-src/main/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
-src/main/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
-src/main/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
-src/main/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
-src/main/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
-src/main/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
-src/main/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
-src/main/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
-src/main/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
+src/main/execution/session.ts                 startSession(): drives one agent CLI session (turns, protocol, artifacts, kill)
+src/main/execution/runner.ts                  createRunner(deps): queue, per-task sessions, routing, dependencies, auto-start
+src/main/epics/breakdown.ts               createBreakdowns(deps): epic brainstorm + draft task breakdown via read-only sessions
+src/main/review/reviewGuide.ts             createReviewGuides(deps): PR review guides via read-only sessions in a throwaway checkout
+src/main/epics/epic-watch.ts              createEpicWatcher(deps): epic lifecycle transitions → attention + notifications
+src/main/delivery/finish.ts                  createFinisher(deps): merge, PR, publish, or notify; stacked PRs, worktree cleanup, combined epic worktree
+src/main/platform/git.ts                     createGit(exec): worktrees, merges, diffs, pushes
+src/main/platform/proc.ts                    exec / runRpc without a shell, login-shell PATH, which
+src/main/usage/limits.ts                  createLimits(deps): isolated limit refresh, availability and cross-harness sharing
 src/shared/usage/limits.ts                normalized quota/allowance/context/rate/spend contract (pure)
-src/main/security.ts                isAppUrl(): what counts as the app's own page
+src/main/platform/security.ts                isAppUrl(): what counts as the app's own page
 src/main/harnesses/                 Harness interface, registry, and adapters (Claude Code, Codex, pi, Antigravity)
 src/preload/index.ts                window.api.invoke(channel, …args) / on(event)
 src/renderer/src/app/               App shell, Sidebar, and api.ts: the typed API client, the renderer's only route to main
@@ -37,7 +39,7 @@ e2e/                                tests against the real agent CLIs (Claude Co
 
 ## Data model
 
-SQLite in the app's data folder. `db.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
+SQLite in the app's data folder. `platform/db/migrations.ts` creates the base schema and then applies numbered upgrade steps, tracked with `PRAGMA user_version`. Append new steps; never edit old ones.
 
 | Table | Holds |
 |---|---|
@@ -71,7 +73,7 @@ Each session runs in its own process group. Stop, card moves and idle timeouts s
 
 ## Runner
 
-`runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `db.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
+`execution/runner.ts` holds the active sessions (one per task). The queue is the database: tasks with status `queued`, first in first out, each with what to send when it starts (a fresh run, "Run again", or the user's answer). Which status may follow which is one table, `NEXT_STATUS` in `board/rows.ts`; `db.setStatus` throws on anything else, so a wrong transition fails a test instead of leaving a card stuck.
 
 1. **A card enters a ⚡ column.** It is queued. The queue starts tasks up to the parallel-runs limit, skipping blocked ones.
 2. **A session starts.**
@@ -304,7 +306,7 @@ foreign keys to tasks/runs, so history survives archiving, deletion or a removed
 
 `src/shared/usage/pricing.ts` is the pure pricing layer. It takes a model identity, token counts, billing basis,
 observation timestamp and an optional reported charge, and returns a result without reading the database or
-mutating its inputs. `db.ts` applies it when building analytics rollups; the renderer only formats the returned
+mutating its inputs. `usage/rollup.ts` applies it when building analytics rollups; the renderer only formats the returned
 coverage and estimates.
 
 **Rate catalog.** A rate card is immutable and date-aware. Rates are USD per **million** tokens for `input`,
@@ -314,7 +316,7 @@ new card and sets the old card's `effectiveTo`; historical cards are never edite
 rejects bad windows, negative rates, duplicate aliases that point at different models, overlap cycles, and
 overlapping windows for the same provider/model.
 
-The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/pricingCatalog.ts` refreshes flat text-token
+The built-in `RATE_CARD_CATALOG` seeds the catalog. `src/main/usage/pricingCatalog.ts` refreshes flat text-token
 rates from the public Models.dev API for OpenAI, Anthropic, Google and OpenRouter when Analytics opens (at most
 once per day) or on explicit refresh. Requests contain no usage data or credentials. The last valid catalog and
 its refresh timestamp are saved under the application's user-data directory and remain available offline. A failed
@@ -325,7 +327,7 @@ tiered entries stop being applied. Models with unsupported tiered prices remain 
 current rates from the same catalog used by database rollups. Refreshes never rewrite the recorded usage or a
 harness-reported charge.
 
-**Actual API billing.** `src/main/providerBilling.ts` checks the process environment at startup for
+**Actual API billing.** `src/main/usage/providerBilling.ts` checks the process environment at startup for
 `OPENAI_ADMIN_KEY`, `ANTHROPIC_ADMIN_API_KEY` (or `ANTHROPIC_ADMIN_KEY`) and `OPENROUTER_API_KEY` and exposes
 only availability flags to the renderer. It also checks whether pi's local auth file exists; it reads a literal
 OpenRouter API key from that file only during an explicit refresh, without executing credential commands or reading
@@ -400,7 +402,7 @@ A missing field is `null`, never `0` and never "unlimited". A provider that repo
 
 Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `runRpc` (a separate process with staged JSONL writes, a timeout and a hard kill). Nothing reads, resumes or writes a session, so a refresh cannot disturb a running agent.
 
-`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/usage/LimitsSection.tsx` (components only; the grouping lives in `usage/limit-rows.ts` and the labels and formatters in `usage/limit-format.ts`) independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
+`getLimits()` returns the current snapshot without running anything, and `refreshLimits()` refreshes every harness and resolves with the complete new snapshot; both are typed IPC methods. A refresh never emits the renderer-wide `changed` event (`src/main/app/push-policy.ts`), because the snapshot it returns is the only state that changed. Analytics renders it in `src/renderer/src/usage/LimitsSection.tsx` (components only; the grouping lives in `usage/limit-rows.ts` and the labels and formatters in `usage/limit-format.ts`) independently of the usage drill-down: context capacity is presented as capacity (not a timed quota), a timed quota is grouped with its remaining allowance and reset when provider/model/scope/window identify the same limit, and every harness stays listed with its status, last successful check in UTC and why a kind is missing. Unknown values are omitted, never shown as zero.
 
 | Harness | Source | Scope | Refresh |
 |---|---|---|---|
@@ -413,6 +415,6 @@ Refresh is isolated: one-shot commands use `exec`; request/response CLIs use `ru
 
 - The renderer only shows agent output as text. HTML artifacts render in a sandboxed `iframe` with no scripts, under the page's CSP.
 - The window uses `contextIsolation` and `sandbox`, refuses to navigate away from the app's page or open new windows, and IPC calls from any other page are rejected.
-- Every IPC call's arguments are checked against `ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `api.ts`.
+- Every IPC call's arguments are checked against `app/ipc-args.ts` before the method runs: ids, types, allowed fields and enums. The table is typed against the API, so a new method can't be added without an entry. Inputs that reach git or the agents (triggers, settings, base branch) get deeper checks in `app/api.ts`.
 - All processes are started with `execFile` / `spawn` and argument arrays, never a shell string.
 - Only one app instance can use a given data folder.

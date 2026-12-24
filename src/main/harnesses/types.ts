@@ -1,5 +1,6 @@
 import type { LimitReport } from '../../shared/usage/limits'
 import type { HarnessUsageEvent } from './usage'
+import type { ExecResult } from '../platform/proc'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { Attachment } from '../../shared/attachments/types'
 import type { Permission } from '../../shared/harnesses/types'
@@ -45,12 +46,6 @@ export function readInlineMedia(
   const mediaType = detectMagicMime(buf)
   if (!mediaType || !allowedMimes.has(mediaType)) return null
   return { mediaType, data: buf.toString('base64') }
-}
-
-export interface ExecResult {
-  code: number
-  stdout: string
-  stderr: string
 }
 
 /** Runs the harness binary with `args` (no shell). */

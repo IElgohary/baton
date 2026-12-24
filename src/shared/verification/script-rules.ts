@@ -1,5 +1,5 @@
 /**
- * Bounds and syntax for board scripts. The main process's argument checks (api.ts, ipc-args.ts) and the board
+ * Bounds and syntax for board scripts. The main process's argument checks (app/api.ts, app/ipc-args.ts) and the board
  * editor (Board.tsx) both enforce these, so they share one definition of each value. Each caller keeps its own
  * checks and error messages.
  */
