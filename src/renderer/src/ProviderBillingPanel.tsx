@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { BillingRefreshResult, LocalBillingStatus } from '../../main/providerBilling'
+import type { BillingRefreshResult, LocalBillingStatus } from '../../shared/usage/types'
 import { call } from './api'
 
 const usd = (amount: number, currency: string) => `${currency} ${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`

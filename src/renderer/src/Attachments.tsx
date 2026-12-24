@@ -1,6 +1,6 @@
 import { useEffect, useState, type ClipboardEvent, type DragEvent } from 'react'
-import { formatBytes, MAX_ATTACHMENT_BYTES } from '../../shared/attachments'
-import type { Attachment, UploadAttachmentInput } from '../../shared/types'
+import { formatBytes, MAX_ATTACHMENT_BYTES } from '../../shared/attachments/attachments'
+import type { Attachment, UploadAttachmentInput } from '../../shared/attachments/types'
 import { call, type Act } from './api'
 import { Modal } from './Modal'
 

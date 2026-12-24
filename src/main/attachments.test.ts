@@ -10,7 +10,7 @@ import {
   inferMimeType,
   safeFilename
 } from './attachments'
-import { MAX_ATTACHMENT_BYTES } from '../shared/attachments'
+import { MAX_ATTACHMENT_BYTES } from '../shared/attachments/attachments'
 import { createDb } from './db'
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64')

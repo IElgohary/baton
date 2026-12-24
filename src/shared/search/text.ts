@@ -1,6 +1,6 @@
-import type { SessionEvent } from '../shared/types'
-import { PR_RULES_REMINDER } from './prs'
-import { CONTINUE_PROMPT } from './session'
+import type { SessionEvent } from '../execution/types'
+import { PR_RULES_REMINDER } from '../review/comment-drafts'
+import { CONTINUE_PROMPT } from '../execution/protocol'
 
 export const MARK_START = '\u0001'
 export const MARK_END = '\u0002'

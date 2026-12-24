@@ -1,7 +1,9 @@
-import type { LimitReport } from '../../shared/limits'
+import type { LimitReport } from '../../shared/usage/limits'
 import type { HarnessUsageEvent } from './usage'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import type { Attachment, Permission, SessionEvent } from '../../shared/types'
+import type { Attachment } from '../../shared/attachments/types'
+import type { Permission } from '../../shared/harnesses/types'
+import type { SessionEvent } from '../../shared/execution/types'
 
 export const INLINE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
 export const MAX_INLINE_IMAGE_BYTES = 3_700_000

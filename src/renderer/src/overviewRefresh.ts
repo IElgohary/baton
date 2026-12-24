@@ -1,4 +1,4 @@
-import type { PushEvent } from '../../shared/types'
+import type { PushEvent } from '../../shared/app/types'
 
 /**
  * Only a 'changed' push means the Overview may be stale. Session and breakdown pushes stream into whatever

@@ -1,5 +1,5 @@
-import { RATE_CARD_CATALOG, type RateCard } from '../../shared/pricing'
-import type { PricingSnapshot } from '../../main/pricingCatalog'
+import { RATE_CARD_CATALOG, type RateCard } from '../../shared/usage/pricing'
+import type { PricingSnapshot } from '../../shared/usage/types'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
   AnalyticsActivityKind,
@@ -11,10 +11,10 @@ import type {
   AnalyticsRollup,
   AnalyticsScope,
   TokenCategory
-} from '../../shared/analytics'
-import { TOKEN_CATEGORIES, validateAnalyticsQuery } from '../../shared/analytics'
-import type { LimitsSnapshot } from '../../shared/limits'
-import type { BoardSummary } from '../../shared/types'
+} from '../../shared/usage/analytics'
+import { TOKEN_CATEGORIES, validateAnalyticsQuery } from '../../shared/usage/analytics'
+import type { LimitsSnapshot } from '../../shared/usage/limits'
+import type { BoardSummary } from '../../shared/board/types'
 import { call, type Act } from './api'
 import { LimitsSection } from './LimitsSection'
 import { UsageActivityChart } from './UsageActivityChart'

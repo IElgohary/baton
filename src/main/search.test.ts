@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import type { EpicSearchResult, TaskSearchResult } from '../shared/types'
+import type { EpicSearchResult, TaskSearchResult } from '../shared/search/types'
 import { createDb } from './db'
-import { PR_RULES_REMINDER } from './prs'
-import { MARK_END, MARK_START, buildRunSearchText, cleanUserEventText, highlightTerms } from './search'
-import { CONTINUE_PROMPT, protocol } from './session'
+import { PR_RULES_REMINDER } from '../shared/review/comment-drafts'
+import { MARK_END, MARK_START, buildRunSearchText, cleanUserEventText, highlightTerms } from '../shared/search/text'
+import { CONTINUE_PROMPT, protocol } from '../shared/execution/protocol'
 
 const stripMarks = (s: string | null | undefined) => (s ?? '').replace(/[\u0001\u0002]/g, '')
 

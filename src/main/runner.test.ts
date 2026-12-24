@@ -5,14 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
-import type { PushEvent, Trigger, VerificationCheck, VerificationRun } from '../shared/types'
+import type { PushEvent } from '../shared/app/types'
+import type { Trigger } from '../shared/board/types'
+import type { VerificationCheck, VerificationRun } from '../shared/verification/types'
 import type { Harness } from './harnesses/types'
 import { createAttachments } from './attachments'
 import { createDb } from './db'
 import { fake } from '../../test/fake-harness'
 import type { HarnessAttachment } from './harnesses/types'
 import { createRunner, render, slug, type RunnerDeps } from './runner'
-import { CONTINUE_PROMPT, extractArtifacts, markerOf } from './session'
+import { CONTINUE_PROMPT, extractArtifacts, markerOf } from '../shared/execution/protocol'
 
 const fakeOther: Harness = { ...fake, id: 'fake-other', name: 'Fake Other' }
 
@@ -899,7 +901,7 @@ test('PR session output with gh/post attempt and pre-approved pr-comments.json c
   expect({ status: db.getTask(id).status, summary: db.listRuns(id)[0]?.summary }).toEqual({ status: 'succeeded', summary: expect.any(String) })
 
   // Simulate a follow-up where the agent emits a pr-comments.json artifact with status: "approved"
-  const { parsePrCommentDrafts } = await import('./prs')
+  const { parsePrCommentDrafts } = await import('../shared/review/comment-drafts')
   const parsed = parsePrCommentDrafts(
     JSON.stringify([{ id: 'd1', kind: 'general', body: 'Looks good', status: 'approved' }]),
     { forceDraftStatus: true }

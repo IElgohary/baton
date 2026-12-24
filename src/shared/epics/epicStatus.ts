@@ -1,4 +1,5 @@
-import type { BoardData, Column, EpicStatus, Task } from './types'
+import type { BoardData, Column, Task } from '../board/types'
+import type { EpicStatus } from './types'
 
 export const EPIC_STATUSES = ['created', 'ready', 'in_progress', 'done'] as const
 

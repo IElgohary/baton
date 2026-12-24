@@ -1,8 +1,10 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_EPIC_STATUSES } from '../../shared/epicStatus'
-import type { Attention, Board, BoardData, Column, Epic, OverviewResponse, OverviewSection, OverviewTaskItem, Task } from '../../shared/types'
+import { DEFAULT_EPIC_STATUSES } from '../../shared/epics/epicStatus'
+import type { Attention, Board, BoardData, Column, Task } from '../../shared/board/types'
+import type { Epic } from '../../shared/epics/types'
+import type { OverviewResponse, OverviewSection, OverviewTaskItem } from '../../shared/overview/types'
 import { boardSummaries, pendingOverviewOpen, resolveOverviewOpen } from './App'
 import { Sidebar } from './Sidebar'
 import {

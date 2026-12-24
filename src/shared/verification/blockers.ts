@@ -2,7 +2,6 @@ import type { TaskBlocker, VerificationCheck } from './types'
 
 /** Longest evidence excerpt kept on a card; the canonical full output stays in verification_outputs. */
 export const MAX_BLOCKER_EVIDENCE = 800
-export const MAX_SUGGESTED_ACTION = 2_000
 export const DEFAULT_BLOCKER_ACTION = 'Resolve the environment issue, then Resume.'
 
 /** The one definition of an equivalent blocker: same check, same outcome, same revision. */

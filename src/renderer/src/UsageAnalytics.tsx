@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
-import { TOKEN_CATEGORIES, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsQuery, type AnalyticsResult, type AnalyticsRollup, type TokenCategory } from '../../shared/analytics'
-import type { HarnessInfo } from '../../shared/types'
+import { TOKEN_CATEGORIES, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsQuery, type AnalyticsResult, type AnalyticsRollup, type TokenCategory } from '../../shared/usage/analytics'
+import type { HarnessInfo } from '../../shared/harnesses/types'
 import { Pill } from './StatusBadge'
 
 /** The Analytics filters shared by every usage summary. Empty means "not filtered". */
