@@ -1,4 +1,4 @@
-import type { TokenCounts } from '../../shared/usage/analytics'
+import type { TokenCounts } from '../../shared/usage/observations'
 
 import type {
   ContextWindowLimitReading,

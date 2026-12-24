@@ -3,14 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import {
-  buildEpicSessionAttribution,
-  buildPrReviewAttribution,
-  buildTicketChatAttribution,
-  emptyTokenCounts,
-  type TokenCounts,
-  type UsageObservation
-} from '../../shared/usage/analytics'
+import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatAttribution, emptyTokenCounts, type TokenCounts, type UsageObservation } from '../../shared/usage/observations'
 import {
   fixtureLines,
   fixtureText,

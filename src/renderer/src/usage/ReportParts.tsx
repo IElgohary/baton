@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
-import { TOKEN_CATEGORIES, type AnalyticsActivityKind, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsRollup } from '../../../shared/usage/analytics'
+import { type AnalyticsActivityKind, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsRollup } from '../../../shared/usage/analytics'
+import { TOKEN_CATEGORIES } from '../../../shared/usage/observations'
 import { TOKEN_LABELS, formatPlainMoney, formatTokens } from './format'
 
 export const ACTIVITY_LABELS: Record<AnalyticsActivityKind, string> = {

@@ -1,4 +1,5 @@
-import { type AnalyticsActivityKind, type Charge, type CollectionStatusKind, type TokenCounts, type UsageObservation } from '../../shared/usage/analytics'
+import { type AnalyticsActivityKind } from '../../shared/usage/analytics'
+import { type Charge, type CollectionStatusKind, type TokenCounts, type UsageObservation } from '../../shared/usage/observations'
 
 /** A stored observation plus the contribution this write was allowed to count. */
 export interface StoredUsageObservation extends UsageObservation {

@@ -8,8 +8,9 @@ import { MAX_TEXT, arrayOf, flag, id, index, nullable, obj, opt, oneOf, patch, s
 import type { BoardRepository } from './repository'
 
 /**
- * What the board needs from the rest of the app. Each is a lazy wrapper in app/api.ts, so a board method never reaches
- * for another domain at construction time, and the board never imports a domain that sits above it.
+ * What the board needs from the rest of the app. app/api.ts supplies these when it builds the board API. Most are lazy
+ * wrappers, so a board method never reaches for another domain at construction time. The two script validators are
+ * passed directly, because board may not import verification.
  */
 export interface BoardPorts {
   /** Start a card that just entered a trigger column. */
@@ -24,7 +25,7 @@ export interface BoardPorts {
   defaultHarness: () => string | undefined
   maxConcurrency: () => number
   getEpic: (id: number) => Pick<Epic, 'id' | 'board_id'> | undefined
-  /** Script validators live in verification and are injected here, because board may not import verification. */
+  /** Validator for a column script; it lives in verification and is passed in (see the note above). */
   validColumnScript: (script: unknown, boardScripts: BoardScript[]) => ColumnScript | null
   validColumnVerification: (v: ColumnVerification | null) => ColumnVerification | null
 }

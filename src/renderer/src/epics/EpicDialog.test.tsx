@@ -5,7 +5,7 @@ import type { Breakdown, DraftTask, Epic } from '../../../shared/epics/types'
 import type { PushEvent } from '../../../shared/app/types'
 import type { Act } from '../app/api'
 import { EpicDialog } from './EpicDialog'
-import { flushDom, mountDom, typeInto } from '../testDom'
+import { flushDom, mountDom, typeInto } from '../ui/testDom'
 
 const baseEpic: Epic = {
   id: 7,

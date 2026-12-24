@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatAttribution, type UsageObservation } from '../../shared/usage/analytics'
+import { buildEpicSessionAttribution, buildPrReviewAttribution, buildTicketChatAttribution, type UsageObservation } from '../../shared/usage/observations'
 import { createDb } from '../app/db'
 import { usageTokens, observedAt, usageObservation, ALL_TOKEN_CATEGORIES, sumRollups } from '../../../test/db-helpers'
 

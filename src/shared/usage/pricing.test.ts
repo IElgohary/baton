@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { TOKEN_CATEGORIES, emptyTokenCounts, type TokenCounts } from './analytics'
+import { TOKEN_CATEGORIES, emptyTokenCounts, type TokenCounts } from './observations'
 import {
   RATE_CARD_CATALOG,
   SEED_PRICING_CATALOG,

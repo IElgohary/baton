@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import type { PrCommentDraft, PrInlineComment } from '../../../shared/review/types'
 import { DiffViewer } from './DiffViewer'
 import { buildChangesEntries } from './changes'
-import { clickDom, flushDom, mountDom } from '../testDom'
+import { clickDom, flushDom, mountDom } from '../ui/testDom'
 
 const sampleDiff = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644

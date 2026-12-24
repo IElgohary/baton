@@ -1,4 +1,4 @@
-import { type TicketChatTrigger } from '../../shared/usage/analytics'
+import { type TicketChatTrigger } from '../../shared/usage/observations'
 import { canonicalTrigger, validateTriggerShape } from '../../shared/board/columns'
 import type { DraftTask, Epic } from '../../shared/epics/types'
 import type { Attention, BoardData, BoardSummary, Column, FinishMode, SharedColumnRole, Task, TaskStatus, Trigger, Workflow } from '../../shared/board/types'

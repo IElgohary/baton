@@ -5,14 +5,7 @@ import {
   sumTokenCounts,
   usageTimestamp
 } from './usage'
-import {
-  TOKEN_CATEGORIES,
-  emptyTokenCounts,
-  normalizeCharge,
-  normalizeTokenCounts,
-  type Charge,
-  type TokenCounts
-} from '../../shared/usage/analytics'
+import { TOKEN_CATEGORIES, emptyTokenCounts, normalizeCharge, normalizeTokenCounts, type Charge, type TokenCounts } from '../../shared/usage/observations'
 
 import type { LimitReport, QuotaLimitReading } from '../../shared/usage/limits'
 import { PERCENT_CAP, resetFromText, slug, unavailable } from './limits-util'

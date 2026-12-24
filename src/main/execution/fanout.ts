@@ -1,7 +1,7 @@
 import { runnerConfigs, validateTriggerShape } from '../../shared/board/columns'
 import type { Marker } from '../../shared/execution/protocol'
 import type { SessionEvent } from '../../shared/execution/types'
-import { buildPrReviewAttribution, buildTicketChatAttribution } from '../../shared/usage/analytics'
+import { buildPrReviewAttribution, buildTicketChatAttribution } from '../../shared/usage/observations'
 import { formatScriptOutput } from '../../shared/verification/verification'
 import type { FanoutActive, FanoutChild } from './active'
 import type { Checkout } from './checkout'

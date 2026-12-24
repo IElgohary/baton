@@ -6,7 +6,7 @@ import { timingSafeEqual } from 'node:crypto'
 import type { PushEvent } from '../../shared/app/types'
 
 export const REMOTE_PORT = 4747
-const MAX_BODY = 30_000_000 // above ipc-args MAX_ATTACHMENT_BASE64
+const MAX_BODY = 30_000_000 // above the attachment limit MAX_ATTACHMENT_BASE64 in attachments/api.ts
 
 /** Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48) or loopback. Any other peer is refused, even with the token. */
 export function isAllowedPeer(addr: string | undefined): boolean {

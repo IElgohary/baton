@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
-import { TOKEN_CATEGORIES, type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsResult, type AnalyticsRollup, type TokenCategory } from '../../../shared/usage/analytics'
+import { type AnalyticsGroup, type AnalyticsMoneyTotal, type AnalyticsResult, type AnalyticsRollup } from '../../../shared/usage/analytics'
+import { TOKEN_CATEGORIES, type TokenCategory } from '../../../shared/usage/observations'
 import type { HarnessInfo } from '../../../shared/harnesses/types'
 import { Pill } from '../ui/Pill'
 import { TOKEN_LABELS, formatGroupedMoney, formatTokens } from './format'

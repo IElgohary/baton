@@ -15,7 +15,7 @@ import type { Artifact, Run } from '../../../shared/execution/types'
 import type { Attachment } from '../../../shared/attachments/types'
 import type { Board, Column, Task } from '../../../shared/board/types'
 import type { TaskVerification, TaskVerificationOverride, VerificationCheck, VerificationOverride, VerificationRun } from '../../../shared/verification/types'
-import { clickDom, flushDom, mountDom, typeInto } from '../testDom'
+import { clickDom, flushDom, mountDom, typeInto } from '../ui/testDom'
 
 describe('TaskDialog Copy path button', () => {
   const dummyBoard: Board = {

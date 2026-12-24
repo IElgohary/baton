@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest'
 /**
  * Module boundaries, enforced by `npm test`:
  * 1. `src/shared` imports only other shared code: no packages (Node, Electron, React…) and nothing outside it.
- * 2. The runtime imports inside `src/shared` form no cycles. Type-only imports may cross domains and cycle.
+ * 2. The runtime imports inside each source root (`shared`, `main`, `preload`, `renderer`) form no cycles. Type-only
+ *    imports may cycle.
  * 3. `src/renderer/src` imports nothing from `src/main`, except the `Api` type in `src/renderer/src/app/api.ts`.
  * 4. `src/renderer/src/ui` imports no domain folder, and from `app` only the API client `app/api.ts`.
  * 5. Every other folder under `src/renderer/src` is a domain. A domain imports other domains and `ui`, and from `app`
@@ -156,7 +157,13 @@ function rendererImportRule(file: string, target: string): string | null {
 }
 
 const MAIN_PREFIX = 'src/main/'
-const EXECUTION_PREFIX = 'src/main/execution/'
+const SOURCE_ROOTS = ['shared', 'main', 'preload', 'renderer']
+
+/** The source root a repo-relative path sits in (`shared`, `main`, `preload` or `renderer`), or null. */
+function rootOf(path: string): string | null {
+  const match = /^src\/(shared|main|preload|renderer)\//.exec(path)
+  return match ? match[1] : null
+}
 const ENTRY = 'src/main/index.ts'
 const MAIN_FOLDERS = ['platform', 'app', ...Object.keys(DOMAIN_IMPORTS)]
 const isDomain = (name: string | null): name is string => name !== null && Object.prototype.hasOwnProperty.call(DOMAIN_IMPORTS, name)
@@ -226,20 +233,17 @@ export function findViolations(sources: Record<string, string>, exceptions: Boun
   const known = new Set(files)
   const raw: Violation[] = []
   const add = (v: Violation) => raw.push(v)
-  const sharedGraph = new Map<string, RuntimeEdge[]>()
-  const rendererGraph = new Map<string, RuntimeEdge[]>()
-  const executionGraph = new Map<string, RuntimeEdge[]>()
+  // One runtime-import graph per source root: each root's cycles are reported, and no root imports another's files.
+  const graphs = new Map<string, Map<string, RuntimeEdge[]>>(SOURCE_ROOTS.map((root) => [root, new Map()]))
 
   for (const file of files) {
     const isShared = file.startsWith('src/shared/')
     const isRenderer = file.startsWith(RENDERER)
-    const isExecution = file.startsWith(EXECUTION_PREFIX)
+    const root = rootOf(file)
     const module = mainModule(file)
     if (module !== null) checkMainLocation(file, module, add)
-    if (!isShared && !isRenderer && module === null) continue
-    if (isShared) sharedGraph.set(file, [])
-    if (isRenderer) rendererGraph.set(file, [])
-    if (isExecution) executionGraph.set(file, [])
+    if (root === null) continue
+    graphs.get(root)!.set(file, [])
 
     for (const edge of scanImports(sources[file])) {
       const where = `${file}: imports "${edge.specifier}" (line ${edge.line})`
@@ -255,11 +259,10 @@ export function findViolations(sources: Record<string, string>, exceptions: Boun
           add({ file, target: null, message: `${where}: shared code may import only other shared code, but this resolves to ${target}` })
           continue
         }
-        if (!edge.typeOnly) sharedGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
       }
 
-      if (isExecution && target?.startsWith(EXECUTION_PREFIX) && !edge.typeOnly) {
-        executionGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
+      if (root !== null && target && !edge.typeOnly && rootOf(target) === root) {
+        graphs.get(root)!.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
       }
 
       if (isRenderer && target && (target === 'src/main' || target.startsWith('src/main/'))) {
@@ -277,16 +280,15 @@ export function findViolations(sources: Record<string, string>, exceptions: Boun
       if (isRenderer && target) {
         const rule = rendererImportRule(file, target)
         if (rule) add({ file, target, message: `${where}: ${rule}` })
-        if (!edge.typeOnly) rendererGraph.get(file)!.push({ to: target, specifier: edge.specifier, line: edge.line })
       }
 
       if (module !== null && target) checkMainImport(where, file, module, target, add)
     }
   }
 
-  for (const message of findCycles(sharedGraph, 'shared code')) add({ file: '', target: null, message })
-  for (const message of findCycles(rendererGraph, 'renderer code')) add({ file: '', target: null, message })
-  for (const message of findCycles(executionGraph, 'execution code')) add({ file: '', target: null, message })
+  for (const [root, graph] of graphs) {
+    for (const message of findCycles(graph, `${root} code`)) add({ file: '', target: null, message })
+  }
   return applyExceptions(raw, exceptions)
 }
 
@@ -434,19 +436,28 @@ describe('module boundary checker', () => {
     })
   })
 
-  describe('execution code', () => {
-    it('rejects a runtime cycle between execution files, naming the files and imports', () => {
+  describe('main and preload code', () => {
+    it('rejects a runtime cycle between main files, naming the files and imports', () => {
       const out = check({
         'src/main/execution/queue.ts': "import { step } from './agent-step'\nexport const pump = () => step",
         'src/main/execution/agent-step.ts': "import { pump } from './queue'\nexport const step = () => pump"
       })
       expect(out).toHaveLength(1)
-      expect(out[0]).toContain('import cycle in execution code')
+      expect(out[0]).toContain('import cycle in main code')
       expect(out[0]).toContain('src/main/execution/queue.ts imports "./agent-step" (line 1)')
       expect(out[0]).toContain('src/main/execution/agent-step.ts imports "./queue" (line 1)')
     })
 
-    it('allows a type-only cycle between execution files', () => {
+    it('rejects a runtime cycle in preload, which has no domain rules of its own', () => {
+      const out = check({
+        'src/preload/a.ts': "import { b } from './b'\nexport const a = () => b",
+        'src/preload/b.ts': "import { a } from './a'\nexport const b = () => a"
+      })
+      expect(out).toHaveLength(1)
+      expect(out[0]).toContain('import cycle in preload code')
+    })
+
+    it('allows a type-only cycle between main files', () => {
       expect(check({
         'src/main/execution/runner.ts': "import type { Core } from './control'\nexport const run = (c: Core) => c",
         'src/main/execution/control.ts': "import { run } from './runner'\nexport type Core = ReturnType<typeof run>"

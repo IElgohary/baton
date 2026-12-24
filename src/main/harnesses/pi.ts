@@ -4,7 +4,7 @@ import {
   normalizeHarnessUsage,
   usageTimestamp
 } from './usage'
-import { normalizeCharge, normalizeTokenCounts } from '../../shared/usage/analytics'
+import { normalizeCharge, normalizeTokenCounts } from '../../shared/usage/observations'
 
 import type { ContextWindowLimitReading, LimitReport } from '../../shared/usage/limits'
 import { numberFrom, unavailable } from './limits-util'

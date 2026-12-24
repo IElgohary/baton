@@ -1,15 +1,5 @@
 import { createHash } from 'node:crypto'
-import {
-  TOKEN_CATEGORIES,
-  emptyTokenCounts,
-  normalizeTokenCounts,
-  normalizeUsagePayload,
-  type BillingBasis,
-  type Charge,
-  type ModelIdentity,
-  type TokenCounts,
-  type UsageSemantics
-} from '../../shared/usage/analytics'
+import { TOKEN_CATEGORIES, emptyTokenCounts, normalizeTokenCounts, normalizeUsagePayload, type BillingBasis, type Charge, type ModelIdentity, type TokenCounts, type UsageSemantics } from '../../shared/usage/observations'
 
 /**
  * One usage observation as a harness parser reports it, before the session adds the Baton identity

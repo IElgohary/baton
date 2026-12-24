@@ -1,4 +1,4 @@
-import type { TicketChatTrigger } from '../../shared/usage/analytics'
+import type { TicketChatTrigger } from '../../shared/usage/observations'
 import type { NotifyKind } from '../../shared/settings/types'
 import type { PushEvent } from '../../shared/app/types'
 import type { Spawn } from '../platform/proc'

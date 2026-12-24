@@ -5,7 +5,7 @@ import {
   normalizeHarnessUsage,
   usageTimestamp
 } from './usage'
-import { normalizeCharge, normalizeModelIdentity, normalizeTokenCounts } from '../../shared/usage/analytics'
+import { normalizeCharge, normalizeModelIdentity, normalizeTokenCounts } from '../../shared/usage/observations'
 
 import type { LimitReading, LimitReport, LimitUnavailable, RemainingAllowanceReading } from '../../shared/usage/limits'
 import { isoFromTimestamp, percentFromFraction, slug, unavailable, windowFromLabel } from './limits-util'

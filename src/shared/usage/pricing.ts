@@ -28,14 +28,7 @@
  * A reported zero is a real zero. A missing token count is `null` and is never treated as zero.
  */
 
-import {
-  TOKEN_CATEGORIES,
-  type BillingBasis,
-  type Charge,
-  type ModelIdentity,
-  type TokenCategory,
-  type TokenCounts
-} from './analytics'
+import { TOKEN_CATEGORIES, type BillingBasis, type Charge, type ModelIdentity, type TokenCategory, type TokenCounts } from './observations'
 
 export const PRICING_COVERAGES = ['priced', 'partial', 'unpriced'] as const
 

@@ -1,4 +1,5 @@
-import type { AnalyticsMoneyTotal, TokenCategory } from '../../../shared/usage/analytics'
+import type { AnalyticsMoneyTotal } from '../../../shared/usage/analytics'
+import type { TokenCategory } from '../../../shared/usage/observations'
 
 /** Token category labels, as every usage table shows them. */
 export const TOKEN_LABELS: Record<TokenCategory, string> = {

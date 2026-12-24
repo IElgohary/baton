@@ -4,7 +4,7 @@ import type { BoardData } from '../../../shared/board/types'
 import type { HarnessInfo } from '../../../shared/harnesses/types'
 import { freeWorkflowName } from './AddWorkflowDialog'
 import { BoardHeader } from './BoardHeader'
-import { clickDom, mountDom, typeInto } from '../testDom'
+import { clickDom, mountDom, typeInto } from '../ui/testDom'
 
 const data: BoardData = {
   board: { id: 1, name: 'Board', repo_path: '/repo', base_branch: 'main', finish_mode: 'notify', verification_required: 0, verification_checks: [] },

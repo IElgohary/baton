@@ -1,13 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import {
-  emptyAnalyticsRollup,
-  validateAnalyticsQuery,
-  type AnalyticsGroup,
-  type AnalyticsResult,
-  type AnalyticsRollup,
-  type TokenCategory
-} from '../../../shared/usage/analytics'
+import { emptyAnalyticsRollup, validateAnalyticsQuery, type AnalyticsGroup, type AnalyticsResult, type AnalyticsRollup } from '../../../shared/usage/analytics'
+import { type TokenCategory } from '../../../shared/usage/observations'
 import { UsageSummary } from './UsageAnalytics'
 import { EMPTY_USAGE_FILTERS, usageQuery } from './usage-query'
 

@@ -3,6 +3,8 @@
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the code fits together and the Development section of
 [README.md](README.md) for the commands.
 
+Follow the module rules in `ARCHITECTURE.md`; `npm test` enforces the import boundaries.
+
 ## QA browser testing
 
 Baton is an Electron app, so "the browser" is its own window, kept hidden during tests.

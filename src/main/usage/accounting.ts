@@ -1,5 +1,5 @@
 import type { Row } from '../platform/db/connection'
-import { TOKEN_CATEGORIES, deltaTokens, emptyTokenCounts, type Charge, type ChargeSource, type Coverage, type TokenCounts, type UsageObservation } from '../../shared/usage/analytics'
+import { TOKEN_CATEGORIES, deltaTokens, emptyTokenCounts, type Charge, type ChargeSource, type Coverage, type TokenCounts, type UsageObservation } from '../../shared/usage/observations'
 
 // usage: storage and idempotent accounting
 export const sameTokenCounts = (a: TokenCounts, b: TokenCounts) => TOKEN_CATEGORIES.every((category) => a[category] === b[category])

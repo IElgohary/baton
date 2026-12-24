@@ -1,5 +1,6 @@
 import type { StoredUsageObservation } from './types'
-import { TOKEN_CATEGORIES, emptyAnalyticsRollup, type AnalyticsGroup, type AnalyticsGrouping, type AnalyticsMoneyTotal, type AnalyticsRollup } from '../../shared/usage/analytics'
+import { emptyAnalyticsRollup, type AnalyticsGroup, type AnalyticsGrouping, type AnalyticsMoneyTotal, type AnalyticsRollup } from '../../shared/usage/analytics'
+import { TOKEN_CATEGORIES } from '../../shared/usage/observations'
 import { priceUsage, type PricingCoverage, type PricingCatalog } from '../../shared/usage/pricing'
 
 export const MONEY_SCALE = 1_000_000_000

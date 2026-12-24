@@ -1,6 +1,6 @@
 import type { Spawn } from '../platform/proc'
-import type { ActivityAttribution, UsageObservation } from '../../shared/usage/analytics'
-import { normalizeRequestedModel } from '../../shared/usage/analytics'
+import type { ActivityAttribution, UsageObservation } from '../../shared/usage/observations'
+import { normalizeRequestedModel } from '../../shared/usage/observations'
 import type { HarnessUsageEvent } from '../harnesses'
 import type { Attachment } from '../../shared/attachments/types'
 import type { Permission } from '../../shared/harnesses/types'

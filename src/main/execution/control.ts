@@ -1,4 +1,4 @@
-import type { TicketChatTrigger } from '../../shared/usage/analytics'
+import type { TicketChatTrigger } from '../../shared/usage/observations'
 import { columnScript } from '../../shared/verification/verification'
 import type { FanoutActive } from './active'
 import type { Core } from './runner'

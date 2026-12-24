@@ -1,6 +1,6 @@
 import type { Marker } from '../../shared/execution/protocol'
 import type { SessionEvent } from '../../shared/execution/types'
-import { buildPrReviewAttribution, buildTicketChatAttribution, type TicketChatTrigger } from '../../shared/usage/analytics'
+import { buildPrReviewAttribution, buildTicketChatAttribution, type TicketChatTrigger } from '../../shared/usage/observations'
 import { formatScriptOutput, preflightScripts } from '../../shared/verification/verification'
 import { dedupeAttachments, formatAttachmentsSection, formatUserTurn } from '../attachments'
 import type { HarnessAttachment } from '../harnesses'
