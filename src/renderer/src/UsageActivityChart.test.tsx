@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
-import { emptyAnalyticsRollup, type AnalyticsGroup } from '../../shared/analytics'
+import { emptyAnalyticsRollup, type AnalyticsGroup } from '../../shared/usage/analytics'
 import { usageActivityDays, UsageActivityChart } from './UsageActivityChart'
 
 function sample(day: string, model: string, input: number, reasoning = 0): AnalyticsGroup {

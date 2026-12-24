@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { Breakdown, DraftTask, Epic, PushEvent } from '../../shared/types'
+import type { Breakdown, DraftTask, Epic } from '../../shared/epics/types'
+import type { PushEvent } from '../../shared/app/types'
 import type { Act } from './api'
 import { EpicDialog } from './EpicDialog'
 import { flushDom, mountDom, typeInto } from './testDom'

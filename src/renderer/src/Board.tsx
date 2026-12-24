@@ -5,11 +5,14 @@ import {
 import { arrayMove, horizontalListSortingStrategy, SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useEffect, useState, type ReactNode } from 'react'
-import type { Board, BoardData, BoardWorktree, BoardScript, BoardScriptConfig, BoardVerificationConfig, Column, Epic, EpicStatus, FinishMode, HarnessInfo, Task, TaskVerification, VerificationCheck, Workflow } from '../../shared/types'
-import { deriveEpicStatuses } from '../../shared/epicStatus'
-import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/workflows'
-import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/workflowTemplates'
-import { isVerifyColumn } from '../../shared/columns'
+import type { Board, BoardData, BoardWorktree, Column, FinishMode, Task, Workflow } from '../../shared/board/types'
+import type { BoardScript, BoardScriptConfig, BoardVerificationConfig, TaskVerification, VerificationCheck } from '../../shared/verification/types'
+import type { Epic, EpicStatus } from '../../shared/epics/types'
+import type { HarnessInfo } from '../../shared/harnesses/types'
+import { deriveEpicStatuses } from '../../shared/epics/epicStatus'
+import { defaultWorkflow, isEntryColumn, laneColumnOrder, laneColumns, orderedWorkflows, sharedColumn } from '../../shared/board/workflows'
+import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from '../../shared/board/workflowTemplates'
+import { isVerifyColumn } from '../../shared/board/columns'
 import { call, onPush, type Act } from './api'
 import { ColumnDialog } from './ColumnDialog'
 import { Modal } from './Modal'
@@ -17,6 +20,7 @@ import { ReviewGuideViewer } from './ReviewGuideViewer'
 import { ATTENTION, TONE, VERIFICATION_OUTCOME, VERIFICATION_OVERRIDDEN, VERIFICATION_STALE, verificationSummary } from './status'
 import { Pill, StatusBadge } from './StatusBadge'
 import { TaskDialog } from './TaskDialog'
+import { ENV_NAME, FORBIDDEN_GIT_ENV, MAX_VERIFICATION_CHECKS, MAX_VERIFICATION_TIMEOUT_SECONDS } from '../../shared/verification/script-rules'
 
 // dnd ids: c<id> = column (sortable), b<id> = column body (drop target), t<id> = task
 const num = (dndId: unknown) => Number(String(dndId).slice(1))
@@ -316,10 +320,6 @@ const FINISH_MODES: { value: FinishMode; label: string }[] = [
   { value: 'notify', label: 'notify only' }
 ]
 
-export const MAX_VERIFICATION_CHECKS = 100
-export const MAX_VERIFICATION_TIMEOUT_SECONDS = 3600
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
-const GIT_MOUNT_OVERRIDES = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'])
 
 const boardScripts = (board: Pick<Board, 'verification_checks'> & Partial<Pick<Board, 'scripts'>>): BoardScript[] =>
   board.scripts ?? board.verification_checks ?? []
@@ -402,7 +402,7 @@ export function verificationCheckError(check: VerificationCheck): string | null 
   }
   for (const [key, value] of Object.entries(check.env)) {
     if (!ENV_NAME.test(key)) return `Check "${check.name}": invalid environment variable "${key}"`
-    if (GIT_MOUNT_OVERRIDES.has(key.toUpperCase())) return `Check "${check.name}": may not override ${key.toUpperCase()}`
+    if (FORBIDDEN_GIT_ENV.has(key.toUpperCase())) return `Check "${check.name}": may not override ${key.toUpperCase()}`
     if (typeof value !== 'string') return `Check "${check.name}": env values must be strings`
   }
   if (typeof check.required !== 'boolean') return `Check "${check.name}": required must be a boolean`

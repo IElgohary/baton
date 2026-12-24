@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { PrCommentDraft, PrCommentDraftKind, PrCommentDraftSide, PrCommentDraftStatus } from '../../shared/types'
+import type { PrCommentDraft, PrCommentDraftKind, PrCommentDraftSide, PrCommentDraftStatus } from '../../shared/review/types'
 import { call, type Act } from './api'
 import { PrReviewForm } from './PrReviewModal'
 import { draftLocation, type PrDiffLocation } from './prDiffLocation'

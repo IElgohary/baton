@@ -1,14 +1,6 @@
-import type {
-  Attention,
-  Board,
-  Task,
-  TaskVerification,
-  TaskVerificationOverride,
-  VerificationCheckEvaluation,
-  VerificationOutcome,
-  VerificationRun
-} from '../../shared/types'
-import { requiredChecksPass, requiredRegularChecks } from '../../shared/verification'
+import type { Attention, Board, Task } from '../../shared/board/types'
+import type { TaskVerification, TaskVerificationOverride, VerificationCheckEvaluation, VerificationOutcome, VerificationRun } from '../../shared/verification/types'
+import { requiredChecksPass, requiredRegularChecks } from '../../shared/verification/verification'
 
 /**
  * The app's one set of status colors. Every status shows up as one of these tones, so "amber" always means

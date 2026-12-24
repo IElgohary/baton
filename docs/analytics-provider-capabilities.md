@@ -3,7 +3,7 @@
 This document is the canonical capability matrix for usage analytics. It describes what each harness adapter
 reports from its captured event stream, what Baton normalizes it to, and which capabilities are genuinely
 missing. The deterministic fixtures in `test/fixtures/` and the integrated matrix in
-[`src/main/analytics-lifecycle.test.ts`](../src/main/analytics-lifecycle.test.ts) exercise these rows offline;
+[`src/main/app/analytics-lifecycle.test.ts`](../src/main/app/analytics-lifecycle.test.ts) exercise these rows offline;
 live `npm run e2e` runs are only an additional check when the CLIs are installed and signed in.
 
 ## Matrix

@@ -1,6 +1,6 @@
 import { createHighlighterCore, type HighlighterCore, type LanguageInput } from 'shiki/core'
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript'
-import type { InlineSpan } from '../../shared/diff'
+import type { InlineSpan } from '../../shared/review/diff'
 
 const LANG_LOADERS = {
   dart: () => import('@shikijs/langs/dart'),

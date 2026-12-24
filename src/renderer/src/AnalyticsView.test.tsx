@@ -8,9 +8,9 @@ import {
   type AnalyticsGroup,
   type AnalyticsResult,
   type AnalyticsRollup
-} from '../../shared/analytics'
-import type { BoardSummary } from '../../shared/types'
-import type { LimitsSnapshot } from '../../shared/limits'
+} from '../../shared/usage/analytics'
+import type { BoardSummary } from '../../shared/board/types'
+import type { LimitsSnapshot } from '../../shared/usage/limits'
 import {
   ALL_PROJECTS_PATH,
   AnalyticsReport,

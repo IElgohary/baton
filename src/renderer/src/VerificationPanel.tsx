@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import type { Board, TaskVerification } from '../../shared/types'
+import type { Board } from '../../shared/board/types'
+import type { TaskVerification } from '../../shared/verification/types'
 import { call, type Act } from './api'
 import { Pill } from './StatusBadge'
 import {

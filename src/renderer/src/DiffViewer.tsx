@@ -9,9 +9,9 @@ import {
   type FileStatus,
   type InlineSpan,
   type ParsedFileDiff
-} from '../../shared/diff'
-import { normalizeGuidePath, type CommentSeverity, type ReviewGuideComment } from '../../shared/reviewGuide'
-import type { PrCommentDraft, PrCommentDraftSide, PrCommentDraftStatus, PrInlineComment } from '../../shared/types'
+} from '../../shared/review/diff'
+import { normalizeGuidePath, type CommentSeverity, type ReviewGuideComment } from '../../shared/review/reviewGuide'
+import type { PrCommentDraft, PrCommentDraftSide, PrCommentDraftStatus, PrInlineComment } from '../../shared/review/types'
 import {
   detectLanguage,
   ensureLanguageLoaded,

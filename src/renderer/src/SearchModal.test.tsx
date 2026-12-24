@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { Artifact, Board, Column, Run, SearchResult, Task } from '../../shared/types'
+import type { Artifact, Run } from '../../shared/execution/types'
+import type { Board, Column, Task } from '../../shared/board/types'
+import type { SearchResult } from '../../shared/search/types'
 import { SearchModal, flattenSearchSelections, renderSnippet } from './SearchModal'
 import { TaskDialog } from './TaskDialog'
 
