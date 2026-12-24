@@ -572,3 +572,30 @@ describe('module boundary checker', () => {
     })
   })
 })
+
+/** Pure rule files: no Node, Electron or repository code; they import only shared code and each other. */
+const RULE_FILES = [
+  'src/main/board/task-status.ts',
+  'src/main/board/column-modes.ts',
+  'src/main/board/routes.ts',
+  'src/main/board/dependencies.ts',
+  'src/main/board/workflow-assignment.ts',
+  'src/main/board/draft-blockers.ts',
+  'src/main/board/default-columns.ts',
+  'src/main/overview/sections.ts'
+]
+
+describe('pure rule files', () => {
+  it('import only src/shared or another rule file', () => {
+    const out: string[] = []
+    for (const file of RULE_FILES) {
+      const source = readFileSync(join(ROOT, file), 'utf8')
+      for (const edge of scanImports(source)) {
+        const resolved = posix.normalize(posix.join(posix.dirname(file), edge.specifier))
+        const allowed = resolved.startsWith('src/shared/') || RULE_FILES.includes(`${resolved}.ts`)
+        if (!allowed) out.push(`${file}:${edge.line} imports "${edge.specifier}"`)
+      }
+    }
+    expect(out).toEqual([])
+  })
+})

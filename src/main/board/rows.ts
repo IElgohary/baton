@@ -1,22 +1,7 @@
 import { canonicalTrigger, validateTriggerShape } from '../../shared/board/columns'
-import type { Board, Column, SharedColumnRole, Task, TaskStatus, Workflow } from '../../shared/board/types'
+import type { Board, Column, SharedColumnRole, Task, Workflow } from '../../shared/board/types'
 import type { BoardScript, ColumnScript, ColumnVerification, TaskBlocker, VerificationCheck } from '../../shared/verification/types'
 import type { Row } from '../platform/db/connection'
-
-/**
- * The task lifecycle: which status may follow which. Only the runner changes statuses (and recover(), after a
- * restart: running → failed). queued = waiting for a free slot (or for its blockers); waiting = paused on a question.
- */
-export const NEXT_STATUS: Record<TaskStatus, TaskStatus[]> = {
-  idle: ['queued'],
-  queued: ['queued', 'running', 'idle', 'blocked'], // started; moved; stopped; or a queued Resume cancelled back to blocked
-  running: ['queued', 'idle', 'waiting', 'succeeded', 'failed', 'blocked'], // moved; a session result; or a preflight block
-  waiting: ['queued', 'idle', 'failed'], // answered (or run again); moved away; stopped
-  succeeded: ['queued'],
-  failed: ['queued'],
-  // A block is paused, not failed: only an explicit Resume (queued) or a manual move/cancel leaves it.
-  blocked: ['queued', 'idle', 'failed']
-}
 
 /** SQL: task `x` no longer holds up its dependents — its latest session succeeded, or it sits in a done column. */
 export const resolved = (x: string) => `(${x}.status = 'succeeded' OR (SELECT is_done FROM columns WHERE id = ${x}.column_id) = 1)`

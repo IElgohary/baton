@@ -5,8 +5,14 @@ import type { Attention, BoardData, BoardSummary, Column, FinishMode, SharedColu
 import type { BoardScriptConfig, BoardVerificationConfig, ColumnScript, ColumnVerification, TaskBlocker } from '../../shared/verification/types'
 import { defaultWorkflow } from '../../shared/board/workflows'
 import type { Connection, Row } from '../platform/db/connection'
-import { NEXT_STATUS, TASKS, UNRESOLVED_BLOCKER, normalizeChecks, parseScripts, toBoard, toColumn, toTask, toWorkflow } from './rows'
-import { defaultColumns } from './default-columns'
+import { TASKS, UNRESOLVED_BLOCKER, normalizeChecks, parseScripts, toBoard, toColumn, toTask, toWorkflow } from './rows'
+import { defaultColumns, defaultEntryIndex, defaultTrigger } from './default-columns'
+import { assertStatusChange } from './task-status'
+import { assertColumnModes } from './column-modes'
+import { assertValidRoute, type RouteColumn } from './routes'
+import { assertBlockerAllowed } from './dependencies'
+import { assertWorkflowOnBoard, workflowForMovedTask, workflowForNewTask } from './workflow-assignment'
+import { draftBlockers } from './draft-blockers'
 
 /** One stage of a workflow created in one go: its agent (routes resolved by createWorkflowWithStages) or none. */
 export interface WorkflowStageSpec {
@@ -18,8 +24,6 @@ export interface WorkflowStageSpec {
 
 export function createBoardRepository(conn: Connection, deps: { listEpics: (boardId: number) => Epic[] }) {
   const { all, get, run, tx } = conn
-  const blockersOf = (taskId: number) =>
-    all<{ blocked_by_id: number }>('SELECT blocked_by_id FROM task_deps WHERE task_id = ?', taskId).map((r) => r.blocked_by_id)
 
   const workflowsOf = (boardId: number) => all<Row>(
     `SELECT w.* FROM workflows w LEFT JOIN columns c ON c.id = w.entry_column_id
@@ -84,16 +88,10 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     return toColumn(column)
   }
 
-  /** A route may stay in the same lane or reach a shared column; it may never jump into another lane. */
-  const validRoute = (from: Column, route: number | null, kind: string) => {
-    if (route === null) return
-    const target = get<Row>('SELECT * FROM columns WHERE id = ?', route)
-    if (!target || Number(target.board_id) !== from.board_id) throw new Error(`${kind} route ${route} is not a column on this board`)
-    const targetWorkflow = target.workflow_id == null ? null : Number(target.workflow_id)
-    // A shared column may route anywhere on its board; an exclusive stage may only stay in its lane or reach shared.
-    if (from.workflow_id != null && targetWorkflow !== null && targetWorkflow !== from.workflow_id) {
-      throw new Error(`${kind} route ${route} belongs to another workflow`)
-    }
+  /** Loads a route's target column for the route rules; undefined when it doesn't exist. */
+  const routeTarget = (route: number): RouteColumn | undefined => {
+    const row = get<Row>('SELECT board_id, workflow_id FROM columns WHERE id = ?', route)
+    return row && { board_id: Number(row.board_id), workflow_id: row.workflow_id == null ? null : Number(row.workflow_id) }
   }
 
   /** Tasks stay on the board, without an epic. Called when an epic is deleted, inside the epic's transaction. */
@@ -107,13 +105,8 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
    * and runs this inside its transaction.
    */
   function insertDraftTasks(boardId: number, epicId: number, draft: DraftTask[], workflowId?: number | null): number[] {
-    /** Draft index `b` is a valid blocker of task `i`: an earlier task in the draft. */
-    const earlier = (b: number, i: number) => Number.isInteger(b) && b >= 0 && b < i
-    let chosen: number | null = workflowId ?? null
-    if (chosen !== null) {
-      const workflow = mustWorkflow(chosen)
-      if (workflow.board_id !== boardId) throw new Error('Workflow is on another board')
-    }
+    const chosen = workflowId ?? null
+    if (chosen !== null) assertWorkflowOnBoard(mustWorkflow(chosen), boardId)
     // The first column with neither an agent nor verification (Backlog): a leading ⚡/verification column
     // (Ad-hoc) would start them all at once. A chosen workflow starts in its entry stage instead.
     const first = chosen !== null
@@ -121,20 +114,18 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
       : get<{ id: number }>('SELECT id FROM columns WHERE board_id = ? AND trigger_json IS NULL AND verify_json IS NULL AND script_json IS NULL AND is_done = 0 ORDER BY position LIMIT 1',
         boardId)?.id ?? columnIds(boardId)[0]
     if (first === undefined) throw new Error('The board has no columns')
-    if (chosen === null) {
-      const col = get<Row>('SELECT workflow_id FROM columns WHERE id = ?', first)
-      chosen = col?.workflow_id == null ? getDefaultWorkflow(boardId)?.id ?? null : Number(col.workflow_id)
-    }
+    const firstColumn = get<Row>('SELECT workflow_id FROM columns WHERE id = ?', first)
+    const owner = workflowForNewTask(chosen ?? undefined,
+      { workflow_id: firstColumn?.workflow_id == null ? null : Number(firstColumn.workflow_id) },
+      getDefaultWorkflow(boardId)?.id ?? null)
     const firstNumber = draft.length ? takeNumber(boardId) : 0
     const ids = draft.map((t, i) => Number(run(
       'INSERT INTO tasks (board_id, epic_id, column_id, position, title, description, auto_start, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       boardId, epicId, first, taskIds(first).length, t.title, t.description,
-      t.blockedBy.some((b) => earlier(b, i)) ? 1 : 0, chosen, firstNumber + i).lastInsertRowid))
+      draftBlockers(t.blockedBy, i).length ? 1 : 0, owner, firstNumber + i).lastInsertRowid))
     if (draft.length > 0) run('UPDATE boards SET next_task_number = ? WHERE id = ?', firstNumber + draft.length, boardId)
     draft.forEach((t, i) => {
-      for (const b of new Set(t.blockedBy)) {
-        if (earlier(b, i)) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], ids[b])
-      }
+      for (const b of draftBlockers(t.blockedBy, i)) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', ids[i], ids[b])
     })
     return ids
   }
@@ -218,22 +209,19 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
         const id = Number(run('INSERT INTO boards (name, repo_path, base_branch, finish_mode) VALUES (?, ?, ?, ?)',
           name, repoPath, baseBranch, finishMode).lastInsertRowid)
         const cols = defaultColumns(defaultHarness)
-        // The done column finishes cards that reach it.
         const ids = cols.map((c, i) => Number(run('INSERT INTO columns (board_id, name, position, is_done, finish_on_enter, shared_role) VALUES (?, ?, ?, ?, ?, ?)',
-          id, c.name, i, c.is_done ?? 0, c.is_done ?? 0, c.shared_role ?? null).lastInsertRowid))
+          id, c.name, i, c.is_done ?? 0, c.finish_on_enter ?? 0, c.shared_role ?? null).lastInsertRowid))
         // One default workflow owns every non-shared stage; its entry is Plan (or the first exclusive column).
-        const planIndex = cols.findIndex((c) => !c.shared_role && c.name === 'Plan')
-        const entryIndex = planIndex >= 0 ? planIndex : Math.max(0, cols.findIndex((c) => !c.shared_role))
-        const entry = ids[entryIndex]
+        const entry = ids[defaultEntryIndex(cols)]
         const workflowId = Number(run('INSERT INTO workflows (board_id, name, entry_column_id) VALUES (?, ?, ?)',
           id, 'Default', entry).lastInsertRowid)
         cols.forEach((c, i) => {
           if (!c.shared_role) run('UPDATE columns SET workflow_id = ? WHERE id = ?', workflowId, ids[i])
         })
         // Chain the pipeline: on success, each ⚡ column moves the card to the next column (… → Review → Done); a failed Review goes back to Build.
-        cols.forEach((c, i) => {
-          if (c.trigger) run('UPDATE columns SET trigger_json = ? WHERE id = ?',
-            JSON.stringify({ ...c.trigger, onSuccess: ids[i + 1] ?? null, onFailure: c.failBack ? ids[i - 1] : null }), ids[i])
+        cols.forEach((_c, i) => {
+          const trigger = defaultTrigger(cols, ids, i)
+          if (trigger) run('UPDATE columns SET trigger_json = ? WHERE id = ?', JSON.stringify(trigger), ids[i])
         })
         return id
       })
@@ -387,15 +375,16 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
           ? (patch.verify ? { ...patch.verify } : null)
           : current.script
       const finishOnEnter = patch.finish_on_enter !== undefined ? (patch.finish_on_enter ? 1 : 0) : current.finish_on_enter
-      if (trigger && script) throw new Error('A column cannot both run an agent and a script')
-      if (script && finishOnEnter) throw new Error('A script column cannot finish cards on entry')
+      assertColumnModes(trigger ?? null, script ?? null, !!finishOnEnter)
+      const checkRoute = (route: number | null, kind: string) =>
+        assertValidRoute(current, route, route === null ? undefined : routeTarget(route), kind)
       if (trigger) {
-        validRoute(current, trigger.onSuccess, 'Agent')
-        validRoute(current, trigger.onFailure, 'Agent')
+        checkRoute(trigger.onSuccess, 'Agent')
+        checkRoute(trigger.onFailure, 'Agent')
       }
       if (script) {
-        validRoute(current, script.onSuccess, 'Script')
-        validRoute(current, script.onFailure, 'Script')
+        checkRoute(script.onSuccess, 'Script')
+        checkRoute(script.onFailure, 'Script')
       }
       if (patch.name !== undefined) run('UPDATE columns SET name = ? WHERE id = ?', patch.name, id)
       if (patch.is_done !== undefined) run('UPDATE columns SET is_done = ? WHERE id = ?', patch.is_done ? 1 : 0, id)
@@ -444,11 +433,10 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     createTask(boardId: number, columnId: number, title: string, description = '', workflowId?: number | null): number {
       const column = get<Row>('SELECT * FROM columns WHERE id = ?', columnId)
       if (!column || Number(column.board_id) !== boardId) throw new Error('Column is not on this board')
-      let owner = workflowId !== undefined ? workflowId : (column.workflow_id == null ? getDefaultWorkflow(boardId)?.id ?? null : Number(column.workflow_id))
-      if (owner !== null) {
-        const workflow = mustWorkflow(owner)
-        if (workflow.board_id !== boardId) throw new Error('Workflow is on another board')
-      } else owner = null
+      const owner = workflowForNewTask(workflowId,
+        { workflow_id: column.workflow_id == null ? null : Number(column.workflow_id) },
+        getDefaultWorkflow(boardId)?.id ?? null)
+      if (owner !== null) assertWorkflowOnBoard(mustWorkflow(owner), boardId)
       return tx(() => {
         const number = takeNumber(boardId)
         return Number(run('INSERT INTO tasks (board_id, column_id, position, title, description, workflow_id, number) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -473,18 +461,12 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     setBlockers(taskId: number, ids: number[]) {
       const t = mustTask(taskId)
       const unique = [...new Set(ids)]
-      for (const b of unique) {
-        if (b === taskId) throw new Error('A task cannot block itself')
-        if (mustTask(b).board_id !== t.board_id) throw new Error('Blocker is on another board')
-        // Cycle: taskId must not be reachable from b by following blocked_by edges.
-        const seen = new Set<number>()
-        const stack = [b]
-        while (stack.length) {
-          const x = stack.pop()!
-          if (x === taskId) throw new Error(`"${mustTask(b).title}" already depends on this task`)
-          if (!seen.has(x)) { seen.add(x); stack.push(...blockersOf(x)) }
-        }
+      // Every dependency edge, loaded once: the checks only read, so no write can change them mid-way.
+      const blockersOf = new Map<number, number[]>()
+      for (const r of all<{ task_id: number; blocked_by_id: number }>('SELECT task_id, blocked_by_id FROM task_deps')) {
+        blockersOf.set(r.task_id, [...(blockersOf.get(r.task_id) ?? []), r.blocked_by_id])
       }
+      for (const b of unique) assertBlockerAllowed(t, mustTask(b), blockersOf)
       tx(() => {
         run('DELETE FROM task_deps WHERE task_id = ?', taskId)
         for (const b of unique) run('INSERT INTO task_deps (task_id, blocked_by_id) VALUES (?, ?)', taskId, b)
@@ -518,8 +500,7 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
     // Internal fields, written by the runner and the finisher.
     /** Change a task's status; throws on a change the lifecycle doesn't allow (a bug). */
     setStatus(id: number, to: TaskStatus) {
-      const from = mustTask(id).status
-      if (!NEXT_STATUS[from].includes(to)) throw new Error(`Task ${id}: status can't change ${from} → ${to}`)
+      assertStatusChange(id, mustTask(id).status, to)
       run('UPDATE tasks SET status = ? WHERE id = ?', to, id)
     },
     setTaskState(id: number, patch: {
@@ -559,14 +540,15 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
         const target = toColumn(targetRow)
         const source = get<Row>('SELECT * FROM columns WHERE id = ?', t.column_id)
         const sourceRole = source ? (source.shared_role as SharedColumnRole | null) : null
-        let owner = workflowId
-        if (owner !== undefined && owner !== null) {
-          const workflow = mustWorkflow(owner)
-          if (workflow.board_id !== t.board_id) throw new Error('Workflow is on another board')
-        } else if (owner === undefined) {
-          if (target.workflow_id != null && (sourceRole === 'backlog' || t.workflow_id == null)) owner = target.workflow_id
-          else owner = t.workflow_id ?? target.workflow_id ?? getDefaultWorkflow(t.board_id)?.id ?? null
-        } else owner = null
+        // An explicitly requested workflow must exist on this board; a derived one is trusted, as it always was.
+        if (workflowId !== undefined && workflowId !== null) assertWorkflowOnBoard(mustWorkflow(workflowId), t.board_id)
+        const owner = workflowForMovedTask({
+          requested: workflowId,
+          task: { workflow_id: t.workflow_id },
+          sourceSharedRole: sourceRole,
+          target: { workflow_id: target.workflow_id },
+          defaultWorkflowId: getDefaultWorkflow(t.board_id)?.id ?? null
+        })
         if (t.column_id !== columnId) renumber('tasks', taskIds(t.column_id).filter((x) => x !== id))
         const ids = taskIds(columnId).filter((x) => x !== id)
         ids.splice(Math.max(0, Math.min(index, ids.length)), 0, id)

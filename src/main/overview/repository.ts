@@ -1,11 +1,12 @@
 import type { Breakdown, Epic } from '../../shared/epics/types'
-import type { OverviewEpicItem, OverviewItem, OverviewResponse, OverviewSection, OverviewTaskItem, InboxItem } from '../../shared/overview/types'
+import type { OverviewEpicItem, OverviewItem, OverviewResponse, OverviewTaskItem, InboxItem } from '../../shared/overview/types'
 import type { Run } from '../../shared/execution/types'
 import type { BoardData, Task } from '../../shared/board/types'
 import type { TaskBlocker } from '../../shared/verification/types'
 import { deriveEpicStatus } from '../../shared/epics/epicStatus'
 import { blockerSummary } from '../../shared/verification/blockers'
 import type { Connection } from '../platform/db/connection'
+import { compareOverviewItems, sectionOf } from './sections'
 
 export function createOverviewRepository(conn: Connection, deps: { getBoard: (boardId: number) => BoardData; listRuns: (taskId: number) => Run[] }) {
   const { all } = conn
@@ -79,16 +80,6 @@ export function createOverviewRepository(conn: Connection, deps: { getBoard: (bo
 
   type OverviewCandidate = Omit<OverviewTaskItem, 'section'> | Omit<OverviewEpicItem, 'section'>
 
-  const SECTION_ORDER: OverviewSection[] = ['needs', 'failed', 'finished', 'running', 'active']
-
-  /** Attention wins over running/active; only the remaining running cards and live epics reach the fallbacks. */
-  const sectionOf = (item: OverviewCandidate): OverviewSection => {
-    if (item.attention === 'question' || item.attention === 'blocked') return 'needs'
-    if (item.attention === 'failed') return 'failed'
-    if (item.attention === 'done') return 'finished'
-    return item.kind === 'task' ? 'running' : 'active'
-  }
-
   const place = (item: OverviewCandidate): OverviewItem => {
     const section = sectionOf(item)
     return item.kind === 'task' ? { ...item, section } : { ...item, section }
@@ -130,10 +121,7 @@ export function createOverviewRepository(conn: Connection, deps: { getBoard: (bo
           put(item)
         }
       }
-      const items = [...candidates.values()]
-        .map(place)
-        .sort((a, b) => SECTION_ORDER.indexOf(a.section) - SECTION_ORDER.indexOf(b.section)
-          || a.board.id - b.board.id || a.id - b.id)
+      const items = [...candidates.values()].map(place).sort(compareOverviewItems)
       return { items, boards }
     },
   }
