@@ -92,6 +92,8 @@ export interface SessionOpts {
   model: string
   permission: Permission
   resume?: string
+  /** Absolute path the session process runs in, for protocols that also need it in a message. */
+  cwd?: string
   addDirs?: string[]
   /** The chosen effort level, passed to the CLI as-is. Empty or absent: the harness default, nothing is sent. */
   effort?: string
@@ -124,8 +126,8 @@ export interface Harness {
   name: string
   /** Default executable name, looked up on PATH unless overridden in Settings. */
   bin: string
-  /** Extra environment variables for session processes. */
-  env?: Record<string, string>
+  /** Extra environment variables for session processes, for CLIs that take per-session config that way. */
+  env?: Record<string, string> | ((o: SessionOpts) => Record<string, string>)
   /** Browser support by permission. Omit this capability to disable browser access. */
   browser?: { full: boolean; read: boolean }
   /** Environment variables for every CLI call (probe, limits, sign-in), not only sessions. */

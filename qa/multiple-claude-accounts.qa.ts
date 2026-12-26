@@ -269,7 +269,7 @@ test('removal reports boards with column or card references and succeeds once cl
 test('a fresh board has only the built-in harnesses and Claude CLI gets no override', async ({ page, claude }) => {
   const dialog = await columnSettings(page)
   await expect(dialog.getByRole('combobox', { name: 'Harness' }).getByRole('option')).toHaveText([
-    'Claude Code', 'Codex (not installed)', 'Antigravity (not installed)', 'pi (not installed)'
+    'Claude Code', 'Codex (not installed)', 'Antigravity (not installed)', 'pi (not installed)', 'OpenCode (not installed)'
   ])
   await button(dialog, 'Cancel').click()
   await configurePlan(page, 'Claude Code')

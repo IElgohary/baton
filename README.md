@@ -10,7 +10,7 @@
 
 Baton is a desktop app for running local coding agents through a workflow you design. Each board points at a git repository. Each column can carry a **trigger**: when a card enters it, Baton starts an agent session (with the harness, model, permissions and prompt you configured for that column) in the card's own **git worktree**. When the agent finishes, the card moves on to the next column, so a typical card goes Plan → Build → Review → Done without you touching it. If the review finds something that must be fixed, the card goes back to Build with the findings.
 
-> **Status: early.** Runs on macOS. Linux support is **experimental**: it builds, passes the tests and starts in CI, but hasn't seen real-world use yet. Windows isn't supported yet. Supported agent harnesses: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [pi](https://pi.dev) and the [Antigravity CLI](https://antigravity.google) (`agy`). An adapter for OpenCode is planned; see [Adding a harness](#adding-a-harness).
+> **Status: early.** Runs on macOS. Linux support is **experimental**: it builds, passes the tests and starts in CI, but hasn't seen real-world use yet. Windows isn't supported yet. Supported agent harnesses: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [OpenCode](https://opencode.ai) (`opencode`), [pi](https://pi.dev) and the [Antigravity CLI](https://antigravity.google) (`agy`). To add another, see [Adding a harness](#adding-a-harness).
 
 ## Features
 
@@ -92,7 +92,7 @@ You still need an agent harness installed and signed in (see below). Baton finds
 
 - macOS, or Linux with a desktop session (experimental)
 - git
-- At least one agent harness, signed in: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [pi](https://pi.dev) (`pi`) or the [Antigravity CLI](https://antigravity.google) (`agy`)
+- At least one agent harness, signed in: [Claude Code](https://code.claude.com) (`claude`), [Codex](https://developers.openai.com/codex) (`codex`), [OpenCode](https://opencode.ai) (`opencode`) 2 or newer, [pi](https://pi.dev) (`pi`) or the [Antigravity CLI](https://antigravity.google) (`agy`)
 - To review pull requests: the [GitHub CLI](https://cli.github.com) (`gh`), signed in
 
 ## Getting started
@@ -107,7 +107,7 @@ npm run dev
 ```
 
 1. Click **Choose a repository** and pick a local git repository. New boards start with Backlog → Plan → Build → Review → Done, plus an Ad-hoc ⚡ column at the end for one-off tasks. **Backlog** and **Done** are shared by every workflow; Plan, Build, Review and Ad-hoc belong to the default workflow. Use **+ Add workflow** in the header to create another lane: start blank (one entry column, then add or duplicate columns inside it) or from a template: **Default** (Plan → Build → Review), **Review PR** (four parallel read-only reviewers, drafted comments, manual review) or **QA** (write black-box browser tests, run them isolated with video, report the findings for your review). Template stages use the board's agent with its default model. A template can also add the AGENTS.md section its prompts rely on: pick the agent and model, and a card adapts the section to your repository and commits it. The workflow's new cards wait for that card and start with its guidance; if it fails, they start without it.
-2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `codex`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
+2. Open **⚙ Settings** to check that Baton found your harness (`claude`, `codex`, `opencode`, `pi` or `agy`) and that it is signed in. New boards use the first one listed (Claude Code); change it per column.
 3. Add a card to **Backlog** and drag it into **Plan**. Click the card to watch the session. With several workflows, choose a workflow when adding the card to start it at that lane's entry, or drag it from Backlog onto any lane stage.
 4. Click **⚙** on a column to change its harness, model, permissions, prompt, or where cards go on success or failure.
 
@@ -147,7 +147,7 @@ The finish gate is unchanged: when **Require scripts for this board** is on, eve
 ## Safety
 
 - **Full-auto columns run agents without permission prompts.** They can edit files and run any command. The worktree isolates git state, not your machine. Use full-auto only for repositories and prompts you trust.
-- **Read-only columns are enforced by the harness.** For Claude Code, the built-in file tools are limited to `Read`, `Grep` and `Glob`. When Baton's browser is enabled, the `baton_browser` MCP server adds observe tools. Claude Code ignores other MCP configurations and the repository's `.claude/` settings and hooks. For Codex, sessions run in its read-only sandbox (shell commands can read but cannot write or reach the network) with apps, plugins, computer use and native browser use turned off. Baton adds no MCP servers to them, and Codex still loads MCP servers from your own `config.toml`, which Baton cannot remove. For pi, the file tools are limited to `read`, `grep`, `find` and `ls`, with native MCP and project extensions disabled. When Baton’s browser is enabled, pi also gets its observe tools through Baton’s bundled extension. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
+- **Read-only columns are enforced by the harness.** For Claude Code, the built-in file tools are limited to `Read`, `Grep` and `Glob`. When Baton's browser is enabled, the `baton_browser` MCP server adds observe tools. Claude Code ignores other MCP configurations and the repository's `.claude/` settings and hooks. For Codex, sessions run in its read-only sandbox (shell commands can read but cannot write or reach the network) with apps, plugins, computer use and native browser use turned off. Baton adds no MCP servers to them, and Codex still loads MCP servers from your own `config.toml`, which Baton cannot remove. For OpenCode, only the `read`, `glob` and `grep` tools are allowed, by permission rules and policies, with no MCP servers and no OpenCode config from the repository; Baton's browser is not available in its sessions yet. For pi, the file tools are limited to `read`, `grep`, `find` and `ls`, with native MCP and project extensions disabled. When Baton’s browser is enabled, pi also gets its observe tools through Baton’s bundled extension. For Antigravity, every shell command, file write and MCP tool is denied, overriding your global allow-list. Anything other than an explicit full-auto setting falls back to read-only.
 - **Finishing never touches your base branch, main checkout or remote.** A finished card's work stays on its own branch.
 - **PR sessions are comment-only and gated.** Agents in PR sessions never push or post directly to GitHub; proposed comments are saved as drafts and require explicit user approval before posting.
 - **Remote access is off by default.** When on, Baton listens on port 4747 but only answers Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and loopback addresses. Every request also needs the secret from the Settings link (kept as a cookie after the first visit). Anyone with that link can run agents on your machine, so open it only on your own devices. To revoke it, delete `remote-token` from the data folder and restart.
@@ -180,7 +180,7 @@ Bump `version` in `package.json` (through a PR), then push a matching tag: `git 
 ```bash
 npm test           # unit + integration tests (real git, fake agent harness)
 npm run typecheck
-npm run e2e        # real Claude Code, Codex, pi and Antigravity sessions in temp repos: needs `claude`, `codex`, `pi` and `agy`, costs model usage
+npm run e2e        # real Claude Code, Codex, OpenCode, pi and Antigravity sessions in temp repos: needs `claude`, `codex`, `opencode`, `pi` and `agy`, costs model usage
 npx vitest run e2e/autonomy   # before a release: an epic and a PR review run hands-off on Claude Code (a few minutes)
 npm run qa         # browser tests in a hidden window, with video; results go to qa-runs/ in the main checkout
 npm run smoke      # launch the built app and check it starts (run `npm run build` first; on Linux CI use xvfb-run;
@@ -198,7 +198,7 @@ coverage per harness.
 
 A harness is one file implementing the `Harness` interface in [`src/main/harnesses/types.ts`](src/main/harnesses/types.ts): how to start a long-lived session process, encode a user turn on stdin, parse its JSON event stream, list models, and check sign-in. Add it to the list in [`src/main/harnesses/index.ts`](src/main/harnesses/index.ts), capture a sample session into `test/fixtures/`, and add a parser test like [`pi.test.ts`](src/main/harnesses/pi.test.ts) or [`codex.test.ts`](src/main/harnesses/codex.test.ts). [`pi.ts`](src/main/harnesses/pi.ts) is a compact example of an RPC-style harness; [`codex.ts`](src/main/harnesses/codex.ts) shows a JSON-RPC one where a turn needs state from an earlier reply. Settings, the column dialog and the runner all pick it up from the registry. A harness can also implement the optional `limits` capability to report per-model or account allowances (and to say which limit kinds it cannot report); see [`src/shared/usage/limits.ts`](src/shared/usage/limits.ts) and `createLimits` in [`src/main/usage/limits.ts`](src/main/usage/limits.ts).
 
-For reasoning effort, pass `SessionOpts.effort` to the CLI when it is set (send nothing when it is empty, so the default stays the CLI's own) and declare the levels the CLI accepts in `efforts`, lowest to highest. A harness with no such setting sets `effortNote` instead, explaining why. If the CLI reports levels per model, have `probe` return them in `modelEfforts`, keyed by the ids in `models`; a probe may also take an optional `rpc` runner for catalogs that need one. See "Harnesses" in [`ARCHITECTURE.md`](ARCHITECTURE.md) for the fields and how the four built-in CLIs receive the level.
+For reasoning effort, pass `SessionOpts.effort` to the CLI when it is set (send nothing when it is empty, so the default stays the CLI's own) and declare the levels the CLI accepts in `efforts`, lowest to highest. A harness with no such setting sets `effortNote` instead, explaining why. If the CLI reports levels per model, have `probe` return them in `modelEfforts`, keyed by the ids in `models`; a probe may also take an optional `rpc` runner for catalogs that need one. See "Harnesses" in [`ARCHITECTURE.md`](ARCHITECTURE.md) for the fields and how the five built-in CLIs receive the level.
 
 ## License
 
