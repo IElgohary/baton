@@ -100,7 +100,7 @@ test.describe('column settings', () => {
   test('each harness lists its levels; Antigravity offers levels too', async ({ page }) => {
     const dialog = await openColumn(page, 'Plan')
     const effort = dialog.getByLabel('Effort')
-    for (const harness of ['Claude Code', 'Codex', 'Antigravity', 'pi']) {
+    for (const harness of ['Claude Code', 'Codex', 'Antigravity', 'pi', 'OpenCode']) {
       await dialog.getByLabel('Harness').selectOption({ label: `${harness} (not installed)` })
       await expect(effort).toBeEnabled()
       const options = await effort.locator('option').allTextContents()
