@@ -1409,3 +1409,17 @@ test('browser teardown follows archive and deletion, while finish and worktree r
     db.close()
   }
 })
+
+test('listHarnesses: reports the adapter’s temperature range, installed or not', async () => {
+  const harnesses = [effortHarness({ temperature: { min: 0, max: 2 } }), effortHarness({ id: 'notemp' })]
+
+  const missing = setup({ harnesses, resolveBin: () => null })
+  const [withRange, without] = await missing.api.listHarnesses()
+  expect(withRange.temperature).toEqual({ min: 0, max: 2 })
+  expect(without.temperature).toBeUndefined()
+
+  const installed = setup({ harnesses, resolveBin: () => '/bin/eff', exec: async () => OK })
+  const [withRangeInstalled, withoutInstalled] = await installed.api.listHarnesses()
+  expect(withRangeInstalled.temperature).toEqual({ min: 0, max: 2 })
+  expect(withoutInstalled.temperature).toBeUndefined()
+})
