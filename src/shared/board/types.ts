@@ -12,6 +12,8 @@ export interface AgentRunnerConfig {
   prompt: string
   /** Reasoning effort. Absent or '' means the harness default. */
   effort?: string
+  /** Sampling temperature. Absent means the harness default; 0 is a real value. */
+  temperature?: number
 }
 
 export interface Trigger {
@@ -23,6 +25,8 @@ export interface Trigger {
   onFailure: number | null
   /** Reasoning effort for the top-level runner. Absent or '' means the harness default. */
   effort?: string
+  /** Sampling temperature for the top-level runner. Absent means the harness default; 0 is a real value. */
+  temperature?: number
   /** The complete runner group. Absent means the top-level harness/model/prompt is the one runner. */
   runners?: AgentRunnerConfig[]
 }
@@ -123,6 +127,8 @@ export interface Task {
   model: string | null
   /** This card's reasoning effort (null = inherit the column's; '' from the API is stored as null). */
   effort?: string | null
+  /** This card's sampling temperature (null = inherit the column's). 0 is a real value. */
+  temperature?: number | null
   /** Why the last finish attempt failed (cleared on success). */
   finish_error: string | null
   /** Set when archived from a done column: hidden there, still resolves dependents. Moving the card clears it. */

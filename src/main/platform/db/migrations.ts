@@ -765,6 +765,12 @@ const STEPS: Step[] = [
   ({ addColumn }) => {
     addColumn('tasks', 'effort', 'TEXT')
     addColumn('runs', 'effort', "TEXT NOT NULL DEFAULT ''")
+  },
+  // 52: sampling temperature. Columns keep theirs inside the trigger JSON; cards and runs get a column each.
+  // NULL on a card means inherit; NULL on a run means the harness/model default.
+  ({ addColumn }) => {
+    addColumn('tasks', 'temperature', 'REAL')
+    addColumn('runs', 'temperature', 'REAL')
   }
 ]
 
