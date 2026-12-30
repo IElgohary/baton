@@ -12,11 +12,11 @@ import { LEGACY_STOCK_BUILD_PROMPT } from './migrations'
 import { STOCK_BUILD_PROMPT } from '../../../shared/board/workflowTemplates'
 import { usageTokens, observedAt, usageObservation, verificationCheck, fileDb } from '../../../../test/db-helpers'
 
-test('a new database reaches user_version 51 with the full schema', () => {
+test('a new database reaches user_version 52 with the full schema', () => {
   const file = fileDb()
   createDb(file).close()
   const raw = new DatabaseSync(file)
-  expect(raw.prepare('PRAGMA user_version').get()).toEqual({ user_version: 51 })
+  expect(raw.prepare('PRAGMA user_version').get()).toEqual({ user_version: 52 })
   raw.close()
 })
 
@@ -159,7 +159,7 @@ test('upgrade from a pre-usage database appends the usage tables/indexes and kee
     'usage_observations_board', 'usage_observations_session', 'usage_observations_observed',
     'usage_token_counts_category', 'usage_cumulative_checkpoints_session', 'usage_cumulative_checkpoints_observed'
   ]) expect(names.has(name)).toBe(true)
-  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(51)
+  expect((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(52)
   raw.close()
 
   db = createDb(file) // reopening is idempotent: the data and appended migrations stay put
@@ -359,7 +359,7 @@ test('upgrades an analytics preview database with overlapping migration versions
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'attachments'").get()).toBeDefined()
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(51)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(52)
   upgraded.close()
 })
 
@@ -688,7 +688,7 @@ test('migrating from PRAGMA user_version = 32 adds nullable card effort and run 
   db.close()
 
   const upgraded = new DatabaseSync(file)
-  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(51)
+  expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(52)
   upgraded.close()
 })
 
@@ -753,7 +753,7 @@ test('epic session migration preserves existing epics and is idempotent', () => 
     expect(db.getEpic(epic)).toMatchObject({ description: 'original', draft: [{ title: 'Task', description: '', blockedBy: [] }] })
     db.close()
     const upgraded = new DatabaseSync(file)
-    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 51 })
+    expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 52 })
     expect(upgraded.prepare('SELECT * FROM epic_sessions').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_events').all()).toEqual([])
     expect(upgraded.prepare('SELECT * FROM epic_session_artifacts').all()).toEqual([])
@@ -887,6 +887,77 @@ test('a database the effort branch already opened (effort at version 33) still g
   db.close()
   const upgraded = new DatabaseSync(file)
   expect(upgraded.prepare('SELECT effort, uses_epic_context, epic_base_sha FROM tasks').get()).toEqual({ effort: 'high', uses_epic_context: 0, epic_base_sha: null })
-  expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 51 })
+  expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 52 })
   upgraded.close()
+})
+
+test('migrating from PRAGMA user_version = 51 adds nullable card and run temperature and keeps existing data', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const board = db.createBoard('legacy', '/repo', 'main', 'fake')
+  const [backlog, build] = db.getBoard(board).columns
+  const trigger = { harness: 'fake', model: 'opus', prompt: 'p', permission: 'read' as const, onSuccess: null, onFailure: null, effort: 'high' }
+  db.updateColumn(build.id, { trigger })
+  const task = db.createTask(board, backlog.id, 'existing card')
+  const run = db.createRun({ task_id: task, column_id: backlog.id, harness: 'fake', model: 'opus', effort: 'low' })
+  const triggerBefore = db.getColumn(build.id)?.trigger
+  db.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE tasks DROP COLUMN temperature; ALTER TABLE runs DROP COLUMN temperature; PRAGMA user_version = 51;')
+  raw.close()
+
+  db = createDb(file)
+  expect(db.getTask(task)).toMatchObject({ title: 'existing card', temperature: null })
+  expect(db.listRuns(task)[0]).toMatchObject({ id: run, model: 'opus', effort: 'low', temperature: null })
+  expect(db.getColumn(build.id)?.trigger).toEqual(triggerBefore)
+  db.updateTask(task, { temperature: 0 })
+  expect(db.getTask(task).temperature).toBe(0)
+  db.close()
+
+  const upgraded = new DatabaseSync(file)
+  expect(upgraded.prepare('PRAGMA user_version').get()).toEqual({ user_version: 52 })
+  upgraded.close()
+})
+
+test('temperature round-trips through a file database: columns, cards, and runs keep 0, 0.1, 0.7 and null', () => {
+  const file = fileDb()
+  let db = createDb(file)
+  const board = db.createBoard('b', '/repo', 'main', 'fake')
+  const [backlog, build, review] = db.getBoard(board).columns
+  const base = { harness: 'fake', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  db.updateColumn(build.id, { trigger: { ...base, temperature: 0 } })
+  db.updateColumn(review.id, { trigger: { ...base, runners: [
+    { harness: 'fake', model: 'a', prompt: 'one', temperature: 0.1 },
+    { harness: 'fake', model: 'b', prompt: 'two' },
+  ] } })
+  const card = db.createTask(board, backlog.id, 'card')
+  const other = db.createTask(board, backlog.id, 'other')
+  db.updateTask(card, { temperature: 0 })
+  db.updateTask(other, { temperature: 0.7 })
+  const runZero = db.createRun({ task_id: card, column_id: build.id, harness: 'fake', model: '', temperature: 0 })
+  const runPointOne = db.createRun({ task_id: card, column_id: review.id, harness: 'fake', model: '', temperature: 0.1 })
+  const runOmitted = db.createRun({ task_id: card, column_id: build.id, harness: 'fake', model: '' })
+  db.close()
+
+  db = createDb(file)
+  expect(db.getColumn(build.id)?.trigger).toMatchObject({ temperature: 0 })
+  expect(db.getColumn(review.id)?.trigger).toMatchObject({ temperature: 0.1, runners: [{ temperature: 0.1 }, {}] })
+  expect(db.getColumn(review.id)?.trigger?.runners?.[1]).not.toHaveProperty('temperature')
+  expect(db.getTask(card).temperature).toBe(0)
+  expect(db.getTask(other).temperature).toBe(0.7)
+
+  // A patch without temperature leaves the stored value alone.
+  db.updateTask(card, { title: 'renamed' })
+  expect(db.getTask(card)).toMatchObject({ title: 'renamed', temperature: 0 })
+
+  // Clearing back to null means inherit.
+  db.updateTask(card, { temperature: null })
+  expect(db.getTask(card).temperature).toBeNull()
+
+  const runs = db.listRuns(card)
+  expect(runs.find((r) => r.id === runZero)?.temperature).toBe(0)
+  expect(runs.find((r) => r.id === runPointOne)?.temperature).toBe(0.1)
+  expect(runs.find((r) => r.id === runOmitted)?.temperature).toBeNull()
+  db.close()
 })
