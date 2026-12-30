@@ -52,6 +52,8 @@ export interface Run {
   runner_label: string | null
   /** Reasoning effort this run used. '' means the harness default. */
   effort?: string
+  /** Sampling temperature this run used (null = harness/model default). */
+  temperature?: number | null
   /** Captured when the session starts; survives later stage renames. */
   build_role?: 'build' | null
 }
