@@ -522,6 +522,16 @@ test('triggerFromRunners carries the first runner\'s effort and clears a stale t
   expect(triggerFromRunners(base, [second])).not.toHaveProperty('effort')
 })
 
+test('triggerFromRunners carries the first runner\'s temperature and clears a stale top-level one', () => {
+  const base = { harness: 'h', model: '', prompt: 'p', permission: 'read' as const, onSuccess: null, onFailure: null, temperature: 0 }
+  const a = { harness: 'h', model: 'a', prompt: 'a', temperature: 0 }
+  const b = { harness: 'h', model: 'b', prompt: 'b', temperature: 0.7 }
+  const c = { harness: 'h', model: 'c', prompt: 'c' }
+  expect(triggerFromRunners(base, [b])).toHaveProperty('temperature', 0.7)
+  expect(triggerFromRunners(base, [c])).not.toHaveProperty('temperature')
+  expect(triggerFromRunners({ ...base, temperature: 0.7 }, [a])).toHaveProperty('temperature', 0)
+})
+
 test('ColumnDialog blocks adding runners in a full-auto column', () => {
   const db = createDb(':memory:')
   const board = db.createBoard('b', '/r', 'main', 'h')
