@@ -110,10 +110,10 @@ export function createExecutionRepository(conn: Connection, deps: { getTask: Boa
     },
 
     // runs
-    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'effort' | 'fanout_group_id' | 'runner_index' | 'runner_label' | 'build_role'>>): number {
+    createRun(r: Pick<Run, 'task_id' | 'column_id' | 'harness' | 'model'> & Partial<Pick<Run, 'effort' | 'temperature' | 'fanout_group_id' | 'runner_index' | 'runner_label' | 'build_role'>>): number {
       // prompt '' keeps older DBs (prompt NOT NULL, no default) working
-      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, effort, fanout_group_id, runner_index, runner_label, build_role) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
-        r.task_id, r.column_id, r.harness, r.model, r.effort ?? '', r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null, r.build_role ?? null).lastInsertRowid)
+      const id = Number(run("INSERT INTO runs (task_id, column_id, harness, model, prompt, effort, temperature, fanout_group_id, runner_index, runner_label, build_role) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
+        r.task_id, r.column_id, r.harness, r.model, r.effort ?? '', r.temperature ?? null, r.fanout_group_id ?? null, r.runner_index ?? null, r.runner_label ?? null, r.build_role ?? null).lastInsertRowid)
       if (r.fanout_group_id != null) {
         run('UPDATE fanout_groups SET last_run_id = ? WHERE id = ? AND (last_run_id IS NULL OR last_run_id < ?)', id, r.fanout_group_id, id)
       }
