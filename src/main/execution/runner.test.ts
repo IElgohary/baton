@@ -16,7 +16,7 @@ import type { VerificationCheck, VerificationRun } from '../../shared/verificati
 import type { Harness } from '../harnesses/types'
 import { createAttachments } from '../attachments/attachments'
 import { createDb } from '../app/db'
-import { fake } from '../../../test/fake-harness'
+import { fake, recordingFake } from '../../../test/fake-harness'
 import type { HarnessAttachment } from '../harnesses/types'
 import { createRunner, type RunnerDeps } from './runner'
 import { render } from './prompt'
@@ -4249,4 +4249,27 @@ test('a card of an epic is told where the epic documents are, without their cont
   runner.onEnter(alone)
   await until(() => db.getTask(alone).status === 'succeeded')
   expect(encoded[1]).not.toContain('Epic documents')
+})
+
+test('a column temperature is sent to the harness and stored on the run', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBe(0.3)
+  expect(db.listRuns(id)[0].temperature).toBe(0.3)
+})
+
+test('a card temperature of 0 wins over the column temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { temperature: 0 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBe(0)
+  expect(db.listRuns(id)[0].temperature).toBe(0)
 })
