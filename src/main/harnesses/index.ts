@@ -4,7 +4,7 @@ export type { HarnessUsageEvent } from './usage'
 export { createHarnessApi, harnessArgs } from './api'
 export type { HarnessCache } from './api'
 
-export { supportedEffort } from './types'
+export { supportedEffort, supportedTemperature } from './types'
 export { harnesses, registerAdded, renameAdded, unregisterAdded, getHarnessesVersion } from './registry'
 export { createHarnessRepository } from './repository'
 export { claudeAccount } from './claude'
