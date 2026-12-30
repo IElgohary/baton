@@ -48,3 +48,36 @@ it('validation rejects invalid effort at the top level and inside runners', () =
   expect(() => validateTriggerShape({ ...agent, effort: 'high', runners: [{ harness: 'claude', model: '', prompt: 'one', effort: 'low' }] })).not.toThrow()
   expect(() => validateTriggerShape({ ...agent, effort: '' })).not.toThrow()
 })
+
+it('carries temperature for one runner at the top level and inside runners, and 0 is kept', () => {
+  expect(runnerConfigs({ ...agent, temperature: 0 })).toEqual([{ harness: 'claude', model: 'opus', prompt: 'p', temperature: 0 }])
+  const group = { ...agent, runners: [{ harness: 'claude', model: 'a', prompt: 'one', temperature: 0 }, { harness: 'codex', model: 'b', prompt: 'two', temperature: 0.7 }] }
+  expect(runnerConfigs(group)).toEqual([{ harness: 'claude', model: 'a', prompt: 'one', temperature: 0 }, { harness: 'codex', model: 'b', prompt: 'two', temperature: 0.7 }])
+  expect(isFanout({ ...agent, runners: group.runners })).toBe(true)
+})
+
+it('canonical trigger keeps a first-runner temperature of 0 and drops a stale top-level one', () => {
+  const group = canonicalTrigger({ ...agent, temperature: 0.7, runners: [{ harness: 'claude', model: 'a', prompt: 'one', temperature: 0 }, { harness: 'codex', model: 'b', prompt: 'two' }] })
+  expect(group).toMatchObject({ temperature: 0, runners: [{ harness: 'claude', model: 'a', prompt: 'one', temperature: 0 }, { harness: 'codex', model: 'b', prompt: 'two' }] })
+  const stale = canonicalTrigger({ ...agent, temperature: 0.7, runners: [{ harness: 'claude', model: 'a', prompt: 'one' }, { harness: 'codex', model: 'b', prompt: 'two' }] })
+  expect(stale).not.toHaveProperty('temperature')
+  expect(canonicalTrigger({ ...agent, temperature: 0 }).temperature).toBe(0)
+  expect(canonicalTrigger({ ...agent, temperature: 0.1, runners: [{ harness: 'claude', model: 'a', prompt: 'one', temperature: 0.3 }] }).temperature).toBe(0.3)
+})
+
+it('canonical trigger without temperature keeps the same JSON as before temperature existed', () => {
+  const plain = canonicalTrigger({ ...agent })
+  expect(json(canonicalTrigger({ ...agent, temperature: undefined }))).toBe(json(plain))
+  expect(json(canonicalTrigger({ ...agent, runners: [{ harness: 'claude', model: 'a', prompt: 'one' }, { harness: 'codex', model: 'b', prompt: 'two' }] })))
+    .not.toContain('temperature')
+})
+
+it('validation rejects invalid temperature at the top level and inside runners, including null', () => {
+  for (const temperature of [-0.1, 2.01, NaN, Infinity, '0.1', null]) {
+    expect(() => validateTriggerShape({ ...agent, temperature })).toThrow(/Invalid temperature/)
+    expect(() => validateTriggerShape({ ...agent, runners: [{ harness: 'claude', model: '', prompt: 'one', temperature }] })).toThrow(/Invalid temperature/)
+  }
+  expect(() => validateTriggerShape({ ...agent, temperature: 0 })).not.toThrow()
+  expect(() => validateTriggerShape({ ...agent, temperature: 2 })).not.toThrow()
+  expect(() => validateTriggerShape({ ...agent, runners: [{ harness: 'claude', model: '', prompt: 'one', temperature: 0 }, { harness: 'claude', model: '', prompt: 'two' }] })).not.toThrow()
+})
