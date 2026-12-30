@@ -86,6 +86,7 @@ export function triggerFromRunners(base: Trigger, runners: AgentRunnerConfig[]):
     model: first.model,
     prompt: first.prompt,
     effort: first.effort,
+    temperature: first.temperature,
     runners: runners.length > 1 ? runners : undefined
   })
 }
