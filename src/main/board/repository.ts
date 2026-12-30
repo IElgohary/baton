@@ -511,13 +511,14 @@ export function createBoardRepository(conn: Connection, deps: { listEpics: (boar
         return id
       })
     },
-    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
+    updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; temperature?: number | null; branch?: string }) {
       if (patch.title !== undefined) run('UPDATE tasks SET title = ? WHERE id = ?', patch.title, id)
       if (patch.description !== undefined) run('UPDATE tasks SET description = ? WHERE id = ?', patch.description, id)
       if (patch.branch !== undefined) run('UPDATE tasks SET branch = ? WHERE id = ?', patch.branch, id)
       if (patch.harness !== undefined) run('UPDATE tasks SET harness = ? WHERE id = ?', patch.harness, id)
       if (patch.model !== undefined) run('UPDATE tasks SET model = ? WHERE id = ?', patch.model, id)
       if (patch.effort !== undefined) run('UPDATE tasks SET effort = ? WHERE id = ?', patch.effort || null, id)
+      if (patch.temperature !== undefined) run('UPDATE tasks SET temperature = ? WHERE id = ?', patch.temperature, id)
       if (patch.epic_id !== undefined) {
         if (patch.epic_id !== null && get<{ board_id: number }>('SELECT board_id FROM epics WHERE id = ?', patch.epic_id)?.board_id !== mustTask(id).board_id)
           throw new Error('Epic is not on this board')
