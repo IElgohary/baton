@@ -95,6 +95,8 @@ export interface SessionOpts {
   addDirs?: string[]
   /** The chosen effort level, passed to the CLI as-is. Empty or absent: the harness default, nothing is sent. */
   effort?: string
+  /** Sampling temperature. Absent: the harness default, nothing is sent. 0 is a real value. */
+  temperature?: number
   /**
    * MCP endpoint for this process. The token is only in the child environment (BATON_BROWSER_TOKEN) and must
    * never go into process arguments (visible in ps). `scratchDir` is a private 0700 directory, removed when the
