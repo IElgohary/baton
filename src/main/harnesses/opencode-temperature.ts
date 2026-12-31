@@ -1,32 +1,30 @@
-/**
- * Puts a temperature into OpenCode's inline config (`OPENCODE_CONFIG_CONTENT`), keeping every other key.
- *
- * OpenCode 2 reads a model's sampling settings from its `body` (provider-specific request fields), so the temperature
- * is written at `providers.<id>.models.<modelId>.body.temperature`. The V1 keys this used to write are ignored by V2:
- * an agent's `request.body` (where a V1 `temperature` lived) is "kept but not sent to the model", and a provider-model
- * `temperature` is an accepted-but-unsupported field. A model-level `body` also avoids depending on which agent is
- * active and does not use the variant slot that `effort` uses; a selected variant that sets `temperature` still wins.
- */
+/** True when a model string names both a provider and a model, i.e. 'provider/model' with both sides non-empty. */
+export const namesModel = (model: string): boolean => /^[^/]+\/./.test(model)
 
 /**
- * Returns the OpenCode config JSON with `temperature` set on `o.model`'s request body, keeping every other key.
- * A model with no provider/model pair (e.g. '') has no entry to carry a temperature, so the config is returned as is.
+ * Builds the value for the `OPENCODE_CONFIG_CONTENT` environment variable: an OpenCode 2 config JSON that adds a
+ * temperature to the request body of the session's model. OpenCode 2 reads sampling fields from
+ * `providers.<provider>.models.<model>.body`, and ignores the V1 agent-level `temperature` and the V1 provider-model
+ * `temperature` flag, so those keys are deliberately not written. Pure: it reads no files and no environment
+ * variables, and never edits a user config file. The caller (the OpenCode adapter) decides where the string goes.
  */
 export function withOpenCodeTemperature(o: {
   /** Existing config JSON, if any. */
   base: string | undefined
-  /** 'provider/model', e.g. 'lmstudio/qwen/qwen3-35b'. '' means the default model. */
+  /** 'provider/model', e.g. 'lmstudio/qwen/qwen3-35b'. Without both parts, no temperature is added. */
   model: string
   temperature: number
 }): string {
   const config = o.base?.trim() ? JSON.parse(o.base) : {}
-  const slash = o.model.indexOf('/')
-  if (slash <= 0 || slash >= o.model.length - 1) return o.base?.trim() ? o.base : '{}'
+  if (!namesModel(o.model)) return JSON.stringify(config)
 
+  // A model id is 'provider/model': split at the FIRST slash, and the id may contain more slashes.
+  const slash = o.model.indexOf('/')
   const providerId = o.model.slice(0, slash)
   const modelId = o.model.slice(slash + 1)
   const provider = config.providers?.[providerId]
   const model = provider?.models?.[modelId]
+
   return JSON.stringify({
     ...config,
     providers: {
@@ -35,9 +33,9 @@ export function withOpenCodeTemperature(o: {
         ...provider,
         models: {
           ...provider?.models,
-          [modelId]: { ...model, body: { ...model?.body, temperature: o.temperature } },
-        },
-      },
-    },
+          [modelId]: { ...model, body: { ...model?.body, temperature: o.temperature } }
+        }
+      }
+    }
   })
 }

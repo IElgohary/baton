@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { opencode } from './opencode'
 import type { ParsedEvent, SessionOpts } from './types'
 
@@ -188,4 +188,55 @@ test('probe: version and provider/model list; no models means signed out', async
   const probe = (models: string) => opencode.probe(async (args) => ({ code: 0, stdout: args[0] === 'models' ? models : 'opencode v2.5.1\n', stderr: '' }))
   expect(await probe('opencode/a\nopenrouter/x/b:free\n')).toEqual({ version: 'opencode v2.5.1', loggedIn: true, detail: '2 models', models: ['opencode/a', 'openrouter/x/b:free'] })
   expect(await probe('')).toMatchObject({ loggedIn: false, models: [] })
+})
+
+const LOCAL = 'lmstudio/qwen/qwen3-35b'
+const envFor = (o: SessionOpts) => (opencode.env as (o: SessionOpts) => Record<string, string>)(o)
+const configFor = (o: SessionOpts) => JSON.parse(envFor(o).OPENCODE_CONFIG_CONTENT)
+const sentTemperature = (o: SessionOpts) => configFor(o).providers.lmstudio.models['qwen/qwen3-35b'].body.temperature
+
+test('temperature 0 reaches the child config under read and full permission', () => {
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', '')
+  try {
+    for (const permission of ['read', 'full'] as const) {
+      expect(sentTemperature({ ...READ, permission, model: LOCAL, temperature: 0 })).toBe(0)
+    }
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('a temperature leaves the read-only rules as they were', () => {
+  const plain = envFor({ ...READ, model: LOCAL })
+  const { OPENCODE_CONFIG_CONTENT, ...rest } = envFor({ ...READ, model: LOCAL, temperature: 0.7 })
+  const { providers, ...config } = JSON.parse(OPENCODE_CONFIG_CONTENT)
+  expect(providers).toBeDefined()
+  expect(config).toEqual(JSON.parse(plain.OPENCODE_CONFIG_CONTENT))
+  expect(rest).toEqual({ OPENCODE_CONFIG_PROJECT_DISABLE: '1' })
+  // the shared read-only config was not changed
+  expect(envFor({ ...READ, model: LOCAL })).toEqual(plain)
+})
+
+test('full permission keeps the config Baton was started with', () => {
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', '{"model":"a/b"}')
+  try {
+    expect(configFor({ ...READ, permission: 'full', model: LOCAL, temperature: 0.3 }).model).toBe('a/b')
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('without a temperature, arguments and environment are unchanged', () => {
+  expect(envFor({ ...READ, permission: 'full', model: LOCAL })).toEqual({})
+  expect(envFor({ ...READ, model: LOCAL })).toEqual(envFor(READ))
+  expect(opencode.sessionArgs({ ...READ, model: LOCAL }, {})).toEqual(['acp'])
+  expect(opencode.sessionArgs({ ...READ, model: LOCAL, temperature: 0 }, {})).toEqual(['acp'])
+})
+
+test('with no model chosen, the temperature is not sent and the session says so', () => {
+  expect(envFor({ ...READ, temperature: 0 })).toEqual(envFor(READ))
+  const p = opencode.parser({ ...READ, temperature: 0 })
+  p.line(INIT)
+  expect(of(p.line(JSON.stringify({ id: 'session', result: { sessionId: 's1' } })), 'info'))
+    .toEqual([{ kind: 'info', text: 'Temperature 0 was not applied: choose a model to set a temperature' }])
 })

@@ -1,7 +1,7 @@
 import { normalizeCharge, type TokenCounts } from '../../shared/usage/observations'
-import { withOpenCodeTemperature } from './opencode-temperature'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage } from './usage'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+import { namesModel, withOpenCodeTemperature } from './opencode-temperature'
 
 const MAX_TOOL_OUTPUT = 20_000
 const READ_TOOLS = ['read', 'glob', 'grep']
@@ -60,16 +60,13 @@ export const opencode: Harness = {
   // The variants OpenCode's model catalog uses. Which ones a model has is only reported over its HTTP API.
   efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   temperature: { min: 0, max: 2 },
-  // Fail closed: anything but an explicit 'full' gets the read-only config. 0 is a real value, so this tests for
-  // undefined, not truthiness. Only a read-only session turns the repo config off, so a full-access temperature choice
-  // never drops the repo's providers, agents or MCP servers; the temperature is merged into whatever config the child
-  // would otherwise receive.
-  env: (o) => {
-    if (o.temperature === undefined) return o.permission === 'full' ? {} : READ_ONLY_ENV
-    const base = o.permission === 'full' ? process.env.OPENCODE_CONFIG_CONTENT : READ_ONLY_ENV.OPENCODE_CONFIG_CONTENT
-    const env: Record<string, string> = { OPENCODE_CONFIG_CONTENT: withOpenCodeTemperature({ base, model: o.model, temperature: o.temperature }) }
-    if (o.permission !== 'full') env.OPENCODE_CONFIG_PROJECT_DISABLE = '1'
-    return env
+  // Fail closed: anything but an explicit 'full' gets the read-only config.
+  env: ({ permission, model, temperature }) => {
+    const env: Record<string, string> = permission === 'full' ? {} : READ_ONLY_ENV
+    if (temperature === undefined || !namesModel(model)) return env
+    // What the child would otherwise get: the read-only config, else the one Baton itself was started with.
+    const base = env.OPENCODE_CONFIG_CONTENT ?? process.env.OPENCODE_CONFIG_CONTENT
+    return { ...env, OPENCODE_CONFIG_CONTENT: withOpenCodeTemperature({ base, model, temperature }) }
   },
 
   async probe(run) {
@@ -91,7 +88,7 @@ export const opencode: Harness = {
     ? '(Effective permission: read-only. File writes are unavailable and no shell or network tool is available; the read, glob and grep tools can inspect files. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
-  parser({ model, permission, resume, cwd, addDirs, effort }) {
+  parser({ model, permission, resume, cwd, addDirs, effort, temperature }) {
     const full = permission === 'full'
     let session: string | undefined
     let ready = false
@@ -231,7 +228,10 @@ export const opencode: Harness = {
         if (e.id === 'session') {
           session = resume ?? e.result.sessionId
           readModel(e.result?.configOptions)
-          return [{ kind: 'session', id: session! }, ...next()]
+          const ignored: ParsedEvent[] = temperature !== undefined && !namesModel(model)
+            ? [{ kind: 'info', text: `Temperature ${temperature} was not applied: choose a model to set a temperature` }]
+            : []
+          return [{ kind: 'session', id: session! }, ...ignored, ...next()]
         }
         if (e.id === 'setting') {
           readModel(e.result?.configOptions)
