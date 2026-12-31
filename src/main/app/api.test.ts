@@ -90,6 +90,27 @@ test('updateBaseBranch refuses names that are not real branches', async () => {
   expect(db.getBoard(boardId).board.base_branch).toBe('main')
 })
 
+test('updateColumn and updateTask persist temperature, keeping 0, and reject invalid values without changing anything', async () => {
+  const { api, db, col, boardId } = setup()
+  const t = { harness: 'fake', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
+  api.updateColumn(col.id, { trigger: { ...t, temperature: 0 } })
+  expect(db.getColumn(col.id)?.trigger?.temperature).toBe(0)
+  const id = db.createTask(boardId, col.id, 't')
+  await api.updateTask(id, { temperature: 0 })
+  expect(db.getTask(id).temperature).toBe(0)
+  await api.updateTask(id, { temperature: 0.7 })
+  expect(db.getTask(id).temperature).toBe(0.7)
+  await api.updateTask(id, { temperature: null })
+  expect(db.getTask(id).temperature).toBeNull()
+
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, temperature: 3 } as never })).toThrow(/Invalid temperature/)
+  expect(() => api.updateColumn(col.id, { trigger: { ...t, runners: [{ harness: 'fake', model: '', prompt: 'x', temperature: -0.1 }] } as never })).toThrow(/Invalid temperature/)
+  expect(db.getColumn(col.id)?.trigger?.temperature).toBe(0)
+  await expect(api.updateTask(id, { temperature: 2.5 as never })).rejects.toThrow(/Invalid temperature/)
+  await expect(api.updateTask(id, { temperature: '0.1' as never })).rejects.toThrow(/Invalid temperature/)
+  expect(db.getTask(id).temperature).toBeNull()
+})
+
 test('updateColumn and updateTask persist effort and reject invalid values without changing anything', async () => {
   const { api, db, col, boardId } = setup()
   const t = { harness: 'fake', model: '', prompt: 'go', permission: 'read' as const, onSuccess: null, onFailure: null }
