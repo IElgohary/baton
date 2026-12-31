@@ -1026,6 +1026,11 @@ describe('card agent effort', () => {
     expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus' })])).toContain('Claude Code · opus</span>')
   })
 
+  it('shows the temperature used in the run details, 0 included, and nothing for the default', () => {
+    expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus', temperature: 0 })])).toContain('temp 0.0')
+    expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus', temperature: null })])).not.toContain('· temp ')
+  })
+
   it('shows what the card inherits, a column temperature of 0 included', () => {
     expect(html({}, build({ ...columnAgent, temperature: 0 }))).toContain('Inherit (0.0)')
   })
