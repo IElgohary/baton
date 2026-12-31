@@ -80,7 +80,7 @@ export function AgentPicker({ task, column, harnesses, act }: { task: Task; colu
         defaultLabel={!task.harness || inherits ? 'Column default' : 'Harness default'}
         unavailableReason={harnessId ? undefined : 'Choose an agent to set the effort.'}
         onChange={(effort) => act(call('updateTask', task.id, { effort: effort || null }))}
-    />
+      />
       {harness?.temperature && (
         <TemperatureInput className='w-full' value={task.temperature ?? null} defaultLabel={inheritLabel}
           onChange={(temperature) => act(call('updateTask', task.id, { temperature }))} />
