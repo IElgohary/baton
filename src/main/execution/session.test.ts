@@ -393,6 +393,26 @@ test('the chosen effort reaches both sessionArgs and the parser; an unset effort
   ])
 })
 
+test('the chosen temperature reaches both sessionArgs and the parser, including 0; an unset temperature is undefined in both', async () => {
+  const seen: Array<{ step: 'args' | 'parser'; temperature: number | undefined }> = []
+  const h: Harness = {
+    id: 'temperature', name: 'Temperature', bin: 'node', loginArgs: [], temperature: { min: 0, max: 2 },
+    probe: async () => ({ version: null, loggedIn: true, detail: '', models: [] }),
+    sessionArgs: (o) => (seen.push({ step: 'args', temperature: o.temperature }), ['-e', `process.stdin.once('data', () => console.log('ok [DONE]'))`]),
+    encodeTurn: (t) => t,
+    parser: (o) => (seen.push({ step: 'parser', temperature: o.temperature }), { line: (l) => [{ kind: 'turn_end', ok: true, response: l }] })
+  }
+  const run = (temperature?: number) => startSession({ harness: h, bin: process.execPath, cwd: process.cwd(), model: 'm', temperature, permission: 'read',
+    firstTurn: 'go', maxTurns: 1, idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: () => {}, onArtifact: () => {} }).result
+  await run(0)
+  await run(undefined)
+  // the parser is built first, then the process arguments; both see the same temperature
+  expect(seen).toEqual([
+    { step: 'parser', temperature: 0 }, { step: 'args', temperature: 0 },
+    { step: 'parser', temperature: undefined }, { step: 'args', temperature: undefined }
+  ])
+})
+
 test.each([true, false])('interrupted turns retain streamed artifacts only for history (%s)', async (keepArtifactHistory) => {
   const saved: { name: string; content: string }[] = []
   let receivedClosingTag = false

@@ -16,7 +16,7 @@ import type { VerificationCheck, VerificationRun } from '../../shared/verificati
 import type { Harness } from '../harnesses/types'
 import { createAttachments } from '../attachments/attachments'
 import { createDb } from '../app/db'
-import { fake } from '../../../test/fake-harness'
+import { fake, recordingFake } from '../../../test/fake-harness'
 import type { HarnessAttachment } from '../harnesses/types'
 import { createRunner, type RunnerDeps } from './runner'
 import { render } from './prompt'
@@ -4249,4 +4249,74 @@ test('a card of an epic is told where the epic documents are, without their cont
   runner.onEnter(alone)
   await until(() => db.getTask(alone).status === 'succeeded')
   expect(encoded[1]).not.toContain('Epic documents')
+})
+
+test('a column temperature is sent to the harness and stored on the run', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBe(0.3)
+  expect(db.listRuns(id)[0].temperature).toBe(0.3)
+})
+
+test('a card temperature of 0 wins over the column temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { temperature: 0 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBe(0)
+  expect(db.listRuns(id)[0].temperature).toBe(0)
+})
+
+test('an answer after a temperature change resumes at the temperature the run started with', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), temperature: 0.7 } })
+  db.updateTask(id, { temperature: 1 })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(seen[1]).toMatchObject({ resume: paused.session_id, temperature: 0.3 })
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0]).toMatchObject({ id: paused.id, temperature: 0.3 })
+})
+
+test('an answer to a run started without a temperature stays on the default', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: trigger('ask', '{{artifact.choice.md}}', null) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), temperature: 0.7 } })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(seen[1].resume).toBe(paused.session_id)
+  expect(seen[1].temperature).toBeUndefined()
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0]).toMatchObject({ id: paused.id, temperature: null })
+})
+
+test('a harness without temperature support gets none and the run stores none', async () => {
+  const { seen, harness } = recordingFake()
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBeUndefined()
+  expect(db.listRuns(id)[0].temperature).toBeNull()
 })
