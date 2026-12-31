@@ -95,6 +95,8 @@ export interface SessionOpts {
   addDirs?: string[]
   /** The chosen effort level, passed to the CLI as-is. Empty or absent: the harness default, nothing is sent. */
   effort?: string
+  /** Sampling temperature. Absent: the harness default, nothing is sent. 0 is a real value. */
+  temperature?: number
   /**
    * MCP endpoint for this process. The token is only in the child environment (BATON_BROWSER_TOKEN) and must
    * never go into process arguments (visible in ps). `scratchDir` is a private 0700 directory, removed when the
@@ -161,6 +163,8 @@ export interface Harness {
   efforts?: string[]
   /** Short, user-facing reason when the harness has no effort setting (shown in place of the dropdown). */
   effortNote?: string
+  /** Sampling temperature range the harness accepts. Absent: the harness has no temperature setting. */
+  temperature?: { min: number; max: number }
   parser(o: SessionOpts): SessionParser
 }
 
@@ -170,4 +174,14 @@ export interface Harness {
  */
 export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: string | undefined): string {
   return harness.efforts?.length ? effort ?? '' : ''
+}
+
+/**
+ * The temperature to send and record for a session: the chosen value when the harness accepts it, else undefined.
+ * 0 is a real value, so never test it for truthiness.
+ */
+export function supportedTemperature(harness: Pick<Harness, 'temperature'>, value: number | null | undefined): number | undefined {
+  const range = harness.temperature
+  if (!range || value == null || !Number.isFinite(value)) return undefined
+  return value >= range.min && value <= range.max ? value : undefined
 }
