@@ -1,6 +1,8 @@
 import { modelLabel } from '../../../shared/harnesses/effort'
+import { formatTemperature } from '../../../shared/harnesses/temperature'
 import { type ReactNode } from 'react'
 import { EffortSelect } from './EffortSelect'
+import { TemperatureInput } from './TemperatureInput'
 import type { Column, Task } from '../../../shared/board/types'
 import type { HarnessInfo } from '../../../shared/harnesses/types'
 import { call, type Act } from '../app/api'
@@ -53,6 +55,9 @@ export function AgentPicker({ task, column, harnesses, act }: { task: Task; colu
   const harnessId = task.harness || trigger?.harness || ''
   const inherits = !!trigger && harnessId === trigger.harness
   const model = task.model ?? (inherits ? trigger?.model ?? '' : '')
+  const harness = harnesses.find((h) => h.id === harnessId)
+  const inheritLabel = !inherits ? 'Default'
+    : trigger?.temperature != null ? `Inherit (${formatTemperature(trigger.temperature)})` : 'Inherit'
   return (
     <HarnessModelPicker
       harness={task.harness ?? ''}
@@ -61,7 +66,7 @@ export function AgentPicker({ task, column, harnesses, act }: { task: Task; colu
       listId={`task-models-${task.id}`}
       emptyOptionLabel={`Column default (${fallback})`}
       modelPlaceholder={task.harness ? 'Harness default' : 'Column default'}
-      onHarnessChange={(h) => act(call('updateTask', task.id, { harness: h || null, model: null, effort: null }))}
+      onHarnessChange={(h) => act(call('updateTask', task.id, { harness: h || null, model: null, effort: null, temperature: null }))}
       onModelChange={(m) => {
         const model = m || null
         if (model !== task.model) act(call('updateTask', task.id, { model }))
@@ -75,7 +80,11 @@ export function AgentPicker({ task, column, harnesses, act }: { task: Task; colu
         defaultLabel={!task.harness || inherits ? 'Column default' : 'Harness default'}
         unavailableReason={harnessId ? undefined : 'Choose an agent to set the effort.'}
         onChange={(effort) => act(call('updateTask', task.id, { effort: effort || null }))}
-    />
+      />
+      {harness?.temperature && (
+        <TemperatureInput className='w-full' value={task.temperature ?? null} defaultLabel={inheritLabel}
+          onChange={(temperature) => act(call('updateTask', task.id, { temperature }))} />
+      )}
     </HarnessModelPicker>
   )
 }
