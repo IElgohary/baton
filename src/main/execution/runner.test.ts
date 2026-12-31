@@ -2021,7 +2021,7 @@ test('ticket usage: a PR follow-up stays attributed to pr_review and resumes the
 })
 
 /** A read-only column that runs several fake harness sessions on the same card. */
-const fanoutTrigger = (runners: { model: string; prompt: string; effort?: string; harness?: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
+const fanoutTrigger = (runners: { model: string; prompt: string; effort?: string; temperature?: number; harness?: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
   harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
   onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
 })
@@ -4319,4 +4319,72 @@ test('a harness without temperature support gets none and the run stores none', 
   await until(() => db.getTask(id).status === 'succeeded')
   expect(seen[0].temperature).toBeUndefined()
   expect(db.listRuns(id)[0].temperature).toBeNull()
+})
+
+test('each parallel runner sends and stores its own temperature, and the card temperature does not apply', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner } = setup({ maxConcurrency: 3, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'logic', temperature: 0 },
+    { model: 'slow', prompt: 'security', temperature: 0.7 }
+  ]) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { temperature: 1 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id).sort((a, b) => (a.runner_index ?? 0) - (b.runner_index ?? 0))
+  expect(runs.map((r) => r.temperature)).toEqual([0, 0.7])
+  expect(seen.map((o) => o.temperature).sort()).toEqual([0, 0.7])
+})
+
+test('a parallel runner resumes its paused session at the temperature saved on its run after the column temperature changes', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'slow' },
+    { model: 'ask', prompt: 'ask', temperature: 0.3 }
+  ], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 0 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 1)!
+  expect(askRun.temperature).toBe(0.3)
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'slow' },
+    { model: 'ask', prompt: 'ask', temperature: 0.7 }
+  ], backlog.id) })
+  db.recover()
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(seen[seen.length - 1].temperature).toBe(0.3)
+  expect(db.listRuns(id).find((r) => r.id === askRun.id)!.temperature).toBe(0.3)
+})
+
+test('a parallel runner resumes its paused session at the default when its run was stored without a temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'slow' },
+    { model: 'ask', prompt: 'ask' }
+  ], backlog.id) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 0 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 1)!
+  expect(askRun.temperature).toBeNull()
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'slow' },
+    { model: 'ask', prompt: 'ask', temperature: 0.7 }
+  ], backlog.id) })
+  db.recover()
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(seen[seen.length - 1].temperature).toBeUndefined()
+  expect(db.listRuns(id).find((r) => r.id === askRun.id)!.temperature).toBeNull()
 })
