@@ -1,4 +1,5 @@
 import { normalizeCharge, type TokenCounts } from '../../shared/usage/observations'
+import { withOpenCodeTemperature } from './opencode-temperature'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage } from './usage'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
 
@@ -58,8 +59,18 @@ export const opencode: Harness = {
   loginArgs: ['auth', 'login'],
   // The variants OpenCode's model catalog uses. Which ones a model has is only reported over its HTTP API.
   efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-  // Fail closed: anything but an explicit 'full' gets the read-only config.
-  env: ({ permission }) => permission === 'full' ? {} : READ_ONLY_ENV,
+  temperature: { min: 0, max: 2 },
+  // Fail closed: anything but an explicit 'full' gets the read-only config. 0 is a real value, so this tests for
+  // undefined, not truthiness. Only a read-only session turns the repo config off, so a full-access temperature choice
+  // never drops the repo's providers, agents or MCP servers; the temperature is merged into whatever config the child
+  // would otherwise receive.
+  env: (o) => {
+    if (o.temperature === undefined) return o.permission === 'full' ? {} : READ_ONLY_ENV
+    const base = o.permission === 'full' ? process.env.OPENCODE_CONFIG_CONTENT : READ_ONLY_ENV.OPENCODE_CONFIG_CONTENT
+    const env: Record<string, string> = { OPENCODE_CONFIG_CONTENT: withOpenCodeTemperature({ base, model: o.model, temperature: o.temperature }) }
+    if (o.permission !== 'full') env.OPENCODE_CONFIG_PROJECT_DISABLE = '1'
+    return env
+  },
 
   async probe(run) {
     // --standalone: don't leave OpenCode's background service running just to list models.
