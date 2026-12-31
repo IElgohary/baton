@@ -115,6 +115,41 @@ test('read-only config denies all but the read tools and skips the repo config; 
   expect(policies.filter((r: any) => r.effect === 'allow').map((r: any) => r.resource)).toEqual(['read:*', 'glob:*', 'grep:*', 'external_directory:*'])
 })
 
+test('a chosen temperature is merged into the config; an absent one leaves the env untouched', () => {
+  const env = opencode.env as (o: SessionOpts) => Record<string, string>
+  const plain = JSON.parse(env(READ).OPENCODE_CONFIG_CONTENT)
+  const withTemp = env({ ...READ, model: 'lmstudio/qwen/qwen3-35b', temperature: 0.7 })
+  expect(withTemp.OPENCODE_CONFIG_PROJECT_DISABLE).toBe('1')
+  const config = JSON.parse(withTemp.OPENCODE_CONFIG_CONTENT)
+  // The temperature lands on the model's request body, and the read-only rules are untouched.
+  expect(config.providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0.7)
+  expect(config.permissions).toEqual(plain.permissions)
+  expect(config.policies).toEqual(plain.policies)
+  // 0 is a real temperature, not "absent", so it must still be sent.
+  expect(JSON.parse(env({ ...READ, model: 'lmstudio/qwen/qwen3-35b', temperature: 0 }).OPENCODE_CONFIG_CONTENT).providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0)
+  // No temperature: the config has no temperature keys.
+  expect(plain).not.toHaveProperty('providers')
+})
+
+test('a temperature under full access merges into the inherited config and does not disable the repo config', () => {
+  const env = opencode.env as (o: SessionOpts) => Record<string, string>
+  const original = process.env.OPENCODE_CONFIG_CONTENT
+  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ providers: { openai: { models: {} } } })
+  try {
+    const result = env({ ...READ, permission: 'full', model: 'lmstudio/qwen/qwen3-35b', temperature: 0.3 })
+    // Full access never turns the repo config off, so a temperature choice cannot drop the repo's providers, agents or MCP servers.
+    expect(result.OPENCODE_CONFIG_PROJECT_DISABLE).toBeUndefined()
+    const config = JSON.parse(result.OPENCODE_CONFIG_CONTENT)
+    expect(config.providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0.3)
+    expect(config.providers.openai).toEqual({ models: {} })
+    // 0 is a real temperature, not "absent", so it must still be sent.
+    expect(JSON.parse(env({ ...READ, permission: 'full', model: 'lmstudio/qwen/qwen3-35b', temperature: 0 }).OPENCODE_CONFIG_CONTENT).providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0)
+  } finally {
+    if (original === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+    else process.env.OPENCODE_CONFIG_CONTENT = original
+  }
+})
+
 test('permission requests: accepted under full access, rejected otherwise; other requests are declined', () => {
   const ask = (permission: SessionOpts['permission'], method: string) =>
     replies(ready({ ...READ, permission }).line(JSON.stringify({ id: 0, method, params: {} })))[0]
