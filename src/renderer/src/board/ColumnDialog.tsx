@@ -1,6 +1,7 @@
 import { useMobileLayout } from '../ui/useMobileLayout'
 import { type Task } from '../../../shared/board/types'
 import { EffortSelect } from './EffortSelect'
+import { TemperatureInput } from './TemperatureInput'
 import { useState } from 'react'
 import type { AgentRunnerConfig, Column, Trigger } from '../../../shared/board/types'
 import type { BoardScript, ColumnScript, ColumnVerification } from '../../../shared/verification/types'
@@ -309,7 +310,7 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
                     <div className="flex gap-3">
                       <label className="flex-1">
                         <span className="label">Harness</span>
-                        <select className="input" value={r.harness} onChange={(e) => setRunner(i, { harness: e.target.value, model: '', effort: undefined })}>
+                        <select className="input" value={r.harness} onChange={(e) => setRunner(i, { harness: e.target.value, model: '', effort: undefined, temperature: undefined })}>
                           {harnesses.map((h) => (
                             <option key={h.id} value={h.id}>{h.name}{h.path ? '' : ' (not installed)'}</option>
                           ))}
@@ -326,6 +327,10 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
                       <EffortSelect className="w-40" harness={harness} model={r.model} value={r.effort ?? ''}
                         onChange={(effort) => setRunner(i, { effort: effort || undefined })} />
                     </div>
+                    {harness?.temperature && (
+                      <TemperatureInput value={r.temperature ?? null}
+                        onChange={(temperature) => setRunner(i, { temperature: temperature ?? undefined })} />
+                    )}
                     <label>
                       <span className="label">Prompt</span>
                       <textarea className="input h-32 font-mono" value={r.prompt} onChange={(e) => setRunner(i, { prompt: e.target.value })} />
