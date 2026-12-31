@@ -7,7 +7,8 @@ import { clickDom, flushDom, mountDom, type MountedDom, typeInto } from '../ui/t
 
 const harnesses: HarnessInfo[] = [
   { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', added: false,
-    models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { haiku: ['low'] } },
+    models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { haiku: ['low'] },
+    temperature: { min: 0, max: 2 } },
   { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', added: false,
     models: [], efforts: ['minimal', 'low', 'high'] },
   { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1', loggedIn: true, authDetail: '', added: false, models: [],
@@ -64,6 +65,13 @@ async function choose(select: HTMLSelectElement, value: string) {
 }
 
 const modelOf = (container: HTMLElement, index: number) => runner(container, index).querySelector<HTMLInputElement>('input.input')!
+
+/** Click a preset button (e.g. "0.0 Deterministic") inside a runner row. */
+async function press(container: HTMLElement, index: number, label: string) {
+  const button = [...runner(container, index).querySelectorAll('button')].find((b) => b.textContent === label)!
+  await clickDom(button)
+  await flushDom()
+}
 
 /** The updateColumn payload sent by Save. */
 async function save(container: HTMLElement) {
@@ -149,5 +157,51 @@ describe('ColumnDialog effort dropdowns', () => {
     const trigger = (await save(container))!.trigger!
     expect(trigger.runners?.map((r) => r.effort)).toEqual(['low', 'high'])
     expect(onClose).toHaveBeenCalled()
+  })
+})
+
+describe('ColumnDialog temperature', () => {
+  it('shows the control for a harness that supports temperature and hides it otherwise', async () => {
+    const { container } = await open(column(agent({
+      runners: [
+        { harness: 'claude', model: 'opus', prompt: 'a' },
+        { harness: 'codex', model: '', prompt: 'b' }
+      ]
+    })))
+    expect(runner(container, 0).querySelector('[data-temperature]')).toBeTruthy()
+    expect(runner(container, 1).querySelector('[data-temperature]')).toBeNull()
+  })
+
+  it('saves 0, a real temperature, from the preset button', async () => {
+    const { container } = await open(column(agent()))
+    await press(container, 0, '0.0 Deterministic')
+    const trigger = (await save(container))!.trigger!
+    expect(trigger.temperature).toBe(0)
+  })
+
+  it('clears the temperature when the Default button is clicked', async () => {
+    const { container } = await open(column(agent({ temperature: 0.3 })))
+    await press(container, 0, 'Default')
+    const trigger = (await save(container))!.trigger!
+    expect(trigger).not.toHaveProperty('temperature')
+  })
+
+  it('clears the temperature when the harness changes', async () => {
+    const { container } = await open(column(agent({ temperature: 0.3 })))
+    await choose(harnessOf(container, 0), 'codex')
+    const trigger = (await save(container))!.trigger!
+    expect(trigger).not.toHaveProperty('temperature')
+  })
+
+  it('saves each runner\'s own temperature', async () => {
+    const { container } = await open(column(agent({
+      temperature: undefined,
+      runners: [
+        { harness: 'claude', model: 'opus', prompt: 'a', temperature: 0 },
+        { harness: 'claude', model: 'haiku', prompt: 'b', temperature: 0.7 }
+      ]
+    })))
+    const trigger = (await save(container))!.trigger!
+    expect(trigger.runners?.map((r) => r.temperature)).toEqual([0, 0.7])
   })
 })
