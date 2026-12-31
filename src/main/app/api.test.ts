@@ -1203,8 +1203,8 @@ test('addHarness, renameHarness, and removeHarness manage added Claude harnesses
     expect(existsSync(join(userData, 'harnesses', workId))).toBe(true)
 
     const list = await api.listHarnesses()
-    const builtIns = list.slice(0, 4)
-    const added = list.slice(4)
+    const builtIns = list.slice(0, 5)
+    const added = list.slice(5)
     expect(builtIns.every((h) => h.added === false)).toBe(true)
     expect(added.map((h) => ({ id: h.id, name: h.name, added: h.added }))).toEqual([
       { id: workId, name: 'Work', added: true },

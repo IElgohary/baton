@@ -350,6 +350,7 @@ The **Worktrees** view of a board's settings lists what is left: every card's an
 
 - `probe`: version, sign-in state and model list.
 - `sessionArgs`: model, permission (`read` / `full`) and resume id.
+- `env`: optional; extra environment variables for session processes, fixed or computed per session (OpenCode takes its read-only config that way).
 - `encodeTurn`: how a user turn is written to stdin, for protocols that need no session state.
 - `promptNote`: harness-specific guidance.
 - `parser`: one per session process; `startup` lines sent once at start (pi asks `get_state` for its session id; Codex sends `initialize` then `thread/start`), and stdout line → events. It can also emit a `reply` line for the CLI's stdin, e.g. pi extension dialogs, which block until answered and are cancelled because nobody can answer in a headless session.
@@ -373,6 +374,7 @@ How each CLI receives the level (verified against the installed CLI's `--help`, 
 | Codex (0.179.0) | `effort` on each `turn/start` (thread settings unchanged) | static `low`–`max`; the union over listed models adds `ultra` | `supported_reasoning_levels[].effort` from `codex debug models`; hidden models left out; a model without the field is not claimed |
 | pi (1.8.0) | `--thinking <level>` after `--model` (an explicit level overrides a `model:level` suffix; it is not written to the user's settings) | `off` … `max` | `get_available_models` over RPC: `reasoning`, and `thinkingLevelMap` (`null` hides a level; `xhigh`/`max` need a value); `reasoning` false gives `[]` |
 | Antigravity (1.6.3) | `--effort <level>` after `--model` | `none`, `low`, `medium`, `high`, `xhigh`, `max` | none reported; model ids such as `claude-opus-5-5-high` also carry a level, which Baton does not use |
+| OpenCode (2.5.1) | `session/set_config_option` `effort`, after the model | the variants its catalog uses: `none` … `max` | none reported: models differ, but the CLI lists them only over its HTTP API |
 
 A resumed pi session keeps the level it recorded when no `--thinking` is passed, so "Harness default" on resume means "whatever the session had". Codex stores the effort in thread settings, so a resumed thread probably keeps its level too; this was not checked by running a turn (that costs model usage).
 
@@ -386,6 +388,7 @@ The read-only permission must be **enforced by the harness**, not just requested
 | Codex | `codex app-server`: one JSON-RPC process on stdio; `initialize` → `thread/start` (resume: `thread/resume <id>`); a turn is `turn/start` on that thread, queued in the parser until the thread id is known | `turn/completed` | `sandbox: 'read-only'`, `approvalPolicy: 'never'`, apps, plugins, computer use and native browser use off, and `mcp_servers: {}`, which does not remove the user's own servers (see below). No Baton browser: full-auto only. |
 | pi | `pi --mode rpc`; `{"type":"prompt"}` per turn; resume with `--session <id>` | `agent_settled` | `--tools read,grep,find,ls --no-mcp --no-approve`. With Baton browser (read-only): `--tools read,grep,find,ls,<observe browser_* names> --no-mcp --no-approve --no-extensions --extension <baton extension>`. Full-auto with browser adds `--extension <baton extension>`. |
 | Antigravity | `agy --print= --input-format stream-json`; resume with `--conversation <id>` | `result` | session settings denying `command(*)`, `write_file(*)`, `mcp(*)`; **no browser** (`browser.read: false`). Verified on agy 1.6.1: a `mcp(*)` deny overrides the allows tested, `mcp(baton_browser/browser_navigate)` and `mcp(baton_browser/*)`, so `baton_browser` can't be allowed while other MCP servers stay denied. Dropping the blanket deny leaves other servers to headless auto-denial, which ends the turn with no output and depends on the user's global settings. Full-auto (`browser.full: true`): `--dangerously-skip-permissions --no-server --add-dir <scratch>`. agy reads MCP servers only from `.agents/mcp_config.json` in a workspace root, not from `--settings` (it rejects `mcpServers`), and it sends configured headers literally (`${VAR}` and `bearer_token_env_var` are not read). So `<scratch>/.agents/mcp_config.json` (0600) holds `baton_browser` with `Authorization: Bearer <token>`. The per-session scratch directory is removed when the session ends (`session-browser.ts`) |
+| OpenCode | `opencode acp`: one process speaking the Agent Client Protocol (JSON-RPC) on stdio; `initialize` → `session/new` (resume: `session/resume`) → model and effort; a turn is a `session/prompt`, queued in the parser until the session is ready. Needs OpenCode 2 or newer | the `session/prompt` response | `OPENCODE_CONFIG_CONTENT` with permission rules and policies denying all but `read`, `glob` and `grep`, and `OPENCODE_CONFIG_PROJECT_DISABLE=1` so the repository's config can't loosen them. Files outside the worktree are readable only in the session's extra directories. Permission requests are rejected (full-auto: accepted). No Baton browser. |
 
 Codex full-auto uses `sandbox: 'danger-full-access'` and `approvalPolicy: 'on-request'`, and Baton accepts
 its command and file approvals. When the session has a browser binding (see [Sessions](#sessions)), the
@@ -460,6 +463,7 @@ authoritative usage-bearing record and suppresses mirrored duplicates:
 | Codex | `thread/tokenUsage/updated`, reported once per completed turn from `tokenUsage.total` (`last` is its per-turn derivative); a resumed thread's replayed snapshot of the previous turn is ignored | `cumulative` |
 | pi | `message_end` for each assistant message (native `responseId`), before `agent_settled` | `incremental` |
 | Antigravity | `result` conversation total (`conversation_id`); per-step usage is mirrored and ignored | `cumulative` |
+| OpenCode | each `session/prompt` response; the charge is the change in the session cost from `usage_update`, unknown for the first turn after a resume | `incremental` |
 
 Codex's breakdown maps to the shared categories as uncached `input` (`inputTokens` minus the cached subset),
 `cache_read` (`cachedInputTokens`), `cache_write` (`cacheWriteInputTokens`), `output` and `reasoning`
