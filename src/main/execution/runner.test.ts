@@ -16,7 +16,7 @@ import type { VerificationCheck, VerificationRun } from '../../shared/verificati
 import type { Harness } from '../harnesses/types'
 import { createAttachments } from '../attachments/attachments'
 import { createDb } from '../app/db'
-import { fake } from '../../../test/fake-harness'
+import { fake, recordingFake } from '../../../test/fake-harness'
 import type { HarnessAttachment } from '../harnesses/types'
 import { createRunner, type RunnerDeps } from './runner'
 import { render } from './prompt'
@@ -2021,7 +2021,7 @@ test('ticket usage: a PR follow-up stays attributed to pr_review and resumes the
 })
 
 /** A read-only column that runs several fake harness sessions on the same card. */
-const fanoutTrigger = (runners: { model: string; prompt: string; effort?: string; harness?: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
+const fanoutTrigger = (runners: { model: string; prompt: string; effort?: string; temperature?: number; harness?: string }[], onSuccess: number | null = null, onFailure: number | null = null): Trigger => ({
   harness: 'fake', model: runners[0].model, prompt: runners[0].prompt, permission: 'read',
   onSuccess, onFailure, runners: runners.map((r) => ({ harness: 'fake', ...r }))
 })
@@ -4249,4 +4249,151 @@ test('a card of an epic is told where the epic documents are, without their cont
   runner.onEnter(alone)
   await until(() => db.getTask(alone).status === 'succeeded')
   expect(encoded[1]).not.toContain('Epic documents')
+})
+
+test('a column temperature is sent to the harness and stored on the run', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBe(0.3)
+  expect(db.listRuns(id)[0].temperature).toBe(0.3)
+})
+
+test('a card temperature of 0 wins over the column temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { temperature: 0 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBe(0)
+  expect(db.listRuns(id)[0].temperature).toBe(0)
+})
+
+test('an answer after a temperature change resumes the same session at its starting temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), temperature: 0.7 } })
+  db.updateTask(id, { temperature: 1 })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(seen[1].resume).toBe(paused.session_id)
+  expect(seen[1].temperature).toBe(0.3)
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0]).toMatchObject({ id: paused.id, temperature: 0.3 })
+})
+
+test('a run started on the default temperature stays on it when resumed', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner, trigger } = setup({ maxConcurrency: 1, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: trigger('ask', '{{artifact.choice.md}}', null) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting')
+  const [paused] = db.listRuns(id)
+  db.updateColumn(plan.id, { trigger: { ...trigger('ask', '{{artifact.choice.md}}', null), temperature: 0.7 } })
+
+  runner.answer(id, 'blue')
+  await until(() => db.getTask(id).status === 'succeeded' && db.listRuns(id)[0].ended_at !== null)
+  expect(seen[1].resume).toBe(paused.session_id)
+  expect(seen[1].temperature).toBeUndefined()
+  expect(db.listRuns(id)).toHaveLength(1)
+  expect(db.listRuns(id)[0].temperature).toBeNull()
+})
+
+test('a harness without temperature support never receives one', async () => {
+  const { seen, harness } = recordingFake()
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBeUndefined()
+  expect(db.listRuns(id)[0].temperature).toBeNull()
+})
+
+test('each parallel runner sends and stores its own temperature, and the card temperature does not apply', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, runner } = setup({ maxConcurrency: 3, harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: fanoutTrigger([
+    { model: 'slow', prompt: 'logic', temperature: 0 },
+    { model: 'slow', prompt: 'security', temperature: 0.7 }
+  ]) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { temperature: 1 })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  const runs = db.listRuns(id).sort((a, b) => (a.runner_index ?? 0) - (b.runner_index ?? 0))
+  expect(runs.map((r) => r.temperature)).toEqual([0, 0.7])
+  expect(seen.map((s) => s.temperature).sort()).toEqual([0, 0.7])
+})
+
+test('a parallel runner resumes its paused session at the temperature saved on its run', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, backlog, plan, runner, restart } = setup({ maxConcurrency: 3, harnesses: [harness] })
+  const runners = (temperature: number) => fanoutTrigger([
+    { model: 'slow', prompt: 'slow' },
+    { model: 'ask', prompt: 'ask', temperature }
+  ], backlog.id)
+  db.updateColumn(plan.id, { trigger: runners(0.3) })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'waiting'
+    && db.listRuns(id).some((r) => r.runner_index === 0 && r.ended_at !== null))
+  const askRun = db.listRuns(id).find((r) => r.runner_index === 1)!
+  expect(askRun.temperature).toBe(0.3)
+  db.updateColumn(plan.id, { trigger: runners(0.7) })
+  db.recover()
+
+  const r2 = restart()
+  r2.answer(id, 'blue')
+  await until(() => db.getTask(id).column_id === backlog.id && db.getTask(id).status === 'succeeded')
+  expect(seen[seen.length - 1]).toMatchObject({ temperature: 0.3, resume: askRun.session_id })
+  expect(db.listRuns(id).find((r) => r.id === askRun.id)!.temperature).toBe(0.3)
+})
+
+test('Plan, Build and Review each use their own temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, build, review, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'PLAN', build.id), temperature: 0.3 } })
+  db.updateColumn(build.id, { trigger: { ...trigger('ok', 'BUILD', review.id, null, 'full'), temperature: 0 } })
+  db.updateColumn(review.id, { trigger: { ...trigger('ok', 'REVIEW'), temperature: 0.1 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === review.id && db.getTask(id).status === 'succeeded')
+  expect(seen.map((o) => o.temperature)).toEqual([0.3, 0, 0.1])
+  expect(db.listRuns(id).sort((a, b) => a.id - b.id).map((r) => r.temperature)).toEqual([0.3, 0, 0.1])
+})
+
+test('an automatic Review to Build correction resumes the builder after the card temperature changed', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1, harnesses: [harness] })
+  db.updateColumn(build.id, { trigger: { ...trigger('ok', 'BUILD', review.id, null, 'full'), temperature: 0 } })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  expect(builder.temperature).toBe(0)
+  db.updateTask(id, { temperature: 0.7 })
+
+  await until(() => !!runWithInfo(db, id, 'Resumed builder session'))
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  expect(correction.session_id).toBe(builder.session_id)
+  expect(correction.temperature).toBe(0.7)
+  expect(seen).toContainEqual(expect.objectContaining({ model: 'ok', temperature: 0.7, resume: builder.session_id }))
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
 })

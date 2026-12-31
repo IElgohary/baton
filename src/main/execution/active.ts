@@ -77,6 +77,8 @@ export interface FanoutChild {
   config: AgentRunnerConfig
   /** The effort this runner sends and records ('' = harness default or no effort setting). */
   effort: string
+  /** The temperature this runner sends and records (absent: harness default or no temperature setting). */
+  temperature?: number
   label: string
   runId: number
   /** A process is running (or about to start) and holds a concurrency slot. */
