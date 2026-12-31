@@ -163,6 +163,8 @@ export interface Harness {
   efforts?: string[]
   /** Short, user-facing reason when the harness has no effort setting (shown in place of the dropdown). */
   effortNote?: string
+  /** Sampling temperature range the harness accepts. Absent: the harness has no temperature setting. */
+  temperature?: { min: number; max: number }
   parser(o: SessionOpts): SessionParser
 }
 
@@ -172,4 +174,14 @@ export interface Harness {
  */
 export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: string | undefined): string {
   return harness.efforts?.length ? effort ?? '' : ''
+}
+
+/**
+ * The temperature to send and record for a session: the chosen value when the harness accepts it, else undefined.
+ * 0 is a real value, so never test it for truthiness.
+ */
+export function supportedTemperature(harness: Pick<Harness, 'temperature'>, value: number | null | undefined): number | undefined {
+  const range = harness.temperature
+  if (!range || value == null || !Number.isFinite(value)) return undefined
+  return value >= range.min && value <= range.max ? value : undefined
 }

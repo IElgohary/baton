@@ -53,7 +53,7 @@ export function createHarnessApi(d: HarnessApiDeps) {
       const list = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = d.resolveBin(h.id)
         // The adapter's static effort levels are reported even when the CLI is missing: users can configure it first.
-        const base = { id: h.id, name: h.name, bin: h.bin, path, efforts: h.efforts, effortNote: h.effortNote, added: addedIds.has(h.id) }
+        const base = { id: h.id, name: h.name, bin: h.bin, path, efforts: h.efforts, effortNote: h.effortNote, temperature: h.temperature, added: addedIds.has(h.id) }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
         const env = h.cliEnv ? { ...process.env as Record<string, string>, ...h.cliEnv } : undefined
         const rpc: RunRpc = (args, lines, opts) => (d.runRpc ?? runRpcProcess)(path, args, lines, env ? { ...opts, env } : opts)

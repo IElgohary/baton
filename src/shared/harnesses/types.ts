@@ -15,5 +15,7 @@ export interface HarnessInfo {
   modelEfforts?: Record<string, string[]>
   /** Why the harness has no effort setting, when it has none. */
   effortNote?: string
+  /** Sampling temperature range the harness accepts; absent when it has no temperature setting. */
+  temperature?: { min: number; max: number }
   added: boolean
 }
