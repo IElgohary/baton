@@ -4388,3 +4388,43 @@ test('a parallel runner resumes its paused session at the default when its run w
   expect(seen[seen.length - 1].temperature).toBeUndefined()
   expect(db.listRuns(id).find((r) => r.id === askRun.id)!.temperature).toBeNull()
 })
+
+test('one card uses each stage\'s own temperature through Plan, Build and Review', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, plan, build, review, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('ok', 'PLAN', build.id), temperature: 0.3 } })
+  db.updateColumn(build.id, { trigger: { ...trigger('ok', 'BUILD', review.id, null, 'full'), temperature: 0 } })
+  db.updateColumn(review.id, { trigger: { ...trigger('ok', 'REVIEW'), temperature: 0.1 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.getTask(id).column_id === review.id && db.getTask(id).status === 'succeeded', 10_000)
+
+  expect(seen.map((o) => o.temperature)).toEqual([0.3, 0, 0.1])
+  const runs = db.listRuns(id).sort((a, b) => a.id - b.id) // listRuns is newest first
+  expect(runs.map((r) => r.column_id)).toEqual([plan.id, build.id, review.id])
+  expect(runs.map((r) => r.temperature)).toEqual([0.3, 0, 0.1])
+})
+
+test('an automatic Review to Build correction resumes the builder after the card temperature changed', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 } })
+  const { db, boardId, build, review, runner, trigger } = setup({ maxFailureBounces: 1, harnesses: [harness] })
+  db.updateColumn(build.id, { trigger: { ...trigger('ok', 'BUILD', review.id, null, 'full'), temperature: 0 } })
+  db.updateColumn(review.id, { trigger: trigger('failslow', 'REVIEW', null, build.id) })
+  const id = db.createTask(boardId, build.id, 'x')
+  runner.onEnter(id)
+  await until(() => db.listRuns(id).length >= 2 && db.listRuns(id)[0].column_id === review.id && !!db.listRuns(id)[0].session_id)
+  const builder = db.listRuns(id).find((r) => r.column_id === build.id)!
+  expect(builder.temperature).toBe(0)
+  db.updateTask(id, { temperature: 0.7 })
+
+  await until(() => !!runWithInfo(db, id, 'Resumed builder session'))
+  const correction = runWithInfo(db, id, 'Resumed builder session')!
+  expect(correction.id).not.toBe(builder.id)
+  expect(correction.session_id).toBe(builder.session_id)
+  expect(correction.temperature).toBe(0.7)
+  expect(seen).toContainEqual(expect.objectContaining({ model: 'ok', temperature: 0.7, resume: builder.session_id }))
+  expect(db.runEvents(correction.id).some((e) => e.kind === 'info' && e.text.startsWith('Started a fresh builder'))).toBe(false)
+
+  runner.stop(id)
+  await until(() => db.getTask(id).status === 'failed')
+})
