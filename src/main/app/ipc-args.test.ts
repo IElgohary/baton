@@ -215,6 +215,20 @@ test('effort is accepted in triggers, runners and updateTask, and rejected when 
   for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args)}`).toThrow(/Invalid arguments/)
 })
 
+test('temperature is accepted in triggers, runners and updateTask, 0 included, and rejected when out of range', () => {
+  const withTemp = { ...fanout, temperature: 0, runners: [{ harness: 'fake', model: 'a', prompt: 'one', temperature: 0 }, { harness: 'fake', model: 'b', prompt: 'two', temperature: 2 }] }
+  expect(() => checkArgs('updateColumn', [1, { trigger: withTemp }])).not.toThrow()
+  expect(() => checkArgs('updateColumn', [1, { trigger: { ...fanout } }])).not.toThrow()
+  for (const temperature of [null, 0, 0.1, 2]) expect(() => checkArgs('updateTask', [1, { temperature }])).not.toThrow()
+  const bad: [string, unknown[]][] = []
+  for (const temperature of [-0.1, 2.01, NaN, '0.1', null]) {
+    bad.push(['updateColumn', [1, { trigger: { ...fanout, temperature } }]])
+    bad.push(['updateColumn', [1, { trigger: { ...fanout, runners: [{ harness: 'fake', model: '', prompt: 'x', temperature }] } }]])
+  }
+  for (const temperature of [-1, 2.5, '0.1', NaN, 'x']) bad.push(['updateTask', [1, { temperature }]])
+  for (const [name, args] of bad) expect(() => checkArgs(name, args), `${name} ${JSON.stringify(args)}`).toThrow(/Invalid arguments/)
+})
+
 test('updateBoardVerification accepts a complete trusted config', () => {
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([trustedCheck()])])).not.toThrow()
   expect(() => checkArgs('updateBoardVerification', [1, trustedConfig([
