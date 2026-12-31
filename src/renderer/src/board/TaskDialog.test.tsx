@@ -977,7 +977,7 @@ describe('card agent effort', () => {
   const board: Board = { id: 1, name: 'B', repo_path: '/r', base_branch: 'main', verification_required: 0, verification_checks: [] }
   const harnesses: HarnessInfo[] = [
     { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', added: false, loggedIn: true, authDetail: '',
-      models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { opus: ['low', 'max'] } },
+      models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { opus: ['low', 'max'] }, temperature: { min: 0, max: 2 } },
     { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', added: false, loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
     { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: null, version: null, added: false, loggedIn: false, authDetail: '', models: [],
       efforts: [], effortNote: 'Antigravity has no effort flag.' }
@@ -1026,6 +1026,20 @@ describe('card agent effort', () => {
     expect(html({ status: 'running' }, build(columnAgent), [run({ model: 'opus' })])).toContain('Claude Code · opus</span>')
   })
 
+  it('shows what the card inherits, a column temperature of 0 included', () => {
+    expect(html({}, build({ ...columnAgent, temperature: 0 }))).toContain('Inherit (0.0)')
+  })
+
+  it('shows the temperature control without a value when the column sets none', () => {
+    const page = html({})
+    expect(page).toContain('data-temperature')
+    expect(page).not.toContain('Inherit (')
+  })
+
+  it('hides the temperature control for a harness without temperature support', () => {
+    expect(html({ harness: 'codex' })).not.toContain('data-temperature')
+  })
+
   describe('saving on the card', () => {
     let mounted: MountedDom | null = null
     let invoke: ReturnType<typeof vi.fn>
@@ -1045,6 +1059,7 @@ describe('card agent effort', () => {
     const effortSelect = (c: HTMLElement) => c.querySelector<HTMLSelectElement>(`select[id="${labelled(c, 'Effort').htmlFor}"]`)!
     const agentSelect = (c: HTMLElement) => labelled(c, 'Agent').querySelector('select')!
     const modelInput = (c: HTMLElement) => c.querySelector<HTMLInputElement>('input[list^="task-models-"]')!
+    const button = (c: HTMLElement, text: string) => [...c.querySelectorAll('button')].find((b) => b.textContent === text)!
     const choose = async (select: HTMLSelectElement, value: string) => {
       select.value = value
       select.dispatchEvent(new Event('change', { bubbles: true }))
@@ -1066,7 +1081,7 @@ describe('card agent effort', () => {
     it('clears the effort with the agent, and keeps the model cleared too', async () => {
       const c = await mountCard({ harness: 'claude', model: 'haiku', effort: 'low' })
       await choose(agentSelect(c), 'codex')
-      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { harness: 'codex', model: null, effort: null })
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { harness: 'codex', model: null, effort: null, temperature: null })
     })
 
     it('keeps the effort when only the model changes', async () => {
@@ -1086,6 +1101,18 @@ describe('card agent effort', () => {
       mounted = null
       const saved = await mountCard({ harness: null, model: null, effort: 'high' }, bare)
       expect(effortSelect(saved).disabled).toBe(false)
+    })
+
+    it('saves a temperature of 0', async () => {
+      const c = await mountCard({})
+      await clickDom(button(c, '0.0 Deterministic'))
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { temperature: 0 })
+    })
+
+    it('saves null when the temperature is inherited again', async () => {
+      const c = await mountCard({ temperature: 0.3 })
+      await clickDom(button(c, 'Inherit'))
+      expect(invoke).toHaveBeenCalledWith('updateTask', 10, { temperature: null })
     })
   })
 })

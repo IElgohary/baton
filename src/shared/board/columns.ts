@@ -1,4 +1,5 @@
 import { isEffort } from '../harnesses/effort'
+import { isTemperature } from '../harnesses/temperature'
 import type { AgentRunnerConfig, Column, Trigger } from './types'
 
 /** The ⚡ column verify cards wait in: one named Verify… or Ad-hoc. */
@@ -14,19 +15,25 @@ export const ADHOC_PROMPT = '{{task.title}}\n\n{{task.description}}'
 /** A defensive cap for renderer/DB input; real groups are normally two or three reviewers. */
 export const MAX_RUNNERS = 16
 
-/** One runner in canonical form. `effort` is left out when empty, so triggers without effort keep their JSON. */
-const runnerOf = ({ harness, model, prompt, effort }: AgentRunnerConfig): AgentRunnerConfig =>
-  effort ? { harness, model, prompt, effort } : { harness, model, prompt }
+/**
+ * One runner in canonical form. `effort` is left out when empty, and `temperature` when unset, so triggers without
+ * them keep their JSON. 0 is a real temperature and is kept.
+ */
+const runnerOf = ({ harness, model, prompt, effort, temperature }: AgentRunnerConfig): AgentRunnerConfig => ({
+  harness, model, prompt,
+  ...(effort ? { effort } : {}),
+  ...(temperature !== undefined ? { temperature } : {}),
+})
 
 /** The effective runners of a trigger. An older trigger without `runners` is a group of one. */
-export function runnerConfigs(t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'effort' | 'runners'>): AgentRunnerConfig[] {
+export function runnerConfigs(t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'effort' | 'temperature' | 'runners'>): AgentRunnerConfig[] {
   return t.runners && t.runners.length > 0
     ? t.runners.map(runnerOf)
-    : [runnerOf({ harness: t.harness, model: t.model, prompt: t.prompt, effort: t.effort })]
+    : [runnerOf({ harness: t.harness, model: t.model, prompt: t.prompt, effort: t.effort, temperature: t.temperature })]
 }
 
 /** True when this trigger starts several runners for one card. */
-export const isFanout = (t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'effort' | 'runners'>) => runnerConfigs(t).length > 1
+export const isFanout = (t: Pick<Trigger, 'harness' | 'model' | 'prompt' | 'effort' | 'temperature' | 'runners'>) => runnerConfigs(t).length > 1
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
@@ -49,6 +56,7 @@ export function validateTriggerShape(t: unknown, o: TriggerValidation = {}): Tri
     throw new Error('Invalid trigger')
   }
   if (t.effort !== undefined && !isEffort(t.effort)) throw new Error(`Invalid effort "${String(t.effort)}"`)
+  if (t.temperature !== undefined && !isTemperature(t.temperature)) throw new Error(`Invalid temperature "${String(t.temperature)}"`)
   if (t.permission !== 'read' && t.permission !== 'full') throw new Error(`Invalid permission "${String(t.permission)}"`)
 
   const raw = t.runners
@@ -61,6 +69,7 @@ export function validateTriggerShape(t: unknown, o: TriggerValidation = {}): Tri
         throw new Error('Invalid trigger')
       }
       if (r.effort !== undefined && !isEffort(r.effort)) throw new Error(`Invalid effort "${String(r.effort)}"`)
+      if (r.temperature !== undefined && !isTemperature(r.temperature)) throw new Error(`Invalid temperature "${String(r.temperature)}"`)
       if (!r.prompt.trim()) throw new Error('Runner prompt is empty')
       if (o.isHarness && !o.isHarness(r.harness)) throw new Error(`Unknown harness "${r.harness}"`)
     }
@@ -85,9 +94,13 @@ export function validateTriggerShape(t: unknown, o: TriggerValidation = {}): Tri
 export function canonicalTrigger(t: Trigger): Trigger {
   const runners = runnerConfigs(t)
   const first = runners[0]
-  // Drop any top-level effort first, so a stale one is cleared unless the first runner carries its own.
-  const { effort: _effort, ...rest } = t
-  const base: Trigger = { ...rest, harness: first.harness, model: first.model, prompt: first.prompt, ...(first.effort ? { effort: first.effort } : {}) }
+  // Drop any top-level effort and temperature first, so stale ones are cleared unless the first runner carries its own.
+  const { effort: _effort, temperature: _temperature, ...rest } = t
+  const base: Trigger = {
+    ...rest, harness: first.harness, model: first.model, prompt: first.prompt,
+    ...(first.effort ? { effort: first.effort } : {}),
+    ...(first.temperature !== undefined ? { temperature: first.temperature } : {}),
+  }
   if (runners.length > 1) return { ...base, runners }
   const { runners: _runners, ...single } = base
   return single
