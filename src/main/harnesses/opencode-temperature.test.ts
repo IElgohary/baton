@@ -1,73 +1,48 @@
 import { expect, test } from 'vitest'
 import { withOpenCodeTemperature } from './opencode-temperature'
 
-test('the card example: an agent temperature and a provider model flag, from no base', () => {
-  const result = withOpenCodeTemperature({ base: undefined, agent: 'build', model: 'lmstudio/qwen/qwen3-35b', temperature: 0 })
-  expect(JSON.parse(result)).toEqual({
-    agent: { build: { temperature: 0 } },
-    provider: { lmstudio: { models: { 'qwen/qwen3-35b': { temperature: true } } } }
-  })
+const MODEL = 'lmstudio/qwen/qwen3-35b'
+const build = (base: string | undefined, model: string, temperature: number) =>
+  JSON.parse(withOpenCodeTemperature({ base, model, temperature }))
+
+test('from no base: the temperature goes in the model request body, including 0', () => {
+  for (const base of [undefined, '', '  ']) {
+    expect(build(base, MODEL, 0)).toEqual({
+      providers: { lmstudio: { models: { 'qwen/qwen3-35b': { body: { temperature: 0 } } } } }
+    })
+  }
 })
 
-test('a model with no usable slash adds no provider key', () => {
-  expect(JSON.parse(withOpenCodeTemperature({ base: undefined, agent: 'build', model: '', temperature: 0.3 }))).toEqual({
-    agent: { build: { temperature: 0.3 } }
-  })
-  expect(JSON.parse(withOpenCodeTemperature({ base: undefined, agent: 'build', model: 'noslash', temperature: 0.3 }))).toEqual({
-    agent: { build: { temperature: 0.3 } }
-  })
+test('without provider/model the config is left as it was', () => {
+  for (const model of ['', 'noslash', '/m', 'p/']) {
+    expect(build(undefined, model, 0.3)).toEqual({})
+    expect(build('{"model":"a/b"}', model, 0.3)).toEqual({ model: 'a/b' })
+  }
 })
 
-test('keeps every other existing key: permissions, other agents, other providers and models, and other settings on the same model', () => {
+test('existing keys are kept at every level and an existing temperature is replaced', () => {
   const base = {
-    permission: 'read',
-    agent: {
-      build: { permission: 'edit' },
-      plan: { model: 'lmstudio/plan-model' }
-    },
-    provider: {
+    permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+    providers: {
+      other: { name: 'Other' },
       lmstudio: {
-        options: { baseUrl: 'http://localhost:1234' },
-        models: {
-          'qwen/qwen3-35b': { topP: 0.9 },
-          'llama/llama3-8b': { topK: 40 }
-        }
-      },
-      openai: {
-        models: { 'gpt-4o': {} }
+        name: 'LM Studio',
+        models: { keep: { name: 'Keep' }, 'qwen/qwen3-35b': { name: 'Qwen', body: { top_p: 0.9, temperature: 1 } } }
       }
     }
   }
-  const result = withOpenCodeTemperature({ base: JSON.stringify(base), agent: 'build', model: 'lmstudio/qwen/qwen3-35b', temperature: 0.3 })
-  expect(JSON.parse(result)).toEqual({
-    permission: 'read',
-    agent: {
-      build: { permission: 'edit', temperature: 0.3 },
-      plan: { model: 'lmstudio/plan-model' }
-    },
-    provider: {
+  expect(build(JSON.stringify(base), MODEL, 0.1)).toEqual({
+    permissions: base.permissions,
+    providers: {
+      other: { name: 'Other' },
       lmstudio: {
-        options: { baseUrl: 'http://localhost:1234' },
-        models: {
-          'qwen/qwen3-35b': { topP: 0.9, temperature: true },
-          'llama/llama3-8b': { topK: 40 }
-        }
-      },
-      openai: {
-        models: { 'gpt-4o': {} }
+        name: 'LM Studio',
+        models: { keep: { name: 'Keep' }, 'qwen/qwen3-35b': { name: 'Qwen', body: { top_p: 0.9, temperature: 0.1 } } }
       }
     }
   })
 })
 
-test('an existing agent temperature is replaced', () => {
-  const base = { agent: { build: { temperature: 0.7, permission: 'edit' } } }
-  const result = withOpenCodeTemperature({ base: JSON.stringify(base), agent: 'build', model: '', temperature: 0.1 })
-  expect(JSON.parse(result)).toEqual({
-    agent: { build: { temperature: 0.1, permission: 'edit' } }
-  })
-})
-
-test('an invalid JSON base throws', () => {
-  expect(() => withOpenCodeTemperature({ base: '{not json', agent: 'build', model: '', temperature: 0.3 })).toThrow()
+test('invalid base JSON throws', () => {
+  expect(() => withOpenCodeTemperature({ base: '{not json', model: MODEL, temperature: 0.3 })).toThrow()
 })

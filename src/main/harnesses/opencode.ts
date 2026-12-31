@@ -1,6 +1,7 @@
 import { normalizeCharge, type TokenCounts } from '../../shared/usage/observations'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage } from './usage'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+import { namesModel, withOpenCodeTemperature } from './opencode-temperature'
 
 const MAX_TOOL_OUTPUT = 20_000
 const READ_TOOLS = ['read', 'glob', 'grep']
@@ -58,8 +59,15 @@ export const opencode: Harness = {
   loginArgs: ['auth', 'login'],
   // The variants OpenCode's model catalog uses. Which ones a model has is only reported over its HTTP API.
   efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  temperature: { min: 0, max: 2 },
   // Fail closed: anything but an explicit 'full' gets the read-only config.
-  env: ({ permission }) => permission === 'full' ? {} : READ_ONLY_ENV,
+  env: ({ permission, model, temperature }) => {
+    const env: Record<string, string> = permission === 'full' ? {} : READ_ONLY_ENV
+    if (temperature === undefined || !namesModel(model)) return env
+    // What the child would otherwise get: the read-only config, else the one Baton itself was started with.
+    const base = env.OPENCODE_CONFIG_CONTENT ?? process.env.OPENCODE_CONFIG_CONTENT
+    return { ...env, OPENCODE_CONFIG_CONTENT: withOpenCodeTemperature({ base, model, temperature }) }
+  },
 
   async probe(run) {
     // --standalone: don't leave OpenCode's background service running just to list models.
@@ -80,7 +88,7 @@ export const opencode: Harness = {
     ? '(Effective permission: read-only. File writes are unavailable and no shell or network tool is available; the read, glob and grep tools can inspect files. If a required action is blocked, report what is needed and why you could not perform it.)'
     : '',
 
-  parser({ model, permission, resume, cwd, addDirs, effort }) {
+  parser({ model, permission, resume, cwd, addDirs, effort, temperature }) {
     const full = permission === 'full'
     let session: string | undefined
     let ready = false
@@ -220,7 +228,10 @@ export const opencode: Harness = {
         if (e.id === 'session') {
           session = resume ?? e.result.sessionId
           readModel(e.result?.configOptions)
-          return [{ kind: 'session', id: session! }, ...next()]
+          const ignored: ParsedEvent[] = temperature !== undefined && !namesModel(model)
+            ? [{ kind: 'info', text: `Temperature ${temperature} was not applied: choose a model to set a temperature` }]
+            : []
+          return [{ kind: 'session', id: session! }, ...ignored, ...next()]
         }
         if (e.id === 'setting') {
           readModel(e.result?.configOptions)
