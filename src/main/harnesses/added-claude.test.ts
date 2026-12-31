@@ -11,6 +11,7 @@ import { claude, claudeAccount, generateClaudeHarnessId } from './claude'
 import { codex } from './codex'
 import { antigravity } from './antigravity'
 import { pi } from './pi'
+import { opencode } from './opencode'
 
 describe('added Claude Code harnesses', () => {
   it('generateClaudeHarnessId produces stable claude-<8 hex> ids matching billing key format', () => {
@@ -40,7 +41,7 @@ describe('added Claude Code harnesses', () => {
   })
 
   it('keeps built-in harnesses unchanged when no added harnesses are registered', () => {
-    expect(harnesses).toEqual([claude, codex, antigravity, pi])
+    expect(harnesses).toEqual([claude, codex, antigravity, pi, opencode])
     expect(claude.cliEnv).toBeUndefined()
     expect(claude.env).toEqual({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' })
   })
@@ -86,14 +87,14 @@ describe('added Claude Code harnesses', () => {
     const acc = claudeAccount({ id: 'claude-1a2b3c4d', name: 'Work', configDir: '/tmp/work' })
     registerAdded(acc)
     try {
-      expect(harnesses.slice(0, 4)).toEqual([claude, codex, antigravity, pi])
-      expect(harnesses[4]).toBe(acc)
+      expect(harnesses.slice(0, 5)).toEqual([claude, codex, antigravity, pi, opencode])
+      expect(harnesses[5]).toBe(acc)
 
       expect(renameAdded('claude-1a2b3c4d', 'Company')).toBe(true)
-      expect(harnesses[4].name).toBe('Company')
+      expect(harnesses[5].name).toBe('Company')
 
       expect(unregisterAdded('claude-1a2b3c4d')).toBe(true)
-      expect(harnesses).toEqual([claude, codex, antigravity, pi])
+      expect(harnesses).toEqual([claude, codex, antigravity, pi, opencode])
     } finally {
       unregisterAdded('claude-1a2b3c4d')
     }
@@ -166,7 +167,7 @@ describe('added Claude Code harnesses', () => {
 
     try {
       const initial = await api.listHarnesses()
-      expect(initial.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi'])
+      expect(initial.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi', 'opencode'])
       expect(execCalls.every((c) => c.env === undefined)).toBe(true)
 
       await api.loginHarness('claude')
@@ -178,8 +179,8 @@ describe('added Claude Code harnesses', () => {
 
       execCalls.length = 0
       const afterRegister = await api.listHarnesses()
-      expect(afterRegister.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi', 'claude-1a2b3c4d'])
-      expect(afterRegister[4].authDetail).toBe('Signed in to Acme Inc')
+      expect(afterRegister.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'claude-1a2b3c4d'])
+      expect(afterRegister[5].authDetail).toBe('Signed in to Acme Inc')
       expect(execCalls.some((c) => c.env?.CLAUDE_CONFIG_DIR === configDir)).toBe(true)
 
       await api.loginHarness('claude-1a2b3c4d')
@@ -187,11 +188,11 @@ describe('added Claude Code harnesses', () => {
 
       renameAdded('claude-1a2b3c4d', 'Company')
       const afterRename = await api.listHarnesses()
-      expect(afterRename[4].name).toBe('Company')
+      expect(afterRename[5].name).toBe('Company')
 
       unregisterAdded('claude-1a2b3c4d')
       const afterUnregister = await api.listHarnesses()
-      expect(afterUnregister.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi'])
+      expect(afterUnregister.map((h) => h.id)).toEqual(['claude', 'codex', 'antigravity', 'pi', 'opencode'])
     } finally {
       unregisterAdded('claude-1a2b3c4d')
       rmSync(tmp, { recursive: true, force: true })
