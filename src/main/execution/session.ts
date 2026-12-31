@@ -147,10 +147,11 @@ export function startSession(s: SessionSpec): { kill: (reason: string) => void; 
     }
   }
 
-  const opts = { model: s.model, permission: s.permission, resume: s.resume, addDirs: s.addDirs, effort: s.effort,
+  const opts = { model: s.model, permission: s.permission, resume: s.resume, cwd: s.cwd, addDirs: s.addDirs, effort: s.effort,
     temperature: s.temperature,
     ...(s.browser && { browser: { url: s.browser.url, scratchDir: s.browser.scratchDir } }) }
-  const env = { ...process.env, ...s.harness.env }
+  const harnessEnv = s.harness.env
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(typeof harnessEnv === 'function' ? harnessEnv(opts) : harnessEnv) }
   if (s.browser) {
     env.BATON_BROWSER_TOKEN = s.browser.token
     env.BATON_BROWSER_URL = s.browser.url

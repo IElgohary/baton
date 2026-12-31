@@ -183,7 +183,7 @@ test('a parser can queue a turn until the session knows where to send it', async
     idleTimeoutMin: 1, spawn, onEvent: () => {}, onSessionId: (id) => ids.push(id), onArtifact: () => {} })
   expect(await s.result).toEqual({ type: 'done', text: 'go' })
   expect(ids).toEqual(['s1'])
-  expect(seenOpts).toEqual([{ model: 'm1', permission: 'read', resume: undefined }, { model: 'm1', permission: 'read', resume: undefined }])
+  expect(seenOpts).toEqual([{ model: 'm1', permission: 'read', resume: undefined, cwd: process.cwd() }, { model: 'm1', permission: 'read', resume: undefined, cwd: process.cwd() }])
 })
 
 /* ---------------------------------------------------------------------------------------------------------
@@ -575,8 +575,8 @@ test('prepends the effective harness permission note before the first turn, incl
   await start('full').result
   expect(turns).toEqual(['READ ONLY NOTICE\n\nSaved column instructions', 'Saved column instructions'])
   expect(opts).toEqual([
-    { model: '', permission: 'read', resume: 'existing-session', addDirs: undefined },
-    { model: '', permission: 'full', resume: undefined, addDirs: undefined }
+    { model: '', permission: 'read', resume: 'existing-session', cwd: process.cwd(), addDirs: undefined },
+    { model: '', permission: 'full', resume: undefined, cwd: process.cwd(), addDirs: undefined }
   ])
 })
 
