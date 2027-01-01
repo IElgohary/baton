@@ -26,7 +26,9 @@ async function createEpic(page: Page) {
 async function openEpic(page: Page) {
   await page.getByRole('button', { name: /^Checkout routing / }).locator('..')
     .getByRole('button', { name: '✎' }).click()
-  return page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: `Epic: ${epicName}` }) })
+  const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: `Epic: ${epicName}` }) })
+  await dialog.getByRole('tab', { name: /^Proposed tasks/ }).click()
+  return dialog
 }
 
 async function openCard(page: Page, title: string) {
@@ -36,7 +38,7 @@ async function openCard(page: Page, title: string) {
 
 async function deleteColumn(page: Page, name: string) {
   await page.getByRole('main').getByRole('button', { name: new RegExp(`^${name} 0 `) })
-    .getByRole('button', { name: '⚙' }).click()
+    .getByRole('button', { name: 'Configure column' }).click()
   const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: `Column: ${name}` }) })
   await dialog.getByRole('button', { name: 'Delete column' }).click()
   const confirmation = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Delete column' }) })
@@ -151,6 +153,7 @@ test('one combined card queues behind the epic tasks and leaves epic chat availa
   const epic = await openEpic(page)
   await epic.getByRole('button', { name: 'Create in Backlog' }).click()
   await expect(epic.getByText('Proposed tasks (2)')).toBeHidden()
+  await epic.getByRole('tab', { name: 'Chat' }).click()
   await epic.getByRole('textbox', { name: 'Message to the epic agent' }).fill('Which tasks are still open?')
   await expect(epic.getByRole('button', { name: 'Start epic chat' })).toBeEnabled()
   await expect(epic.getByRole('button', { name: 'Add verify card' })).toHaveCount(0)
