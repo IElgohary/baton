@@ -1,7 +1,7 @@
 import { formatAttachmentsSection } from '../attachments'
 import { isReviewStage, reviewPrompt, scopeCheck, isPrReport } from './review-context'
 import { renderBlockerReferences } from './blocker-references'
-import { supportedEffort } from '../harnesses'
+import { supportedEffort, supportedTemperature } from '../harnesses'
 import { startCardSession } from './session-browser'
 import { modelLabel } from '../../shared/harnesses/effort'
 import { CONTINUE_PROMPT } from '../../shared/execution/protocol'
@@ -96,9 +96,12 @@ export function createFanout(core: Core, deps: { checkout: Checkout; startSingle
       const children: FanoutChild[] = effective.map((config, index) => {
         const harness = d.harnesses.find((h) => h.id === config.harness)
         // Each runner sends its own effort; a card's effort never applies here (matching models).
-        const effort = harness ? supportedEffort(harness, config.effort) : ''
+        const effort = harness ? supportedEffort(harness, config.model, config.effort) : ''
+        // A resumed runner keeps the temperature its run started with; a card's temperature never applies here.
+        const savedRun = groupRuns.find((r) => r.runner_index === index)
+        const temperature = harness ? supportedTemperature(harness, config.model, savedRun ? savedRun.temperature : config.temperature) : undefined
         return {
-          index, config, effort, label: fanoutLabel(index, harness?.name ?? config.harness, config.model, effort),
+          index, config, effort, temperature, label: fanoutLabel(index, harness?.name ?? config.harness, config.model, effort),
           runId: 0, live: true, terminal: false, question: false, stop: null, forceStop: null, killReason: null
         }
       })
@@ -131,6 +134,7 @@ export function createFanout(core: Core, deps: { checkout: Checkout; startSingle
         for (const child of children) {
           child.runId = d.db.createRun({
             task_id: taskId, column_id: col.id, harness: child.config.harness, model: child.config.model, effort: child.effort,
+            temperature: child.temperature,
             fanout_group_id: groupId, runner_index: child.index, runner_label: child.label
           })
         }
@@ -290,6 +294,7 @@ export function createFanout(core: Core, deps: { checkout: Checkout; startSingle
         })
       const session = startCardSession(d.browser, taskId, {
         harness, bin, cwd: ctx.worktree, model: child.config.model, permission: 'read', effort: child.effort || undefined,
+        temperature: child.temperature,
         resume: reuse?.session_id ?? undefined,
         addDirs: [...new Set([...(ctx.addDirs ?? []), ...ctx.blockerDirs])],
         firstTurnAttachments: ctx.epicAttachments,

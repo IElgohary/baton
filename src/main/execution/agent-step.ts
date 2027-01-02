@@ -2,9 +2,10 @@ import { startCardSession } from './session-browser'
 import { modelLabel } from '../../shared/harnesses/effort'
 import { needsCombinedCheckout, isReviewStage, isBuildWork, reviewPrompt, scopeCheck, isPrReport } from './review-context'
 import { renderBlockerReferences } from './blocker-references'
-import { supportedEffort } from '../harnesses'
+import { supportedEffort, supportedTemperature } from '../harnesses'
 import { formatEpicDocsSection } from '../attachments'
 import { effectiveEffort } from '../../shared/harnesses/effort'
+import { effectiveTemperature } from '../../shared/harnesses/temperature'
 import { CONTINUE_PROMPT } from '../../shared/execution/protocol'
 import type { Marker } from '../../shared/execution/protocol'
 import type { SessionEvent } from '../../shared/execution/types'
@@ -89,7 +90,7 @@ export function createAgentStep(core: Core, deps: { checkout: Checkout; scripts:
         ? effectiveEffort(task, col.trigger, harnessId)
         : task.effort || (harnessId === last?.harness ? last.effort ?? '' : harnessId === col.trigger?.harness ? col.trigger.effort ?? '' : '')
       const knownHarness = d.harnesses.find((h) => h.id === harnessId)
-      const effort = knownHarness ? supportedEffort(knownHarness, wantedEffort) : ''
+      const effort = knownHarness ? supportedEffort(knownHarness, trigger.model, wantedEffort) : ''
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 
@@ -122,8 +123,11 @@ export function createAgentStep(core: Core, deps: { checkout: Checkout; scripts:
       }
 
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
+      // A resumed session keeps the temperature it started with; only a new run reads the card and column.
+      const wantedTemperature = reuse ? reuse.temperature : effectiveTemperature(task, col.trigger, harnessId)
+      const temperature = knownHarness ? supportedTemperature(knownHarness, trigger.model, wantedTemperature) : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
-      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
+      const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, temperature, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       // A new session the user started stays in its column; everything else routes like the column says.
       a = {
         kind: 'agent', stop: null, forceStop: null, runId, columnId: col.id, killReason: null,
@@ -295,6 +299,7 @@ export function createAgentStep(core: Core, deps: { checkout: Checkout; scripts:
       const launch = (agent: AgentActive, agentRunId: number, turn: string, resumeId: string | undefined) => {
         const session = startCardSession(d.browser, taskId, {
           effort: effort || undefined,
+          temperature,
           harness, bin, cwd: worktree, model: trigger.model, permission: trigger.permission,
           resume: resumeId,
           addDirs,
@@ -359,7 +364,7 @@ export function createAgentStep(core: Core, deps: { checkout: Checkout; scripts:
       // The failed resume belongs to the same step: record it without routing the card or counting a bounce.
       d.db.finishRun(resumeActive.runId, false, resumeSummary, identity ?? undefined)
       // One fresh builder, never a resume, so it cannot trigger this fallback again. Its own failure routes normally.
-      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
+      const freshRunId = d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, temperature, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       a = {
         kind: 'agent', detached: false, stop: null, forceStop: null, runId: freshRunId, columnId: col.id, killReason: null,
         route: Boolean(col.trigger), updateStatus: true, move: Boolean(col.trigger)

@@ -108,7 +108,7 @@ export function createReviewGuides(d: ReviewGuideDeps) {
       if (!harness) throw new Error(`Unknown harness "${opts.harness}"`)
       const bin = d.resolveBin(harness.id)
       if (!bin) throw new Error(`${harness.name} CLI not found`)
-      const effort = supportedEffort(harness, opts.effort)
+      const effort = supportedEffort(harness, opts.model, opts.effort)
 
       const pr = await d.prs.getPrContext(boardId, prNumber)
       const task = pr.task

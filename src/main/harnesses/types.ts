@@ -58,6 +58,9 @@ export type RunBin = (args: string[]) => Promise<ExecResult>
  */
 export type RunRpc = (args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
 
+/** Runs the CLI as a local server while `use` runs, and passes it the first line the server prints. */
+export type RunServer = <T>(args: string[], env: Record<string, string>, use: (firstLine: string) => Promise<T>) => Promise<T>
+
 export interface Probe {
   version: string | null
   loggedIn: boolean
@@ -97,6 +100,8 @@ export interface SessionOpts {
   addDirs?: string[]
   /** The chosen effort level, passed to the CLI as-is. Empty or absent: the harness default, nothing is sent. */
   effort?: string
+  /** Sampling temperature. Absent: the harness default, nothing is sent. 0 is a real value. */
+  temperature?: number
   /**
    * MCP endpoint for this process. The token is only in the child environment (BATON_BROWSER_TOKEN) and must
    * never go into process arguments (visible in ps). `scratchDir` is a private 0700 directory, removed when the
@@ -137,9 +142,9 @@ export interface Harness {
   /**
    * Reports version, sign-in and models. `rpc` runs a short-lived request/response process for catalogs that
    * are only available over RPC (e.g. per-model effort levels); it is optional, and a probe must still answer
-   * without it.
+   * without it. The same goes for `serve`, for catalogs only available from the CLI's HTTP server.
    */
-  probe(run: RunBin, rpc?: RunRpc): Promise<Probe>
+  probe(run: RunBin, rpc?: RunRpc, serve?: RunServer): Promise<Probe>
   /**
    * Optional limit/quota capability. Returns normalized readings (and explicitly unavailable kinds) only;
    * the refresh service owns availability, `checkedAt` and stale state. Harnesses without a reliable limit
@@ -161,15 +166,34 @@ export interface Harness {
    * harness has no effort setting. Per-model narrowing comes from `probe`.
    */
   efforts?: string[]
+  /** The model's own effort levels, for a CLI that fails on any other. Absent or undefined: not known, so all are sent. */
+  effortsOf?(model: string): string[] | undefined
   /** Short, user-facing reason when the harness has no effort setting (shown in place of the dropdown). */
   effortNote?: string
+  /** Sampling temperature range the harness accepts. Absent: the harness has no temperature setting. */
+  temperature?: { min: number; max: number }
+  /** Whether a temperature can be sent for this model ('': none chosen). Absent: it can for every model. */
+  acceptsTemperature?(model: string): boolean
   parser(o: SessionOpts): SessionParser
 }
 
 /**
- * The effort to send and record for a session: the chosen level when the harness has effort levels, else ''.
+ * The effort to send and record for a session: the chosen level when the harness has effort levels
+ * and the model is not known to lack it, else ''.
  * Session code uses this so a run never claims an effort that was not sent.
  */
-export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: string | undefined): string {
-  return harness.efforts?.length ? effort ?? '' : ''
+export function supportedEffort(harness: Pick<Harness, 'efforts' | 'effortsOf'>, model: string, effort: string | undefined): string {
+  if (!harness.efforts?.length || !effort) return ''
+  return harness.effortsOf?.(model)?.includes(effort) === false ? '' : effort
+}
+
+/**
+ * The temperature to send and record for a session: the chosen value when the harness and model
+ * accept it, else undefined.
+ * 0 is a real value, so never test it for truthiness.
+ */
+export function supportedTemperature(harness: Pick<Harness, 'temperature' | 'acceptsTemperature'>, model: string, value: number | null | undefined): number | undefined {
+  const range = harness.temperature
+  if (!range || value == null || !Number.isFinite(value) || harness.acceptsTemperature?.(model) === false) return undefined
+  return value >= range.min && value <= range.max ? value : undefined
 }

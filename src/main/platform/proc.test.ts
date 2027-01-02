@@ -1,5 +1,5 @@
-import { expect, test } from 'vitest'
-import { execBounded, runRpc } from './proc'
+import { expect, test, vi } from 'vitest'
+import { execBounded, runRpc, withServer } from './proc'
 
 /**
  * A tiny JSONL responder: it answers each request with `{"id": <id>, "echo": <method>}` on stdout, and
@@ -72,4 +72,17 @@ test('execBounded drains output above the process buffer limit and keeps a UTF-8
 test('execBounded reports exact-limit output as complete', async () => {
   const result = await execBounded(process.execPath, ['-e', "process.stdout.write('x'.repeat(10))"], { maxChars: 10 })
   expect(result).toMatchObject({ code: 0, stdout: 'x'.repeat(10), truncated: false })
+})
+
+test('withServer passes the first line to the callback and stops the server afterwards', async () => {
+  const server = "console.log(JSON.stringify({ pid: process.pid })); setInterval(() => {}, 1000)"
+  const pid = await withServer(process.execPath, ['-e', server], async (line) => JSON.parse(line).pid as number)
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow())
+})
+
+test('withServer rejects when the server exits without printing, is missing, or is too slow', async () => {
+  const use = async () => 'used'
+  await expect(withServer(process.execPath, ['-e', ''], use)).rejects.toThrow('exited')
+  await expect(withServer('/nope/missing', [], use)).rejects.toThrow('ENOENT')
+  await expect(withServer(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], use, { timeoutMs: 100 })).rejects.toThrow('timed out')
 })

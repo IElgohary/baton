@@ -57,7 +57,7 @@ async function secondBoard(page: Page, picker: { choose: () => Promise<void> }) 
 }
 
 async function columnSettings(page: Page) {
-  await column(page, 'Plan').getByRole('button', { name: '⚙' }).click()
+  await column(page, 'Plan').getByRole('button', { name: 'Configure column' }).click()
   return page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Column: Plan' }) })
 }
 
@@ -193,6 +193,8 @@ test('rename updates labels and keeps the same account directory', async ({ page
   await configurePlan(page, 'Work')
   await runPlan(page, 'Before rename')
   await cardButton(page, 'Before rename').click()
+  // A card that is still running opens on Activity.
+  await page.getByRole('tab', { name: 'Overview' }).click()
   await page.getByRole('combobox', { name: 'Agent' }).selectOption({ label: 'Work' })
   await page.getByRole('tab', { name: /^Activity/ }).click()
   await expect(page.getByText('Fake Claude finished', { exact: true })).toBeVisible()

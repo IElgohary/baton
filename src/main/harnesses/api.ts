@@ -1,4 +1,4 @@
-import { runRpc as runRpcProcess } from '../platform/proc'
+import { runRpc as runRpcProcess, withServer } from '../platform/proc'
 import { getHarnessesVersion } from './registry'
 function validateHarnessName(raw: string, existing: Harness[], excludeId?: string): string {
   const name = raw.trim()
@@ -15,7 +15,7 @@ import { registerAdded, renameAdded, unregisterAdded } from './registry'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { claudeAccount } from './claude'
-import { type RunRpc } from './types'
+import { type RunRpc, type RunServer } from './types'
 import type { HarnessInfo } from '../../shared/harnesses/types'
 import type { ExecResult } from '../platform/proc'
 import type { Check } from '../platform/ipc-checks'
@@ -53,11 +53,13 @@ export function createHarnessApi(d: HarnessApiDeps) {
       const list = await Promise.all(d.harnesses.map(async (h): Promise<HarnessInfo> => {
         const path = d.resolveBin(h.id)
         // The adapter's static effort levels are reported even when the CLI is missing: users can configure it first.
-        const base = { id: h.id, name: h.name, bin: h.bin, path, efforts: h.efforts, effortNote: h.effortNote, added: addedIds.has(h.id) }
+        const noTemperatureModels = (models: string[]) => h.acceptsTemperature && ['', ...models].filter((m) => !h.acceptsTemperature!(m))
+        const base = { id: h.id, name: h.name, bin: h.bin, path, efforts: h.efforts, effortNote: h.effortNote, temperature: h.temperature, noTemperatureModels: noTemperatureModels([]), added: addedIds.has(h.id) }
         if (!path) return { ...base, version: null, loggedIn: false, authDetail: 'Not installed', models: [] }
         const env = h.cliEnv ? { ...process.env as Record<string, string>, ...h.cliEnv } : undefined
         const rpc: RunRpc = (args, lines, opts) => (d.runRpc ?? runRpcProcess)(path, args, lines, env ? { ...opts, env } : opts)
-        const p = await h.probe((args) => d.exec(path, args, env ? { env } : undefined), rpc)
+        const serve: RunServer = (args, extra, use) => withServer(path, args, use, { env: { ...process.env, ...h.cliEnv, ...extra } })
+        const p = await h.probe((args) => d.exec(path, args, env ? { env } : undefined), rpc, serve)
         return {
           ...base,
           version: p.version,
@@ -66,7 +68,8 @@ export function createHarnessApi(d: HarnessApiDeps) {
           models: p.models,
           // The CLI's own levels win; otherwise the adapter's static list stands.
           efforts: p.efforts?.length ? p.efforts : h.efforts,
-          modelEfforts: p.modelEfforts
+          modelEfforts: p.modelEfforts,
+          noTemperatureModels: noTemperatureModels(p.models)
         }
       }))
       cachedHarnessesVersion = version

@@ -150,6 +150,38 @@ export function runRpc(
 }
 
 /**
+ * Run a local server for the duration of `use`, which gets the first line the server prints (its address). The
+ * server is always stopped. Rejects when it prints nothing, exits early, or `use` fails or outlasts the timeout.
+ */
+export async function withServer<T>(
+  bin: string,
+  args: string[],
+  use: (firstLine: string) => Promise<T>,
+  opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}
+): Promise<T> {
+  const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'ignore'], env: opts.env })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const gone = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('the server timed out')), opts.timeoutMs ?? 15_000)
+    child.on('error', reject)
+    child.on('close', () => reject(new Error('the server exited')))
+  })
+  const firstLine = new Promise<string>((resolve) => {
+    let out = ''
+    child.stdout.on('data', (chunk) => {
+      out += String(chunk)
+      if (out.includes('\n')) resolve(out.slice(0, out.indexOf('\n')))
+    })
+  })
+  try {
+    return await Promise.race([firstLine.then(use), gone])
+  } finally {
+    clearTimeout(timer)
+    child.kill('SIGKILL')
+  }
+}
+
+/**
  * GUI-launched apps (Finder, a Linux desktop launcher) get a minimal PATH. Copy the login shell's PATH so
  * CLIs installed via Homebrew / npm / ~/.local/bin are found.
  */

@@ -1,7 +1,9 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { opencode } from './opencode'
 import type { ParsedEvent, SessionOpts } from './types'
 
@@ -115,6 +117,41 @@ test('read-only config denies all but the read tools and skips the repo config; 
   expect(policies.filter((r: any) => r.effect === 'allow').map((r: any) => r.resource)).toEqual(['read:*', 'glob:*', 'grep:*', 'external_directory:*'])
 })
 
+test('a chosen temperature is merged into the config; an absent one leaves the env untouched', () => {
+  const env = opencode.env as (o: SessionOpts) => Record<string, string>
+  const plain = JSON.parse(env(READ).OPENCODE_CONFIG_CONTENT)
+  const withTemp = env({ ...READ, model: 'lmstudio/qwen/qwen3-35b', temperature: 0.7 })
+  expect(withTemp.OPENCODE_CONFIG_PROJECT_DISABLE).toBe('1')
+  const config = JSON.parse(withTemp.OPENCODE_CONFIG_CONTENT)
+  // The temperature lands on the model's request body, and the read-only rules are untouched.
+  expect(config.providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0.7)
+  expect(config.permissions).toEqual(plain.permissions)
+  expect(config.policies).toEqual(plain.policies)
+  // 0 is a real temperature, not "absent", so it must still be sent.
+  expect(JSON.parse(env({ ...READ, model: 'lmstudio/qwen/qwen3-35b', temperature: 0 }).OPENCODE_CONFIG_CONTENT).providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0)
+  // No temperature: the config has no temperature keys.
+  expect(plain).not.toHaveProperty('providers')
+})
+
+test('a temperature under full access merges into the inherited config and does not disable the repo config', () => {
+  const env = opencode.env as (o: SessionOpts) => Record<string, string>
+  const original = process.env.OPENCODE_CONFIG_CONTENT
+  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ providers: { openai: { models: {} } } })
+  try {
+    const result = env({ ...READ, permission: 'full', model: 'lmstudio/qwen/qwen3-35b', temperature: 0.3 })
+    // Full access never turns the repo config off, so a temperature choice cannot drop the repo's providers, agents or MCP servers.
+    expect(result.OPENCODE_CONFIG_PROJECT_DISABLE).toBeUndefined()
+    const config = JSON.parse(result.OPENCODE_CONFIG_CONTENT)
+    expect(config.providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0.3)
+    expect(config.providers.openai).toEqual({ models: {} })
+    // 0 is a real temperature, not "absent", so it must still be sent.
+    expect(JSON.parse(env({ ...READ, permission: 'full', model: 'lmstudio/qwen/qwen3-35b', temperature: 0 }).OPENCODE_CONFIG_CONTENT).providers.lmstudio.models['qwen/qwen3-35b'].body.temperature).toBe(0)
+  } finally {
+    if (original === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+    else process.env.OPENCODE_CONFIG_CONTENT = original
+  }
+})
+
 test('permission requests: accepted under full access, rejected otherwise; other requests are declined', () => {
   const ask = (permission: SessionOpts['permission'], method: string) =>
     replies(ready({ ...READ, permission }).line(JSON.stringify({ id: 0, method, params: {} })))[0]
@@ -153,4 +190,82 @@ test('probe: version and provider/model list; no models means signed out', async
   const probe = (models: string) => opencode.probe(async (args) => ({ code: 0, stdout: args[0] === 'models' ? models : 'opencode v2.5.1\n', stderr: '' }))
   expect(await probe('opencode/a\nopenrouter/x/b:free\n')).toEqual({ version: 'opencode v2.5.1', loggedIn: true, detail: '2 models', models: ['opencode/a', 'openrouter/x/b:free'] })
   expect(await probe('')).toMatchObject({ loggedIn: false, models: [] })
+})
+
+const LOCAL = 'lmstudio/qwen/qwen3-35b'
+const envFor = (o: SessionOpts) => (opencode.env as (o: SessionOpts) => Record<string, string>)(o)
+const configFor = (o: SessionOpts) => JSON.parse(envFor(o).OPENCODE_CONFIG_CONTENT)
+const sentTemperature = (o: SessionOpts) => configFor(o).providers.lmstudio.models['qwen/qwen3-35b'].body.temperature
+
+test('temperature 0 reaches the child config under read and full permission', () => {
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', '')
+  try {
+    for (const permission of ['read', 'full'] as const) {
+      expect(sentTemperature({ ...READ, permission, model: LOCAL, temperature: 0 })).toBe(0)
+    }
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('a temperature leaves the read-only rules as they were', () => {
+  const plain = envFor({ ...READ, model: LOCAL })
+  const { OPENCODE_CONFIG_CONTENT, ...rest } = envFor({ ...READ, model: LOCAL, temperature: 0.7 })
+  const { providers, ...config } = JSON.parse(OPENCODE_CONFIG_CONTENT)
+  expect(providers).toBeDefined()
+  expect(config).toEqual(JSON.parse(plain.OPENCODE_CONFIG_CONTENT))
+  expect(rest).toEqual({ OPENCODE_CONFIG_PROJECT_DISABLE: '1' })
+  // the shared read-only config was not changed
+  expect(envFor({ ...READ, model: LOCAL })).toEqual(plain)
+})
+
+test('full permission keeps the config Baton was started with', () => {
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', '{"model":"a/b"}')
+  try {
+    expect(configFor({ ...READ, permission: 'full', model: LOCAL, temperature: 0.3 }).model).toBe('a/b')
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('without a temperature, arguments and environment are unchanged', () => {
+  expect(envFor({ ...READ, permission: 'full', model: LOCAL })).toEqual({})
+  expect(envFor({ ...READ, model: LOCAL })).toEqual(envFor(READ))
+  expect(opencode.sessionArgs({ ...READ, model: LOCAL }, {})).toEqual(['acp'])
+  expect(opencode.sessionArgs({ ...READ, model: LOCAL, temperature: 0 }, {})).toEqual(['acp'])
+})
+
+test('with no model chosen, the temperature is not sent and the session says so', () => {
+  expect(envFor({ ...READ, temperature: 0 })).toEqual(envFor(READ))
+  const p = opencode.parser({ ...READ, temperature: 0 })
+  p.line(INIT)
+  expect(of(p.line(JSON.stringify({ id: 'session', result: { sessionId: 's1' } })), 'info'))
+    .toEqual([{ kind: 'info', text: 'Temperature 0 was not applied: choose a model to set a temperature' }])
+})
+
+test('probe: reads which models take a temperature and their effort levels; a failed lookup keeps the last answer', async () => {
+  const replies = [{ data: [] }, { data: [{ providerID: 'openrouter', id: 'qwen', capabilities: { temperature: true } }] }, { data: [
+    { providerID: 'openrouter', id: 'anthropic/opus', capabilities: { temperature: false }, variants: [{ id: 'low' }, { id: 'high' }, { id: '--bad flag' }] },
+    { providerID: 'openrouter', id: 'qwen', capabilities: { temperature: true } },
+    { providerID: 'lmstudio', id: 'qwen/qwen3-35b', capabilities: {}, variants: [] }
+  ] }]
+  const server = createServer((request, response) => {
+    if (!request.headers.authorization) { response.statusCode = 401; response.end(); return }
+    response.end(JSON.stringify(replies.length > 1 ? replies.shift() : replies[0]))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const line = JSON.stringify({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
+  const run = async () => ({ code: 0, stdout: 'openrouter/qwen\nopenrouter/anthropic/opus\n', stderr: '' })
+  const accepts = opencode.acceptsTemperature!
+  let probed
+  try {
+    probed = await opencode.probe(run, undefined, (_args, _env, use) => use(line))
+  } finally {
+    server.close()
+  }
+  expect([accepts('openrouter/anthropic/opus'), accepts('openrouter/qwen'), accepts(LOCAL), accepts('')]).toEqual([false, true, true, false])
+  expect(probed.modelEfforts).toEqual({ 'openrouter/qwen': [], 'openrouter/anthropic/opus': ['low', 'high'] })
+  expect(['openrouter/anthropic/opus', LOCAL, 'my/own', ''].map((m) => opencode.effortsOf!(m))).toEqual([['low', 'high'], [], undefined, undefined])
+  await expect(opencode.probe(run, undefined, async () => { throw new Error('no server') })).resolves.toMatchObject({ loggedIn: true })
+  expect(accepts('openrouter/anthropic/opus')).toBe(false)
 })

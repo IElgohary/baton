@@ -1,4 +1,5 @@
 import { isEffort } from '../../shared/harnesses/effort'
+import { isTemperature } from '../../shared/harnesses/temperature'
 import { basename } from 'node:path'
 import { canonicalTrigger, validateTriggerShape } from '../../shared/board/columns'
 import type { Column, Trigger, Workflow } from '../../shared/board/types'
@@ -177,9 +178,10 @@ export function createBoardApi(d: BoardApiDeps) {
       ports.onEnter(id)
       return id
     },
-    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; branch?: string }) {
+    async updateTask(id: number, patch: { title?: string; description?: string; epic_id?: number | null; harness?: string | null; model?: string | null; effort?: string | null; temperature?: number | null; branch?: string }) {
       if (patch.harness != null && !ports.isHarness(patch.harness)) throw new Error(`Unknown harness "${patch.harness}"`)
       if (patch.effort != null && !isEffort(patch.effort)) throw new Error(`Invalid effort "${patch.effort}"`)
+      if (patch.temperature != null && !isTemperature(patch.temperature)) throw new Error(`Invalid temperature "${patch.temperature}"`)
       if (patch.branch !== undefined) {
         const task = db.getTask(id)
         if (task.branch !== null) throw new Error('This card already has a branch; existing branches are never renamed.')
@@ -224,9 +226,9 @@ export function createBoardApi(d: BoardApiDeps) {
 
 export type BoardApi = ReturnType<typeof createBoardApi>
 
-const runnerConfig = shape({ harness: str, model: str, prompt: str, effort: opt(isEffort) })
+const runnerConfig = shape({ harness: str, model: str, prompt: str, effort: opt(isEffort), temperature: opt(isTemperature) })
 const triggerArg: Check = (v) => nullable(obj)(v) && (v === null || shape({
-  harness: str, model: str, prompt: str, effort: opt(isEffort), permission: oneOf('read', 'full'),
+  harness: str, model: str, prompt: str, effort: opt(isEffort), temperature: opt(isTemperature), permission: oneOf('read', 'full'),
   onSuccess: nullable(index), onFailure: nullable(index), runners: opt(arrayOf(runnerConfig, 16))
 })(v))
 /** Low-level createTask(boardId, columnId, …) takes an id; the high-level form takes a title string. */
@@ -262,7 +264,7 @@ export function createBoardArgs(scripts: { columnScript: Check; columnVerificati
     deleteColumn: [id],
     moveColumn: [id, index],
     createTask: [id, createTaskArgs, opt(str), opt((v) => str(v) || nullable(id)(v)), opt(nullable(id))],
-    updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), effort: nullable(isEffort), branch: str })],
+    updateTask: [id, patch({ title: str, description: str, epic_id: nullable(id), harness: nullable(str), model: nullable(str), effort: nullable(isEffort), temperature: nullable(isTemperature), branch: str })],
     setBlockers: [id, arrayOf(id)],
     moveTask: [id, id, index, opt(nullable(id))],
     seenTask: [id],
