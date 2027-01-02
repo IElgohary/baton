@@ -1,4 +1,5 @@
 import type { Task, Trigger } from '../board/types'
+import type { HarnessInfo } from './types'
 
 /** The lowest and highest sampling temperature a card, column or run may store. */
 export const TEMPERATURE_MIN = 0
@@ -15,6 +16,10 @@ export const TEMPERATURE_PRESETS: readonly { value: number; label: string; recom
 /** A usable temperature: a finite number in [0, 2]. 0 is valid. */
 export const isTemperature = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= TEMPERATURE_MIN && value <= TEMPERATURE_MAX
+
+/** Whether to offer a temperature for this agent and model ('': no model chosen). */
+export const offersTemperature = (harness: Pick<HarnessInfo, 'temperature' | 'noTemperatureModels'> | undefined, model: string): boolean =>
+  Boolean(harness?.temperature) && !harness?.noTemperatureModels?.includes(model)
 
 /**
  * The temperature a card's run uses: the card's own (0 included), else the trigger's when it runs the same harness,

@@ -2,6 +2,7 @@ import { useMobileLayout } from '../ui/useMobileLayout'
 import { type Task } from '../../../shared/board/types'
 import { EffortSelect } from './EffortSelect'
 import { TemperatureInput } from './TemperatureInput'
+import { offersTemperature } from '../../../shared/harnesses/temperature'
 import { useState } from 'react'
 import type { AgentRunnerConfig, Column, Trigger } from '../../../shared/board/types'
 import type { BoardScript, ColumnScript, ColumnVerification } from '../../../shared/verification/types'
@@ -327,7 +328,7 @@ export function ColumnDialog({ column, columns, tasks = [], harnesses, act, onCl
                       <EffortSelect className="w-40" harness={harness} model={r.model} value={r.effort ?? ''}
                         onChange={(effort) => setRunner(i, { effort: effort || undefined })} />
                     </div>
-                    {harness?.temperature && (
+                    {offersTemperature(harness, r.model) && (
                       <TemperatureInput value={r.temperature ?? null}
                         onChange={(temperature) => setRunner(i, { temperature: temperature ?? undefined })} />
                     )}

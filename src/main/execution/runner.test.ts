@@ -4428,3 +4428,15 @@ test('an automatic Review to Build correction resumes the builder after the card
   runner.stop(id)
   await until(() => db.getTask(id).status === 'failed')
 })
+
+test('a card model that takes no temperature does not get or record the column temperature', async () => {
+  const { seen, harness } = recordingFake({ temperature: { min: 0, max: 2 }, acceptsTemperature: (model) => model !== 'ok' })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('slow', 'go'), temperature: 0.3 } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { model: 'ok' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].temperature).toBeUndefined()
+  expect(db.listRuns(id)[0].temperature).toBeNull()
+})

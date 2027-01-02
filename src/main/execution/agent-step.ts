@@ -125,7 +125,7 @@ export function createAgentStep(core: Core, deps: { checkout: Checkout; scripts:
       const reuse = last?.session_id && last.harness === trigger.harness ? last : undefined
       // A resumed session keeps the temperature it started with; only a new run reads the card and column.
       const wantedTemperature = reuse ? reuse.temperature : effectiveTemperature(task, col.trigger, harnessId)
-      const temperature = knownHarness ? supportedTemperature(knownHarness, wantedTemperature) : undefined
+      const temperature = knownHarness ? supportedTemperature(knownHarness, trigger.model, wantedTemperature) : undefined
       if (last && !reuse && last.ended_at === null) d.db.finishRun(last.id, false, 'Continued in a new session')
       const runId = reuse ? reuse.id : d.db.createRun({ task_id: taskId, column_id: col.id, harness: trigger.harness, model: trigger.model, effort, temperature, build_role: isBuildWork(col, trigger.permission) ? 'build' : null })
       // A new session the user started stays in its column; everything else routes like the column says.

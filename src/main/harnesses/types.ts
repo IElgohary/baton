@@ -58,6 +58,9 @@ export type RunBin = (args: string[]) => Promise<ExecResult>
  */
 export type RunRpc = (args: string[], lines: string[], opts?: { timeoutMs?: number }) => Promise<ExecResult>
 
+/** Runs the CLI as a local server while `use` runs, and passes it the first line the server prints. */
+export type RunServer = <T>(args: string[], env: Record<string, string>, use: (firstLine: string) => Promise<T>) => Promise<T>
+
 export interface Probe {
   version: string | null
   loggedIn: boolean
@@ -139,9 +142,9 @@ export interface Harness {
   /**
    * Reports version, sign-in and models. `rpc` runs a short-lived request/response process for catalogs that
    * are only available over RPC (e.g. per-model effort levels); it is optional, and a probe must still answer
-   * without it.
+   * without it. The same goes for `serve`, for catalogs only available from the CLI's HTTP server.
    */
-  probe(run: RunBin, rpc?: RunRpc): Promise<Probe>
+  probe(run: RunBin, rpc?: RunRpc, serve?: RunServer): Promise<Probe>
   /**
    * Optional limit/quota capability. Returns normalized readings (and explicitly unavailable kinds) only;
    * the refresh service owns availability, `checkedAt` and stale state. Harnesses without a reliable limit
@@ -167,6 +170,8 @@ export interface Harness {
   effortNote?: string
   /** Sampling temperature range the harness accepts. Absent: the harness has no temperature setting. */
   temperature?: { min: number; max: number }
+  /** Whether a temperature can be sent for this model ('': none chosen). Absent: it can for every model. */
+  acceptsTemperature?(model: string): boolean
   parser(o: SessionOpts): SessionParser
 }
 
@@ -179,11 +184,12 @@ export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: strin
 }
 
 /**
- * The temperature to send and record for a session: the chosen value when the harness accepts it, else undefined.
+ * The temperature to send and record for a session: the chosen value when the harness and model
+ * accept it, else undefined.
  * 0 is a real value, so never test it for truthiness.
  */
-export function supportedTemperature(harness: Pick<Harness, 'temperature'>, value: number | null | undefined): number | undefined {
+export function supportedTemperature(harness: Pick<Harness, 'temperature' | 'acceptsTemperature'>, model: string, value: number | null | undefined): number | undefined {
   const range = harness.temperature
-  if (!range || value == null || !Number.isFinite(value)) return undefined
+  if (!range || value == null || !Number.isFinite(value) || harness.acceptsTemperature?.(model) === false) return undefined
   return value >= range.min && value <= range.max ? value : undefined
 }

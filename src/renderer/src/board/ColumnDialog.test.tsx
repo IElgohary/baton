@@ -7,7 +7,7 @@ import { clickDom, flushDom, mountDom, type MountedDom, typeInto } from '../ui/t
 
 const harnesses: HarnessInfo[] = [
   { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', loggedIn: true, authDetail: '', added: false,
-    models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { haiku: ['low'] }, temperature: { min: 0, max: 2 } },
+    models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { haiku: ['low'] }, temperature: { min: 0, max: 2 }, noTemperatureModels: ['', 'no-temperature'] },
   { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', loggedIn: true, authDetail: '', added: false,
     models: [], efforts: ['minimal', 'low', 'high'] },
   { id: 'pi', name: 'pi', bin: 'pi', path: '/bin/pi', version: '1', loggedIn: true, authDetail: '', added: false, models: [],
@@ -169,6 +169,17 @@ describe('ColumnDialog temperature', () => {
     })))
     expect(runner(container, 0).querySelector('[data-temperature]')).not.toBeNull()
     expect(runner(container, 1).querySelector('[data-temperature]')).toBeNull()
+  })
+
+  it('hides the control for a model that takes no temperature, and while no model is chosen', async () => {
+    const { container } = await open(column(agent({
+      runners: [
+        { harness: 'claude', model: 'no-temperature', prompt: 'a' },
+        { harness: 'claude', model: '', prompt: 'b' },
+        { harness: 'claude', model: 'my-own-model', prompt: 'c' }
+      ]
+    })))
+    expect([0, 1, 2].map((i) => runner(container, i).querySelector('[data-temperature]') !== null)).toEqual([false, false, true])
   })
 
   it('saves the temperature of the clicked preset, including 0', async () => {

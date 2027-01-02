@@ -99,7 +99,7 @@ export function createFanout(core: Core, deps: { checkout: Checkout; startSingle
         const effort = harness ? supportedEffort(harness, config.effort) : ''
         // A resumed runner keeps the temperature its run started with; a card's temperature never applies here.
         const savedRun = groupRuns.find((r) => r.runner_index === index)
-        const temperature = harness ? supportedTemperature(harness, savedRun ? savedRun.temperature : config.temperature) : undefined
+        const temperature = harness ? supportedTemperature(harness, config.model, savedRun ? savedRun.temperature : config.temperature) : undefined
         return {
           index, config, effort, temperature, label: fanoutLabel(index, harness?.name ?? config.harness, config.model, effort),
           runId: 0, live: true, terminal: false, question: false, stop: null, forceStop: null, killReason: null

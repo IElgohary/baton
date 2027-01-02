@@ -1,5 +1,5 @@
 import { modelLabel } from '../../../shared/harnesses/effort'
-import { formatTemperature } from '../../../shared/harnesses/temperature'
+import { formatTemperature, offersTemperature } from '../../../shared/harnesses/temperature'
 import { type ReactNode } from 'react'
 import { EffortSelect } from './EffortSelect'
 import { TemperatureInput } from './TemperatureInput'
@@ -81,7 +81,7 @@ export function AgentPicker({ task, column, harnesses, act }: { task: Task; colu
         unavailableReason={harnessId ? undefined : 'Choose an agent to set the effort.'}
         onChange={(effort) => act(call('updateTask', task.id, { effort: effort || null }))}
       />
-      {harness?.temperature && (
+      {offersTemperature(harness, model) && (
         <TemperatureInput className='w-full' value={task.temperature ?? null} defaultLabel={inheritLabel}
           onChange={(temperature) => act(call('updateTask', task.id, { temperature }))} />
       )}

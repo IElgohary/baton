@@ -978,7 +978,7 @@ describe('card agent effort', () => {
   const harnesses: HarnessInfo[] = [
     { id: 'claude', name: 'Claude Code', bin: 'claude', path: '/bin/claude', version: '1', added: false, loggedIn: true, authDetail: '',
       models: ['opus', 'haiku'], efforts: ['low', 'medium', 'high'], modelEfforts: { opus: ['low', 'max'] },
-      temperature: { min: 0, max: 2 } },
+      temperature: { min: 0, max: 2 }, noTemperatureModels: ['haiku'] },
     { id: 'codex', name: 'Codex', bin: 'codex', path: '/bin/codex', version: '1', added: false, loggedIn: true, authDetail: '', models: [], efforts: ['low', 'high'] },
     { id: 'antigravity', name: 'Antigravity', bin: 'agy', path: null, version: null, added: false, loggedIn: false, authDetail: '', models: [],
       efforts: [], effortNote: 'Antigravity has no effort flag.' }
@@ -1040,6 +1040,10 @@ describe('card agent effort', () => {
     const page = html({})
     expect(page).toContain('data-temperature')
     expect(page).not.toContain('Inherit (')
+  })
+
+  it('hides the temperature control when the card picks a model that takes none', () => {
+    expect(html({ model: 'haiku' })).not.toContain('data-temperature')
   })
 
   it('hides the temperature control for an agent without temperature support', () => {

@@ -1,4 +1,6 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
@@ -239,4 +241,28 @@ test('with no model chosen, the temperature is not sent and the session says so'
   p.line(INIT)
   expect(of(p.line(JSON.stringify({ id: 'session', result: { sessionId: 's1' } })), 'info'))
     .toEqual([{ kind: 'info', text: 'Temperature 0 was not applied: choose a model to set a temperature' }])
+})
+
+test('probe: models the catalog marks as rejecting a temperature get none; local and failed lookups keep it', async () => {
+  const replies = [{ data: [] }, { data: [{ providerID: 'openrouter', id: 'qwen', capabilities: { temperature: true } }] }, { data: [
+    { providerID: 'openrouter', id: 'anthropic/opus', capabilities: { temperature: false } },
+    { providerID: 'openrouter', id: 'qwen', capabilities: { temperature: true } },
+    { providerID: 'lmstudio', id: 'qwen/qwen3-35b', capabilities: {} }
+  ] }]
+  const server = createServer((request, response) => {
+    if (!request.headers.authorization) { response.statusCode = 401; response.end(); return }
+    response.end(JSON.stringify(replies.length > 1 ? replies.shift() : replies[0]))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const line = JSON.stringify({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
+  const run = async () => ({ code: 0, stdout: 'openrouter/qwen\nopenrouter/anthropic/opus\n', stderr: '' })
+  const accepts = opencode.acceptsTemperature!
+  try {
+    await opencode.probe(run, undefined, (_args, _env, use) => use(line))
+  } finally {
+    server.close()
+  }
+  expect([accepts('openrouter/anthropic/opus'), accepts('openrouter/qwen'), accepts(LOCAL), accepts('')]).toEqual([false, true, true, false])
+  await expect(opencode.probe(run, undefined, async () => { throw new Error('no server') })).resolves.toMatchObject({ loggedIn: true })
+  expect(accepts('openrouter/anthropic/opus')).toBe(false)
 })

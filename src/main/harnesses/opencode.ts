@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import { normalizeCharge, type TokenCounts } from '../../shared/usage/observations'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage } from './usage'
-import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent } from './types'
+import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent, type RunServer } from './types'
 import { namesModel, withOpenCodeTemperature } from './opencode-temperature'
 
 const MAX_TOOL_OUTPUT = 20_000
@@ -46,6 +47,34 @@ function tokenCounts(usage: any): TokenCounts {
   }
 }
 
+/** Models OpenCode's catalog marks as rejecting a temperature. Local models say nothing about it and accept one. */
+let rejectsTemperature = new Set<string>()
+
+/**
+ * Read those models from a private OpenCode server: `opencode models` prints only names. Best effort: on any
+ * failure the last known list stands.
+ */
+async function readTemperatureSupport(serve: RunServer | undefined, listed: Promise<string[]>): Promise<void> {
+  const password = randomUUID()
+  try {
+    await serve?.(['serve', '--stdio', '--port', '0'], { OPENCODE_SERVER_PASSWORD: password }, async (line) => {
+      const headers = { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }
+      const url = new URL('/api/model', JSON.parse(line).url)
+      const expected = await listed
+      // The server loads its providers one by one: wait until it knows every model the CLI listed.
+      for (const end = Date.now() + 6_000; Date.now() < end;) {
+        const response = await fetch(url, { headers, signal: AbortSignal.timeout(5_000) })
+        if (!response.ok) return
+        const { data } = await response.json() as { data: { providerID: string; id: string; capabilities?: { temperature?: boolean } }[] }
+        const known = new Map(data.map((m) => [`${m.providerID}/${m.id}`, m.capabilities?.temperature]))
+        if (known.size > 0) rejectsTemperature = new Set([...known.keys()].filter((id) => known.get(id) === false))
+        if (expected.every((id) => known.has(id))) return
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+    })
+  } catch { /* an older CLI, or the server did not start */ }
+}
+
 /**
  * OpenCode (`opencode acp`): one long-lived process speaking the Agent Client Protocol (JSON-RPC, JSONL) on stdio.
  * Startup is initialize → session/new (or session/resume) → optionally the model and effort; each turn is a `session/prompt`
@@ -60,6 +89,7 @@ export const opencode: Harness = {
   // The variants OpenCode's model catalog uses. Which ones a model has is only reported over its HTTP API.
   efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   temperature: { min: 0, max: 2 },
+  acceptsTemperature: (model) => namesModel(model) && !rejectsTemperature.has(model),
   // Fail closed: anything but an explicit 'full' gets the read-only config.
   env: ({ permission, model, temperature }) => {
     const env: Record<string, string> = permission === 'full' ? {} : READ_ONLY_ENV
@@ -69,10 +99,11 @@ export const opencode: Harness = {
     return { ...env, OPENCODE_CONFIG_CONTENT: withOpenCodeTemperature({ base, model, temperature }) }
   },
 
-  async probe(run) {
+  async probe(run, _rpc, serve) {
     // --standalone: don't leave OpenCode's background service running just to list models.
-    const [v, m] = await Promise.all([run(['--version']), run(['models', '--standalone'])])
-    const models = m.stdout.split('\n').map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l))
+    const list = run(['models', '--standalone'])
+    const listed = list.then((m) => m.stdout.split('\n').map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l)))
+    const [v, m, models] = await Promise.all([run(['--version']), list, listed, readTemperatureSupport(serve, listed)])
     const loggedIn = m.code === 0 && models.length > 0
     return {
       version: v.code === 0 ? v.stdout.trim() : null,
