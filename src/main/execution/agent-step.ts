@@ -90,7 +90,7 @@ export function createAgentStep(core: Core, deps: { checkout: Checkout; scripts:
         ? effectiveEffort(task, col.trigger, harnessId)
         : task.effort || (harnessId === last?.harness ? last.effort ?? '' : harnessId === col.trigger?.harness ? col.trigger.effort ?? '' : '')
       const knownHarness = d.harnesses.find((h) => h.id === harnessId)
-      const effort = knownHarness ? supportedEffort(knownHarness, wantedEffort) : ''
+      const effort = knownHarness ? supportedEffort(knownHarness, trigger.model, wantedEffort) : ''
       const { board } = d.db.getBoard(task.board_id)
       const settings = d.db.getSettings()
 

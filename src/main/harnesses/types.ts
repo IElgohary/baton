@@ -166,6 +166,8 @@ export interface Harness {
    * harness has no effort setting. Per-model narrowing comes from `probe`.
    */
   efforts?: string[]
+  /** The model's own effort levels, for a CLI that fails on any other. Absent or undefined: not known, so all are sent. */
+  effortsOf?(model: string): string[] | undefined
   /** Short, user-facing reason when the harness has no effort setting (shown in place of the dropdown). */
   effortNote?: string
   /** Sampling temperature range the harness accepts. Absent: the harness has no temperature setting. */
@@ -176,11 +178,13 @@ export interface Harness {
 }
 
 /**
- * The effort to send and record for a session: the chosen level when the harness has effort levels, else ''.
+ * The effort to send and record for a session: the chosen level when the harness has effort levels
+ * and the model is not known to lack it, else ''.
  * Session code uses this so a run never claims an effort that was not sent.
  */
-export function supportedEffort(harness: Pick<Harness, 'efforts'>, effort: string | undefined): string {
-  return harness.efforts?.length ? effort ?? '' : ''
+export function supportedEffort(harness: Pick<Harness, 'efforts' | 'effortsOf'>, model: string, effort: string | undefined): string {
+  if (!harness.efforts?.length || !effort) return ''
+  return harness.effortsOf?.(model)?.includes(effort) === false ? '' : effort
 }
 
 /**

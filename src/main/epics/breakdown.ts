@@ -496,7 +496,7 @@ export function createBreakdowns(d: BreakdownDeps) {
     const s: EpicSession = {
       dbSessionId: d.db.createEpicSession(epicId, mode, harness.id, model),
       running: true, events: previousChat ? [...previousChat.events] : [], error: null, question: null, mode,
-      sessionId: previousChat?.harnessId === harnessId && previousChat.model === model ? previousChat.sessionId : null, harnessId: harness.id, model, effort: supportedEffort(harness, effort),
+      sessionId: previousChat?.harnessId === harnessId && previousChat.model === model ? previousChat.sessionId : null, harnessId: harness.id, model, effort: supportedEffort(harness, model, effort),
       promptBase, epicAttachments,
       qaHistory: [], draft: null, draftProblem: 'it was not saved', epicArtifact: null, designArtifact: null, stopped: null,
       chatHistory: previousChat ? [...previousChat.chatHistory] : [], descriptionAtStart: epic.description,

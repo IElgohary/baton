@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { normalizeCharge, type TokenCounts } from '../../shared/usage/observations'
+import { isEffort } from '../../shared/harnesses/effort'
 import { derivedUsageEventId, hasReportedTokens, normalizeHarnessUsage } from './usage'
 import { INLINE_IMAGE_MIMES, MAX_INLINE_IMAGE_BYTES, readInlineMedia, type Harness, type HarnessAttachment, type ParsedEvent, type RunServer } from './types'
 import { namesModel, withOpenCodeTemperature } from './opencode-temperature'
@@ -47,14 +48,17 @@ function tokenCounts(usage: any): TokenCounts {
   }
 }
 
-/** Models OpenCode's catalog marks as rejecting a temperature. Local models say nothing about it and accept one. */
-let rejectsTemperature = new Set<string>()
+/**
+ * What OpenCode's catalog says per model. `temperature` is false for a model that rejects one; local models say
+ * nothing and accept it. `efforts` is empty for a model without effort levels; asking for a level it lacks is an error.
+ */
+let catalog = new Map<string, { temperature?: boolean; efforts: string[] }>()
 
 /**
- * Read those models from a private OpenCode server: `opencode models` prints only names. Best effort: on any
- * failure the last known list stands.
+ * Read the catalog from a private OpenCode server: `opencode models` prints only names. Best effort: on any
+ * failure the last known catalog stands.
  */
-async function readTemperatureSupport(serve: RunServer | undefined, listed: Promise<string[]>): Promise<void> {
+async function readCatalog(serve: RunServer | undefined, listed: Promise<string[]>): Promise<void> {
   const password = randomUUID()
   try {
     await serve?.(['serve', '--stdio', '--port', '0'], { OPENCODE_SERVER_PASSWORD: password }, async (line) => {
@@ -65,10 +69,13 @@ async function readTemperatureSupport(serve: RunServer | undefined, listed: Prom
       for (const end = Date.now() + 6_000; Date.now() < end;) {
         const response = await fetch(url, { headers, signal: AbortSignal.timeout(5_000) })
         if (!response.ok) return
-        const { data } = await response.json() as { data: { providerID: string; id: string; capabilities?: { temperature?: boolean } }[] }
-        const known = new Map(data.map((m) => [`${m.providerID}/${m.id}`, m.capabilities?.temperature]))
-        if (known.size > 0) rejectsTemperature = new Set([...known.keys()].filter((id) => known.get(id) === false))
-        if (expected.every((id) => known.has(id))) return
+        const { data } = await response.json() as { data: { providerID: string; id: string; capabilities?: { temperature?: boolean }; variants?: { id: string }[] }[] }
+        if (data.length > 0) {
+          catalog = new Map(data.map((m) => [`${m.providerID}/${m.id}`, {
+            temperature: m.capabilities?.temperature, efforts: (m.variants ?? []).map((v) => v.id).filter(isEffort)
+          }]))
+          if (expected.every((id) => catalog.has(id))) return
+        }
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
     })
@@ -86,10 +93,11 @@ export const opencode: Harness = {
   name: 'OpenCode',
   bin: 'opencode',
   loginArgs: ['auth', 'login'],
-  // The variants OpenCode's model catalog uses. Which ones a model has is only reported over its HTTP API.
+  // The variants OpenCode's model catalog uses. `probe` reads which ones each model has.
   efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   temperature: { min: 0, max: 2 },
-  acceptsTemperature: (model) => namesModel(model) && !rejectsTemperature.has(model),
+  effortsOf: (model) => catalog.get(model)?.efforts,
+  acceptsTemperature: (model) => namesModel(model) && catalog.get(model)?.temperature !== false,
   // Fail closed: anything but an explicit 'full' gets the read-only config.
   env: ({ permission, model, temperature }) => {
     const env: Record<string, string> = permission === 'full' ? {} : READ_ONLY_ENV
@@ -103,13 +111,14 @@ export const opencode: Harness = {
     // --standalone: don't leave OpenCode's background service running just to list models.
     const list = run(['models', '--standalone'])
     const listed = list.then((m) => m.stdout.split('\n').map((l) => l.trim()).filter((l) => /^[^\s/]+\/\S+$/.test(l)))
-    const [v, m, models] = await Promise.all([run(['--version']), list, listed, readTemperatureSupport(serve, listed)])
+    const [v, m, models] = await Promise.all([run(['--version']), list, listed, readCatalog(serve, listed)])
     const loggedIn = m.code === 0 && models.length > 0
     return {
       version: v.code === 0 ? v.stdout.trim() : null,
       loggedIn,
       detail: loggedIn ? `${models.length} models` : (m.stderr || m.stdout).trim().slice(0, 300) || 'No models available: run `opencode auth login`',
-      models
+      models,
+      modelEfforts: catalog.size > 0 ? Object.fromEntries(models.flatMap((id) => catalog.has(id) ? [[id, catalog.get(id)!.efforts]] : [])) : undefined
     }
   },
 

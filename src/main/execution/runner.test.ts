@@ -4440,3 +4440,15 @@ test('a card model that takes no temperature does not get or record the column t
   expect(seen[0].temperature).toBeUndefined()
   expect(db.listRuns(id)[0].temperature).toBeNull()
 })
+
+test('a card model that lacks the column effort runs at the default and records none', async () => {
+  const { seen, harness } = recordingFake({ efforts: ['low', 'high'], effortsOf: (model) => model === 'ok' ? ['low'] : undefined })
+  const { db, boardId, plan, runner, trigger } = setup({ harnesses: [harness] })
+  db.updateColumn(plan.id, { trigger: { ...trigger('slow', 'go'), effort: 'high' } })
+  const id = db.createTask(boardId, plan.id, 'x')
+  db.updateTask(id, { model: 'ok' })
+  runner.onEnter(id)
+  await until(() => db.getTask(id).status === 'succeeded')
+  expect(seen[0].effort).toBeUndefined()
+  expect(db.listRuns(id)[0].effort).toBe('')
+})

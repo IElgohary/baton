@@ -96,7 +96,7 @@ export function createFanout(core: Core, deps: { checkout: Checkout; startSingle
       const children: FanoutChild[] = effective.map((config, index) => {
         const harness = d.harnesses.find((h) => h.id === config.harness)
         // Each runner sends its own effort; a card's effort never applies here (matching models).
-        const effort = harness ? supportedEffort(harness, config.effort) : ''
+        const effort = harness ? supportedEffort(harness, config.model, config.effort) : ''
         // A resumed runner keeps the temperature its run started with; a card's temperature never applies here.
         const savedRun = groupRuns.find((r) => r.runner_index === index)
         const temperature = harness ? supportedTemperature(harness, config.model, savedRun ? savedRun.temperature : config.temperature) : undefined
